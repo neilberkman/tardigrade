@@ -298,24 +298,24 @@ resolution, and verdicts.
 
 ## Common issues
 
-**"renode-test not found" or connection errors**
+**"renode-test not found" or "not found in PATH"**
 
 Ensure `--renode-test` points to the actual `renode-test` binary, not the `renode` binary. If using a portable download, it is inside the extracted directory. If Renode is installed system-wide, it may be at `/usr/bin/renode-test` or similar.
 
-**Calibration timeout**
+**"Calibration did not complete cleanly"**
 
-The bootloader did not complete its update within the emulation time budget. Check that your `fault_sweep.run_duration` is long enough for the bootloader to finish copying firmware. Increase it in the profile YAML (value is in seconds, as a string: `run_duration: "1.0"`).
+The bootloader did not complete its update within the emulation time budget (or instruction limit). Check that your `fault_sweep.run_duration` is long enough for the bootloader to finish copying firmware. Increase it in the profile YAML (value is in seconds, as a string: `run_duration: "1.0"`), or raise `fault_sweep.max_step_limit` if the message reports an `instruction_limit` stop.
 
-**"No NVM writes detected" or zero write count**
+**"WARNING: Calibration found 0 NVM operations"**
 
 The bootloader ran but did not write to the tracked flash backend. This usually means one of:
 
 - `flash_backend` in the profile does not match the sysbus peripheral your bootloader actually writes to.
-- The bootloader's entry point is wrong and it never reached the update code path.
-- The firmware images are missing or at wrong addresses, so the bootloader has nothing to copy.
+- The bootloader's entry point (`bootloader.entry`) is wrong and it never reached the update code path.
+- No update was triggered (the staging image is missing or at the wrong address, or `update_trigger` / `pre_boot_state` did not mark an update pending).
 
 Double-check your `flash_backend`, `bootloader.entry`, and `memory.slots` addresses against your linker script.
 
-**"Control run failed"**
+**"Clean control failed"**
 
 The unfaulted (no-fault) run did not boot successfully. This means the bootloader cannot complete a normal update even without faults. Fix your profile configuration (images, addresses, entry point) before running a fault sweep.

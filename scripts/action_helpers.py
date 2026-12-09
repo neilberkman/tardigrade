@@ -501,7 +501,9 @@ def require_bounded_state_search_report(
         if reason is not None:
             raise ValueError(reason)
         return
-    if payload.get("verdict") != "FAIL — campaign result coverage is incomplete":
+    if not str(payload.get("verdict") or "").startswith(
+        "FAIL — campaign result coverage is incomplete"
+    ):
         raise ValueError("report must have the bounded incomplete-coverage verdict")
 
     if evidence_policy == "complete-first-cuts":

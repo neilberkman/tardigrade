@@ -964,7 +964,10 @@ def main(argv=None):
                 _write_json_atomic(Path(args.output), rejudged)
             except (OSError, ValueError, ProfileError) as exc:
                 parser.exit(2, f"tardigrade report: {exc}\n")
-            return 0
+            verdict = str(rejudged.get("verdict") or "")
+            if verdict:
+                print(verdict)
+            return 0 if verdict.strip().upper().startswith("PASS") else 1
         if args.markdown_summary:
             sys.path.insert(0, str(RUNTIME / "scripts"))
             from markdown_summary import main as markdown_summary_main

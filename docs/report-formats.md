@@ -36,9 +36,11 @@ tardigrade report --rejudge \
 `known_findings` classification to the saved `runtime_sweep_results` rows. The
 output JSON writes the same verdict and summary fields as an audit (`verdict`,
 `summary.verdict_status`, `summary.unclassified_findings`, and
-`summary.runtime_sweep.{issue_points, known_finding_counts, unclassified_findings}`).
+`summary.runtime_sweep.{issue_points, known_finding_counts, unclassified_findings}`),
+prints the rejudged verdict line to stdout, and exits `0` when the verdict
+starts with `PASS` or `1` when it does not.
 If any evaluated row lacks the evidence required by an enabled check (for
-example, a row stripped of `signals`), `--rejudge` refuses with a non-zero exit
+example, a row stripped of `signals`), `--rejudge` refuses with exit status `2`
 naming the row and the missing field.
 
 ## JUnit XML

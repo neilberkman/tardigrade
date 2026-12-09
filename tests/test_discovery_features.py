@@ -1670,13 +1670,15 @@ class DiscoveryFeaturesTest(unittest.TestCase):
         self.assertIn("Cannot upgrade:", msg)
         self.assertIn("geometry/platform mismatch", msg)
 
-    def test_describe_zero_op_calibration_keeps_stateless_message_for_nonfatal_zero_write_case(self) -> None:
+    def test_describe_zero_op_calibration_lists_causes_without_stateless_claim(self) -> None:
         msg = describe_zero_op_calibration(
             data={},
             stop_reason="vtor_captured",
             expected_control_outcome="success",
         )
-        self.assertIn("stateless", msg)
+        self.assertNotIn("stateless", msg.lower())
+        self.assertIn("flash_backend", msg)
+        self.assertIn("bootloader.entry", msg)
 
     def test_audit_runner_records_geometry_preflight_for_manual_profiles(self) -> None:
         text = (SCRIPTS / "audit_bootloader.py").read_text(encoding="utf-8")

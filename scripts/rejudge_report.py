@@ -731,7 +731,7 @@ def rejudge_report(
         )
     chain_corpus_block = orig_summary.get("chain_corpus")
     if isinstance(chain_corpus_block, Mapping) and chain_corpus_block.get("policy_failure"):
-        verdict = "FAIL -- chain corpus " + str(chain_corpus_block["policy_failure"])
+        verdict = "FAIL \u2014 chain corpus " + str(chain_corpus_block["policy_failure"])
     ownership_plan = ownership_plan_for_report(getattr(profile, "ownership_plan", None))
     verdict = qualify_ownership_verdict(verdict, ownership_plan)
 

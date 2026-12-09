@@ -22,7 +22,7 @@ import dataclasses
 import json
 import time as _time_mod
 
-from audit_report import summarize_runtime_sweep
+from audit_report import describe_hard_fault_signal, summarize_runtime_sweep
 from fault_plan import CalibrationInputs, build_fault_plan
 from memory_telemetry import (
     RunMemoryTracker,
@@ -430,12 +430,23 @@ def _validate_runtime_control_result(
             budget_note = " (exceeded {} {})".format(
                 _format_budget_seconds(budget_s), budget_label
             )
+        hard_fault_note = ""
+        if observed_outcome == "hard_fault":
+            hf_signal = describe_hard_fault_signal(result.get("signals"))
+            if not hf_signal:
+                for _lbl, _sigs in observations[1:]:
+                    hf_signal = describe_hard_fault_signal(_sigs)
+                    if hf_signal:
+                        break
+            if hf_signal:
+                hard_fault_note = " Triggered by: {}.".format(hf_signal)
         raise CleanControlFailedError(
             "Clean control failed: expected outcome {!r}, observed {!r}. "
-            "Fault dispatch was aborted.{}{}".format(
+            "Fault dispatch was aborted.{}{}{}".format(
                 expected_outcome,
                 observed_outcome,
                 budget_note,
+                hard_fault_note,
                 limit_detail,
             ),
             control_result=result,

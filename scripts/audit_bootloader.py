@@ -5804,7 +5804,7 @@ def _main_single(
                 elif authorization_review_analysis["verdict"] != "PASS":
                     verdict = "INCONCLUSIVE -- authorization review evidence incomplete"
             if chain_corpus_error:
-                verdict = "FAIL -- chain corpus " + chain_corpus_error
+                verdict = "FAIL \u2014 chain corpus " + chain_corpus_error
             ownership_plan = ownership_plan_for_report(
                 getattr(profile, "ownership_plan", None)
             )

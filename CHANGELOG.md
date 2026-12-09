@@ -540,6 +540,20 @@ or a `Changelog: none` line in the PR description or commit message).
     when `--keep-run-artifacts` is passed), and atomic corpus, delta, summary,
     and rejudged report writes honor the process umask instead of forcing mode
     `0600`.
+- **Rejudge exit status, verdict punctuation, and diagnostic accuracy:**
+  - `tardigrade report --rejudge` now prints the rejudged verdict line to
+    stdout and exits `1` when the verdict does not start with `PASS` (keeping
+    exit `0` on `PASS` and exit `2` on refusals); policy and chain-corpus
+    `FAIL` verdicts now use `—` consistently across audits, `merge-state-search`,
+    and `--rejudge`.
+  - Calibration's zero-NVM-operation warning now lists the real likely causes
+    (`flash_backend` mismatch, no update triggered, wrong `bootloader.entry`)
+    instead of calling the bootloader "stateless"; `--point-budget-s` timeout
+    warnings now name `--point-budget-s` instead of `run_duration`; incomplete
+    state-search coverage verdicts append `stopped_reason` and the profile
+    option that raises the limit; control `hard_fault` diagnostics and verdicts
+    name the triggering execution/fault signal; and `docs/getting-started.md`'s
+    "Common issues" headings match the strings actually printed by the tool.
 - **Refusal — unknown profile fields by default:** `load_profile()` now rejects
   unknown top-level, nested, and list-item profile keys by default (not only
   under `--strict-profile`) and suggests the closest known field name via

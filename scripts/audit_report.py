@@ -80,7 +80,7 @@ def apply_unclassified_finding_policy(verdict: str, unclassified: int) -> str:
     if int(unclassified or 0) <= 0:
         return verdict
     if str(verdict or "").strip().upper().startswith("PASS"):
-        return "FAIL -- {} unclassified finding state(s)".format(
+        return "FAIL \u2014 {} unclassified finding state(s)".format(
             int(unclassified)
         )
     return verdict
@@ -399,10 +399,104 @@ def apply_complete_state_search_policy(
     detail = "complete state-search policy: {}".format(reason)
     normalized = str(verdict or "").strip()
     if normalized.upper().startswith("PASS"):
-        return "FAIL -- " + detail
+        return "FAIL \u2014 " + detail
     if normalized.upper().startswith("FAIL"):
         return "{} ({})".format(verdict, detail)
-    return "FAIL -- {} (prior verdict: {})".format(detail, normalized or "unavailable")
+    return "FAIL \u2014 {} (prior verdict: {})".format(detail, normalized or "unavailable")
+
+
+def _result_is_point_budget_timeout(result: Dict[str, Any]) -> bool:
+    """Return True when a timed-out result was cut short by --point-budget-s."""
+    if result.get("point_budget_exceeded") is True:
+        return True
+    if str(result.get("skip_reason") or "").strip().lower() == "point_budget_exceeded":
+        return True
+    signals = result.get("signals")
+    if isinstance(signals, dict):
+        if signals.get("point_budget_exceeded") is True:
+            return True
+        if (
+            str(signals.get("recovery_skipped_reason") or "").strip().lower()
+            == "point_budget_exceeded"
+        ):
+            return True
+    for cycle in result.get("boot_cycles") or ():
+        if isinstance(cycle, dict):
+            if cycle.get("point_budget_exceeded") is True:
+                return True
+            cs = cycle.get("signals")
+            if isinstance(cs, dict) and cs.get("point_budget_exceeded") is True:
+                return True
+    return False
+
+
+def describe_hard_fault_signal(signals: Any) -> str:
+    """Return a concise description of the signal(s) that caused a hard_fault outcome."""
+    if not isinstance(signals, dict):
+        return ""
+    reasons: List[str] = []
+
+    def _add(text: str) -> None:
+        if text and text not in reasons:
+            reasons.append(text)
+
+    exec_ev = signals.get("recovery_execution")
+    if isinstance(exec_ev, dict):
+        if exec_ev.get("lockup_observed"):
+            _add("recovery_execution.lockup_observed=True")
+        if exec_ev.get("hardfault_observed"):
+            detail = "recovery_execution.hardfault_observed=True"
+            extras = []
+            for reg in ("cfsr", "hfsr", "exception_number"):
+                val = exec_ev.get(reg)
+                if val not in (None, 0, "0", "0x0", "0x00000000", ""):
+                    extras.append("{}={}".format(reg, val))
+            if exec_ev.get("fault_exception_active"):
+                extras.append("fault_exception_active=True")
+            if exec_ev.get("hardfault_handler_active"):
+                extras.append("hardfault_handler_active=True")
+            if extras:
+                detail += " ({})".format(", ".join(extras))
+            _add(detail)
+        if exec_ev.get("reset_vector_valid") is False:
+            extra_rv = []
+            for fld in ("reset_vector_sp", "reset_vector_pc"):
+                if exec_ev.get(fld) is not None:
+                    extra_rv.append("{}={}".format(fld, exec_ev.get(fld)))
+            suffix = " ({})".format(", ".join(extra_rv)) if extra_rv else ""
+            _add("recovery_execution.reset_vector_valid=False{}".format(suffix))
+        ev_stop = str(exec_ev.get("stop_reason") or "").strip()
+        if ev_stop and any(tok in ev_stop.lower() for tok in ("fault", "lockup")):
+            _add("recovery_execution.stop_reason={!r}".format(ev_stop))
+
+    for subkey in ("approved_image_running", "dwell"):
+        sub = signals.get(subkey)
+        if isinstance(sub, dict):
+            fail_r = str(sub.get("failure_reason") or "").strip()
+            if fail_r:
+                _add("{}.failure_reason={!r}".format(subkey, fail_r))
+
+    if signals.get("lockup_observed"):
+        _add("lockup_observed=True")
+    if signals.get("hardfault_observed"):
+        _add("hardfault_observed=True")
+    if signals.get("hardfault_handler_active"):
+        _add("hardfault_handler_active=True")
+    if signals.get("fault_exception_active"):
+        _add("fault_exception_active=True")
+    for reg in ("cfsr", "hfsr"):
+        val = signals.get(reg)
+        if val not in (None, 0, "0", "0x0", "0x00000000", ""):
+            _add("{}={}".format(reg, val))
+    for phase_key in ("phase2_stop_reason", "phase1_stop_reason", "phase_followup_stop_reason"):
+        val = str(signals.get(phase_key) or "").strip()
+        if val and any(tok in val.lower() for tok in ("fault", "lockup")):
+            _add("{}={!r}".format(phase_key, val))
+    top_reason = str(signals.get("failure_reason") or "").strip()
+    if top_reason and not reasons:
+        _add("failure_reason={!r}".format(top_reason))
+
+    return ", ".join(reasons)
 
 
 def summarize_expected_points(
@@ -2820,6 +2914,9 @@ def summarize_runtime_sweep(
         if _effective_boot_result(r)[0] == "bus_fault"
     )
     timeout_points = len(timeout_results)
+    point_budget_timeout_points = sum(
+        1 for r in timeout_results if _result_is_point_budget_timeout(r)
+    )
     protocol_error_points = sum(
         1 for r in infrastructure_errors
         if str(r.get("error_kind") or "") == "protocol_error"
@@ -3085,6 +3182,7 @@ def summarize_runtime_sweep(
         "success_implies_effect_issue_points": success_effect_issue_points,
         "bus_fault_points": bus_fault_points,
         "timeout_points": timeout_points,
+        "point_budget_timeout_points": point_budget_timeout_points,
         "infrastructure_error_points": len(infrastructure_errors),
         "uncorrectable_read_of_cut_word_points": uncorrectable_cut_word_points,
         "skipped_fault_points": len(skipped_results),
@@ -3551,11 +3649,22 @@ def summarize_runtime_sweep(
                 "image_hash_extent",
                 "image_hash_extent_source",
                 "approved_image_running",
+                "recovery_execution",
             )
             if ctrl_signals.get(key) is not None
         }
         if control_telemetry:
             control_summary["signals"] = control_telemetry
+        if control_summary.get("effective_outcome") == "hard_fault":
+            hf_detail = describe_hard_fault_signal(ctrl_signals)
+            if not hf_detail:
+                for cyc in ctrl.get("boot_cycles") or ():
+                    if isinstance(cyc, dict):
+                        hf_detail = describe_hard_fault_signal(cyc.get("signals"))
+                        if hf_detail:
+                            break
+            if hf_detail:
+                control_summary["hard_fault_reason"] = hf_detail
         control_summary["issue_count"] = len(result_issue_reasons(ctrl, expected_outcome))
         if ctrl.get("semantic_assertion_failures"):
             control_summary["semantic_assertion_failures"] = ctrl.get(
@@ -4028,6 +4137,30 @@ def _campaign_integrity_gate_reason(
             not_injected, requested
         )
     if not bool(integrity.get("complete", False)):
+        rs_summary = sweep_summary.get("recovery_state_search")
+        stopped_reason = (
+            str(rs_summary.get("stopped_reason") or "").strip()
+            if isinstance(rs_summary, dict)
+            else ""
+        )
+        if stopped_reason and stopped_reason != "complete":
+            option_map = {
+                "max_new_states": "fault_sweep.phase2_fault.state_search.max_new_states",
+                "max_wall_time_s": "fault_sweep.phase2_fault.state_search.max_wall_time_s",
+                "max_cuts": "fault_sweep.phase2_fault.state_search.max_cuts (or --max-cuts)",
+                "max_depth": "fault_sweep.phase2_fault.state_search.max_cuts (or --max-cuts)",
+                "coverage_plateau": "fault_sweep.phase2_fault.state_search.stop_after_no_new_coverage_states",
+                "max_total_boots": "fault_sweep.phase2_fault.state_search.max_total_boots",
+            }
+            raise_opt = option_map.get(stopped_reason)
+            if raise_opt:
+                return (
+                    "campaign result coverage is incomplete "
+                    "(stopped_reason={}; raise {})".format(stopped_reason, raise_opt)
+                )
+            return "campaign result coverage is incomplete (stopped_reason={})".format(
+                stopped_reason
+            )
         return "campaign result coverage is incomplete"
     return None
 
@@ -4193,11 +4326,27 @@ def compute_verdict(
             else:
                 out += " (control outcome previous_image: the previous image booted intact)"
         timeouts = int(sweep_summary.get("timeout_points", 0))
+        point_budget_timeouts = int(
+            sweep_summary.get("point_budget_timeout_points", 0) or 0
+        )
         if timeouts > 0:
-            out += (
-                " (WARNING: {} points timed out — consider increasing "
-                "run_duration)".format(timeouts)
-            )
+            if point_budget_timeouts > 0 and point_budget_timeouts >= timeouts:
+                out += (
+                    " (WARNING: {} points exceeded point budget — consider "
+                    "increasing --point-budget-s)".format(timeouts)
+                )
+            elif point_budget_timeouts > 0:
+                out += (
+                    " (WARNING: {} points timed out ({} exceeded point budget) — "
+                    "consider increasing --point-budget-s or run_duration)".format(
+                        timeouts, point_budget_timeouts
+                    )
+                )
+            else:
+                out += (
+                    " (WARNING: {} points timed out — consider increasing "
+                    "run_duration)".format(timeouts)
+                )
         rf_warning = (sweep_summary.get("read_fault") or {}).get("warning")
         if rf_warning:
             out += " (WARNING: {})".format(rf_warning)
@@ -4233,7 +4382,13 @@ def compute_verdict(
     elif control_only_issue and not found_issues:
         verdict = "PASS \u2014 control exhibits expected {}".format(control_outcome)
     elif control_issue_count:
-        verdict = "FAIL \u2014 control checks failed"
+        hf_reason = str(control_summary.get("hard_fault_reason") or "").strip()
+        if control_outcome == "hard_fault" and hf_reason:
+            verdict = "FAIL \u2014 control checks failed (hard_fault: {})".format(
+                hf_reason
+            )
+        else:
+            verdict = "FAIL \u2014 control checks failed"
     elif (
         coverage_gate_reason
         and not found_issues
