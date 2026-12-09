@@ -5,7 +5,10 @@ A chain corpus carries useful recovery-state searches across firmware builds. Ea
 The file is deterministic YAML with `schema_version: 1`, active `entries`
 and `retired` records ordered by stable ID. The format omits run timestamps,
 host names, and absolute paths. It can be committed with a profile or
-restored from a CI cache.
+restored from a CI cache. See the generated
+[Report and Corpus Field Reference](report-fields.md) (`schemas/corpus.schema.json`
+and `schemas/corpus-summary.schema.json`) for the machine-validated schema of
+corpus files and `--summary` outputs.
 
 ## Nightly configuration
 

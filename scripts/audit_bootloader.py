@@ -243,6 +243,7 @@ from terminal_error_escape import (
     evaluate_terminal_error_differential,
 )
 from boundary_campaigns import aggregate_boundary_results, boundary_campaign_dict
+from report_enums import REPORT_SCHEMA_VERSION
 from report_formats import (
     FORMATS, add_report_options, profile_run, requested, validate_report_paths, write_audit_report,
 )
@@ -1285,6 +1286,7 @@ def _write_trigger_discovery_failure(
         "engine": "renode-test",
         "profile": profile.name,
         "profile_path": str(profile.profile_path) if profile.profile_path else None,
+        "report_schema_version": REPORT_SCHEMA_VERSION,
         "schema_version": profile.schema_version,
         "verdict": verdict,
         "summary": {
@@ -1368,6 +1370,7 @@ def _write_geometry_preflight_failure(
         "engine": "renode-test",
         "profile": profile.name,
         "profile_path": str(profile.profile_path) if profile.profile_path else None,
+        "report_schema_version": REPORT_SCHEMA_VERSION,
         "schema_version": profile.schema_version,
         "verdict": verdict,
         "summary": {"geometry_preflight": geometry},
@@ -4342,6 +4345,7 @@ def _main_single(
                 "engine": "renode-test",
                 "profile": profile.name,
                 "profile_path": str(profile.profile_path) if profile.profile_path else None,
+                "report_schema_version": REPORT_SCHEMA_VERSION,
                 "schema_version": profile.schema_version,
                 "multi_component": True,
                 "image_loads_by_component": {
@@ -6003,6 +6007,7 @@ def _main_single(
             "engine": "renode-test",
             "profile": profile.name,
             "profile_path": str(profile.profile_path) if profile.profile_path else None,
+            "report_schema_version": REPORT_SCHEMA_VERSION,
             "schema_version": profile.schema_version,
             **(
                 {"rc_injection_config": profile.fault_sweep.rc_injection_config.to_dict()}
@@ -6493,6 +6498,7 @@ def _main_single(
                         if loaded_profile.profile_path
                         else None
                     ),
+                    "report_schema_version": REPORT_SCHEMA_VERSION,
                     "schema_version": loaded_profile.schema_version,
                     "verdict": "ERROR \u2014 {}".format(first_line),
                     "error": {
@@ -6966,6 +6972,7 @@ def _run_initial_state_matrix(
         "engine": "renode-test",
         "profile": profile.name,
         "profile_path": str(profile.profile_path) if profile.profile_path else None,
+        "report_schema_version": REPORT_SCHEMA_VERSION,
         "schema_version": profile.schema_version,
         "initial_states": True,
         "verdict": verdict,

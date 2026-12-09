@@ -1,0 +1,3468 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/neilberkman/tardigrade/schemas/audit-report.schema.json",
+  "title": "Tardigrade Audit Report",
+  "description": "Versioned JSON schema for audit, rejudged, and merged Tardigrade reports. Top-level report_schema_version versions this report format; top-level schema_version records the input profile's schema version.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "profile",
+    "verdict"
+  ],
+  "definitions": {
+    "point_count_kind": {
+      "type": "object",
+      "description": "Per-kind point accounting row.",
+      "additionalProperties": false,
+      "required": [
+        "label",
+        "requested",
+        "run",
+        "evaluated",
+        "skipped",
+        "infrastructure_error",
+        "timeout",
+        "reused",
+        "missing",
+        "issues"
+      ],
+      "properties": {
+        "label": {
+          "type": "string",
+          "description": "Human-readable label for this point kind.",
+          "x-stability": "stable"
+        },
+        "configured": {
+          "type": "boolean",
+          "description": "Whether the profile explicitly configured this point kind.",
+          "x-stability": "diagnostic"
+        },
+        "requested": {
+          "type": "integer",
+          "description": "Number of fault points requested in the campaign plan.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "run": {
+          "type": "integer",
+          "description": "Number of points executed directly in Renode.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "evaluated": {
+          "type": "integer",
+          "description": "Number of points that completed with a usable observation (excluding skips and infrastructure errors).",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "skipped": {
+          "type": "integer",
+          "description": "Number of requested points skipped before or during execution (accounted for in skip_reasons and excluded from missing).",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "infrastructure_error": {
+          "type": "integer",
+          "description": "Number of points that failed due to runner, timeout, or infrastructure errors.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "timeout": {
+          "type": "integer",
+          "description": "Number of points that timed out during execution or follow-up.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "reused": {
+          "type": "integer",
+          "description": "Number of planned points represented via deduplicated/reused state observations.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "missing": {
+          "type": "integer",
+          "description": "Number of requested points unaccounted for after run, reused, and skipped counts.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "issues": {
+          "type": "integer",
+          "description": "Number of evaluated points with one or more recorded findings.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "skip_reasons": {
+          "type": "object",
+          "description": "Map of skip reason code (such as unspecified, computed_without_boot, not_booted, fault_index_beyond_total, probability_gate, coverage_plateau) to point count.",
+          "x-stability": "stable",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "failure_explanation": {
+      "type": "object",
+      "description": "Structured root-cause explanation attached to failing rows.",
+      "x-stability": "stable",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "description": "Primary failure explanation category (for example unrecoverable, wrong_image, previous_image, invariant_violation, semantic_assertion).",
+          "x-stability": "stable"
+        },
+        "message": {
+          "type": "string",
+          "description": "Human-readable single-paragraph explanation of the failure and its cut sequence.",
+          "x-stability": "stable"
+        },
+        "cuts": {
+          "type": "array",
+          "description": "Ordered list of cut descriptors with operation, index, fault_type, address, and optional source/call_chain.",
+          "x-stability": "stable",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "recovery": {
+          "type": "object",
+          "description": "Recovery execution summary (boot_outcome, boot_slot, execution_evidence, last_function, fault_registers, stop_reason).",
+          "x-stability": "stable",
+          "additionalProperties": true,
+          "properties": {
+            "execution_evidence": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "How recovery execution evidence was gathered.",
+              "x-stability": "stable",
+              "enum": [
+                "observed",
+                "simulated_copy",
+                "unavailable",
+                null
+              ]
+            }
+          }
+        },
+        "passing_sibling": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Nearest passing sibling cut or state used for state comparison.",
+          "x-stability": "stable",
+          "additionalProperties": true
+        },
+        "state_comparison": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Persistent-state byte comparison between failing row and passing sibling.",
+          "x-stability": "stable",
+          "additionalProperties": true,
+          "properties": {
+            "status": {
+              "type": "string",
+              "description": "Outcome of persistent-state comparison.",
+              "x-stability": "stable",
+              "enum": [
+                "no_passing_sibling",
+                "compared_persistent_state",
+                "compared_identity_slot",
+                "identical_snapshot_bytes",
+                "no_complete_common_extent",
+                "inconsistent_reference",
+                "snapshots_unavailable"
+              ]
+            }
+          }
+        },
+        "comparison_reference": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Reference comparison summary against expected state or passing sibling.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "failed_checks": {
+          "type": "array",
+          "description": "List of failed criteria/check summaries contributing to this failure.",
+          "x-stability": "stable",
+          "items": {
+            "type": [
+              "string",
+              "object"
+            ]
+          }
+        },
+        "details": {
+          "type": "object",
+          "description": "Additional target- or check-specific diagnostic metadata.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        }
+      }
+    },
+    "runtime_sweep_summary": {
+      "type": "object",
+      "description": "Aggregated counts, integrity checks, control baseline, and diagnostics for a runtime fault sweep.",
+      "x-stability": "stable",
+      "additionalProperties": false,
+      "properties": {
+        "total_fault_points": {
+          "type": "integer",
+          "description": "Total fault points accounted for in this sweep (compatibility field).",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "requested_fault_points": {
+          "type": "integer",
+          "description": "Number of fault points requested by the sweep plan.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "returned_fault_points": {
+          "type": "integer",
+          "description": "Number of non-control fault rows returned by the runner.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "injected_fault_points": {
+          "type": "integer",
+          "description": "Number of fault points where the requested fault was injected.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "bricks": {
+          "type": "integer",
+          "description": "Number of injected fault points classified as bricks (compatibility field).",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "issue_points": {
+          "type": "integer",
+          "description": "Number of fault points with at least one finding (compatibility field).",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "brick_rate": {
+          "type": "number",
+          "description": "Fraction of evaluated fault points classified as bricks (0.0-1.0, compatibility field).",
+          "x-stability": "stable",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "issue_rate": {
+          "type": "number",
+          "description": "Fraction of evaluated fault points with findings (0.0-1.0).",
+          "x-stability": "stable",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "campaign_complete": {
+          "type": "boolean",
+          "description": "True when every planned point returned without infrastructure/missing-result gaps.",
+          "x-stability": "stable"
+        },
+        "campaign_integrity": {
+          "type": "object",
+          "description": "Detailed completeness and control-integrity checks.",
+          "x-stability": "stable",
+          "additionalProperties": true
+        },
+        "campaign_intentionally_control_only": {
+          "type": "boolean",
+          "description": "True when the profile intentionally configured zero fault points.",
+          "x-stability": "diagnostic"
+        },
+        "compatibility_field_scopes": {
+          "type": "object",
+          "description": "Scope explanations for legacy top-level compatibility fields (total_fault_points, bricks, issue_points, brick_rate).",
+          "x-stability": "stable",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "infrastructure_error_points": {
+          "type": "integer",
+          "description": "Non-control points that hit runner or infrastructure errors.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "missing_result_points": {
+          "type": "integer",
+          "description": "Planned points missing from returned results.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "timeout_points": {
+          "type": "integer",
+          "description": "Non-control points that hit execution or follow-up timeouts.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "point_budget_timeout_points": {
+          "type": "integer",
+          "description": "Timeout points caused specifically by --point-budget-s (drives verdict timeout hint).",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "skipped_fault_points": {
+          "type": "integer",
+          "description": "Non-control points skipped without fault evaluation.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "intentionally_skipped_fault_points": {
+          "type": "integer",
+          "description": "Points skipped by intentional configuration (for example probability gate or range limit).",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "oom_kill_points": {
+          "type": "integer",
+          "description": "Points lost to kernel OOM-killer termination.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "runner_error_points": {
+          "type": "integer",
+          "description": "Points failed due to runner subprocess exit errors.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "protocol_error_points": {
+          "type": "integer",
+          "description": "Points failed due to persistent-session protocol errors.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "semantic_issue_points": {
+          "type": "integer",
+          "description": "Points failing semantic assertions.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "invariant_issue_points": {
+          "type": "integer",
+          "description": "Points violating profile invariants.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "metadata_delta_issue_points": {
+          "type": "integer",
+          "description": "Points violating metadata-delta rules.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "issue_reasons": {
+          "type": "object",
+          "description": "Count of fault points by issue reason code.",
+          "x-stability": "stable",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "failure_classes": {
+          "type": "object",
+          "description": "Count of failing points by boot-level fault_class.",
+          "x-stability": "stable",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "failure_outcomes": {
+          "type": "object",
+          "description": "Count of failing points by effective_outcome.",
+          "x-stability": "stable",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "fault_type_points": {
+          "type": "object",
+          "description": "Total returned points by fault_type.",
+          "x-stability": "stable",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "fault_type_issue_points": {
+          "type": "object",
+          "description": "Issue points by fault_type.",
+          "x-stability": "stable",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "fault_type_bricks": {
+          "type": "object",
+          "description": "Brick points by fault_type.",
+          "x-stability": "diagnostic",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "operation_kind_points": {
+          "type": "object",
+          "description": "Total returned points by operation_kind.",
+          "x-stability": "stable",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "operation_kind_issue_points": {
+          "type": "object",
+          "description": "Issue points by operation_kind.",
+          "x-stability": "stable",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "operation_kind_bricks": {
+          "type": "object",
+          "description": "Brick points by operation_kind.",
+          "x-stability": "diagnostic",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "control": {
+          "type": "object",
+          "description": "Unfaulted clean-control baseline summary.",
+          "x-stability": "stable",
+          "additionalProperties": false,
+          "properties": {
+            "fault_at": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "description": "Sentinel fault index used for the clean control.",
+              "x-stability": "diagnostic"
+            },
+            "boot_outcome": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Raw boot outcome of the clean control.",
+              "x-stability": "stable",
+              "enum": [
+                "bus_fault",
+                "criteria_unmet",
+                "hard_fault",
+                "infra_error",
+                "memory_checks_unmet",
+                "misaligned_vtor",
+                "no_boot",
+                "previous_image",
+                "skipped",
+                "success",
+                "timeout",
+                "wrong_image",
+                "wrong_pc",
+                "checkpoint_pending",
+                "checkpoint_snapshot",
+                "pending_shard_merge",
+                "power_loss_boundary",
+                null
+              ]
+            },
+            "effective_outcome": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Effective outcome after multi-boot promotion and check evaluation.",
+              "x-stability": "stable",
+              "enum": [
+                "bus_fault",
+                "criteria_unmet",
+                "hard_fault",
+                "infra_error",
+                "memory_checks_unmet",
+                "misaligned_vtor",
+                "no_boot",
+                "previous_image",
+                "skipped",
+                "success",
+                "timeout",
+                "wrong_image",
+                "wrong_pc",
+                "checks_failed",
+                "inconclusive",
+                "unknown",
+                null
+              ]
+            },
+            "initial_boot_outcome": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Initial boot cycle outcome before follow-up boots.",
+              "x-stability": "stable",
+              "enum": [
+                "bus_fault",
+                "criteria_unmet",
+                "hard_fault",
+                "infra_error",
+                "memory_checks_unmet",
+                "misaligned_vtor",
+                "no_boot",
+                "previous_image",
+                "skipped",
+                "success",
+                "timeout",
+                "wrong_image",
+                "wrong_pc",
+                "checkpoint_pending",
+                "checkpoint_snapshot",
+                "pending_shard_merge",
+                "power_loss_boundary",
+                null
+              ]
+            },
+            "initial_boot_slot": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Slot booted on initial control cycle.",
+              "x-stability": "diagnostic"
+            },
+            "final_boot_outcome": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Final boot cycle outcome when multiple boot cycles ran.",
+              "x-stability": "stable",
+              "enum": [
+                "bus_fault",
+                "criteria_unmet",
+                "hard_fault",
+                "infra_error",
+                "memory_checks_unmet",
+                "misaligned_vtor",
+                "no_boot",
+                "previous_image",
+                "skipped",
+                "success",
+                "timeout",
+                "wrong_image",
+                "wrong_pc",
+                "checkpoint_pending",
+                "checkpoint_snapshot",
+                "pending_shard_merge",
+                "power_loss_boundary",
+                null
+              ]
+            },
+            "final_boot_slot": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Slot booted on final control cycle.",
+              "x-stability": "diagnostic"
+            },
+            "boot_slot": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Booted slot name for the clean control.",
+              "x-stability": "stable"
+            },
+            "effective_slot": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Effective booted slot name after multi-boot evaluation.",
+              "x-stability": "stable"
+            },
+            "fault_class": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Classification of the control boot.",
+              "x-stability": "stable",
+              "enum": [
+                "boot_count_exhausted",
+                "boot_count_suppressed",
+                "candidate",
+                "config_crash",
+                "config_lost",
+                "defense_in_depth",
+                "harness_artifact",
+                "incomplete",
+                "infrastructure_error",
+                "low_confidence",
+                "memory_checks_unmet",
+                "metadata_delta_violation",
+                "previous_image",
+                "recoverable",
+                "resilient_rollback",
+                "rollback_accepted",
+                "rollback_floor_decreased",
+                "safe_dos",
+                "self_healed",
+                "silent_corruption",
+                "skipped",
+                "toctou_corruption",
+                "unrecoverable",
+                "writeback_buffer_loss",
+                "wrong_image",
+                "checkpoint_pending",
+                "checkpoint_snapshot",
+                "pending_shard_merge",
+                null
+              ]
+            },
+            "status": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Execution status of the clean control row.",
+              "x-stability": "stable",
+              "enum": [
+                "cut_and_judged",
+                "not_cut",
+                "infrastructure_failure",
+                "skipped",
+                null
+              ]
+            },
+            "issue_count": {
+              "type": "integer",
+              "description": "Number of issue reasons observed on the clean control.",
+              "x-stability": "stable",
+              "minimum": 0
+            },
+            "control_only_issue_baseline": {
+              "type": "boolean",
+              "description": "True when allow_control_only_issues permitted non-zero control issues as expected.",
+              "x-stability": "diagnostic"
+            },
+            "hard_fault_reason": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Decoded hard-fault signal summary appended to control-check failure verdicts.",
+              "x-stability": "stable"
+            },
+            "effective_failed_checks": {
+              "type": "array",
+              "description": "Checks that failed on the effective boot cycle.",
+              "x-stability": "stable",
+              "items": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            },
+            "failed_checks_detail": {
+              "type": "array",
+              "description": "Detailed per-cycle failed check descriptors.",
+              "x-stability": "stable",
+              "items": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            },
+            "reset_kind": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Reset classification recorded for the clean control.",
+              "x-stability": "diagnostic"
+            },
+            "boot_reset_kinds": {
+              "type": "array",
+              "description": "Per-cycle reset kinds.",
+              "x-stability": "diagnostic",
+              "items": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "signals": {
+              "type": "object",
+              "description": "Curated control boot telemetry including timing, criteria booleans, and recovery_execution.",
+              "x-stability": "diagnostic",
+              "additionalProperties": true
+            },
+            "semantic_assertion_failures": {
+              "type": "array",
+              "description": "Failed semantic assertions on the clean control.",
+              "x-stability": "stable",
+              "items": {
+                "type": [
+                  "object",
+                  "string"
+                ]
+              }
+            },
+            "semantic_observation_failures": {
+              "type": "array",
+              "description": "Semantic observation failures on the clean control.",
+              "x-stability": "diagnostic",
+              "items": {
+                "type": [
+                  "object",
+                  "string"
+                ]
+              }
+            },
+            "invariant_violations": {
+              "type": "array",
+              "description": "Invariant violations observed on the clean control.",
+              "x-stability": "stable",
+              "items": {
+                "type": [
+                  "object",
+                  "string"
+                ]
+              }
+            },
+            "multi_boot_analysis": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "description": "Multi-boot summary across control boot cycles.",
+              "x-stability": "diagnostic",
+              "additionalProperties": true
+            },
+            "fault_snapshot_file": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Materialized persistent-state snapshot path for control.",
+              "x-stability": "diagnostic"
+            },
+            "error_kind": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Error classification when the control failed with an error.",
+              "x-stability": "stable",
+              "enum": [
+                "control_timeout",
+                "followup_timeout",
+                "infra_error",
+                "instruction_fetch_non_executable_peripheral",
+                "interrupted_operation_diverged",
+                "invariant_evaluation_error",
+                "live_check_error",
+                "live_cut_not_injected",
+                "live_snapshot_unavailable",
+                "machine_aborted",
+                "mram_fault_evidence_incomplete",
+                "multi_fault_stage_unsupported",
+                "native_writeback_replay",
+                "persistent_state_mismatch",
+                "point_budget_timeout",
+                "protocol_error",
+                "rc_injection_not_applied",
+                "recovery_coverage_parity",
+                "recovery_marker_clear_unverified",
+                "recovery_marker_preexisting",
+                "recovery_state_cross_check_cut_not_reached",
+                "recovery_state_cross_check_mismatch",
+                "recovery_state_determinism_preflight",
+                "recovery_state_read_set_mismatch",
+                "replay_state_error",
+                "runfor_exception",
+                "runfor_infrastructure_error",
+                "runfor_watchdog",
+                "runner_error",
+                "sweep_deadline_exceeded",
+                "test_runfor_error",
+                "timeout",
+                "trace_replay_cross_check_error",
+                "trace_replay_cross_check_mismatch",
+                "unmapped_fetch",
+                "wall_timeout",
+                "worker_boot_error",
+                "worker_coverage_config_error",
+                "worker_crash",
+                "worker_cross_check_error",
+                "worker_oom_kill",
+                "worker_preflight_error",
+                "worker_protocol_error",
+                "worker_startup_error",
+                "worker_state_divergence",
+                "worker_timeout",
+                "writeback_reconstruction",
+                "writeback_trace_validation",
+                "writeback_unsupported_fault",
+                null
+              ]
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Error message if the clean control failed.",
+              "x-stability": "stable"
+            },
+            "boot_cycles": {
+              "type": "array",
+              "description": "Per-boot-cycle telemetry rows.",
+              "x-stability": "diagnostic",
+              "items": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            },
+            "failure_explanation": {
+              "$ref": "#/definitions/failure_explanation"
+            }
+          }
+        },
+        "control_error": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Structured diagnostic when clean control failed or timed out.",
+          "x-stability": "stable",
+          "additionalProperties": true
+        },
+        "point_counts": {
+          "type": "object",
+          "description": "Canonical requested, executed, reused, skipped, missing, and issue point accounting. Missing points account for requested minus run, reused, and skipped.",
+          "x-stability": "stable",
+          "additionalProperties": false,
+          "required": [
+            "schema_version",
+            "totals",
+            "kinds"
+          ],
+          "properties": {
+            "schema_version": {
+              "type": "integer",
+              "description": "Version of the point_counts accounting block (currently 2).",
+              "x-stability": "stable",
+              "enum": [
+                2
+              ]
+            },
+            "totals": {
+              "type": "object",
+              "description": "Aggregate point counts summed across all non-control kinds.",
+              "x-stability": "stable",
+              "additionalProperties": false,
+              "required": [
+                "requested",
+                "run",
+                "evaluated",
+                "skipped",
+                "infrastructure_error",
+                "timeout",
+                "reused",
+                "missing",
+                "issues"
+              ],
+              "properties": {
+                "requested": {
+                  "type": "integer",
+                  "description": "Number of fault points requested in the campaign plan.",
+                  "x-stability": "stable",
+                  "minimum": 0
+                },
+                "run": {
+                  "type": "integer",
+                  "description": "Number of points executed directly in Renode.",
+                  "x-stability": "stable",
+                  "minimum": 0
+                },
+                "evaluated": {
+                  "type": "integer",
+                  "description": "Number of points that completed with a usable observation (excluding skips and infrastructure errors).",
+                  "x-stability": "stable",
+                  "minimum": 0
+                },
+                "skipped": {
+                  "type": "integer",
+                  "description": "Number of requested points skipped before or during execution (accounted for in skip_reasons and excluded from missing).",
+                  "x-stability": "stable",
+                  "minimum": 0
+                },
+                "infrastructure_error": {
+                  "type": "integer",
+                  "description": "Number of points that failed due to runner, timeout, or infrastructure errors.",
+                  "x-stability": "stable",
+                  "minimum": 0
+                },
+                "timeout": {
+                  "type": "integer",
+                  "description": "Number of points that timed out during execution or follow-up.",
+                  "x-stability": "stable",
+                  "minimum": 0
+                },
+                "reused": {
+                  "type": "integer",
+                  "description": "Number of planned points represented via deduplicated/reused state observations.",
+                  "x-stability": "stable",
+                  "minimum": 0
+                },
+                "missing": {
+                  "type": "integer",
+                  "description": "Number of requested points unaccounted for after run, reused, and skipped counts.",
+                  "x-stability": "stable",
+                  "minimum": 0
+                },
+                "issues": {
+                  "type": "integer",
+                  "description": "Number of evaluated points with one or more recorded findings.",
+                  "x-stability": "stable",
+                  "minimum": 0
+                }
+              }
+            },
+            "kinds": {
+              "type": "object",
+              "description": "Per-kind accounting keyed by canonical point kind identifier.",
+              "x-stability": "stable",
+              "additionalProperties": false,
+              "properties": {
+                "single_cut_program": {
+                  "$ref": "#/definitions/point_count_kind"
+                },
+                "single_cut_erase": {
+                  "$ref": "#/definitions/point_count_kind"
+                },
+                "state_search_single_cut": {
+                  "$ref": "#/definitions/point_count_kind"
+                },
+                "state_search_single_cut_erase": {
+                  "$ref": "#/definitions/point_count_kind"
+                },
+                "two_cut_grid": {
+                  "$ref": "#/definitions/point_count_kind"
+                },
+                "two_cut_pairs": {
+                  "$ref": "#/definitions/point_count_kind"
+                },
+                "two_cut_state_search": {
+                  "$ref": "#/definitions/point_count_kind"
+                },
+                "n_cut_explicit": {
+                  "$ref": "#/definitions/point_count_kind"
+                },
+                "deeper_cut": {
+                  "$ref": "#/definitions/point_count_kind"
+                },
+                "multi_fault": {
+                  "$ref": "#/definitions/point_count_kind"
+                },
+                "cascading": {
+                  "$ref": "#/definitions/point_count_kind"
+                },
+                "glitch_instruction_skip": {
+                  "$ref": "#/definitions/point_count_kind"
+                },
+                "read_fault": {
+                  "$ref": "#/definitions/point_count_kind"
+                },
+                "control": {
+                  "$ref": "#/definitions/point_count_kind"
+                },
+                "other": {
+                  "$ref": "#/definitions/point_count_kind"
+                }
+              }
+            },
+            "sources": {
+              "type": "array",
+              "description": "Campaign sections contributing rows to this point_counts block (for example ['runtime_sweep']).",
+              "x-stability": "stable",
+              "items": {
+                "type": "string"
+              }
+            },
+            "configured_modes": {
+              "type": "array",
+              "description": "Configured torn-word modes when multi-mode accounting is active.",
+              "x-stability": "diagnostic",
+              "items": {
+                "type": "string"
+              }
+            },
+            "modes": {
+              "type": "object",
+              "description": "Per-torn-word-mode planned/evaluated/judged/findings breakdown.",
+              "x-stability": "diagnostic",
+              "additionalProperties": true
+            },
+            "torn_word_modes": {
+              "type": "object",
+              "description": "Legacy alias for per-torn-word-mode breakdown.",
+              "x-stability": "diagnostic",
+              "additionalProperties": true
+            },
+            "trace_replay_cross_checks": {
+              "type": "object",
+              "description": "Counts of trace-replay cross-checks run, passed, and failed.",
+              "x-stability": "diagnostic",
+              "additionalProperties": false,
+              "properties": {
+                "run": {
+                  "type": "integer",
+                  "description": "Cross-checks executed.",
+                  "x-stability": "diagnostic",
+                  "minimum": 0
+                },
+                "passed": {
+                  "type": "integer",
+                  "description": "Cross-checks matching full execution.",
+                  "x-stability": "diagnostic",
+                  "minimum": 0
+                },
+                "failed": {
+                  "type": "integer",
+                  "description": "Cross-checks disagreeing with full execution.",
+                  "x-stability": "diagnostic",
+                  "minimum": 0
+                }
+              }
+            },
+            "calibration": {
+              "type": "object",
+              "description": "Calibration-to-plan coverage accounting for program and erase operations.",
+              "x-stability": "diagnostic",
+              "additionalProperties": true
+            },
+            "first_cut_states": {
+              "type": "object",
+              "description": "First-cut state deduplication and sampling counts.",
+              "x-stability": "diagnostic",
+              "additionalProperties": true
+            }
+          }
+        },
+        "known_findings": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Matched and unclassified finding breakdown when known_findings is configured.",
+          "x-stability": "stable",
+          "additionalProperties": true
+        },
+        "known_finding_counts": {
+          "type": "object",
+          "description": "Counts of matched known finding classes (omitted when known_findings is unconfigured).",
+          "x-stability": "stable",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "unclassified_findings": {
+          "type": "integer",
+          "description": "Count of findings not matched by any configured known_findings class.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "expected_points": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Evaluation summary for expect.points assertions.",
+          "x-stability": "stable",
+          "additionalProperties": true
+        },
+        "expected_points_error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Failure summary when expect.points did not match.",
+          "x-stability": "stable"
+        },
+        "failures": {
+          "type": "array",
+          "description": "Subset of result rows that recorded findings.",
+          "x-stability": "stable",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "recoveries": {
+          "type": "integer",
+          "description": "Count of injected fault points that recovered cleanly.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "resilient_rollbacks": {
+          "type": "integer",
+          "description": "Count of injected fault points that rolled back cleanly to the previous image.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "allowed_images": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "description": "Allowed firmware image names declared by success_criteria.allowed_images.",
+          "x-stability": "diagnostic",
+          "items": {
+            "type": "string"
+          }
+        },
+        "boot_time_breakdown": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Aggregated per-phase boot wall-time breakdown.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "bus_fault_points": {
+          "type": "integer",
+          "description": "Points ending in bus_fault.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "calibration_coverage": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Calibration write/erase coverage summary.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "calibration_point_coverage": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Calibration point coverage metadata.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "candidate_findings": {
+          "type": "integer",
+          "description": "Candidate findings before validation disposition.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "configured_fault_types": {
+          "type": "array",
+          "description": "Fault types configured for this sweep.",
+          "x-stability": "diagnostic",
+          "items": {
+            "type": "string"
+          }
+        },
+        "confirm_skip_reasons": {
+          "type": "object",
+          "description": "Reasons confirmation runs were skipped.",
+          "x-stability": "diagnostic",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "control_infrastructure_error_points": {
+          "type": "integer",
+          "description": "Control rows with infrastructure errors.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "control_skipped_points": {
+          "type": "integer",
+          "description": "Control rows skipped.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "control_timeout_points": {
+          "type": "integer",
+          "description": "Control rows timed out.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "defense_in_depth_held": {
+          "type": "integer",
+          "description": "Points where defense-in-depth layers held.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "defense_in_depth_layers": {
+          "type": "object",
+          "description": "Per-layer defense-in-depth counts.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "discarded_no_fault_fired": {
+          "type": "integer",
+          "description": "Points discarded because no fault fired.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "dismissed_findings": {
+          "type": "integer",
+          "description": "Candidate findings dismissed by finding validation.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "dos_crash_points": {
+          "type": "integer",
+          "description": "Points classified as DoS crash.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "dos_recovery_points": {
+          "type": "integer",
+          "description": "Points classified as DoS recovery.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "dropped_fault_types": {
+          "type": "array",
+          "description": "Fault types configured in the profile but dropped as inapplicable to the platform.",
+          "x-stability": "diagnostic",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "exact_mram_evidence_points": {
+          "type": "integer",
+          "description": "Single-cut MRAM points with complete tracked-word evidence.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "extra_result_points": {
+          "type": "integer",
+          "description": "Returned points beyond the requested plan.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "fault_evidence": {
+          "type": "array",
+          "description": "Aggregated per-point fault evidence summaries.",
+          "x-stability": "diagnostic",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "faulted_control_points": {
+          "type": "integer",
+          "description": "Control rows that unexpectedly had fault_injected=true.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "finding_stages": {
+          "type": "object",
+          "description": "Counts of findings by finding_stage.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "finding_stages_summary": {
+          "type": "string",
+          "description": "Human-readable summary of staged finding counts.",
+          "x-stability": "diagnostic"
+        },
+        "finding_stages_total": {
+          "type": "integer",
+          "description": "Total findings accounted across stages.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "validated_findings": {
+          "type": "integer",
+          "description": "Findings confirmed by finding validation.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "full_bypass_points": {
+          "type": "integer",
+          "description": "Points achieving full security bypass.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "glitch_realism": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Glitch realism diagnostics.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "hook_skip_reasons": {
+          "type": "object",
+          "description": "Reasons hook evaluations were skipped.",
+          "x-stability": "diagnostic",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "incomplete_fault_points": {
+          "type": "integer",
+          "description": "Points classified as incomplete.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "incomplete_mram_evidence_points": {
+          "type": "integer",
+          "description": "Single-cut MRAM points with incomplete tracked-word evidence.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "instruction_skip_points": {
+          "type": "integer",
+          "description": "Instruction-skip fault points.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "issue_breakdown": {
+          "type": "object",
+          "description": "Detailed breakdown of issues by category.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "malformed_control_points": {
+          "type": "integer",
+          "description": "Malformed control rows.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "malformed_result_points": {
+          "type": "integer",
+          "description": "Malformed fault rows.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "memory": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Peak memory usage telemetry for this sweep.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "mram_uncorrectable_reads": {
+          "type": "integer",
+          "description": "Points triggering MRAM uncorrectable ECC reads.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "per_mode_coverage_error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Error message when per-mode torn-word coverage failed.",
+          "x-stability": "diagnostic"
+        },
+        "per_mode_coverage_failures": {
+          "type": "array",
+          "description": "Per-mode coverage failure details.",
+          "x-stability": "diagnostic",
+          "items": {
+            "type": [
+              "string",
+              "object"
+            ]
+          }
+        },
+        "per_mode_finding_failures": {
+          "type": "array",
+          "description": "Per-mode finding assertion failure details.",
+          "x-stability": "diagnostic",
+          "items": {
+            "type": [
+              "string",
+              "object"
+            ]
+          }
+        },
+        "per_mode_findings_error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Error message when per-mode finding expectations failed.",
+          "x-stability": "diagnostic"
+        },
+        "phase2_skip_reasons": {
+          "type": "object",
+          "description": "Reasons phase-2 cuts were skipped.",
+          "x-stability": "diagnostic",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "rc_injection": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Return-code injection summary.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "read_fault": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Read-fault campaign summary.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "recovered_after_failure_points": {
+          "type": "integer",
+          "description": "Points that recovered on a follow-up boot cycle.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "recovery_coverage": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Recovery code-coverage summary.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "recovery_state_search": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Recovery state-search summary (including stopped_reason, states_booted, worker_utilization).",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "region_breakdown": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Issue breakdown by flash/MRAM address region.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "resolved_volatile_regions": {
+          "type": "array",
+          "description": "Resolved volatile memory regions excluded from persistent-state hashing.",
+          "x-stability": "diagnostic",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "security_bypass_points": {
+          "type": "integer",
+          "description": "Points classified as security_bypass.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "semantic_observation_points": {
+          "type": "integer",
+          "description": "Points with semantic observation failures.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "skip_reasons": {
+          "type": "object",
+          "description": "Aggregated skip reasons across all kinds.",
+          "x-stability": "diagnostic",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "state_comparison": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Summary of persistent-state comparisons.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "success_implies_effect_issue_points": {
+          "type": "integer",
+          "description": "Points failing success_implies_effect checks.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "success_implies_effect_points": {
+          "type": "integer",
+          "description": "Points evaluated for success_implies_effect.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "terminal_error_escape_points": {
+          "type": "integer",
+          "description": "Terminal-error points that escaped the expected terminal path.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "terminal_error_unresolved_points": {
+          "type": "integer",
+          "description": "Terminal-error points with unresolved observations.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "timing": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Aggregated per-step millisecond timing averages and maxima.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "tolerated_followup_timeouts": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Summary of tolerated follow-up timeouts.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "total_differing_bytes": {
+          "type": "integer",
+          "description": "Sum of differing bytes across snapshot comparisons.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "total_ranges": {
+          "type": "integer",
+          "description": "Total differing byte ranges across snapshot comparisons.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "total_writes": {
+          "type": "integer",
+          "description": "Total calibrated writes when recorded in summary.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "trace_replay_cross_check": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Trace-replay cross-check diagnostic summary.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "trace_replay_cross_check_checked_indices": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Write/erase indices verified by trace-replay cross-checks ({program: [...], erase: [...]}).",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "truncated": {
+          "type": "boolean",
+          "description": "True when a diagnostic list was truncated.",
+          "x-stability": "diagnostic"
+        },
+        "uncorrectable_read_of_cut_word_points": {
+          "type": "integer",
+          "description": "Points hitting an uncorrectable ECC read on the cut word.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "validation_dispositions": {
+          "type": "object",
+          "description": "Counts of finding validation dispositions.",
+          "x-stability": "diagnostic",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "verification_bypass_points": {
+          "type": "integer",
+          "description": "Points bypassing signature/hash verification.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
+        "verification_probe_classes": {
+          "type": "object",
+          "description": "Counts of verification probe finding classes.",
+          "x-stability": "diagnostic",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "wall_time_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Total wall-clock seconds elapsed during the runtime sweep.",
+          "x-stability": "diagnostic",
+          "minimum": 0.0
+        },
+        "zero_evaluated_fault_kind_error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Error when a configured fault kind evaluated zero points.",
+          "x-stability": "diagnostic"
+        },
+        "zero_evaluated_fault_kinds": {
+          "type": "array",
+          "description": "Configured fault kinds with zero evaluated points.",
+          "x-stability": "diagnostic",
+          "items": {
+            "type": "string"
+          }
+        },
+        "zero_point_fault_kind_error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Error when a configured fault kind produced zero points.",
+          "x-stability": "diagnostic"
+        },
+        "zero_point_fault_kind_statuses": {
+          "type": "object",
+          "description": "Per-fault-kind zero-point status map.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "zero_point_fault_kinds": {
+          "type": "array",
+          "description": "Configured fault kinds that produced zero points.",
+          "x-stability": "diagnostic",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "result_row": {
+      "type": "object",
+      "description": "Per-point observation row emitted in runtime_sweep_results, multi_fault_results, or terminal_error_results. Core outcome/classification keys are stable; backend- and feature-specific telemetry keys are diagnostic.",
+      "x-stability": "stable",
+      "additionalProperties": true,
+      "properties": {
+        "is_control": {
+          "type": "boolean",
+          "description": "True when this row is the unfaulted clean control.",
+          "x-stability": "stable"
+        },
+        "point_id": {
+          "type": "string",
+          "description": "Human-readable point label (for example 'clean control', 'w[0]', 'power_loss[0] -> power_loss[1]').",
+          "x-stability": "stable"
+        },
+        "fault_at": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Executed fault operation index (or control sentinel).",
+          "x-stability": "stable"
+        },
+        "fault_requested": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Planned fault operation index requested by the host.",
+          "x-stability": "stable"
+        },
+        "fault_type": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Canonical wire/planner fault type code (for example w, e, control, rs, p2:..., mf:...).",
+          "x-stability": "stable"
+        },
+        "fault_requested_type": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Requested fault type code before runtime normalization.",
+          "x-stability": "diagnostic"
+        },
+        "fault_observed_type": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Runtime's own observed fault label.",
+          "x-stability": "diagnostic"
+        },
+        "operation_kind": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Operation domain of the row (program, erase, control, or other).",
+          "x-stability": "stable",
+          "enum": [
+            "program",
+            "erase",
+            "control",
+            "other",
+            null
+          ]
+        },
+        "fault_injected": {
+          "type": "boolean",
+          "description": "True when the configured fault was injected during execution.",
+          "x-stability": "stable"
+        },
+        "boot_outcome": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Raw boot outcome recorded by the evaluator.",
+          "x-stability": "stable",
+          "enum": [
+            "bus_fault",
+            "criteria_unmet",
+            "hard_fault",
+            "infra_error",
+            "memory_checks_unmet",
+            "misaligned_vtor",
+            "no_boot",
+            "previous_image",
+            "skipped",
+            "success",
+            "timeout",
+            "wrong_image",
+            "wrong_pc",
+            "checkpoint_pending",
+            "checkpoint_snapshot",
+            "pending_shard_merge",
+            "power_loss_boundary",
+            null
+          ]
+        },
+        "initial_boot_outcome": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Initial boot outcome prior to follow-up recovery boots.",
+          "x-stability": "stable",
+          "enum": [
+            "bus_fault",
+            "criteria_unmet",
+            "hard_fault",
+            "infra_error",
+            "memory_checks_unmet",
+            "misaligned_vtor",
+            "no_boot",
+            "previous_image",
+            "skipped",
+            "success",
+            "timeout",
+            "wrong_image",
+            "wrong_pc",
+            "checkpoint_pending",
+            "checkpoint_snapshot",
+            "pending_shard_merge",
+            "power_loss_boundary",
+            null
+          ]
+        },
+        "final_boot_outcome": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Final boot outcome across multi-boot cycles.",
+          "x-stability": "stable",
+          "enum": [
+            "bus_fault",
+            "criteria_unmet",
+            "hard_fault",
+            "infra_error",
+            "memory_checks_unmet",
+            "misaligned_vtor",
+            "no_boot",
+            "previous_image",
+            "skipped",
+            "success",
+            "timeout",
+            "wrong_image",
+            "wrong_pc",
+            "checkpoint_pending",
+            "checkpoint_snapshot",
+            "pending_shard_merge",
+            "power_loss_boundary",
+            null
+          ]
+        },
+        "effective_outcome": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Outcome used for verdicts and summaries after check evaluation and follow-up promotion.",
+          "x-stability": "stable",
+          "enum": [
+            "bus_fault",
+            "criteria_unmet",
+            "hard_fault",
+            "infra_error",
+            "memory_checks_unmet",
+            "misaligned_vtor",
+            "no_boot",
+            "previous_image",
+            "skipped",
+            "success",
+            "timeout",
+            "wrong_image",
+            "wrong_pc",
+            "checks_failed",
+            "inconclusive",
+            "unknown",
+            null
+          ]
+        },
+        "fault_class": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Boot-level failure classification (recoverable, unrecoverable, wrong_image, silent_corruption, infrastructure_error, incomplete, etc.).",
+          "x-stability": "stable",
+          "enum": [
+            "boot_count_exhausted",
+            "boot_count_suppressed",
+            "candidate",
+            "config_crash",
+            "config_lost",
+            "defense_in_depth",
+            "harness_artifact",
+            "incomplete",
+            "infrastructure_error",
+            "low_confidence",
+            "memory_checks_unmet",
+            "metadata_delta_violation",
+            "previous_image",
+            "recoverable",
+            "resilient_rollback",
+            "rollback_accepted",
+            "rollback_floor_decreased",
+            "safe_dos",
+            "self_healed",
+            "silent_corruption",
+            "skipped",
+            "toctou_corruption",
+            "unrecoverable",
+            "writeback_buffer_loss",
+            "wrong_image",
+            "checkpoint_pending",
+            "checkpoint_snapshot",
+            "pending_shard_merge",
+            null
+          ]
+        },
+        "status": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Point evaluation status (cut_and_judged, not_cut, infrastructure_failure, skipped).",
+          "x-stability": "stable",
+          "enum": [
+            "cut_and_judged",
+            "not_cut",
+            "infrastructure_failure",
+            "skipped",
+            null
+          ]
+        },
+        "failure_category": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Structured category distinguishing fault findings, invariant violations, timeouts, skips, and infra errors.",
+          "x-stability": "stable",
+          "enum": [
+            "infra_error",
+            "recovery_skipped_point_budget",
+            "recovery_skipped",
+            "initial_timeout",
+            "followup_timeout",
+            "invariant_violation",
+            "fault_finding",
+            null
+          ]
+        },
+        "error_kind": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Specific runner, timeout, cross-check, or harness error kind.",
+          "x-stability": "stable",
+          "enum": [
+            "control_timeout",
+            "followup_timeout",
+            "infra_error",
+            "instruction_fetch_non_executable_peripheral",
+            "interrupted_operation_diverged",
+            "invariant_evaluation_error",
+            "live_check_error",
+            "live_cut_not_injected",
+            "live_snapshot_unavailable",
+            "machine_aborted",
+            "mram_fault_evidence_incomplete",
+            "multi_fault_stage_unsupported",
+            "native_writeback_replay",
+            "persistent_state_mismatch",
+            "point_budget_timeout",
+            "protocol_error",
+            "rc_injection_not_applied",
+            "recovery_coverage_parity",
+            "recovery_marker_clear_unverified",
+            "recovery_marker_preexisting",
+            "recovery_state_cross_check_cut_not_reached",
+            "recovery_state_cross_check_mismatch",
+            "recovery_state_determinism_preflight",
+            "recovery_state_read_set_mismatch",
+            "replay_state_error",
+            "runfor_exception",
+            "runfor_infrastructure_error",
+            "runfor_watchdog",
+            "runner_error",
+            "sweep_deadline_exceeded",
+            "test_runfor_error",
+            "timeout",
+            "trace_replay_cross_check_error",
+            "trace_replay_cross_check_mismatch",
+            "unmapped_fetch",
+            "wall_timeout",
+            "worker_boot_error",
+            "worker_coverage_config_error",
+            "worker_crash",
+            "worker_cross_check_error",
+            "worker_oom_kill",
+            "worker_preflight_error",
+            "worker_protocol_error",
+            "worker_startup_error",
+            "worker_state_divergence",
+            "worker_timeout",
+            "writeback_reconstruction",
+            "writeback_trace_validation",
+            "writeback_unsupported_fault",
+            null
+          ]
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Diagnostic error message when status is infrastructure_failure or skipped.",
+          "x-stability": "stable"
+        },
+        "finding_stage": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Execution stage where the finding was first detected.",
+          "x-stability": "stable"
+        },
+        "boot_slot": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Booted slot name (for example exec, staging, primary).",
+          "x-stability": "stable"
+        },
+        "effective_failed_checks": {
+          "type": "array",
+          "description": "Checks failed on the effective boot cycle.",
+          "x-stability": "stable",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "failed_checks_detail": {
+          "type": "array",
+          "description": "Per-cycle failed check descriptors.",
+          "x-stability": "stable",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "closest_declared_image": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Closest declared firmware image name from snapshot comparison.",
+          "x-stability": "stable"
+        },
+        "differing_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Byte difference count from closest declared image.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "fault_snapshot": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Persistent-state snapshot summary and image comparison.",
+          "x-stability": "stable",
+          "additionalProperties": true
+        },
+        "fault_snapshot_file": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Path to materialized persistent-state snapshot binary (omitted if unavailable).",
+          "x-stability": "stable"
+        },
+        "mram_fault_evidence": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Tracked-word write evidence emitted for single-cut MRAM rows.",
+          "x-stability": "stable",
+          "additionalProperties": true
+        },
+        "marginal_operations": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Marginal write/erase stress evidence when configured.",
+          "x-stability": "stable",
+          "additionalProperties": true
+        },
+        "failure_explanation": {
+          "$ref": "#/definitions/failure_explanation"
+        },
+        "corpus_replay": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Chain-corpus replay resolution record for this row.",
+          "x-stability": "stable",
+          "additionalProperties": true
+        },
+        "corpus_replay_step": {
+          "type": [
+            "integer",
+            "object",
+            "null"
+          ],
+          "description": "Step index or metadata when row belongs to a corpus replay chain.",
+          "x-stability": "diagnostic"
+        },
+        "signals": {
+          "type": "object",
+          "description": "Raw evaluator/emulator signals dictionary.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "boot_cycles": {
+          "type": "array",
+          "description": "Per-boot-cycle observation list for multi-boot rows.",
+          "x-stability": "diagnostic",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      }
+    }
+  },
+  "properties": {
+    "report_schema_version": {
+      "type": "integer",
+      "description": "Version of the audit report JSON format (independent of profile schema_version).",
+      "x-stability": "stable",
+      "enum": [
+        1
+      ]
+    },
+    "schema_version": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "Profile schema version copied from the input profile YAML (profile.schema_version).",
+      "x-stability": "stable",
+      "minimum": 1
+    },
+    "engine": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Execution engine identifier (for example 'renode-test').",
+      "x-stability": "stable"
+    },
+    "profile": {
+      "type": "string",
+      "description": "Profile name from the input profile YAML.",
+      "x-stability": "stable"
+    },
+    "profile_path": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Filesystem path to the input profile YAML.",
+      "x-stability": "stable"
+    },
+    "verdict": {
+      "type": "string",
+      "description": "Top-level audit verdict string starting with PASS, FAIL, INCONCLUSIVE, or ERROR (separated by ' — ').",
+      "x-stability": "stable",
+      "pattern": "^(PASS|FAIL|INCONCLUSIVE|ERROR)(?:$| )"
+    },
+    "error": {
+      "type": [
+        "object",
+        "string",
+        "null"
+      ],
+      "description": "Structured pre-first-record failure object ({message, exit_status, log_path}) or legacy error string.",
+      "x-stability": "stable",
+      "properties": {
+        "message": {
+          "type": "string",
+          "description": "Runner or setup failure message.",
+          "x-stability": "stable"
+        },
+        "exit_status": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Subprocess exit code when available.",
+          "x-stability": "stable"
+        },
+        "log_path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Saved run-log directory path when available.",
+          "x-stability": "stable"
+        }
+      },
+      "additionalProperties": false
+    },
+    "expect": {
+      "type": "object",
+      "description": "Profile expectation contract serialized into the report for rejudging and security aggregation.",
+      "x-stability": "stable",
+      "additionalProperties": false,
+      "properties": {
+        "should_find_issues": {
+          "type": "boolean",
+          "description": "Whether findings are expected by this regression profile.",
+          "x-stability": "stable"
+        },
+        "mode": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Expectation mode.",
+          "x-stability": "stable",
+          "enum": [
+            "regression",
+            "exploratory",
+            "hunt",
+            null
+          ]
+        },
+        "control_outcome": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Expected clean-control boot outcome (default: 'success').",
+          "x-stability": "stable"
+        },
+        "allow_control_only_issues": {
+          "type": "boolean",
+          "description": "Whether control-only issues satisfy should_find_issues without fault cuts.",
+          "x-stability": "stable"
+        },
+        "findings_per_mode": {
+          "type": [
+            "boolean",
+            "array",
+            "null"
+          ],
+          "description": "Per-torn-word-mode finding expectations (boolean or list of mode names).",
+          "x-stability": "diagnostic"
+        },
+        "points": {
+          "type": [
+            "array",
+            "object",
+            "null"
+          ],
+          "description": "Configured expect.points cut assertions.",
+          "x-stability": "stable"
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "description": "Structured top-level verdict metadata and per-campaign summary sections.",
+      "x-stability": "stable",
+      "additionalProperties": false,
+      "properties": {
+        "verdict_status": {
+          "type": "string",
+          "description": "Structured verdict status (pass, fail, or error).",
+          "x-stability": "stable",
+          "enum": [
+            "pass",
+            "fail",
+            "error"
+          ]
+        },
+        "has_warnings": {
+          "type": "boolean",
+          "description": "True when timeouts, read-fault warnings, or verdict warnings occurred.",
+          "x-stability": "stable"
+        },
+        "unclassified_findings": {
+          "type": "integer",
+          "description": "Total findings not matched by configured known_findings.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "runtime_sweep": {
+          "$ref": "#/definitions/runtime_sweep_summary"
+        },
+        "multi_fault_runtime_sweep": {
+          "$ref": "#/definitions/runtime_sweep_summary"
+        },
+        "terminal_error_campaign": {
+          "type": "object",
+          "description": "Summary for terminal-error-path campaign.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "combined": {
+          "type": "object",
+          "description": "Combined summary for multi-component profiles.",
+          "x-stability": "stable",
+          "additionalProperties": true
+        },
+        "per_component": {
+          "type": "object",
+          "description": "Per-component summaries for multi-component profiles.",
+          "x-stability": "stable",
+          "additionalProperties": true
+        },
+        "initial_states": {
+          "type": "object",
+          "description": "Aggregated summary for initial-state matrix runs.",
+          "x-stability": "stable",
+          "additionalProperties": true
+        },
+        "boundary_campaign": {
+          "type": "object",
+          "description": "Summary for boundary-value campaigns.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "partial_staging": {
+          "type": "object",
+          "description": "Summary for partial-staging campaigns.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "state_fuzz": {
+          "type": "object",
+          "description": "Summary for persistent-state fuzzer campaigns.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "fuzz_crash": {
+          "type": "object",
+          "description": "Summary for fuzzer crash regression campaigns.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "ownership_layout": {
+          "type": "object",
+          "description": "Whole-device flash/MRAM ownership assessment summary.",
+          "x-stability": "stable",
+          "additionalProperties": true
+        },
+        "geometry_preflight": {
+          "type": "object",
+          "description": "Compiled ELF flash-map geometry preflight result.",
+          "x-stability": "stable",
+          "additionalProperties": true
+        },
+        "chain_corpus": {
+          "type": "object",
+          "description": "Recovery chain-corpus replay and update summary embedded under summary.chain_corpus.",
+          "x-stability": "stable",
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Configured input corpus path.",
+              "x-stability": "stable"
+            },
+            "output_path": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Configured output corpus path when distinct from path.",
+              "x-stability": "stable"
+            },
+            "file": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Input corpus file path recorded by the audit.",
+              "x-stability": "stable"
+            },
+            "output_file": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Output corpus file path written by the audit.",
+              "x-stability": "stable"
+            },
+            "delta": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Sharded corpus delta file path when running in sharded mode.",
+              "x-stability": "stable"
+            },
+            "base_sha256": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Canonical SHA-256 digest of the input corpus base.",
+              "x-stability": "stable"
+            },
+            "replay_only": {
+              "type": "boolean",
+              "description": "Whether the state search ran in replay-only mode.",
+              "x-stability": "stable"
+            },
+            "replay_shard": {
+              "type": [
+                "integer",
+                "string",
+                "null"
+              ],
+              "description": "Configured replay shard index or 'all'.",
+              "x-stability": "stable"
+            },
+            "replayed_here": {
+              "type": "boolean",
+              "description": "Whether this shard replayed the corpus.",
+              "x-stability": "stable"
+            },
+            "entries_available": {
+              "type": "integer",
+              "description": "Active corpus and seed entries available to replay.",
+              "x-stability": "stable",
+              "minimum": 0
+            },
+            "entries_replayed": {
+              "type": "integer",
+              "description": "Active corpus entries replayed in this run.",
+              "x-stability": "stable",
+              "minimum": 0
+            },
+            "entries_deferred": {
+              "type": "integer",
+              "description": "Active corpus entries deferred by replay limits.",
+              "x-stability": "stable",
+              "minimum": 0
+            },
+            "entries_approximate": {
+              "type": "integer",
+              "description": "Replayed entries resolved via approximate key matching.",
+              "x-stability": "stable",
+              "minimum": 0
+            },
+            "entries_not_found": {
+              "type": "integer",
+              "description": "Replayed entries whose keys were not found.",
+              "x-stability": "stable",
+              "minimum": 0
+            },
+            "entries_recorded": {
+              "type": "integer",
+              "description": "Entries recorded in merged shard corpus output.",
+              "x-stability": "diagnostic",
+              "minimum": 0
+            },
+            "exploration_boots": {
+              "type": "integer",
+              "description": "Additional exploration boots performed beyond corpus replay.",
+              "x-stability": "stable",
+              "minimum": 0
+            },
+            "replay_elapsed_s": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "description": "Wall-clock seconds spent replaying corpus entries.",
+              "x-stability": "diagnostic",
+              "minimum": 0.0
+            },
+            "records": {
+              "type": "array",
+              "description": "Per-entry replay records produced during corpus replay.",
+              "x-stability": "stable",
+              "items": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            },
+            "policy": {
+              "type": "object",
+              "description": "Active corpus policy gates (error_on_regression, error_on_different_failure, error_on_not_found, error_on_deferred, error_on_approximate).",
+              "x-stability": "stable",
+              "additionalProperties": {
+                "type": "boolean"
+              }
+            },
+            "policy_failure": {
+              "type": "boolean",
+              "description": "True when a configured corpus policy gate failed.",
+              "x-stability": "stable"
+            },
+            "policy_refusals": {
+              "type": "array",
+              "description": "Structured policy refusal objects.",
+              "x-stability": "stable",
+              "items": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            },
+            "refused": {
+              "type": "array",
+              "description": "List of structured {rule, reason, ...} refusal objects when corpus update or policy failed.",
+              "x-stability": "stable",
+              "items": {
+                "type": "object",
+                "required": [
+                  "rule",
+                  "reason"
+                ],
+                "properties": {
+                  "rule": {
+                    "type": "string",
+                    "description": "Canonical corpus refusal rule code.",
+                    "x-stability": "stable",
+                    "enum": [
+                      "audit_delta_identity_missing",
+                      "audit_failed",
+                      "audit_incomplete",
+                      "audit_report_identity_missing",
+                      "campaign_identity_missing",
+                      "complete_replay_listing",
+                      "conflicting_final_replay_rows",
+                      "corpus_refused",
+                      "deferred_replay_manifest",
+                      "delta_payload_mismatch",
+                      "delta_provenance_missing",
+                      "duplicate_replay_record",
+                      "duplicate_shard_identity",
+                      "error_on_approximate",
+                      "error_on_deferred",
+                      "error_on_different_failure",
+                      "error_on_not_found",
+                      "error_on_regression",
+                      "ever_passed_history",
+                      "filename_shard_mismatch",
+                      "firmware_identity_missing",
+                      "incompatible_campaign",
+                      "incompatible_firmware",
+                      "incompatible_shard_count",
+                      "incomplete_replay_evidence",
+                      "incomplete_replay_status",
+                      "invalid_delta",
+                      "invalid_supersession",
+                      "missing_final_replay_row",
+                      "missing_replay_record",
+                      "missing_replay_shard",
+                      "plan_requires_recovery_trace",
+                      "protected_entries_exceed_max_entries",
+                      "protected_purpose_history",
+                      "recorded_key_history",
+                      "resolved_seed_identity",
+                      "shard_count_mismatch",
+                      "shard_identity_invalid",
+                      "working_base",
+                      "working_corpus_changed",
+                      "write_failed"
+                    ]
+                  },
+                  "reason": {
+                    "type": "string",
+                    "description": "Human-readable refusal reason.",
+                    "x-stability": "stable"
+                  }
+                },
+                "additionalProperties": true
+              }
+            },
+            "rejected_update": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Path to .rejected.yaml snapshot written when an unsharded corpus update was refused.",
+              "x-stability": "stable"
+            },
+            "summary": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "description": "Update counter summary (known_failing, fixed, regressed, new, not_found, classifications, entries, discoveries, rekeyed, retired).",
+              "x-stability": "stable",
+              "additionalProperties": true
+            },
+            "candidates_without_keys": {
+              "type": "integer",
+              "description": "Discovery candidates lacking stable firmware keys.",
+              "x-stability": "diagnostic",
+              "minimum": 0
+            },
+            "entry_cut_counts": {
+              "type": "object",
+              "description": "Map of entry_id to cut count.",
+              "x-stability": "diagnostic",
+              "additionalProperties": {
+                "type": "integer"
+              }
+            },
+            "deferred_reason": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Reason replay stopped early and deferred remaining entries.",
+              "x-stability": "stable",
+              "enum": [
+                "replay_entry_limit",
+                "replay_wall_time_limit",
+                null
+              ]
+            },
+            "deferred_reasons": {
+              "type": "array",
+              "description": "Reasons replay deferred remaining entries.",
+              "x-stability": "stable",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "replay_entry_limit",
+                  "replay_wall_time_limit"
+                ]
+              }
+            },
+            "deferred_entries": {
+              "type": "array",
+              "description": "Entry IDs deferred by replay limits.",
+              "x-stability": "stable",
+              "items": {
+                "type": "string"
+              }
+            },
+            "warnings": {
+              "type": "array",
+              "description": "Non-fatal corpus diagnostics.",
+              "x-stability": "diagnostic",
+              "items": {
+                "type": "string"
+              }
+            },
+            "status": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Optional corpus update status.",
+              "x-stability": "diagnostic"
+            }
+          }
+        },
+        "trigger_discovery": {
+          "type": "object",
+          "description": "Update-trigger auto-discovery summary.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "authorization_review": {
+          "type": "object",
+          "description": "Authorization-review trace analysis summary.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "flash_wear": {
+          "type": "object",
+          "description": "Flash wear and sector endurance summary.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
+        "error": {
+          "type": [
+            "object",
+            "string",
+            "null"
+          ],
+          "description": "Pre-first-record error summary mirror.",
+          "x-stability": "stable"
+        }
+      }
+    },
+    "security_aggregate": {
+      "type": "object",
+      "description": "Top-level security finding aggregate across all campaigns in the report.",
+      "x-stability": "stable",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "status",
+        "issue_points",
+        "security_bypass_points",
+        "brick_rate",
+        "finding_sources",
+        "security_bypass_sources",
+        "inconclusive_reasons"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "description": "Version of the security_aggregate object (currently 1).",
+          "x-stability": "stable",
+          "enum": [
+            1
+          ]
+        },
+        "status": {
+          "type": "string",
+          "description": "Aggregate security status (CLEAN, FINDINGS, or INCONCLUSIVE).",
+          "x-stability": "stable",
+          "enum": [
+            "CLEAN",
+            "FINDINGS",
+            "INCONCLUSIVE"
+          ]
+        },
+        "issue_points": {
+          "type": "integer",
+          "description": "Total trustworthy finding points summed across all campaigns.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "security_bypass_points": {
+          "type": "integer",
+          "description": "Total security-bypass finding points summed across all campaigns.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "brick_rate": {
+          "type": "number",
+          "description": "Maximum brick rate observed across runtime campaigns (0.0-1.0).",
+          "x-stability": "stable",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "finding_sources": {
+          "type": "object",
+          "description": "Map of campaign source name to finding point count.",
+          "x-stability": "stable",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "security_bypass_sources": {
+          "type": "object",
+          "description": "Map of campaign source name to security-bypass point count.",
+          "x-stability": "stable",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "inconclusive_reasons": {
+          "type": "array",
+          "description": "Diagnostics explaining why evidence is incomplete or unassessed.",
+          "x-stability": "stable",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "clause_evidence": {
+      "type": "object",
+      "description": "Regulatory/standard clause evidence computed from observed fault records.",
+      "x-stability": "stable",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "mapping_version",
+        "profile",
+        "limit",
+        "unmapped_campaigns",
+        "clauses"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "description": "Clause-map schema version.",
+          "x-stability": "stable",
+          "minimum": 1
+        },
+        "mapping_version": {
+          "type": "integer",
+          "description": "Clause-map content version.",
+          "x-stability": "stable",
+          "minimum": 1
+        },
+        "profile": {
+          "type": "string",
+          "description": "Profile identifier recorded for this clause-evidence section.",
+          "x-stability": "stable"
+        },
+        "limit": {
+          "type": "string",
+          "description": "Top-level scope limit disclaimer.",
+          "x-stability": "stable"
+        },
+        "unmapped_campaigns": {
+          "type": "array",
+          "description": "Report campaign result keys present outside this clause mapping.",
+          "x-stability": "stable",
+          "items": {
+            "type": "string"
+          }
+        },
+        "clauses": {
+          "type": "array",
+          "description": "Mapped clause evidence entries.",
+          "x-stability": "stable",
+          "items": {
+            "type": "object",
+            "description": "Clause evidence entry mapped from the active clause-map YAML.",
+            "x-stability": "stable",
+            "additionalProperties": false,
+            "required": [
+              "title",
+              "definition",
+              "campaigns"
+            ],
+            "properties": {
+              "title": {
+                "type": "string",
+                "description": "Display title for this clause evidence entry.",
+                "x-stability": "stable"
+              },
+              "definition": {
+                "type": "object",
+                "description": "Validated clause definition from the active clause-map YAML.",
+                "x-stability": "stable",
+                "additionalProperties": true,
+                "required": [
+                  "regulation",
+                  "paragraph",
+                  "citation",
+                  "paraphrase",
+                  "fault_scope",
+                  "limit"
+                ],
+                "properties": {
+                  "regulation": {
+                    "type": "string",
+                    "description": "Regulation or standard name.",
+                    "x-stability": "stable"
+                  },
+                  "paragraph": {
+                    "type": "string",
+                    "description": "Clause or paragraph identifier.",
+                    "x-stability": "stable"
+                  },
+                  "citation": {
+                    "type": "string",
+                    "description": "Canonical reference URL or citation.",
+                    "x-stability": "stable"
+                  },
+                  "paraphrase": {
+                    "type": "string",
+                    "description": "Plain-language summary of the clause requirement.",
+                    "x-stability": "stable"
+                  },
+                  "fault_scope": {
+                    "type": "string",
+                    "description": "Fault scope filter (for example interruption, any_injection).",
+                    "x-stability": "stable"
+                  },
+                  "limit": {
+                    "type": "string",
+                    "description": "Explicit scope boundary and non-claim statement.",
+                    "x-stability": "stable"
+                  },
+                  "campaigns": {
+                    "type": "array",
+                    "description": "Campaign names selected by this clause definition.",
+                    "x-stability": "stable",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "criteria": {
+                    "type": "array",
+                    "description": "Criteria names selected by this clause definition.",
+                    "x-stability": "stable",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "campaigns": {
+                "type": "array",
+                "description": "Per-campaign evidence entries for this clause.",
+                "x-stability": "stable",
+                "items": {
+                  "type": "object",
+                  "description": "Per-campaign clause evidence accounting.",
+                  "x-stability": "stable",
+                  "additionalProperties": false,
+                  "required": [
+                    "campaign",
+                    "requested_fault_points",
+                    "returned_fault_points",
+                    "points_evaluated",
+                    "returned_points_omitted",
+                    "omission_reasons",
+                    "verdicts",
+                    "boot_outcomes",
+                    "criteria",
+                    "absent_criteria",
+                    "campaign_coverage",
+                    "gaps"
+                  ],
+                  "properties": {
+                    "campaign": {
+                      "type": "string",
+                      "description": "Campaign name (for example runtime_sweep, multi_fault_runtime_sweep).",
+                      "x-stability": "stable"
+                    },
+                    "requested_fault_points": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "description": "Fault points requested in this campaign (null when unavailable).",
+                      "x-stability": "stable",
+                      "minimum": 0
+                    },
+                    "returned_fault_points": {
+                      "type": "integer",
+                      "description": "Fault points returned in this campaign.",
+                      "x-stability": "stable",
+                      "minimum": 0
+                    },
+                    "points_evaluated": {
+                      "type": "integer",
+                      "description": "Returned fault points included as clause evidence.",
+                      "x-stability": "stable",
+                      "minimum": 0
+                    },
+                    "returned_points_omitted": {
+                      "type": "integer",
+                      "description": "Returned fault points omitted from clause evidence.",
+                      "x-stability": "stable",
+                      "minimum": 0
+                    },
+                    "omission_reasons": {
+                      "type": "array",
+                      "description": "List of counted reasons explaining returned_points_omitted (their leading counts sum to returned_points_omitted).",
+                      "x-stability": "stable",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "verdicts": {
+                      "type": "object",
+                      "description": "Count of observation vs finding verdicts among evaluated points.",
+                      "x-stability": "stable",
+                      "additionalProperties": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    },
+                    "boot_outcomes": {
+                      "type": "object",
+                      "description": "Count of effective outcomes among evaluated points.",
+                      "x-stability": "stable",
+                      "additionalProperties": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    },
+                    "criteria": {
+                      "type": "object",
+                      "description": "Map of selected criterion name to observed value counts.",
+                      "x-stability": "stable",
+                      "additionalProperties": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      }
+                    },
+                    "absent_criteria": {
+                      "type": "array",
+                      "description": "Selected criteria that recorded zero observations.",
+                      "x-stability": "stable",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "campaign_coverage": {
+                      "type": "object",
+                      "description": "Campaign write/erase calibration coverage context.",
+                      "x-stability": "diagnostic",
+                      "additionalProperties": true
+                    },
+                    "gaps": {
+                      "type": "array",
+                      "description": "Integrity or evidence gaps preventing full clause coverage.",
+                      "x-stability": "stable",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "previous_image": {
+                      "type": "string",
+                      "description": "Explanation emitted when previous_image outcomes appear.",
+                      "x-stability": "diagnostic"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "runtime_sweep_results": {
+      "type": "array",
+      "description": "Per-point rows from the main runtime sweep (including clean control).",
+      "x-stability": "stable",
+      "items": {
+        "$ref": "#/definitions/result_row"
+      }
+    },
+    "multi_fault_results": {
+      "type": "array",
+      "description": "Per-point rows from multi-fault campaigns.",
+      "x-stability": "stable",
+      "items": {
+        "$ref": "#/definitions/result_row"
+      }
+    },
+    "terminal_error_results": {
+      "type": "array",
+      "description": "Per-point rows from terminal-error-path campaigns.",
+      "x-stability": "stable",
+      "items": {
+        "$ref": "#/definitions/result_row"
+      }
+    },
+    "combined_results": {
+      "type": "array",
+      "description": "Combined multi-component result rows.",
+      "x-stability": "stable",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "partial_staging_results": {
+      "type": "array",
+      "description": "Partial-staging truncation rows.",
+      "x-stability": "diagnostic",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "state_fuzz_results": {
+      "type": "array",
+      "description": "Persistent-state fuzzer scenario rows.",
+      "x-stability": "diagnostic",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "fuzz_crash_results": {
+      "type": "array",
+      "description": "Auto-converted fuzzer crash regression rows.",
+      "x-stability": "diagnostic",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "boundary_campaign_results": {
+      "type": "array",
+      "description": "Boundary campaign child results.",
+      "x-stability": "diagnostic",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "initial_state_results": {
+      "type": "array",
+      "description": "Child audit summaries for initial-state matrix profiles.",
+      "x-stability": "stable",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "authorization_review_analysis": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Authorization-review analysis payload.",
+      "x-stability": "stable",
+      "additionalProperties": true
+    },
+    "flash_wear": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Run-level flash wear evidence.",
+      "x-stability": "stable",
+      "additionalProperties": true
+    },
+    "target_revision": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Explicit or derived target firmware revision label.",
+      "x-stability": "stable"
+    },
+    "target_source": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Declared target source provenance ({name, repository, revision}).",
+      "x-stability": "stable",
+      "additionalProperties": true
+    },
+    "calibrated_writes": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "Calibrated write operation count.",
+      "x-stability": "diagnostic",
+      "minimum": 0
+    },
+    "calibrated_erases": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "Calibrated erase operation count.",
+      "x-stability": "diagnostic",
+      "minimum": 0
+    },
+    "setup_writes": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "Pre-boot/setup write count.",
+      "x-stability": "diagnostic",
+      "minimum": 0
+    },
+    "fault_points_tested": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "Planned main-runtime fault point count.",
+      "x-stability": "diagnostic",
+      "minimum": 0
+    },
+    "fault_points_tested_scope": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Scope note for fault_points_tested.",
+      "x-stability": "diagnostic"
+    },
+    "quick": {
+      "type": "boolean",
+      "description": "Whether --quick mode was active.",
+      "x-stability": "diagnostic"
+    },
+    "heuristic": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Heuristic sweep selection summary.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "heuristic_config": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Active heuristic configuration parameters.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "multi_fault": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Multi-fault plan/configuration metadata.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "security_policy": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Active security policy configuration.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "rc_injection_config": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Return-code injection configuration (present only when configured).",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "runtime_sweep_plan": {
+      "type": "array",
+      "description": "Planned main-runtime cut list.",
+      "x-stability": "diagnostic",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "calibration": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Calibration execution metadata and boot-time breakdown.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "clean_trace": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Calibration write/erase trace summary.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "contracts": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Serialized state-probe and success-check contracts.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "execution": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Run timestamps, worker sizing, CLI policy flags, and artifact paths.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "memory": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Peak process/cgroup memory telemetry.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "git": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Tardigrade checkout git commit/dirty metadata.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "resolved_base_profiles": {
+      "type": "array",
+      "description": "Resolved base_profile inheritance chain.",
+      "x-stability": "diagnostic",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "resolved_profile": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Resolved runtime profile parameters consumed by scripts/probes.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "first_cut_states": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "First-cut state deduplication summary and representatives.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "recovery_coverage": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Run-level recovery code coverage breakdown.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "state_search_shard": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Shard metadata for sharded recovery state searches.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "state_search_merge": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Offline merge metadata produced by tardigrade merge-state-search.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "trigger_discovery": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Detailed update-trigger auto-discovery probe results.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "boundary_campaign": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Boundary campaign descriptor.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "multi_component": {
+      "type": "boolean",
+      "description": "True for multi-component audit reports.",
+      "x-stability": "diagnostic"
+    },
+    "image_loads": {
+      "type": "array",
+      "description": "Observed firmware image load addresses.",
+      "x-stability": "diagnostic",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "image_loads_by_component": {
+      "type": "object",
+      "description": "Per-component observed firmware image loads.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "control_combined_result": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Combined clean-control row for multi-component profiles.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "control_state": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Per-component clean-control states for multi-component profiles.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "control_invariant_violations": {
+      "type": "array",
+      "description": "Clean-control cross-component invariant violations.",
+      "x-stability": "diagnostic",
+      "items": {
+        "type": [
+          "object",
+          "string"
+        ]
+      }
+    },
+    "initial_states": {
+      "type": [
+        "boolean",
+        "array"
+      ],
+      "description": "True (or list) for initial-state matrix reports.",
+      "x-stability": "diagnostic"
+    },
+    "terminal_error_paths": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Configured terminal-error-path definitions.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "trace_replay_cross_check": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Top-level trace-replay cross-check diagnostic.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    },
+    "fault_distribution": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Observed fault address/type distribution.",
+      "x-stability": "diagnostic",
+      "additionalProperties": true
+    }
+  }
+}

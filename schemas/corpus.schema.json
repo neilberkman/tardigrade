@@ -1,0 +1,393 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/neilberkman/tardigrade/schemas/corpus.schema.json",
+  "title": "Tardigrade Recovery-Chain Corpus",
+  "description": "Versioned schema for recovery-chain corpus YAML/JSON files.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "entries",
+    "retired"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "description": "Chain-corpus file format version (currently 1).",
+      "x-stability": "stable",
+      "enum": [
+        1
+      ]
+    },
+    "entries": {
+      "type": "array",
+      "description": "Active corpus entries replayed by state searches.",
+      "x-stability": "stable",
+      "items": {
+        "type": "object",
+        "description": "Active recovery-chain corpus entry.",
+        "x-stability": "stable",
+        "additionalProperties": true,
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Canonical deterministic chain ID (chain-... or seed-...).",
+            "x-stability": "stable"
+          },
+          "keys": {
+            "type": "array",
+            "description": "Ordered list of firmware-anchored cut keys.",
+            "x-stability": "stable",
+            "items": {
+              "type": "object",
+              "description": "Firmware-anchored cut key identifying one persistent operation in a recovery chain.",
+              "x-stability": "stable",
+              "additionalProperties": true
+            }
+          },
+          "point_ids": {
+            "type": "array",
+            "description": "Ordinal point IDs (for example ['w[1]', 'e[2]']) for unresolved seed entries.",
+            "x-stability": "stable",
+            "items": {
+              "type": "string"
+            }
+          },
+          "purposes": {
+            "type": "array",
+            "description": "Protection and origin tags (for example failure, boundary, seed).",
+            "x-stability": "stable",
+            "items": {
+              "type": "string"
+            }
+          },
+          "seed_ids": {
+            "type": "array",
+            "description": "Original seed IDs resolved into this keyed entry.",
+            "x-stability": "stable",
+            "items": {
+              "type": "string"
+            }
+          },
+          "not_found_runs": {
+            "type": "integer",
+            "description": "Consecutive runs where this chain's keys were not found.",
+            "x-stability": "stable",
+            "minimum": 0
+          },
+          "ever_passed": {
+            "type": "boolean",
+            "description": "True once this chain has passed on a replay (monotonically protected).",
+            "x-stability": "stable"
+          },
+          "signature": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Recorded failure signature (fault_class, boot_outcome, failed_checks, affected_paths).",
+            "x-stability": "stable",
+            "additionalProperties": true
+          },
+          "last_outcome": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last observed effective outcome.",
+            "x-stability": "stable"
+          },
+          "last_classification": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last corpus classification assigned to this entry.",
+            "x-stability": "stable",
+            "enum": [
+              "first_replay",
+              "fails_the_same_way",
+              "fails_differently",
+              "now_passes",
+              "fails_again_after_passing",
+              "still_passes",
+              "not_found",
+              "retired_not_found",
+              "approximate_replay",
+              "new",
+              null
+            ]
+          },
+          "last_resolution": {
+            "type": "array",
+            "description": "Key resolution details from the latest replay.",
+            "x-stability": "diagnostic",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "last_seen": {
+            "type": [
+              "string",
+              "integer",
+              "null"
+            ],
+            "description": "Timestamp or revision marker when last observed.",
+            "x-stability": "diagnostic"
+          },
+          "first_seen": {
+            "type": [
+              "string",
+              "integer",
+              "null"
+            ],
+            "description": "Timestamp or revision marker when first observed.",
+            "x-stability": "diagnostic"
+          },
+          "last_replay_status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Status of the latest replay attempt.",
+            "x-stability": "diagnostic"
+          },
+          "last_point_ids": {
+            "type": "array",
+            "description": "Point IDs resolved during the latest replay.",
+            "x-stability": "diagnostic",
+            "items": {
+              "type": "string"
+            }
+          },
+          "history": {
+            "type": "array",
+            "description": "Historical replay/update notes.",
+            "x-stability": "diagnostic",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Optional user/tool metadata.",
+            "x-stability": "diagnostic",
+            "additionalProperties": true
+          }
+        }
+      }
+    },
+    "retired": {
+      "type": "array",
+      "description": "Retired corpus entries retained for history protection.",
+      "x-stability": "stable",
+      "items": {
+        "type": "object",
+        "description": "Retired recovery-chain corpus entry preserved for audit history.",
+        "x-stability": "stable",
+        "additionalProperties": true,
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Canonical deterministic chain ID (chain-... or seed-...).",
+            "x-stability": "stable"
+          },
+          "keys": {
+            "type": "array",
+            "description": "Ordered list of firmware-anchored cut keys.",
+            "x-stability": "stable",
+            "items": {
+              "type": "object",
+              "description": "Firmware-anchored cut key identifying one persistent operation in a recovery chain.",
+              "x-stability": "stable",
+              "additionalProperties": true
+            }
+          },
+          "point_ids": {
+            "type": "array",
+            "description": "Ordinal point IDs (for example ['w[1]', 'e[2]']) for unresolved seed entries.",
+            "x-stability": "stable",
+            "items": {
+              "type": "string"
+            }
+          },
+          "purposes": {
+            "type": "array",
+            "description": "Protection and origin tags (for example failure, boundary, seed).",
+            "x-stability": "stable",
+            "items": {
+              "type": "string"
+            }
+          },
+          "seed_ids": {
+            "type": "array",
+            "description": "Original seed IDs resolved into this keyed entry.",
+            "x-stability": "stable",
+            "items": {
+              "type": "string"
+            }
+          },
+          "not_found_runs": {
+            "type": "integer",
+            "description": "Consecutive runs where this chain's keys were not found.",
+            "x-stability": "stable",
+            "minimum": 0
+          },
+          "ever_passed": {
+            "type": "boolean",
+            "description": "True once this chain has passed on a replay (monotonically protected).",
+            "x-stability": "stable"
+          },
+          "signature": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Recorded failure signature (fault_class, boot_outcome, failed_checks, affected_paths).",
+            "x-stability": "stable",
+            "additionalProperties": true
+          },
+          "last_outcome": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last observed effective outcome.",
+            "x-stability": "stable"
+          },
+          "last_classification": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last corpus classification assigned to this entry.",
+            "x-stability": "stable",
+            "enum": [
+              "first_replay",
+              "fails_the_same_way",
+              "fails_differently",
+              "now_passes",
+              "fails_again_after_passing",
+              "still_passes",
+              "not_found",
+              "retired_not_found",
+              "approximate_replay",
+              "new",
+              null
+            ]
+          },
+          "last_resolution": {
+            "type": "array",
+            "description": "Key resolution details from the latest replay.",
+            "x-stability": "diagnostic",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "last_seen": {
+            "type": [
+              "string",
+              "integer",
+              "null"
+            ],
+            "description": "Timestamp or revision marker when last observed.",
+            "x-stability": "diagnostic"
+          },
+          "first_seen": {
+            "type": [
+              "string",
+              "integer",
+              "null"
+            ],
+            "description": "Timestamp or revision marker when first observed.",
+            "x-stability": "diagnostic"
+          },
+          "last_replay_status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Status of the latest replay attempt.",
+            "x-stability": "diagnostic"
+          },
+          "last_point_ids": {
+            "type": "array",
+            "description": "Point IDs resolved during the latest replay.",
+            "x-stability": "diagnostic",
+            "items": {
+              "type": "string"
+            }
+          },
+          "history": {
+            "type": "array",
+            "description": "Historical replay/update notes.",
+            "x-stability": "diagnostic",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Optional user/tool metadata.",
+            "x-stability": "diagnostic",
+            "additionalProperties": true
+          },
+          "retired_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Canonical reason this entry was moved to retired.",
+            "x-stability": "stable",
+            "enum": [
+              "corpus_size_limit",
+              "displaced_by_failure",
+              "superseded",
+              "removed_by_merge",
+              null
+            ]
+          },
+          "superseded_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Successor entry ID when retired_reason is superseded.",
+            "x-stability": "stable"
+          },
+          "supersession_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Auditable reason given to corpus supersede.",
+            "x-stability": "stable"
+          },
+          "supersession_forced": {
+            "type": "boolean",
+            "description": "True when corpus supersede --force was used.",
+            "x-stability": "stable"
+          },
+          "displaced_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Entry ID that displaced this entry.",
+            "x-stability": "diagnostic"
+          }
+        }
+      }
+    }
+  }
+}

@@ -1364,9 +1364,13 @@ def merge_reports(reports):
     report = {k: first[k] for k in ("profile", "schema_version", "expect", "git", "calibrated_writes",
                                      "calibrated_erases", "fault_points_tested", "fault_points_tested_scope",
                                      "calibration", "target_source", "security_policy", "contracts") if k in first}
+    from report_enums import REPORT_SCHEMA_VERSION
+
     ownership = ownership_plan_for_report(first["summary"].get("ownership_layout"))
     report.update({
-        "engine": "renode-test", "runtime_sweep_results": rows,
+        "engine": "renode-test",
+        "report_schema_version": REPORT_SCHEMA_VERSION,
+        "runtime_sweep_results": rows,
         "summary": {"runtime_sweep": sweep, "ownership_layout": ownership},
         "verdict": qualify_ownership_verdict(verdict, ownership),
         "state_search_merge": {**inputs, "stopped_shards": search.stops},
