@@ -393,3 +393,195 @@ def test_malformed_keys_file_exits_nonzero_and_names_field(
     assert exc_info.value.code != 0
     err = capsys.readouterr().err
     assert expected_field in err
+
+
+# ---------------------------------------------------------------------------
+# Item 222: inline YAML/JSON and repeatable --keys on `tardigrade corpus ids`
+# ---------------------------------------------------------------------------
+
+
+def test_keys_inline_matches_file_and_repeatable_json_preserves_order(
+    tmp_path: Path, capsys
+):
+    """Item 222 AT1 & AT2: inline YAML/JSON matches file; repeatable --keys --json emits ordered list."""
+    key1 = _key(offset=2048, index_hint=None)
+    key2 = _key(offset=4096, index_hint=None)
+
+    file1 = tmp_path / "k1.yaml"
+    file1.write_text(yaml.safe_dump([key1]), encoding="utf-8")
+    file2 = tmp_path / "k2.yaml"
+    file2.write_text(yaml.safe_dump([key2]), encoding="utf-8")
+
+    # Single inline JSON matches file output.
+    inline1 = json.dumps([key1])
+    inline2 = yaml.safe_dump([key2])
+    assert cli.main(["corpus", "ids", "--keys", str(file1)]) == 0
+    id_from_file = capsys.readouterr().out.strip()
+    assert cli.main(["corpus", "ids", "--keys", inline1]) == 0
+    id_from_inline = capsys.readouterr().out.strip()
+    assert id_from_inline == id_from_file == entry_id([key1])
+
+    # Single inline with --json still emits a single object (backward compatible).
+    assert cli.main(["corpus", "ids", "--keys", inline1, "--json"]) == 0
+    single_json = json.loads(capsys.readouterr().out)
+    assert single_json == {"id": entry_id([key1]), "key_count": 1}
+
+    # Multiple --keys (mixing inline and file) with --json emits a list in argument order.
+    assert cli.main(["corpus", "ids", "--keys", str(file2)]) == 0
+    id2_separate = capsys.readouterr().out.strip()
+    assert id2_separate == entry_id([key2])
+
+    assert (
+        cli.main(["corpus", "ids", "--keys", inline2, "--keys", str(file1), "--json"])
+        == 0
+    )
+    multi_json = json.loads(capsys.readouterr().out)
+    assert multi_json == [
+        {"id": id2_separate, "key_count": 1},
+        {"id": id_from_file, "key_count": 1},
+    ]
+
+    # Multiple --keys without --json prints one ID per line in argument order.
+    assert cli.main(["corpus", "ids", "--keys", inline1, "--keys", inline2]) == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert lines == [id_from_file, id2_separate]
+
+
+@pytest.mark.parametrize(
+    "bad_arg",
+    [
+        "does-not-exist-anywhere.yaml",
+        "[unterminated: yaml",
+        "{}",
+    ],
+)
+def test_keys_invalid_inline_or_missing_path_exits_nonzero_and_names_arg(
+    capsys, bad_arg: str
+):
+    """Item 222 AT3: neither valid YAML key list nor existing path exits 2 and names the argument."""
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["corpus", "ids", "--keys", bad_arg])
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert bad_arg in err
+
+
+# ---------------------------------------------------------------------------
+# Item 229: standalone `--seed-chain` without `--corpus`
+# ---------------------------------------------------------------------------
+
+
+def test_seed_chain_without_corpus_matches_empty_corpus_and_audit(
+    tmp_path: Path, capsys
+):
+    """Item 229 AT1 & AT2: standalone --seed-chain matches empty corpus and audit first-run count."""
+    seed_a = "w[0] -> w[3]"
+    seed_b = "w[1] -> w[7]"
+    empty_path = tmp_path / "empty.yaml"
+    write_corpus_atomic(
+        empty_path,
+        {"schema_version": 1, "entries": [], "retired": []},
+    )
+
+    assert (
+        cli.main([
+            "corpus", "ids",
+            "--seed-chain", seed_a,
+            "--seed-chain", seed_b,
+            "--prefix", "1",
+            "--json",
+        ])
+        == 0
+    )
+    standalone = json.loads(capsys.readouterr().out)
+
+    assert (
+        cli.main([
+            "corpus", "ids",
+            "--corpus", str(empty_path),
+            "--seed-chain", seed_a,
+            "--seed-chain", seed_b,
+            "--prefix", "1",
+            "--json",
+        ])
+        == 0
+    )
+    with_empty = json.loads(capsys.readouterr().out)
+    assert standalone == with_empty
+    assert standalone["entries_available"] == 2
+    assert standalone["prefix"] == 1
+    assert all(
+        item["id"].startswith("seed-")
+        and item["key_count"] == 0
+        and item["prefix_id"] is None
+        for item in standalone["entries"]
+    )
+
+    # Matches what audit_bootloader reports when corpus.path does not yet exist.
+    missing_corpus = tmp_path / "first-run-missing.yaml"
+    base = load_corpus(missing_corpus, seeds=[seed_a, seed_b])
+    corpus_cfg = SimpleNamespace(
+        replay_shard=0,
+        retain_not_found_runs=3,
+        max_entries=1000,
+        error_on_regression=False,
+        error_on_different_failure=False,
+        error_on_not_found=False,
+        error_on_deferred=False,
+        error_on_approximate=False,
+    )
+    profile = SimpleNamespace(
+        expect=SimpleNamespace(control_outcome="success"),
+        fault_sweep=SimpleNamespace(
+            phase2_fault=SimpleNamespace(
+                state_search=SimpleNamespace(
+                    plan_only=True,
+                    shard_count=1,
+                    shard_index=0,
+                )
+            )
+        ),
+    )
+    report, _ = audit_bootloader._finish_chain_corpus(
+        {"base": base, "config": corpus_cfg, "path": missing_corpus},
+        profile,
+        rows=[],
+    )
+    assert standalone["entries_available"] == report["entries_available"] == 2
+
+
+def test_seed_chain_invalid_without_corpus_matches_with_corpus_and_refuses_keys(
+    tmp_path: Path, capsys
+):
+    """Item 229 AT3 & AT4: invalid seed error matches --corpus form; --keys + --seed-chain refused."""
+    empty_path = tmp_path / "empty.yaml"
+    write_corpus_atomic(
+        empty_path,
+        {"schema_version": 1, "entries": [], "retired": []},
+    )
+
+    with pytest.raises(SystemExit) as exc_standalone:
+        cli.main(["corpus", "ids", "--seed-chain", "w[0] -> bad"])
+    err_standalone = capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as exc_with_corpus:
+        cli.main([
+            "corpus", "ids",
+            "--corpus", str(empty_path),
+            "--seed-chain", "w[0] -> bad",
+        ])
+    err_with_corpus = capsys.readouterr().err
+
+    assert exc_standalone.value.code == exc_with_corpus.value.code == 2
+    assert err_standalone == err_with_corpus
+
+    keys_file = tmp_path / "k.yaml"
+    keys_file.write_text(yaml.safe_dump([_key()]), encoding="utf-8")
+    with pytest.raises(SystemExit) as exc_combo:
+        cli.main([
+            "corpus", "ids",
+            "--keys", str(keys_file),
+            "--seed-chain", "w[0] -> w[3]",
+        ])
+    assert exc_combo.value.code == 2
+    assert "--keys" in capsys.readouterr().err

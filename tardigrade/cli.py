@@ -774,8 +774,9 @@ def main(argv=None):
     )
     corpus_ids.add_argument(
         "--keys",
-        type=Path,
-        help="YAML/JSON file containing an ordered key list (or mapping with a 'keys' list)",
+        action="append",
+        default=None,
+        help="inline YAML/JSON key list (or mapping with 'keys') or path to a YAML/JSON file; repeat for multiple chains",
     )
     corpus_ids.add_argument(
         "--corpus",
@@ -786,7 +787,7 @@ def main(argv=None):
         "--seed-chain",
         action="append",
         default=None,
-        help="configured point-ID seed chain; repeat for each chain (with --corpus)",
+        help="configured point-ID seed chain; repeat for each chain (with --corpus or standalone)",
     )
     corpus_ids.add_argument(
         "--prefix",
@@ -1047,15 +1048,17 @@ def main(argv=None):
                 ChainCorpusError,
                 CorpusPublishRefused,
                 CorpusSizeLimitError,
+                annotate_publish_output_summary,
                 corpus_inventory,
                 gather_compatible_sibling_deltas,
                 load_corpus,
                 load_corpus_snapshot,
                 load_delta,
                 load_key_chain_spec,
-                load_keys_file,
+                load_keys_spec,
                 merge_deltas,
                 publish_deltas,
+                seed_only_corpus,
                 supersede_corpus_entry,
                 validate_exploration_deltas,
                 write_corpus_atomic,
@@ -1064,42 +1067,63 @@ def main(argv=None):
             if args.corpus_command == "ids":
                 from chain_keys import entry_id as chain_entry_id
 
-                if bool(args.keys) == bool(args.corpus):
-                    raise ValueError("specify exactly one of --keys or --corpus")
+                has_keys = bool(args.keys)
+                has_corpus = args.corpus is not None
+                has_seeds = bool(args.seed_chain)
+                if has_keys and (has_corpus or has_seeds):
+                    raise ValueError(
+                        "--keys cannot be combined with --corpus or --seed-chain"
+                    )
+                if not has_keys and not has_corpus and not has_seeds:
+                    raise ValueError(
+                        "specify --keys, --corpus, or --seed-chain"
+                    )
                 if args.prefix is not None and args.prefix < 1:
                     raise ValueError("--prefix must be a positive integer")
-                if args.keys is not None:
-                    if args.seed_chain:
-                        raise ValueError("--seed-chain can only be used with --corpus")
-                    keys = load_keys_file(args.keys)
-                    computed_id = chain_entry_id(keys)
-                    if args.as_json:
-                        payload = {
+                if has_keys:
+                    items = []
+                    for spec in args.keys:
+                        keys = load_keys_spec(spec)
+                        computed_id = chain_entry_id(keys)
+                        entry_payload = {
                             "id": computed_id,
                             "key_count": len(keys),
                         }
                         if args.prefix is not None:
-                            payload["prefix"] = args.prefix
-                            payload["prefix_id"] = (
+                            entry_payload["prefix"] = args.prefix
+                            entry_payload["prefix_id"] = (
                                 chain_entry_id(keys[:args.prefix])
                                 if len(keys) >= args.prefix
                                 else None
                             )
-                        print(json.dumps(payload, indent=2))
-                    elif args.prefix is not None:
-                        if len(keys) < args.prefix:
-                            raise ValueError(
-                                "key list has {} keys, fewer than --prefix {}".format(
-                                    len(keys), args.prefix
-                                )
+                        items.append(entry_payload)
+                    if args.as_json:
+                        print(
+                            json.dumps(
+                                items[0] if len(items) == 1 else items,
+                                indent=2,
                             )
-                        print(chain_entry_id(keys[:args.prefix]))
+                        )
                     else:
-                        print(computed_id)
+                        for entry_payload in items:
+                            if args.prefix is not None:
+                                if entry_payload["prefix_id"] is None:
+                                    raise ValueError(
+                                        "key list has {} keys, fewer than --prefix {}".format(
+                                            entry_payload["key_count"],
+                                            args.prefix,
+                                        )
+                                    )
+                                print(entry_payload["prefix_id"])
+                            else:
+                                print(entry_payload["id"])
                     return 0
-                if not Path(args.corpus).is_file():
-                    raise ValueError(f"corpus file not found: {args.corpus}")
-                loaded = load_corpus(args.corpus, seeds=args.seed_chain or ())
+                if has_corpus:
+                    if not Path(args.corpus).is_file():
+                        raise ValueError(f"corpus file not found: {args.corpus}")
+                    loaded = load_corpus(args.corpus, seeds=args.seed_chain or ())
+                else:
+                    loaded = seed_only_corpus(args.seed_chain or ())
                 inventory = corpus_inventory(loaded, prefix=args.prefix)
                 if args.as_json:
                     print(json.dumps(inventory, indent=2))
@@ -1229,6 +1253,15 @@ def main(argv=None):
                             delta_paths[0], deltas[0]
                         )
                     working_corpus, working_snapshot = load_corpus_snapshot(working_path)
+                    output_before_ids = (
+                        [
+                            entry["id"]
+                            for entry in load_corpus(output_path).get("entries") or ()
+                            if entry.get("id")
+                        ]
+                        if output_path.is_file()
+                        else []
+                    )
                     delta_shards = {
                         (delta.get("provenance") or {}).get("shard_index")
                         for delta in deltas
@@ -1248,6 +1281,13 @@ def main(argv=None):
                             expected_shard_count=expected_shard_count,
                             delta_paths=delta_paths,
                             working_path=working_path,
+                        )
+                        annotate_publish_output_summary(
+                            summary,
+                            deltas=deltas,
+                            delta_paths=delta_paths,
+                            output_before=output_before_ids,
+                            include_siblings=bool(args.siblings),
                         )
                         if skipped_siblings is not None:
                             summary["skipped_siblings"] = skipped_siblings
@@ -1272,6 +1312,13 @@ def main(argv=None):
                         expected_replay_shard=expected_replay_shard,
                         delta_paths=delta_paths,
                         working_path=working_path,
+                    )
+                    annotate_publish_output_summary(
+                        summary,
+                        deltas=deltas,
+                        delta_paths=delta_paths,
+                        output_before=output_before_ids,
+                        include_siblings=bool(args.siblings),
                     )
                     if skipped_siblings is not None:
                         summary["skipped_siblings"] = skipped_siblings

@@ -319,14 +319,22 @@ both replay shards and exploration-only shards), verifying that the
 (`published <path>: added N, kept N, retired N`) on success. Pass either
 `--profile` or `--working` (required in all modes, including with `--siblings`;
 when `--output` is omitted with `--working`, updates are written in place to
-`--working`). Passing `--siblings` with one delta
+`--working`). Because `summary.discoveries` and `summary.added` are computed
+against the deltas' common working base, `publish-shard` also records
+output-relative fields: `summary.output_before` (active IDs already in
+`--output` / `corpus.output_path` before this publication, or `[]` when the
+output does not exist yet) and `summary.new_in_output` (`discoveries` minus
+`output_before`). Passing `--siblings` with one delta
 discovers every `<corpus>.shard-N.delta.yaml` beside it whose audit passed,
 whose filename index matches `provenance.shard_index`, and whose firmware
 identity, campaign identity, shard count, and canonical base match the given
-delta, then publishes the gathered set together. Excluded siblings are recorded
-under `summary.skipped_siblings` with each delta `path` and its `reason`
-(`audit_not_passed`, `firmware_mismatch`, `campaign_mismatch`, `base_mismatch`,
-`shard_count_mismatch`, or `filename_shard_mismatch`).
+delta, then publishes the gathered set together. Each gathered sibling is
+recorded under `summary.siblings` with its `path`, `shard_index`,
+`discoveries`, `new_in_output`, and `already_in_output` so callers can tell
+which discoveries were already present in the output corpus, while excluded
+siblings are recorded under `summary.skipped_siblings` with each delta `path`
+and its `reason` (`audit_not_passed`, `firmware_mismatch`, `campaign_mismatch`,
+`base_mismatch`, `shard_count_mismatch`, or `filename_shard_mismatch`).
 
 `corpus merge` requires completed audit provenance in every mode. Pending,
 failed, malformed, tampered, and legacy deltas are refused before any output
@@ -386,16 +394,23 @@ Use `tardigrade corpus ids` to compute canonical chain IDs (for `known_findings`
 `cut_ids` rules or cross-referencing replay output) and to inspect active corpus
 entries as an audit would load them.
 
-Compute the canonical chain ID of an ordered key list stored in a YAML or JSON
-file (either a list of cut keys or a mapping with a `keys` list):
+Compute the canonical chain ID of one or more ordered key lists passed either
+inline as YAML/JSON or as a path to a YAML/JSON file (each holding a list of
+cut keys or a mapping with a `keys` list). Repeat `--keys` to compute multiple
+IDs in one call:
 
 ```sh
 tardigrade corpus ids --keys cut-keys.yaml
+tardigrade corpus ids \
+  --keys '[{"kind": "write", "function": "store_word", "call_chain": ["flush_block"], "target": {"range": "journal", "offset": 2048}, "occurrence": 1}]' \
+  --keys '[{"kind": "write", "function": "store_word", "call_chain": ["flush_block"], "target": {"range": "journal", "offset": 4096}, "occurrence": 1}]' \
+  --json
 ```
 
 Hint fields (`index_hint`, `group_size_hint`, `call_chain_occurrence_hint`) are
-optional in `--keys` files and do not affect the printed ID. Add `--json` to
-emit `{"id": ..., "key_count": ...}`.
+optional in `--keys` inputs and do not affect the printed ID. With `--json`, a
+single `--keys` prints `{"id": ..., "key_count": ...}` and multiple `--keys`
+print a JSON list of those objects in argument order.
 
 Inspect a corpus file with any configured seed chains normalized the same way
 the audit loads them, optionally computing the ID of each keyed entry's first
@@ -405,6 +420,18 @@ the audit loads them, optionally computing the ID of each keyed entry's first
 tardigrade corpus ids \
   --corpus results/recovery-chains.yaml \
   --seed-chain "w[0] -> w[5]" \
+  --prefix 1 \
+  --json
+```
+
+An audit whose `corpus.path` does not exist yet starts from its configured
+`seed_chains` alone. While `--corpus` fails with exit code 2 if the named file
+does not exist, you can pass `--seed-chain` without `--corpus` to inspect that
+first-run inventory directly:
+
+```sh
+tardigrade corpus ids \
+  --seed-chain "w[0] -> w[3]" \
   --prefix 1 \
   --json
 ```

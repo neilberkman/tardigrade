@@ -198,3 +198,46 @@ def test_on_boot_supports_key_handle_and_snapshot_restore():
         ("b1", 0, "power_on"),
         ("u1", 0, "power_on"),
     ]
+
+
+def test_writing_profiles_docs_document_keyed_on_reset_and_on_boot():
+    """Item 221 AT1: docs/writing-profiles.md documents key=, remove(), and snapshots for on_reset and on_boot."""
+    doc = (ROOT / "docs/writing-profiles.md").read_text(encoding="utf-8")
+    assert "stimulus.on_boot(callback, key=None)" in doc
+    assert "stimulus.on_reset(callback, key=None)" in doc
+    assert "CallbackHandle" in doc
+    assert "handle.remove()" in doc
+    assert 'key="requests"' in doc
+    assert "Snapshot save and restore keep keyed registrations" in doc
+
+
+def test_writing_profiles_keyed_reset_helper_example_runs():
+    """Item 221 AT2: executing the doc example twice replaces the first handler in place."""
+    import re
+
+    doc = (ROOT / "docs/writing-profiles.md").read_text(encoding="utf-8")
+    match = re.search(
+        r"```python\n(def register_request_reset_handler\b.*?)```",
+        doc,
+        flags=re.DOTALL,
+    )
+    assert match is not None, "register_request_reset_handler example missing from docs/writing-profiles.md"
+    namespace: dict = {}
+    exec(compile(match.group(1), "docs/writing-profiles.md", "exec"), namespace)
+    register_request_reset_handler = namespace["register_request_reset_handler"]
+
+    api = _make_api()
+    calls: list[tuple[str, int, str]] = []
+
+    h1 = register_request_reset_handler(
+        api, lambda boot, kind: calls.append(("first", boot, kind))
+    )
+    h2 = register_request_reset_handler(
+        api, lambda boot, kind: calls.append(("second", boot, kind))
+    )
+    assert isinstance(h1, CallbackHandle)
+    assert isinstance(h2, CallbackHandle)
+    assert h1.key == h2.key == "requests"
+
+    api.begin_machine_reset("firmware_requested")
+    assert calls == [("second", 0, "firmware_requested")]
