@@ -31,6 +31,7 @@ from renode_runner import (
     CalibrationResult,
     RenodeOomKillError,
     RenodeTimeoutError,
+    attach_peripheral_compile_vars,
     batch_checkpoint_path,
     build_calibration_result,
     configured_renode_control_budget,
@@ -194,6 +195,9 @@ class PersistentAuditSession:
             if not v.startswith(("AUDIT_SESSION_DIR:", "TEST_TIMEOUT:", "HOST_LAUNCH_EPOCH_S:"))
         ]
         startup_vars.append("AUDIT_SESSION_DIR:{}".format(self.session_dir))
+        startup_vars = attach_peripheral_compile_vars(
+            startup_vars, self.profile, self.repo_root, self.work_dir, env=env
+        )
         startup_vars = externalize_large_runtime_payloads(startup_vars, self.session_dir)
 
         cmd = [

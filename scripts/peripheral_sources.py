@@ -431,3 +431,77 @@ def peripheral_search_dirs(repo_root: Path) -> list[Path]:
     if not dirs:
         dirs.append((Path(repo_root) / "peripherals").resolve())
     return dirs
+
+
+def resolve_runtime_peripheral_sources(
+    platform_repl: Path | str,
+    repo_root: Path | str,
+    *,
+    extra_peripherals: Sequence[Path | str] = (),
+    extra_types: Iterable[str] = (),
+    include_power_reset_domain: bool = True,
+) -> tuple[Path, ...]:
+    """Return the minimal ordered C# peripheral sources a runtime audit needs.
+
+    Includes only the bundled sources referenced by ``platform_repl`` (and its
+    ``using`` chain), ``extra_types``, ``PowerResetDomain`` (when enabled for
+    the runtime reset overlay), and transitive bundled dependencies of
+    ``extra_peripherals``, excluding sources the platform description compiles
+    itself (such as ``STM32H7Constructors.cs``), followed by any non-bundled
+    ``extra_peripherals`` in declaration order.
+    """
+    main_repl = Path(platform_repl).resolve()
+    root = Path(repo_root).resolve()
+    if not main_repl.is_file():
+        raise PeripheralSourceError(
+            "platform description not found: {}".format(main_repl)
+        )
+
+    repl_files = platform_description_files(main_repl, root)
+    repl_texts = [
+        path.read_text(encoding="utf-8", errors="ignore")
+        for path in repl_files
+    ]
+    script_types = [str(name) for name in extra_types if str(name).strip()]
+    if include_power_reset_domain and "PowerResetDomain" not in script_types:
+        script_types.append("PowerResetDomain")
+
+    sources = PeripheralSources.scan_directories(peripheral_search_dirs(root))
+    needed = resolve_platform_peripherals(sources, repl_texts, script_types)
+    tracked: set[str] = set(needed.include)
+    untracked_extras: list[Path] = []
+    seen_extras: set[Path] = set()
+
+    for raw_extra in extra_peripherals:
+        text_path = str(raw_extra or "").strip()
+        if not text_path:
+            continue
+        extra_path = Path(text_path).resolve()
+        if extra_path in seen_extras:
+            continue
+        seen_extras.add(extra_path)
+        if not extra_path.is_file():
+            raise PeripheralSourceError(
+                "extra peripheral source not found: {}".format(extra_path)
+            )
+        if (
+            extra_path.name in sources.declares
+            and sources.path_for(extra_path.name).resolve() == extra_path
+        ):
+            tracked.add(extra_path.name)
+        else:
+            untracked_extras.append(extra_path)
+            tracked.update(
+                sources.files_used_by(
+                    extra_path.read_text(encoding="utf-8", errors="replace")
+                )
+            )
+
+    include_names = [
+        name
+        for name in sources.closure(tracked)
+        if name not in needed.platform_included
+    ]
+    ordered = [sources.path_for(name) for name in include_names]
+    ordered.extend(untracked_extras)
+    return tuple(ordered)
