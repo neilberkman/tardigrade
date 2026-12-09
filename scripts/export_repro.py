@@ -4603,7 +4603,7 @@ def run_standalone_reproducer():
                 except Exception:
                     pass
 
-        def try_expire_on_stall(cur_virt):
+        def try_expire_on_stall(cur_virt, include_undelivered=False):
             if (
                 ses_active
                 and ses_state.get('criteria_held_since_s') is not None
@@ -4614,6 +4614,7 @@ def run_standalone_reproducer():
                     default_timeout_s=0.0,
                     criteria_held_since_s=ses_state.get('criteria_held_since_s'),
                     force=True,
+                    include_undelivered=bool(include_undelivered),
                 )
                 if expired:
                     ses_state['timed_out_frames'].extend(expired)
@@ -4795,6 +4796,11 @@ def run_standalone_reproducer():
                 stop_reason = 'wall_timeout'
                 break
             cycle0_ses['resume_if_mid_slice_halted']()
+        if stop_reason == 'budget' and cycle0_ses['active'] and cycle0_ses['blocks'](now_virt):
+            _budget_release = cycle0_ses['try_expire_on_stall'](now_virt, include_undelivered=True)
+            if _budget_release is not None:
+                cycle0_ses['note_triggered'](_it, now_virt)
+                stop_reason = _budget_release
     finally:
         cycle0_ses['uninstall']()
         _active_irq_begin_observer[0] = _prev_irq_obs_c0
@@ -5366,6 +5372,11 @@ def run_standalone_reproducer():
                     local_stop = 'wall_timeout'
                     break
                 cycle_ses['resume_if_mid_slice_halted']()
+            if local_stop == 'budget' and cycle_ses['active'] and cycle_ses['blocks'](now_virt):
+                _cyc_budget_release = cycle_ses['try_expire_on_stall'](now_virt, include_undelivered=True)
+                if _cyc_budget_release is not None:
+                    cycle_ses['note_triggered'](_cycle_it, now_virt)
+                    local_stop = _cyc_budget_release
         finally:
             cycle_ses['uninstall']()
             _active_irq_begin_observer[0] = _prev_irq_obs_cyc
