@@ -327,7 +327,7 @@ def test_persistent_audit_session_reconfigure_tracks_platform_reloads(
     seen_requests: List[Dict[str, Any]] = []
 
     def _responder() -> None:
-        for seq, reloaded in ((1, False), (2, True)):
+        for seq, reloaded in ((1, True), (2, True)):
             req_p = session.session_dir / f"req_{seq}.json"
             resp_p = session.session_dir / f"resp_{seq}.json"
             while not req_p.is_file():
@@ -358,7 +358,6 @@ def test_persistent_audit_session_reconfigure_tracks_platform_reloads(
             profile=profile_a,
             robot_vars=profile_a.robot_vars(REPO_ROOT),
             timeout_s=10.0,
-            force_platform_reload=True,
         )
     finally:
         thread.join(timeout=5.0)
@@ -366,14 +365,17 @@ def test_persistent_audit_session_reconfigure_tracks_platform_reloads(
         shutil.rmtree(session.bundle_dir, ignore_errors=True)
         shutil.rmtree(session.temp_root, ignore_errors=True)
 
-    assert r1["platform_reloaded"] is False
+    assert r1["platform_reloaded"] is True
     assert r2["platform_reloaded"] is True
     assert session.reconfigure_count == 2
-    assert session.platform_reloads == 1
+    # Every reconfigure recreates the machine, so the two counts agree.
+    assert session.platform_reloads == 2
     assert session.commands_run == ["reconfigure", "reconfigure"]
     assert seen_requests[0]["cmd"] == "reconfigure"
     assert seen_requests[0]["bootloader_elf"].endswith("firmware_unhandled.elf")
-    assert seen_requests[1]["force_platform_reload"] is True
+    # The request carries no switch for keeping the old machine.
+    for request in seen_requests:
+        assert "force_platform_reload" not in request
 
 
 def test_multi_profile_audit_reuses_holder_and_rejects_duplicate_names(
@@ -450,6 +452,234 @@ def test_multi_profile_audit_reuses_holder_and_rejects_duplicate_names(
     assert holder["session"] is None
     assert Path(holder["work_dir"]).is_dir()
     assert str(holder["work_dir"]).startswith(str((tmp_path / "res_ok" / "audit_runs").resolve()))
+
+
+def _mram_reconfigure_request(tmp_path: Path) -> Dict[str, Any]:
+    """A reconfigure request as PersistentAuditSession.reconfigure sends it."""
+    profile = profile_loader.load_profile(
+        REPO_ROOT / "examples/mram_ecc_record_recovery/profile_handled.yaml",
+        repo_root=REPO_ROOT,
+    )
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    req, _prepared = audit_session._build_reconfigure_payload(
+        profile=profile,
+        robot_vars=profile.robot_vars(REPO_ROOT),
+        repo_root=REPO_ROOT,
+        robot_suite=REPO_ROOT / "tests/ota_fault_point.robot",
+        session_dir=session_dir,
+        result_file=session_dir / "session_init.json",
+        work_dir=tmp_path,
+        env={renode_runner.PERIPHERAL_CACHE_DIR_ENV: str(tmp_path / "cache")},
+    )
+    return req
+
+
+def test_reconfigure_to_a_profile_on_the_same_platform_recreates_the_machine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The session script and the runtime session loop handle one reconfigure together.
+
+    run_runtime_fault_sweep.resc runs its embedded Python against a fake
+    monitor. In place of the whole runtime it executes the runtime's own
+    session-loop functions, which read the request files a
+    PersistentAuditSession writes.
+    """
+    import types
+
+    req = _mram_reconfigure_request(tmp_path)
+    assert req["platform_repl"].endswith("platforms/cortex_m0_mram.repl")
+
+    # Renode's CLR types, as far as the session loop uses them.
+    system = types.ModuleType("System")
+    system.Byte = int
+    system.Array = types.SimpleNamespace(CreateInstance=lambda _type, count: bytearray(count))
+    threading_module = types.ModuleType("System.Threading")
+    threading_module.Thread = types.SimpleNamespace(Sleep=lambda _ms: None)
+    system.Threading = threading_module
+    monkeypatch.setitem(sys.modules, "System", system)
+    monkeypatch.setitem(sys.modules, "System.Threading", threading_module)
+
+    events: List[str] = []
+
+    class _Bus:
+        def __init__(self) -> None:
+            self.loads: List[tuple] = []
+
+        def LoadBinary(self, path, address):
+            self.loads.append(("binary", path, address))
+
+        def LoadELF(self, path):
+            self.loads.append(("elf", path))
+
+    class _Cpu:
+        IsHalted = False
+
+    class _Machine:
+        def __init__(self) -> None:
+            self.SystemBus = _Bus()
+            self.cpu = _Cpu()
+
+        def __getitem__(self, name):
+            if name == "sysbus.cpu":
+                return self.cpu
+            raise KeyError(name)
+
+    class _Monitor:
+        def __init__(self, variables: Dict[str, Any]) -> None:
+            self.variables = dict(variables)
+            self.commands: List[str] = []
+            self.Machine: Any = _Machine()
+            self.machines: List[Any] = [self.Machine]
+
+        def GetVariable(self, name):
+            return self.variables.get(name, "")
+
+        def Parse(self, command):
+            self.commands.append(command)
+            if command == "Clear":
+                self.Machine = None
+            elif command == "mach create":
+                self.Machine = _Machine()
+                self.machines.append(self.Machine)
+
+    class _Mram:
+        """The first profile's NVM backend, in the machine that gets replaced."""
+
+        Size = 64
+        EraseFill = 0
+        WriteTraceEnabled = True
+        EraseTraceEnabled = True
+
+        def WriteBytes(self, *_args):
+            events.append("storage_written")
+
+        def Reset(self):
+            events.append("backend_reset")
+
+    # The session is running the profile the request names again: same
+    # platform description, watchdog frequency and machine properties.
+    tool_root = tmp_path / "tool"
+    (tool_root / "scripts").mkdir(parents=True)
+    (tool_root / "scripts" / "run_runtime_fault_sweep.py").write_text(
+        "run_runtime_session_loop(globals())\n", encoding="utf-8"
+    )
+    monitor_variables = dict(req["monitor_vars"])
+    monitor_variables["repo_root"] = str(tool_root)
+    monitor_variables["result_file"] = str(tmp_path / "session_init.json")
+    monitor = _Monitor(monitor_variables)
+
+    # Requests as PersistentAuditSession leaves them for the session loop.
+    session_dir = tmp_path / "ipc"
+    session_dir.mkdir()
+    (session_dir / "req_1.json").write_text(json.dumps(req), encoding="utf-8")
+    (session_dir / "req_2.json").write_text(json.dumps({"cmd": "shutdown"}), encoding="utf-8")
+
+    runtime_tree = ast.parse(
+        (SCRIPTS_DIR / "run_runtime_fault_sweep.py").read_text(encoding="utf-8")
+    )
+    wanted = {
+        "_cleanup_after_audit_session_command",
+        "_cleanup_before_reconfigure",
+        "_run_persistent_audit_session",
+    }
+    selected = [
+        node
+        for node in runtime_tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    assert {node.name for node in selected} == wanted
+    session_loop = compile(ast.Module(body=selected, type_ignores=[]), "runtime", "exec")
+    mram = _Mram()
+    rc_injection_state = {"enabled": True, "active_frames": [1]}
+    runtime_buses: List[Any] = []
+
+    def run_runtime_session_loop(script_globals: Dict[str, Any]) -> None:
+        runtime_buses.append(script_globals["bus"])
+        runtime: Dict[str, Any] = {
+            "os": os,
+            "json": json,
+            "_time": time,
+            "monitor": script_globals["monitor"],
+            "_tardigrade_session_state": script_globals["_tardigrade_session_state"],
+            "result_file": str(tmp_path / "session_init.json"),
+            "calibration_mode": True,
+            "_session_emulator_start_and_load_s": 0.0,
+            "_SESSION_VAR_OVERRIDES": {},
+            "get_optional_var": lambda name, default="": (
+                str(monitor.GetVariable(name) or "").strip() or default
+            ),
+            "_set_session_hash_bypass": lambda _enabled: None,
+            "_write_state_search_json": lambda path, payload: Path(path).write_text(
+                json.dumps(payload), encoding="utf-8"
+            ),
+            "_prepare_calibration_stop": lambda: events.append("calibration_stop_cleared"),
+            "disarm_fault": lambda: events.append("fault_disarmed"),
+            "disarm_vtor_watchpoint": lambda: events.append("vtor_watchpoint_disarmed"),
+            "stimulus": types.SimpleNamespace(clear=lambda: events.append("stimulus_cleared")),
+            "_calibration_trace_target": lambda: mram,
+            "_clear_mram_uncorrectable_words": lambda: events.append("marks_cleared"),
+            "_rc_injection_state": rc_injection_state,
+            "backend": {"kind": "mram", "data": mram},
+        }
+        exec(session_loop, runtime, runtime)
+        runtime["_run_persistent_audit_session"](str(session_dir))
+
+    resc_text = (SCRIPTS_DIR / "run_runtime_fault_sweep.resc").read_text(encoding="utf-8")
+    block = re.search(r'python """\n(.*?)\n"""', resc_text, re.DOTALL)
+    assert block is not None
+    namespace: Dict[str, Any] = {
+        "monitor": monitor,
+        "run_runtime_session_loop": run_runtime_session_loop,
+    }
+    exec(compile(block.group(1), "run_runtime_fault_sweep.resc", "exec"), namespace, namespace)
+
+    # The reconfigure was acknowledged and the session then shut down cleanly.
+    response = json.loads((session_dir / "resp_1.json").read_text(encoding="utf-8"))
+    assert response["ok"] is True
+    assert response["cmd"] == "reconfigure"
+    assert response["platform_reloaded"] is True
+    assert json.loads((session_dir / "resp_2.json").read_text(encoding="utf-8"))["ok"] is True
+    assert not (session_dir / "req_1.json").exists()
+
+    # The machine was created again from the platform description ...
+    assert len(monitor.machines) == 2, monitor.commands
+    first_machine, second_machine = monitor.machines
+    recreate = [
+        "Clear",
+        "mach create",
+        "mach set 0",
+        "machine LoadPlatformDescription @{}".format(req["platform_repl"]),
+    ]
+    start = monitor.commands.index("Clear")
+    assert monitor.commands[start : start + len(recreate)] == recreate
+    # ... rather than reset and partly wiped in place.
+    assert "machine Reset" not in monitor.commands
+    assert "machine Pause" not in monitor.commands
+    assert "storage_written" not in events
+    assert "backend_reset" not in events
+    assert "marks_cleared" not in events
+
+    # Hooks, stimulus and traces of the first profile were detached before that.
+    for expected in (
+        "fault_disarmed",
+        "stimulus_cleared",
+        "vtor_watchpoint_disarmed",
+        "calibration_stop_cleared",
+    ):
+        assert expected in events
+    assert mram.WriteTraceEnabled is False
+    assert mram.EraseTraceEnabled is False
+    assert rc_injection_state == {"enabled": False, "active_frames": []}
+    assert first_machine.cpu.IsHalted is True
+
+    # Images were loaded into the new machine and the runtime ran against it.
+    assert first_machine.SystemBus.loads == []
+    assert ("elf", req["bootloader_elf"]) in second_machine.SystemBus.loads
+    for _slot, path, address in req["slot_images"]:
+        assert ("binary", path, address) in second_machine.SystemBus.loads
+    assert runtime_buses == [first_machine.SystemBus, second_machine.SystemBus]
+    assert '$flash_backend="mram"' in monitor.commands
 
 
 def test_run_runtime_fault_sweep_resc_embedded_python_is_ironpython_27_compatible() -> None:
@@ -722,14 +952,16 @@ def test_multi_profile_run_reuses_single_emulator_session_e2e(
 
     assert multi_proc.returncode == 0, f"multi-profile failed:\nSTDOUT:\n{multi_stdout}\nSTDERR:\n{multi_stderr}"
 
-    # Verify exactly ONE Renode session started and ZERO platform reloads occurred.
+    # Verify exactly ONE Renode session started and each reused profile got a
+    # machine recreated from its platform description.
     multi_sessions = _find_session_logs_and_ready(multi_res_dir)
     assert len(multi_sessions) == 1, f"expected 1 Renode session, found {len(multi_sessions)}"
     renode_pid_lines = re.findall(r"Running suite on Renode pid (\d+)", multi_sessions[0][1])
     if renode_pid_lines:
         assert len(set(renode_pid_lines)) == 1, f"unexpected Renode PIDs in session log: {renode_pid_lines}"
     assert multi_stderr.count("Reusing persistent emulator session") == 3, multi_stderr
-    assert multi_stderr.count("platform_reloaded=False") == 3, multi_stderr
+    assert multi_stderr.count("platform_reloaded=True") == 3, multi_stderr
+    assert "platform_reloaded=False" not in multi_stderr, multi_stderr
     if observed_renode_pids:
         assert len(observed_renode_pids) == 1, (
             f"expected 1 emulator process during multi-profile run, observed PIDs={sorted(observed_renode_pids)}"

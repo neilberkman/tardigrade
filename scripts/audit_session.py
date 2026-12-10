@@ -218,7 +218,6 @@ def _build_reconfigure_payload(
     result_file: Path,
     work_dir: Path,
     env: Dict[str, str],
-    force_platform_reload: bool = False,
 ) -> Tuple[Dict[str, Any], List[str]]:
     """Build a complete ``reconfigure`` IPC request for switching profiles in-session."""
     prepared_vars = attach_peripheral_compile_vars(
@@ -357,12 +356,6 @@ def _build_reconfigure_payload(
         "cmd": "reconfigure",
         "platform_repl": upper_vars.get("PLATFORM_REPL", ""),
         "watchdog_frequency": upper_vars.get("WATCHDOG_FREQUENCY", ""),
-        "machine_properties_b64": upper_vars.get("MACHINE_PROPERTIES_B64", ""),
-        "setup_once_per_machine": (
-            upper_vars.get("SETUP_ONCE_PER_MACHINE", "false").strip().lower()
-            in ("1", "true", "yes")
-        ),
-        "force_platform_reload": bool(force_platform_reload),
         "bootloader_elf": upper_vars.get("BOOTLOADER_ELF", ""),
         "slot_images": slot_images,
         "peripheral_sources": peripheral_sources,
@@ -712,9 +705,14 @@ class PersistentAuditSession:
         repo_root: Optional[Path] = None,
         work_dir: Optional[Path] = None,
         timeout_s: float = 180.0,
-        force_platform_reload: bool = False,
     ) -> Dict[str, Any]:
-        """Switch this running emulator session to a new profile without restarting Renode."""
+        """Switch this running emulator session to a new profile without restarting Renode.
+
+        The session recreates the machine from the profile's platform
+        description, so the profile starts from the same machine state as in a
+        session of its own. The Renode process and its compiled peripherals
+        are kept.
+        """
         target_repo = Path(repo_root) if repo_root is not None else self.repo_root
         target_work = Path(work_dir).resolve() if work_dir is not None else self.work_dir
         req, prepared_vars = _build_reconfigure_payload(
@@ -726,7 +724,6 @@ class PersistentAuditSession:
             result_file=self.result_file,
             work_dir=target_work,
             env=self._env,
-            force_platform_reload=force_platform_reload,
         )
         resp = self._send_and_wait(req, timeout_s=float(timeout_s))
         self.profile = profile

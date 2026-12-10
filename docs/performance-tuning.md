@@ -37,7 +37,11 @@ changes:
   for parallel ordinary sweeps, it reuses one process across calibration and
   clean control and closes before parallel workers spawn. Set
   `TARDIGRADE_DISABLE_SESSION_REUSE=1` to force separate processes when
-  troubleshooting.
+  troubleshooting. When several `--profile` arguments share one audit, the
+  same Renode process and compiled peripherals serve every profile, and the
+  machine is recreated from the platform description before each one, so a
+  profile starts from the same RAM, NVM, and peripheral state as in a session
+  of its own.
 - **Native trace replay (`TraceReplayEngine`)** — For supported flash/MRAM
   backends, single-cut sweeps reconstruct pre-cut flash state directly from the
   calibration trace instead of re-emulating Phase 1 up to every write index.
