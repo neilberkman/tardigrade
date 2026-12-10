@@ -55,6 +55,7 @@ from recovery_state import (
     PersistentState,
     apply_completed_operation,
     apply_interrupted_operation,
+    completed_writes_before_cut,
     iter_merged_operation_traces,
     merge_operation_traces,
 )
@@ -7615,6 +7616,7 @@ def writeback_apply_to_trace_snapshot(flash_ref, trace_data, erase_trace, fault_
         )
 
     import System
+    completed_writes = completed_writes_before_cut('write', fault_at)
     erase_idx = [0]  # mutable container to allow mutation from helper scope
 
     # Buffer of (write_index, flash_offset, value, width) for uncommitted
@@ -7666,7 +7668,7 @@ def writeback_apply_to_trace_snapshot(flash_ref, trace_data, erase_trace, fault_
         _replay_storage_write_bytes(int(e_off), erase_buf)
 
     for write_idx, flash_off, value, width in trace_events:
-        if write_idx > fault_at + 1:
+        if write_idx > completed_writes + 1:
             break
 
         # Apply pending erases whose write-at-point < this write.
@@ -7675,7 +7677,7 @@ def writeback_apply_to_trace_snapshot(flash_ref, trace_data, erase_trace, fault_
             _wb_erase_region(e_off, e_sz, e_wap)
             erase_idx[0] += 1
 
-        if write_idx <= fault_at:
+        if write_idx <= completed_writes:
             # Add to buffer.
             buffer.append((write_idx, flash_off, value, width))
 
@@ -7692,13 +7694,13 @@ def writeback_apply_to_trace_snapshot(flash_ref, trace_data, erase_trace, fault_
                     writes_applied[0] += 1
                     writeback_record_barrier_event(
                         _bi, 'capacity', 1, flash_base_addr + _boff)
-        elif write_idx == fault_at + 1:
+        elif write_idx == completed_writes + 1:
             fault_injected = True
             fault_address = flash_off + flash_base_addr
             break
 
-    # Apply any remaining erases up to fault_at.
-    while erase_idx[0] < len(pending_erases) and pending_erases[erase_idx[0]][0] <= fault_at:
+    # Apply any remaining erases that began before the interrupted write.
+    while erase_idx[0] < len(pending_erases) and pending_erases[erase_idx[0]][0] <= completed_writes:
         e_wap, e_off, e_sz = pending_erases[erase_idx[0]]
         _wb_erase_region(e_off, e_sz, e_wap)
         erase_idx[0] += 1
@@ -23857,6 +23859,9 @@ def _computed_erase_cross_check_state(fault_at, fault_type):
     write_shortfall = _erase_cut_write_trace_shortfall(erases, writes, fault_at)
     if write_shortfall is not None:
         raise EraseCutWriteTraceError(fault_at, write_shortfall)
+    completed_writes = completed_writes_before_cut(
+        'erase', fault_at, [int(item[1]) for item in erases]
+    )
     write_operations = [
         {
             'write_index': int(index),
@@ -23865,6 +23870,7 @@ def _computed_erase_cross_check_state(fault_at, fault_type):
             'width': int(width),
         }
         for index, offset, value, width in writes
+        if int(index) <= completed_writes
     ]
     erase_operations = [
         {
@@ -28938,7 +28944,7 @@ def _native_writeback_replay(fault_at, page_size):
         writes_applied = int(engine.ReplayWriteback(
             trace_file_bin_path,
             erase_trace_file_bin_path if erase_trace_file_path else '',
-            int(fault_at) + 1,
+            completed_writes_before_cut('write', fault_at) + 1,
             int(page_size),
             int(_runtime_erase_fill_byte()),
             int(writeback_capacity()),
@@ -29366,7 +29372,8 @@ def _build_trace_replay_write_fault_snapshot(fault_at, fault_type, flash_base_ad
     fault_injected = False
     fault_address = 0
     fault_snapshot_word = None
-    target_write_index = int(fault_at) + 1
+    completed_writes = completed_writes_before_cut('write', fault_at)
+    target_write_index = completed_writes + 1
     corruption_seed = 0
     try:
         corruption_seed = int(getattr(backend['data'], 'CorruptionSeed', 0))
@@ -29420,7 +29427,7 @@ def _build_trace_replay_write_fault_snapshot(fault_at, fault_type, flash_base_ad
 
     while erase_idx < len(pending_erases):
         _e_wap, e_off, e_sz = pending_erases[erase_idx]
-        if _e_wap > int(fault_at):
+        if _e_wap > completed_writes:
             break
         _trace_replay_erase_region(flash_bytes, e_off, e_sz, erase_fill)
         erase_idx += 1
@@ -29456,7 +29463,9 @@ def _erase_cut_write_trace_shortfall(erases, trace_events, erase_index):
         return None
     erase_index = int(erase_index)
     if 0 <= erase_index < len(erases):
-        needed = int(erases[erase_index][1])
+        needed = completed_writes_before_cut(
+            'erase', erase_index, [int(item[1]) for item in erases]
+        )
     else:
         needed = int(erases[-1][1])
     held = 0
@@ -29589,9 +29598,11 @@ def _build_trace_replay_erase_snapshot(
         raise EraseCutWriteTraceError(target_erase_idx, write_shortfall)
 
     if 0 <= target_erase_idx < len(erases):
-        target_off, target_wap, target_raw_sz = erases[target_erase_idx]
+        target_off, _target_wap, target_raw_sz = erases[target_erase_idx]
         target_off = int(target_off)
-        target_wap = int(target_wap)
+        target_wap = completed_writes_before_cut(
+            'erase', target_erase_idx, [int(item[1]) for item in erases]
+        )
         target_sz = int(target_raw_sz) if int(target_raw_sz) > 0 else int(page_size)
 
         for write_idx, flash_off, value, width in trace_events:
@@ -29795,7 +29806,7 @@ def _build_trace_replay_power_loss_snapshot(
     else:
         trace_events = []
 
-    target_cut = int(fault_at)
+    target_cut = completed_writes_before_cut('write', fault_at)
     writes_applied = 0
     fault_injected = False
     fault_address = 0
@@ -30020,7 +30031,7 @@ def run_trace_replay_fault_native(fault_at, fault_type='w'):
     md_pre_snapshot = capture_metadata_delta_snapshot()
 
     t_replay = _time.time()
-    stop_at = int(fault_at) + 1
+    stop_at = completed_writes_before_cut('write', fault_at) + 1
     page_size = int(backend['data'].PageSize)
     erase_fill = int(backend['data'].EraseFill)
     corruption_seed = 0
@@ -30506,7 +30517,7 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
             )
         if torn_word_explicit and backend['kind'] != 'mram':
             import System
-            target_write_index = int(fault_at) + 1
+            target_write_index = completed_writes_before_cut('write', fault_at) + 1
             for write_idx, flash_off, value, width in _validated_writeback_trace(
                     trace_data_loaded):
                 if int(write_idx) != target_write_index:
@@ -30567,10 +30578,11 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
         writes_applied = 0
         fault_injected = False
         fault_address = 0
+        completed_writes = completed_writes_before_cut('write', fault_at)
 
         trace_events = _validated_writeback_trace(trace_data_loaded)
         for write_idx, flash_off, value, width in trace_events:
-            if write_idx > fault_at + 1:
+            if write_idx > completed_writes + 1:
                 break
 
             while erase_idx < len(pending_erases) and pending_erases[erase_idx][0] < write_idx:
@@ -30593,13 +30605,13 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
             if flash_off < 0 or flash_off > flash_size or width > flash_size - flash_off:
                 raise ValueError("trace write event is outside the replay image")
 
-            if write_idx <= fault_at:
+            if write_idx <= completed_writes:
                 b = System.Array.CreateInstance(System.Byte, width)
                 for byte_index in range(width):
                     b[byte_index] = (value >> (8 * byte_index)) & 0xFF
                 _replay_storage_write_bytes(flash_off, b)
                 writes_applied += 1
-            elif write_idx == fault_at + 1:
+            elif write_idx == completed_writes + 1:
                 fault_injected = True
                 fault_address = flash_off + flash_base_addr
                 if backend['kind'] == 'mram':
@@ -30670,7 +30682,7 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
                     fault_snapshot_word = torn_value
                 break
 
-        while erase_idx < len(pending_erases) and pending_erases[erase_idx][0] <= fault_at:
+        while erase_idx < len(pending_erases) and pending_erases[erase_idx][0] <= completed_writes:
             e_wap, e_off, e_sz = pending_erases[erase_idx]
             e_off = int(e_off)
             e_sz = max(0, int(e_sz))

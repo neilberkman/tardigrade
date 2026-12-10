@@ -23,6 +23,7 @@ from profile_loader import ProfileError, load_profile  # noqa: E402
 from export_repro import _recovery_success_context  # noqa: E402
 from fault_inject import FaultResult  # noqa: E402
 from invariants import check_reference_state_atomicity  # noqa: E402
+from recovery_state import completed_writes_before_cut  # noqa: E402
 from sweep import validate_runtime_fault_mode_compat  # noqa: E402
 
 
@@ -1615,6 +1616,7 @@ class UpdateSequenceSchemaTest(unittest.TestCase):
                     "_native_erase_trace_is_safe": lambda: True,
                     "ensure_trace_replay_engine": lambda: _FakeNativeEngine(),
                     "_validated_writeback_trace": lambda rows: list(rows),
+                    "completed_writes_before_cut": completed_writes_before_cut,
                     "log": lambda _msg: None,
                     "monitor": SimpleNamespace(
                         Machine={"sysbus.cpu": SimpleNamespace(IsHalted=False, GetRegisterUnsafe=lambda _r: 0x10100010)}

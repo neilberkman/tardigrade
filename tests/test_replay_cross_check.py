@@ -52,6 +52,24 @@ def _runtime_functions(*names):
     return namespace
 
 
+def _runtime_helper_imports(*modules):
+    """The names the runtime imports from its helper modules, as it binds them."""
+    tree = ast.parse(RUNTIME_PATH.read_text(encoding="utf-8"))
+    imports = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom) and node.module in modules
+    ]
+    assert {node.module for node in imports} == set(modules)
+    namespace = {}
+    exec(
+        compile(ast.Module(body=imports, type_ignores=[]), str(RUNTIME_PATH), "exec"),
+        namespace,
+    )
+    del namespace["__builtins__"]
+    return namespace
+
+
 def _flash_outcome_profile(tmp_path):
     path = tmp_path / "flash-outcomes.yaml"
     path.write_text(
@@ -314,6 +332,7 @@ def test_flash_list_erase_cross_check_computes_the_selected_partial_bits_state(t
         "_erase_cut_write_trace_shortfall",
         "_computed_erase_cross_check_state",
     )
+    namespace.update(_runtime_helper_imports("recovery_state"))
     namespace.update(
         {
             "_replay_cross_check_expected_traces": lambda: ([], erases),

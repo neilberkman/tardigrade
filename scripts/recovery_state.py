@@ -563,6 +563,45 @@ def iter_merged_operation_traces(write_trace, erase_trace):
         sequence += 1
 
 
+def completed_writes_before_cut(cut_kind, cut_index, erase_write_counts=()):
+    """Return how many writes of the calibrated boot complete before a cut.
+
+    A cut index is zero-based within its kind: cut N interrupts operation
+    N + 1 of that kind and operations 1..N of that kind complete.  A write cut
+    therefore follows exactly ``cut_index`` writes and interrupts the next
+    one, whatever the index.  An erase cut follows the writes its erase
+    recorded as complete when it began (``writes_at_this_point``).
+    ``erase_write_counts`` gives that count for every calibration erase, either
+    as a sequence in trace order or as a mapping keyed by the one-based erase
+    number.
+
+    Trace replay, live injection and the live cross-check all take the write
+    prefix of a cut from here, so one cut index names one device state in all
+    three.
+    """
+
+    kind = str(cut_kind).strip().lower()
+    cut_index = int(cut_index)
+    if kind not in ("write", "erase"):
+        raise RecoveryStateError("cut kind must be write or erase")
+    if cut_index < 0:
+        raise RecoveryStateError("cut index must be non-negative")
+    if kind == "write":
+        return cut_index
+    erase_number = cut_index + 1
+    if hasattr(erase_write_counts, "get"):
+        writes_at = erase_write_counts.get(erase_number)
+    elif erase_number <= len(erase_write_counts):
+        writes_at = erase_write_counts[erase_number - 1]
+    else:
+        writes_at = None
+    if writes_at is None:
+        raise RecoveryStateError(
+            "calibration has no erase at zero-based index {}".format(cut_index)
+        )
+    return int(writes_at)
+
+
 def apply_completed_operation(state, operation, erase_fill=0xFF):
     operation = _normalize_operation(operation, sequence=operation.get("sequence"))
     region_name = operation["region"]

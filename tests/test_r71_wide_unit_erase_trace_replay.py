@@ -27,6 +27,7 @@ from recovery_state import (  # noqa: E402
     PersistentState,
     apply_completed_operation,
     apply_interrupted_operation,
+    completed_writes_before_cut,
     merge_operation_traces,
 )
 
@@ -102,6 +103,7 @@ def _replay_builder_namespace(
         "mram_torn_word_seed": 11,
         "PersistentState": PersistentState,
         "apply_interrupted_operation": apply_interrupted_operation,
+        "completed_writes_before_cut": completed_writes_before_cut,
         "fmt_u32": lambda v: "0x{:08X}".format(int(v) & 0xFFFFFFFF),
         "to_py_bytes": lambda b: bytearray(b),
         "to_clr_bytes": lambda b: bytes(b),

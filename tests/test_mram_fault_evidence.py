@@ -17,6 +17,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from audit_report import summarize_runtime_sweep  # noqa: E402
+from recovery_state import completed_writes_before_cut  # noqa: E402
 
 
 def _runtime_functions(*names: str, globals_dict=None):
@@ -1538,6 +1539,7 @@ def test_python_trace_replay_emits_mram_fault_evidence_from_reset_matching_live(
             "writeback_active": lambda: False,
             "run_trace_replay_fault_native": lambda *a, **kw: None,
             "_validated_writeback_trace": lambda rows: list(rows),
+            "completed_writes_before_cut": completed_writes_before_cut,
             "log": lambda _msg: None,
             "monitor": SimpleNamespace(Machine={"sysbus.cpu": SimpleNamespace(IsHalted=False, GetRegisterUnsafe=lambda _r: 0x10100010)}),
             "bus": SimpleNamespace(ReadDoubleWord=lambda _addr: 0x10100000),

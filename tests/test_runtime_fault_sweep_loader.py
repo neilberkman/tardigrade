@@ -15,6 +15,11 @@ from types import SimpleNamespace
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+from recovery_state import completed_writes_before_cut  # noqa: E402
+
 RESC_PATH = ROOT / "scripts" / "run_runtime_fault_sweep.resc"
 PY_PATH = ROOT / "scripts" / "run_runtime_fault_sweep.py"
 ROBOT_PATH = ROOT / "tests" / "ota_fault_point.robot"
@@ -1406,6 +1411,7 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
             "to_py_bytes": bytes,
             "to_clr_bytes": bytes,
             "normalise_write_event": normalise,
+            "completed_writes_before_cut": completed_writes_before_cut,
         }
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(PY_PATH), "exec"), namespace)
         snapshot, injected, address, writes, _word = namespace[
@@ -1539,6 +1545,7 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
                 "writeback_capacity": lambda: 2,
                 "writeback_erase_flushes": False,
                 "_runtime_erase_fill_byte": lambda: 0xFF,
+                "completed_writes_before_cut": completed_writes_before_cut,
                 "log": lambda _message: None,
             }
             exec(
