@@ -584,6 +584,15 @@ class PersistentAuditSession:
             stderr=self._stderr_fp,
             start_new_session=True,
         )
+        # Nothing else stops the child of a session that did not start: an
+        # interrupt or any other error during startup stops it here.
+        try:
+            return self._wait_until_ready(launch_t)
+        except BaseException:
+            self._terminate_proc()
+            raise
+
+    def _wait_until_ready(self, launch_t: float) -> Dict[str, Any]:
         register_child_pgid(self._proc.pid)
         self._memory_sampler = ProcessTreeSampler(self._proc.pid).start()
         active_tracker = get_active_memory_tracker()

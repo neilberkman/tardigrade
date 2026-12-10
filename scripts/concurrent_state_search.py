@@ -1742,7 +1742,9 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
             )
             register_child_pgid(self._proc.pid)
         except BaseException:
-            self._close_logs()
+            # The caller tracks a worker once start() returns, so a child that
+            # was launched before the failure is stopped here.
+            self.terminate()
             raise
 
     def _read_tail_logs(self) -> str:
