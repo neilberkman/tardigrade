@@ -1,9 +1,11 @@
 schema_version: 1
 name: mcuboot_head_move_nrf52_upgrade_seccounter_phase2fault
 description: >
-  MCUboot HEAD swap-move upgrade on nrf52840dk with security counter AND
-  phase2_fault. Tests whether cascading power loss can corrupt or bypass
-  the security counter during upgrade from v1 (counter=1) to v2 (counter=2).
+  MCUboot HEAD swap-move upgrade on nrf52840dk built with security counters
+  enabled and phase2_fault (v1 counter=1 to v2 counter=2). Checks VTOR in exec
+  and the v2 image-header version word at 0x0000C014; does not verify the
+  protected SEC_CNT TLV or an image digest (without image_hash enabled, the
+  runtime emits anti_rollback_ok without checking the counter or digest).
 
 platform: platforms/cortex_m4_flash_fast.repl
 flash_backend: faultFlash
@@ -25,7 +27,7 @@ update_trigger:
 success_criteria:
   vtor_in_slot: exec
   marker_address: 0x0000C014
-  marker_value: 0x00000001
+  marker_value: 0x00000002
 security_policy:
   anti_rollback: true
   minimum_version: 2

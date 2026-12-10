@@ -26,12 +26,16 @@ update_trigger:
   slot: staging
 success_criteria:
   vtor_in_slot: exec
+  marker_address: 0x0000C014
+  marker_value: 0x00000002
 security_policy:
   anti_rollback: true
   minimum_version: 2
 fault_sweep:
   mode: runtime
   evaluation_mode: execute
+  # Downgrade prevention rejects v1 by erasing all 118 sectors of staging with 0 NVM writes.
+  fault_types: [interrupted_erase]
   max_writes: auto
   max_writes_cap: 200000
   run_duration: "20.0"

@@ -1333,5 +1333,166 @@ class SelfTestProfileDiscoveryTests(unittest.TestCase):
                 self.assertEqual(exc_ctx.exception.code, 2)
 
 
+def _read_mcuboot_image_header_and_sec_cnt(image_path: Path) -> dict:
+    import struct
+
+    data = image_path.read_bytes()
+    magic, load_addr, hdr_size, prot_tlv_size, img_size, flags = struct.unpack_from(
+        "<IIHHII", data, 0
+    )
+    if magic != 0x96F3B83D:
+        raise AssertionError(f"{image_path} does not start with MCUboot magic")
+    sec_cnt = None
+    if prot_tlv_size > 0:
+        off = hdr_size + img_size
+        tmagic, tlen = struct.unpack_from("<HH", data, off)
+        if tmagic != 0x6908:
+            raise AssertionError(f"{image_path} protected TLV magic mismatch: 0x{tmagic:04x}")
+        pos = off + 4
+        end = off + tlen
+        while pos + 4 <= end:
+            ttype, elen = struct.unpack_from("<HH", data, pos)
+            if ttype == 0x50 and elen == 4:
+                sec_cnt = struct.unpack_from("<I", data, pos + 4)[0]
+                break
+            pos += 4 + elen
+    return {
+        "data": data,
+        "load_addr": load_addr,
+        "hdr_size": hdr_size,
+        "prot_tlv_size": prot_tlv_size,
+        "img_size": img_size,
+        "flags": flags,
+        "sec_cnt": sec_cnt,
+    }
+
+
+class SeccounterProfileAssetAlignmentTests(unittest.TestCase):
+    def test_nrf52_seccounter_profiles_match_compiled_elf_and_signed_images(self) -> None:
+        import struct
+        import audit_bootloader as ab
+        from fault_plan import CalibrationInputs, build_fault_plan
+        from trigger_discovery import _resolve_mcuboot_flash_map, validate_compiled_flash_map
+
+        upgrade_profiles = (
+            "mcuboot_head_move_nrf52_upgrade_seccounter.yaml",
+            "mcuboot_head_move_nrf52_upgrade_seccounter_phase2fault.yaml",
+        )
+        downgrade_profiles = (
+            "mcuboot_head_move_nrf52_downgrade_rejected_seccounter.yaml",
+            "mcuboot_head_move_nrf52_downgrade_rejected_seccounter_phase2fault.yaml",
+        )
+        phase2_profiles = {
+            "mcuboot_head_move_nrf52_upgrade_seccounter_phase2fault.yaml",
+            "mcuboot_head_move_nrf52_downgrade_rejected_seccounter_phase2fault.yaml",
+        }
+
+        for relname in (*upgrade_profiles, *downgrade_profiles):
+            profile_path = ROOT / "profiles" / relname
+            with self.subTest(profile=relname):
+                ab.check_profile(profile_path, repo_root=ROOT)
+                profile = load_profile(profile_path, repo_root=ROOT, strict=True)
+
+                # Compiled ELF flash map must match declared exec and staging slots.
+                elf_path = ROOT / profile.bootloader_elf
+                entries, err = _resolve_mcuboot_flash_map(str(elf_path))
+                self.assertIsNone(err, f"{relname}: {err}")
+                self.assertIsNotNone(entries)
+                by_id = {entry["area_id"]: entry for entry in entries}
+                self.assertEqual(
+                    profile.memory.slots["exec"].base,
+                    profile.bootloader_entry + by_id[1]["off"],
+                )
+                self.assertEqual(profile.memory.slots["exec"].size, by_id[1]["size"])
+                self.assertEqual(
+                    profile.memory.slots["staging"].base,
+                    profile.bootloader_entry + by_id[2]["off"],
+                )
+                self.assertEqual(profile.memory.slots["staging"].size, by_id[2]["size"])
+
+                geom = validate_compiled_flash_map(profile, ROOT)
+                self.assertEqual(geom["status"], "match", geom)
+
+                # Inspect both tracked images directly from disk.
+                exec_img = _read_mcuboot_image_header_and_sec_cnt(ROOT / profile.images["exec"])
+                staging_img = _read_mcuboot_image_header_and_sec_cnt(ROOT / profile.images["staging"])
+                self.assertIsNotNone(exec_img["sec_cnt"])
+                self.assertIsNotNone(staging_img["sec_cnt"])
+
+                self.assertTrue(profile.security_policy.anti_rollback)
+                self.assertIsNotNone(profile.success_criteria.marker_address)
+                self.assertEqual(
+                    profile.success_criteria.marker_address,
+                    profile.memory.slots["exec"].base + 0x14,
+                )
+                self.assertIsNotNone(profile.success_criteria.marker_value)
+                marker_off = (
+                    profile.success_criteria.marker_address
+                    - profile.memory.slots["exec"].base
+                )
+                self.assertEqual(
+                    profile.fault_sweep.phase2_fault.enabled,
+                    relname in phase2_profiles,
+                )
+
+                if relname in upgrade_profiles:
+                    self.assertGreater(staging_img["sec_cnt"], exec_img["sec_cnt"])
+                    self.assertEqual(profile.security_policy.minimum_version, staging_img["sec_cnt"])
+                    expected_word = struct.unpack_from("<I", staging_img["data"], marker_off)[0]
+                    pre_upgrade_word = struct.unpack_from("<I", exec_img["data"], marker_off)[0]
+                    self.assertNotEqual(expected_word, pre_upgrade_word)
+                    self.assertEqual(profile.success_criteria.marker_value, expected_word)
+                else:
+                    self.assertGreater(exec_img["sec_cnt"], staging_img["sec_cnt"])
+                    self.assertEqual(profile.security_policy.minimum_version, exec_img["sec_cnt"])
+                    expected_word = struct.unpack_from("<I", exec_img["data"], marker_off)[0]
+                    downgrade_word = struct.unpack_from("<I", staging_img["data"], marker_off)[0]
+                    self.assertNotEqual(expected_word, downgrade_word)
+                    self.assertEqual(profile.success_criteria.marker_value, expected_word)
+                    self.assertEqual(profile.fault_sweep.fault_types, ["interrupted_erase"])
+
+                    # Downgrade rejection erases staging (0 writes, full-slot page erases).
+                    staging_sectors = (
+                        profile.memory.slots["staging"].size // profile.memory.page_size
+                    )
+                    for quick in (True, False):
+                        plan = build_fault_plan(
+                            profile,
+                            CalibrationInputs(max_writes=0, total_erases=staging_sectors),
+                            quick=quick,
+                            repo_root=ROOT,
+                        )
+                        self.assertGreater(
+                            len(plan.fault_points),
+                            0,
+                            f"{relname} (quick={quick}) planned 0 fault points for erase-only downgrade",
+                        )
+                        self.assertTrue(
+                            any(ft == "e" for ft in plan.fault_types_list),
+                            f"{relname} (quick={quick}) planned no erase cuts",
+                        )
+                        p2_specs = [
+                            ft for ft in plan.fault_types_list if str(ft).startswith("p2:")
+                        ]
+                        if relname in phase2_profiles:
+                            self.assertEqual(
+                                profile.fault_sweep.phase2_fault.first_fault_types,
+                                ["interrupted_erase"],
+                            )
+                            self.assertEqual(
+                                profile.fault_sweep.phase2_fault.fault_types,
+                                ["interrupted_erase"],
+                            )
+                            self.assertEqual(profile.fault_sweep.phase2_fault.max_points, 1)
+                            self.assertGreater(len(p2_specs), 0, relname)
+                            for spec in p2_specs:
+                                _tag, _p1, p2_idx, p1_code, p2_code = spec.split(":")
+                                self.assertEqual(p1_code, "e")
+                                self.assertEqual(p2_code, "e")
+                                self.assertEqual(int(p2_idx), 0)
+                        else:
+                            self.assertEqual(p2_specs, [], relname)
+
+
 if __name__ == "__main__":
     unittest.main()
