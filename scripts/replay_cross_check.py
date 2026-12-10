@@ -13,6 +13,12 @@ class ReplayCrossCheckError(ValueError):
 _TRACE_REPLAY_WRITE_BASE_CODES = frozenset(("w",))
 _TRACE_REPLAY_ERASE_BASE_CODES = frozenset(("e", "a"))
 _REPLAYED_TRACE_MODES = frozenset(("native", "python"))
+TRACE_REPLAY_CROSS_CHECK_FIELD_TYPES = {
+    "first": "bool",
+    "last": "bool",
+    "every_sampled": "int (>= 0)",
+    "every": "int (>= 0)",
+}
 
 
 def _normalize_cut_kind(kind):
