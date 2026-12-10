@@ -241,8 +241,16 @@ New entries include one representative for each distinct failure signature and r
 `max_entries` defaults to 1,000 and bounds ordinary retention. These
 entries are protected from eviction:
 
-- the lowest-ID entry for each distinct outcome signature;
-- every entry already in the corpus whose purposes include `seed` (imported from `seed_chains`) or `boundary` (kept as the first or last cut of an outcome band). An entry stays protected after replay re-keys it, and protection carries over when deduplication folds it into another entry during an ordinary update.
+- the lowest-ID entry for each distinct outcome signature (computed across both
+  existing entries and new discoveries from the current run);
+- every entry already in the corpus whose purposes include `seed` (imported
+  from `seed_chains`) or `boundary` (kept as the first or last cut of an
+  outcome band);
+- every entry already in the corpus with `ever_passed: true` (passing
+  regression history).
+
+An entry stays protected after replay re-keys it, and protection carries over
+when deduplication folds it into another entry during an ordinary update.
 
 Candidates discovered by the current run are not protected for their `boundary` purpose until they are part of the corpus. Protected entries are kept first. The remaining entries, including new candidates, fill only the slots left, in replay order: passing entries, then failing entries, then the rest, each by ID. Everything else is moved to `retired` with `retired_reason: corpus_size_limit`. When no protected entry would fall outside the limit, the selection is the same as without seed and boundary protection.
 
@@ -255,7 +263,10 @@ fully recorded transition.
 
 If the protected entries still exceed `max_entries`, the update is refused and
 nothing is retired. The error and structured refusal break the protected count
-down into boundaries, seeds, and failure-signature owners.
+down into the four `CORPUS_PROTECTED_BREAKDOWN_KEYS` buckets: `boundaries`,
+`seeds`, `failure_owners` (printed as `failure owners`), and `history`
+(`ever_passed` entries and non-failing outcome-signature owners without `seed`
+or `boundary`).
 
 ```text
 refused protected_entries_exceed_max_entries: merge refused: 6 protected entries exceed max_entries 4; raise max_entries to at least 6; protected breakdown: boundaries 3, seeds 1, failure owners 2, history 0
@@ -270,7 +281,11 @@ objects (for both size-limit and publication-history refusals), and fails with
 `FAIL — chain corpus merge refused: ...`. A shard audit writes its delta even when its
 replay-only summary exceeds the limit. The combined merge applies the limit.
 
-Protection grows with the number of seed and boundary entries kept in the corpus, not with the number of states one run explores. Each run's own boundary candidates compete for the free slots.
+Protection can grow with the number of kept `seed`, `boundary`, and
+`ever_passed` entries **and** with the number of new distinct outcome
+signatures discovered in a single run (so a run finding many new signatures can
+exceed a tight `max_entries`). Each run's own non-signature-owner boundary
+candidates still compete for the free slots.
 
 ## Superseding a protected keyed entry
 

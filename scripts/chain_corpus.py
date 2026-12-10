@@ -105,6 +105,13 @@ RETIREMENT_REASONS = (
     "removed_by_merge",
 )
 
+CORPUS_PROTECTED_BREAKDOWN_KEYS = (
+    "boundaries",
+    "seeds",
+    "failure_owners",
+    "history",
+)
+
 CORPUS_SUMMARY_STATUSES = (
     "published",
     "refused",
@@ -1731,12 +1738,7 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
             displaced_by_failure[entry["id"]] = new_failure_owners[
                 index % len(new_failure_owners)
             ]
-    protected_breakdown = {
-        "boundaries": 0,
-        "seeds": 0,
-        "failure_owners": 0,
-        "history": 0,
-    }
+    protected_breakdown = {key: 0 for key in CORPUS_PROTECTED_BREAKDOWN_KEYS}
     failure_owner_ids = set(signature_owner.values()) & protected_ids
     for chain_id in protected_ids:
         entry = by_value_id[chain_id]
