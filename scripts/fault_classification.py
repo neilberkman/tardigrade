@@ -326,7 +326,7 @@ def is_instruction_skip_nonsecurity_wrong_image(result: Dict[str, Any]) -> bool:
 
     hash_match = str(signals.get("image_hash_match", "") or "").strip().lower()
     if hash_match in _KNOWN_GOOD_IMAGE_HASH_MATCHES:
-        return True
+        return not selected_unexpected_boot_slot(result)
 
     if (
         signals.get("execution_observed") is True

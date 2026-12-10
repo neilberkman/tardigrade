@@ -1483,6 +1483,13 @@ or a `Changelog: none` line in the PR description or commit message).
   `interrupted_erase` (and erase-to-erase `phase2_fault` with `max_points: 1`
   for the phase-2 profile) so campaigns exercise the 118-sector erase-only
   rejection path instead of planning zero write faults.
+- `is_instruction_skip_nonsecurity_wrong_image()` in
+  `scripts/fault_classification.py` no longer dismisses an instruction-skip boot
+  into a forbidden slot as a non-security rollback when the booted slot's image
+  hash matches a known-good image. The known-good hash return now requires
+  `not selected_unexpected_boot_slot(result)`, preserving `security_bypass` when
+  `vtor_in_slot` pins execution to a different slot while keeping existing
+  expected-slot precedence unchanged across all fault types.
 - A `SIGINT` or `SIGTERM` that arrives right after a Renode child is launched
   stops that child before the interrupt propagates. `run_renode_subprocess`
   (`scripts/renode_runner.py`) registered the child and took its first
