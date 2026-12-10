@@ -1383,6 +1383,14 @@ or a `Changelog: none` line in the PR description or commit message).
   `write_corpus_atomic_if_unchanged` is exclusive between processes that run
   with different `TMPDIR` values or as different users. The lock still adds no
   file to the corpus directory.
+- A YAML syntax error in a profile or in one of its `base_profile` files is
+  now a `ProfileError` from `scripts/profile_loader.py` (`load_profile`,
+  `load_profile_raw`, and `resolve_base_profiles`) that names the file, line,
+  and column on one line. `tardigrade check` prints one `PROFILE ERROR (...)`
+  line for it, goes on to the remaining `--profile` arguments, and exits `2`
+  instead of ending with a traceback and status `1`; `tardigrade audit` prints
+  `PROFILE ERROR:` and exits `2` instead of reporting an infrastructure failure
+  with status `3`.
 - The profile loader (`scripts/profile_loader.py`) now rejects
   `invariants: [reference_state_atomicity]` when
   `invariant_config.reference_state_atomicity` is absent, with the same

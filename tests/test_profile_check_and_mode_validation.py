@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import copy
+import os
 from pathlib import Path
+import subprocess
 import sys
 from typing import Any, Dict
 
@@ -19,7 +21,12 @@ for _p in (ROOT, ROOT / "scripts"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from profile_loader import ProfileError, load_profile  # noqa: E402
+from profile_loader import (  # noqa: E402
+    ProfileError,
+    load_profile,
+    load_profile_raw,
+    resolve_base_profiles,
+)
 from tardigrade import cli  # noqa: E402
 
 
@@ -246,6 +253,88 @@ def test_tardigrade_check_valid_and_invalid_without_renode_or_files(
     capsys.readouterr()
     assert cli.main(["check", "--profile", str(abs_img), "--strict-profile", "--repo-root", str(ROOT)]) == 2
     assert "relative" in capsys.readouterr().err.lower()
+
+
+def test_yaml_syntax_error_is_a_profile_error_naming_file_line_and_column(
+    tmp_path: Path,
+) -> None:
+    """The loader reports unparseable YAML as ProfileError, for a profile and for its base."""
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("schema_version: 1\nname: [unclosed\n", encoding="utf-8")
+
+    with pytest.raises(ProfileError) as exc_info:
+        load_profile(bad, repo_root=ROOT)
+    message = str(exc_info.value)
+    assert message.startswith(f"{bad}: YAML syntax error at line 3, column 1: ")
+    assert "\n" not in message
+
+    with pytest.raises(ProfileError, match="YAML syntax error at line 3, column 1"):
+        load_profile_raw(bad)
+    with pytest.raises(ProfileError, match="YAML syntax error at line 3, column 1"):
+        resolve_base_profiles(bad, repo_root=ROOT)
+
+    child = _write_profile(
+        tmp_path, _deep_merge(_base_profile(), {"base_profile": "bad.yaml"}), "child.yaml"
+    )
+    with pytest.raises(ProfileError) as base_exc:
+        load_profile(child, repo_root=ROOT)
+    assert str(base_exc.value).startswith(
+        f"{bad.resolve()}: YAML syntax error at line 3, column 1: "
+    )
+
+
+def test_tardigrade_check_reports_yaml_syntax_error_and_checks_remaining_profiles(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """check prints one PROFILE ERROR line for unparseable YAML, continues, and exits 2."""
+    monkeypatch.setenv("RENODE_TEST", str(tmp_path / "no-such-renode-test"))
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("schema_version: 1\nname: [unclosed\n", encoding="utf-8")
+    good = _write_profile(tmp_path, _base_profile(), "good.yaml")
+
+    rc = cli.main([
+        "check",
+        "--profile", str(bad),
+        "--profile", str(good),
+        "--repo-root", str(ROOT),
+    ])
+
+    out, err = capsys.readouterr()
+    assert rc == 2
+    assert out.strip() == "OK r66_test"
+    err_lines = err.splitlines()
+    assert len(err_lines) == 1
+    assert err_lines[0].startswith(f"PROFILE ERROR ({bad}): ")
+    assert "YAML syntax error at line 3, column 1" in err_lines[0]
+
+
+def test_audit_reports_yaml_syntax_error_as_profile_error(tmp_path: Path) -> None:
+    """audit exits with the profile-error status and one PROFILE ERROR line, before any run."""
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("schema_version: 1\nname: [unclosed\n", encoding="utf-8")
+    env = dict(os.environ)
+    env["RENODE_TEST"] = str(tmp_path / "no-such-renode-test")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "audit_bootloader.py"),
+            "--profile", str(bad),
+            "--output", str(tmp_path / "report.json"),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=tmp_path,
+        timeout=120,
+    )
+
+    assert proc.returncode == 2, proc.stderr
+    err_lines = proc.stderr.splitlines()
+    assert len(err_lines) == 1, proc.stderr
+    assert err_lines[0].startswith(f"PROFILE ERROR: {bad}: YAML syntax error at line 3, column 1: ")
+    assert not (tmp_path / "report.json").exists()
 
 
 def test_tardigrade_check_is_documented() -> None:
