@@ -1847,3 +1847,156 @@ def test_by_boot_entry_that_names_no_boot_is_an_evaluation_error(tmp_path: Path)
 
     assert [v["name"] for v in row["invariant_violations"]] == ["invariant_evaluation_error"]
     assert "by_boot" in row["invariant_violations"][0]["description"]
+
+
+# ---------------------------------------------------------------------------
+# Devices that echo each command line before answering it
+# ---------------------------------------------------------------------------
+
+
+def _echoing_device(reply: bytes = b"OK", echoes: int = 1, line_end: bytes = b"\n"):
+    """A device that sends every received command line back, then its reply."""
+
+    def respond(uart: _MockUart) -> None:
+        if not bytes(uart.rx_bytes).endswith(line_end):
+            return
+        line = bytes(uart.rx_bytes)
+        del uart.rx_bytes[:]
+        for _ in range(echoes):
+            uart.emit_tx(line)
+        uart.emit_tx(reply + line_end)
+
+    return respond
+
+
+def _api_with_uart(uart: _MockUart) -> StimulusAPI:
+    return StimulusAPI(
+        peripheral_resolver=lambda spec: uart if isinstance(spec, str) else spec,
+        hook_installer=lambda symbol, _callback: symbol,
+        hook_remover=lambda _token: None,
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+    )
+
+
+_OK_MATCHERS = [b"OK", "OK", lambda response: response == b"OK"]
+_OK_MATCHER_IDS = ["bytes", "str", "lambda"]
+
+
+@pytest.mark.parametrize("matcher", _OK_MATCHERS, ids=_OK_MATCHER_IDS)
+@pytest.mark.parametrize("option_on", ["exchange", "session", "request"])
+def test_skip_echo_completes_an_exchange_with_a_device_that_echoes_commands(
+    matcher: Any, option_on: str
+) -> None:
+    uart = _MockUart("sysbus.uart0")
+    uart._auto_responder = _echoing_device()
+    api = _api_with_uart(uart)
+
+    if option_on == "session":
+        session = api.uart_session("sysbus.uart0", skip_echo=True)
+        api.queue_exchange(session, [b"PING\n", b"NEXT\n"], match_response=matcher, label="ex")
+    elif option_on == "request":
+        api.queue_exchange(
+            "sysbus.uart0",
+            [{"frame": b"PING\n", "skip_echo": True}, {"frame": b"NEXT\n", "skip_echo": True}],
+            match_response=matcher,
+            label="ex",
+        )
+    else:
+        api.queue_exchange(
+            "sysbus.uart0", [b"PING\n", b"NEXT\n"], match_response=matcher, label="ex", skip_echo=True
+        )
+
+    status = api.status(0)
+    assert status["failed"] is False
+    assert status["all_completed"] is True
+    assert status["exchanges"][0]["status"] == "completed"
+    assert status["exchanges"][0]["completed_steps"] == 2
+    assert [event["status"] for event in api.report()] == [
+        "delivered", "echo_skipped", "response_matched",
+        "delivered", "echo_skipped", "response_matched",
+    ]
+    # The session still records every line it received, echoes included.
+    session = api.uart_session("sysbus.uart0")
+    assert session.responses == [b"PING", b"OK", b"NEXT", b"OK"]
+
+
+@pytest.mark.parametrize("matcher", _OK_MATCHERS, ids=_OK_MATCHER_IDS)
+def test_echoed_command_is_rejected_by_an_equality_matcher_unless_skip_echo_is_set(
+    matcher: Any,
+) -> None:
+    uart = _MockUart("sysbus.uart0")
+    uart._auto_responder = _echoing_device()
+    api = _api_with_uart(uart)
+
+    api.queue_exchange("sysbus.uart0", [b"PING\n", b"NEXT\n"], match_response=matcher, label="ex")
+
+    assert [event["status"] for event in api.report()] == [
+        "delivered", "response_rejected", "cancelled",
+    ]
+    assert api.status(0)["exchanges"][0]["status"] == "rejected"
+
+    # An exchange can turn the session default off again.
+    uart2 = _MockUart("sysbus.uart0")
+    uart2._auto_responder = _echoing_device()
+    api2 = _api_with_uart(uart2)
+    session = api2.uart_session("sysbus.uart0", skip_echo=True)
+    api2.queue_exchange(session, [b"PING\n"], match_response=matcher, label="ex", skip_echo=False)
+    assert api2.status(0)["exchanges"][0]["status"] == "rejected"
+
+
+def test_skip_echo_drops_at_most_one_response_per_sent_frame() -> None:
+    uart = _MockUart("sysbus.uart0")
+    uart._auto_responder = _echoing_device(echoes=2)
+    api = _api_with_uart(uart)
+
+    api.queue_exchange("sysbus.uart0", [b"PING\n"], match_response=b"OK", label="ex", skip_echo=True)
+
+    # The second copy of the command line is an ordinary response and is rejected.
+    assert [event["status"] for event in api.report()] == [
+        "delivered", "echo_skipped", "response_rejected",
+    ]
+    assert api.status(0)["rejected"] == 1
+
+
+def test_skip_echo_only_drops_a_response_equal_to_the_frame_just_sent() -> None:
+    uart = _MockUart("sysbus.uart0")
+    # The device answers PONG without echoing; PONG is not the sent frame.
+    uart._auto_responder = _echoing_device(reply=b"PONG", echoes=0)
+    api = _api_with_uart(uart)
+
+    api.queue_exchange("sysbus.uart0", [b"PING\n"], match_response=b"OK", label="ex", skip_echo=True)
+
+    assert [event["status"] for event in api.report()] == ["delivered", "response_rejected"]
+
+
+@pytest.mark.parametrize(
+    "delimiter,frame",
+    [(b"\r\n", b"PING\r\n"), (b"\n", b"PING")],
+    ids=["crlf_delimiter", "frame_without_delimiter"],
+)
+def test_skip_echo_compares_the_frame_as_the_session_reports_response_lines(
+    delimiter: bytes, frame: bytes
+) -> None:
+    uart = _MockUart("sysbus.uart0")
+    api = _api_with_uart(uart)
+    session = api.uart_session("sysbus.uart0", delimiter=delimiter, skip_echo=True)
+
+    api.queue_exchange(session, [frame], match_response=b"OK", label="ex")
+    uart.emit_tx(b"PING" + delimiter)
+    uart.emit_tx(b"OK" + delimiter)
+
+    assert [event["status"] for event in api.report()] == [
+        "delivered", "echo_skipped", "response_matched",
+    ]
+    assert api.status(0)["exchanges"][0]["status"] == "completed"
+
+
+def test_exported_reproducer_carries_the_stimulus_module_with_skip_echo() -> None:
+    import export_repro
+
+    rendered = export_repro._render_reproduce_recovery_py()
+    stimulus_source = (SCRIPTS / "stimulus.py").read_text(encoding="utf-8")
+
+    assert stimulus_source in rendered
+    assert "def _skip_echo_response(self, item, response):" in rendered

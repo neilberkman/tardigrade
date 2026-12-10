@@ -2249,6 +2249,21 @@ return `True` to complete the frame, `None` to ignore the line as unrelated
 cancel later frames for the same boot, idle symbol, and session, allowing a
 refused sequence to terminate without leaving its FIFO blocked.
 
+A device that echoes each command line before it answers sends that echo first,
+and a matcher that compares for equality (`match_response=b"OK"`, `"OK"`, or
+`lambda r: r == b"OK"`) returns false for it and rejects the response. Pass
+`skip_echo=True` to `stimulus.queue_exchange(...)`, or set the session default
+once with `stimulus.uart_session(..., skip_echo=True)`, to drop the echo
+instead: for every frame the exchange sends, the first response equal to that
+frame is recorded as an `echo_skipped` event and is not offered to the matcher.
+The sent frame is compared as the session reports response lines, that is
+without one trailing session `delimiter`; a session with an `rx_parser`
+compares the sent bytes unchanged. At most one response is dropped per sent
+frame, so a second copy of the command line is matched like any other
+response. `skip_echo` is off by default; `skip_echo=False` on an exchange
+overrides a session default, and a request given as a mapping may carry its
+own `skip_echo`.
+
 `stimulus.on_reset(callback, key=None)` invokes `callback(boot_index, reset_kind)` at
 reset entry for the retiring boot, including firmware-requested, unsolicited,
 and runtime-started between-cycle resets. It runs even while delivery is held,
