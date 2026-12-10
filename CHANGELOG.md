@@ -1622,6 +1622,14 @@ or a `Changelog: none` line in the PR description or commit message).
   then reaches success and enters its deliberate crash handler, classifies as
   `hard_fault` with `earlier_fault_not_suppressed: true` again instead of
   `success` with `post_success_fault_suppressed: true`.
+- `known_findings` classes whose only matcher is empty no longer load
+  (`_parse_known_findings` in `scripts/profile_loader.py`). An empty or `null`
+  `fault_class` / `fault_classes`, `boot_outcomes` or `cut_index_ranges` is a
+  `ProfileError` naming the class and the key, and an empty `none_*` list
+  (including `failed_checks: {none: []}`) no longer counts as a matcher.
+  Previously such a class loaded and classified every failing state, which
+  hid them from `unclassified_findings` and
+  `--fail-on-unclassified-findings`. `exactly_*: []` remains a matcher.
 - `known_findings` classification (`summarize_known_findings` in
   `scripts/audit_report.py`) reads the finding validator's `finding_stage` /
   `finding_validation.stage` when it excludes dismissed rows from raw

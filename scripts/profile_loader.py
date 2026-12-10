@@ -13831,6 +13831,18 @@ def _known_finding_cut_chain(value: Any, context: str) -> Dict[str, Any]:
     return parsed
 
 
+def _known_finding_empty_matcher(context: str, name: str, key: str) -> ProfileError:
+    """Refuse a matcher that is present but selects nothing.
+
+    At match time an empty matcher places no constraint on a row, so a class
+    whose only matcher is empty would claim every failing state.
+    """
+    return ProfileError(
+        "{}.{}: class {!r} has an empty matcher; list at least one value "
+        "or remove the key".format(context, key, name)
+    )
+
+
 def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
     if raw is None:
         return []
@@ -13977,15 +13989,19 @@ def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
                 matchers[canonical] = _known_finding_string_list(
                     supplied[0], context + "." + canonical
                 )
-        fault_class_values = [
-            entry[key] for key in ("fault_class", "fault_classes") if key in entry
+        fault_class_keys = [
+            key for key in ("fault_class", "fault_classes") if key in entry
         ]
-        if len(fault_class_values) > 1:
+        if len(fault_class_keys) > 1:
             raise ProfileError(context + ": duplicate fault-class matcher")
-        if fault_class_values:
+        if fault_class_keys:
             matchers["fault_classes"] = _known_finding_string_list(
-                fault_class_values[0], context + ".fault_class"
+                entry[fault_class_keys[0]], context + ".fault_class"
             )
+            if not matchers["fault_classes"]:
+                raise _known_finding_empty_matcher(
+                    context, name, fault_class_keys[0]
+                )
         failed_checks_value = entry.get("failed_checks")
         structured_failed_checks: Dict[str, Any] = {}
         if isinstance(failed_checks_value, dict):
@@ -14067,16 +14083,16 @@ def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
                 matchers[canonical] = _known_finding_string_list(
                     supplied[0], context + "." + canonical
                 )
-        range_values = [
-            entry[key] for key in (
+        range_keys = [
+            key for key in (
                 "cut_index_ranges", "cut_index_range", "cut_ranges", "cut_indices"
             )
             if key in entry
         ]
-        if len(range_values) > 1:
+        if len(range_keys) > 1:
             raise ProfileError(context + ": duplicate cut-index range matcher")
-        if range_values:
-            raw_ranges = range_values[0]
+        if range_keys:
+            raw_ranges = entry[range_keys[0]]
             if isinstance(raw_ranges, dict) and raw_ranges and all(
                 str(key).isdigit() for key in raw_ranges
             ):
@@ -14087,6 +14103,10 @@ def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
                 matchers["cut_index_ranges"] = _known_finding_cut_ranges(
                     raw_ranges, context + ".cut_index_ranges"
                 )
+                if not matchers["cut_index_ranges"]:
+                    raise _known_finding_empty_matcher(
+                        context, name, range_keys[0]
+                    )
         chain_values = [
             entry[key] for key in (
                 "cut_chain", "cut_chain_matcher", "chain_matcher", "chain_cuts"
@@ -14217,15 +14237,19 @@ def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
                 if not isinstance(values, list):
                     values = [values]
                 matchers["written_values"] = values
-        outcome_values = [
-            entry[key] for key in (
+        outcome_keys = [
+            key for key in (
                 "boot_outcomes", "cycle_boot_outcomes", "cycle_outcomes"
             ) if key in entry
         ]
-        if len(outcome_values) > 1:
+        if len(outcome_keys) > 1:
             raise ProfileError(context + ": duplicate boot-outcome matcher")
-        if outcome_values:
-            values = outcome_values[0]
+        if outcome_keys:
+            values = entry[outcome_keys[0]]
+            if isinstance(values, (list, dict)) and not values:
+                raise _known_finding_empty_matcher(
+                    context, name, outcome_keys[0]
+                )
             if isinstance(values, list):
                 if not all(isinstance(value, str) and value.strip() for value in values):
                     raise ProfileError(context + ".boot_outcomes: expected strings")
@@ -14243,21 +14267,44 @@ def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
                 matchers["boot_outcomes"] = normalized_outcomes
             else:
                 raise ProfileError(context + ".boot_outcomes: expected list or mapping")
+        # An ``exactly_*`` list selects by presence (an empty list means
+        # "exactly none").  A ``none_*`` list only excludes, so an empty one
+        # selects nothing and is not a matcher.
         precise_matcher_keys = {
-            "exactly_finding_codes", "none_finding_codes", "fault_classes",
-            "exactly_failed_checks", "none_failed_checks",
-            "exactly_failed_memory_checks", "none_failed_memory_checks",
+            "exactly_finding_codes", "fault_classes",
+            "exactly_failed_checks",
+            "exactly_failed_memory_checks",
             "cut_index_ranges",
             "cut_chain",
             "paths_after_cut", "paths_after_repeat", "written_values",
             "written_path_values", "boot_outcomes",
         }
+        exclusion_keys = (
+            "none_finding_codes", "none_failed_checks",
+            "none_failed_memory_checks",
+        )
         if not (
             matchers["finding_codes"] or matchers["failed_checks"]
             or matchers["failed_memory_checks"]
             or precise_matcher_keys.intersection(matchers)
+            or any(matchers.get(key) for key in exclusion_keys)
         ):
-            raise ProfileError(context + ": requires at least one matcher")
+            empty_exclusions = [
+                key for key in exclusion_keys
+                if key in matchers and not matchers[key]
+            ]
+            detail = (
+                " ({} is empty and excludes nothing)".format(
+                    ", ".join(empty_exclusions)
+                )
+                if empty_exclusions
+                else ""
+            )
+            raise ProfileError(
+                "{}: class {!r} requires at least one matcher{}".format(
+                    context, name, detail
+                )
+            )
         parsed.append({"name": name, **matchers})
     return parsed
 
