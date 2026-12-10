@@ -1324,6 +1324,13 @@ or a `Changelog: none` line in the PR description or commit message).
   profiles were refused with `slot ... lies outside every memory region` since
   the check was added. Slots beyond every registered peripheral are still
   refused.
+- Reported a seed resolved to its keyed chain as a re-key in the `--summary`
+  and stdout of `tardigrade corpus merge` without `--working` or `--profile`
+  (`build_merge_publication_summary` in `scripts/chain_corpus.py`). The summary
+  read `from_id` / `to_id` while `update_corpus` writes `from_entry_id` /
+  `entry_id`, so the seed appeared under `retired` (`removed_by_merge`) and its
+  chain under `added` and `discoveries`. Both forms of the command now list
+  the pair under `rekeyed` and `rekeyed_seeds` only.
 - Classified a chain-corpus replay as `fails_the_same_way` when an entry
   without `signature_version` stores row-level `finding_codes` in its signature
   and the failure is unchanged (`replay_classification` in

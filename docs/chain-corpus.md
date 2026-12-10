@@ -515,9 +515,11 @@ ordering as an unsharded run. Without `--profile`, pass `--working` for guarded
 publication (which also serves as the default `--output` when `--output` is
 omitted, matching `publish-shard`) or `--output` alone to merge the deltas'
 common base directly; both forms write the same full `--summary` JSON structure
-(`status`, `added`, `discoveries`, `rekeyed`, `retired`, `retired_ids`,
-`superseded`, `kept`, `refused`, `merge_summary`) and remove any stale
-`.rejected.yaml` beside `--output` on a clean write. Pass each `--seed-chain`,
+(`status`, `added`, `discoveries`, `rekeyed`, `rekeyed_seeds`, `retired`,
+`retired_ids`, `superseded`, `kept`, `refused`, `merge_summary`), list a seed
+resolved to its keyed chain under `rekeyed` and `rekeyed_seeds` instead of as a
+retirement plus a discovery, and remove any stale `.rejected.yaml` beside
+`--output` on a clean write. Pass each `--seed-chain`,
 and any overridden `--max-entries` or `--retain-not-found-runs` values
 explicitly; the limit defaults remain 1,000 and 3. Merge and guarded publication select one replay record per entry before
 applying either update or history checks. A complete replay outranks `not_found`, deferred, and

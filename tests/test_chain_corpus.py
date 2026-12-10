@@ -595,6 +595,76 @@ def test_publish_reports_rekeyed_seed_apart_from_new_chains():
     assert report["retired"] == []
 
 
+def test_corpus_merge_summary_reports_rekeyed_seed_without_working_corpus(
+    tmp_path, capsys
+):
+    from tardigrade import cli
+
+    seed = seed_entry("w[1]")
+    base = dict(empty_corpus(), entries=[seed])
+    resolved_keys = key_chain(function="resolved_seed", indices=(1,))
+    discovered_keys = key_chain(function="new_chain", indices=(7,))
+    resolutions = [{"status": "exact", "observed_key": resolved_keys[0]}]
+    replay = row(
+        resolved_keys, outcome="wrong_image", state="1" * 64, entry=seed["id"]
+    )
+    replay["corpus_replay"]["resolutions"] = resolutions
+    discovered = row(discovered_keys, outcome="wrong_image", state="2" * 64)
+    record = {
+        "entry_id": seed["id"],
+        "status": "replayed",
+        "resolved_keys": resolved_keys,
+        "resolutions": resolutions,
+    }
+    delta = tmp_path / "chains.yaml.shard-0.delta.yaml"
+    write_delta_atomic(delta, make_delta(
+        base,
+        [replay, discovered],
+        [record],
+        provenance=_shard_delta_provenance(0, shard_count=2),
+    ))
+    working = tmp_path / "working.yaml"
+    write_corpus_atomic(working, base)
+    resolved_id = entry_id(resolved_keys)
+    new_id = entry_id(discovered_keys)
+
+    summaries = {}
+    for form, arguments in (
+        ("output_only", []),
+        ("working", ["--working", str(working)]),
+    ):
+        output = tmp_path / (form + ".yaml")
+        summary_path = tmp_path / (form + ".json")
+        assert cli.main([
+            "corpus", "merge", str(delta), *arguments,
+            "--output", str(output), "--summary", str(summary_path),
+        ]) == 0
+        assert capsys.readouterr().out.splitlines() == [
+            "published {}: added 1, kept 0, retired 0".format(output)
+        ]
+        assert {entry["id"] for entry in load_corpus(output)["entries"]} == {
+            resolved_id, new_id,
+        }
+        summaries[form] = json.loads(summary_path.read_text())
+
+    summary = summaries["output_only"]
+    assert summary["rekeyed"] == [{
+        "from_entry_id": seed["id"], "entry_id": resolved_id,
+    }]
+    assert summary["rekeyed_seeds"] == [{
+        "seed_id": seed["id"], "entry_id": resolved_id,
+    }]
+    assert summary["added"] == [new_id]
+    assert summary["discoveries"] == [new_id]
+    assert summary["retired"] == []
+    assert summary["retired_ids"] == []
+    for field in (
+        "status", "added", "discoveries", "rekeyed", "rekeyed_seeds",
+        "retired", "retired_ids", "superseded", "kept", "refused",
+    ):
+        assert summary[field] == summaries["working"][field], field
+
+
 def _seed_collision_fixture(*, retired=False):
     recorded_keys = key_chain(function="same_chain", indices=(196,))
     observed_keys = [dict(recorded_keys[0], index_hint=197)]
