@@ -39477,8 +39477,12 @@ def _cleanup_after_audit_session_command(cmd):
         pass
 
 
-def _cleanup_before_reconfigure(same_platform):
-    """Detach hooks and reset flash/NVM state before switching profiles in-session."""
+def _cleanup_before_reconfigure():
+    """Detach hooks, stimulus and traces before the session recreates the machine.
+
+    The session script builds a new machine from the next profile's platform
+    description, so nothing in the old one is wiped here.
+    """
     _cleanup_after_audit_session_command('reconfigure')
     try:
         stimulus.clear()
@@ -39488,55 +39492,6 @@ def _cleanup_before_reconfigure(same_platform):
         disarm_vtor_watchpoint()
     except Exception:
         pass
-    if same_platform:
-        try:
-            monitor.Parse('machine Pause')
-        except Exception:
-            pass
-        try:
-            b = backend
-            if b['kind'] == 'mram':
-                _clear_mram_uncorrectable_words()
-                mram_size = int(b['data'].Size)
-                import System
-                erase_fill = int(b['data'].EraseFill)
-                erased = System.Array.CreateInstance(System.Byte, mram_size)
-                if erase_fill != 0:
-                    for i in range(mram_size):
-                        erased[i] = erase_fill
-                b['data'].WriteBytes(0, erased, 0, mram_size)
-            elif b['kind'] == 'fast':
-                _clear_mram_uncorrectable_words()
-                flash_size = int(b['data'].FlashSize)
-                page_size = int(b['data'].PageSize)
-                flash_ref = b['data'].Flash
-                import System
-                erase_page = System.Array.CreateInstance(System.Byte, page_size)
-                for i in range(page_size):
-                    erase_page[i] = 0xFF
-                for offset in range(0, flash_size, page_size):
-                    remaining = min(page_size, flash_size - offset)
-                    if remaining == page_size:
-                        flash_ref.WriteBytes(offset, erase_page)
-                    else:
-                        partial = System.Array.CreateInstance(System.Byte, remaining)
-                        for i in range(remaining):
-                            partial[i] = 0xFF
-                        flash_ref.WriteBytes(offset, partial)
-            else:
-                nvm_size = int(b['data'].Nvm.Size)
-                sector = 4096
-                erase_raw = getattr(b['data'].Nvm, 'EraseSectorRaw', None)
-                for offset in range(0, nvm_size, sector):
-                    chunk = min(sector, nvm_size - offset)
-                    if erase_raw is not None:
-                        erase_raw(offset, chunk)
-                    else:
-                        b['data'].Nvm.EraseSector(offset, chunk)
-            if hasattr(b['data'], 'Reset'):
-                b['data'].Reset()
-        except Exception:
-            pass
 
 
 def _run_persistent_audit_session(session_dir):
@@ -39552,10 +39507,6 @@ def _run_persistent_audit_session(session_dir):
         _session_state = {
             'seq': 0,
             'ready_written': False,
-            'platform_repl': get_optional_var('platform_repl', '').strip(),
-            'watchdog_frequency': get_optional_var('watchdog_frequency', '').strip(),
-            'machine_properties_b64': get_optional_var('machine_properties_b64', '').strip(),
-            'setup_once_per_machine': get_optional_var('setup_once_per_machine', 'false').strip().lower() in ('1', 'true', 'yes'),
             'init_result_file': result_file,
             'pending_reconfigure': None,
             'pending_reconfigure_ack': None,
@@ -39616,21 +39567,7 @@ def _run_persistent_audit_session(session_dir):
                 pass
             break
         if cmd == 'reconfigure':
-            _new_repl = str(req.get('platform_repl') or '').strip()
-            _new_wdt = str(req.get('watchdog_frequency') or '').strip()
-            _new_mprops = str(req.get('machine_properties_b64') or '').strip()
-            _new_setup_once = bool(req.get('setup_once_per_machine', False))
-            _prev_setup_once = bool(_session_state.get('setup_once_per_machine', False))
-            _force_reload = bool(req.get('force_platform_reload', False))
-            _same_platform = (
-                not _force_reload
-                and _new_repl == str(_session_state.get('platform_repl') or '').strip()
-                and _new_wdt == str(_session_state.get('watchdog_frequency') or '').strip()
-                and _new_mprops == str(_session_state.get('machine_properties_b64') or '').strip()
-                and not _prev_setup_once
-                and not _new_setup_once
-            )
-            _cleanup_before_reconfigure(_same_platform)
+            _cleanup_before_reconfigure()
             _session_state['pending_reconfigure'] = {
                 'req': req,
                 'resp_path': resp_path,

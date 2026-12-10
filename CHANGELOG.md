@@ -65,8 +65,8 @@ or a `Changelog: none` line in the PR description or commit message).
   `tardigrade audit` and `scripts/audit_bootloader.py`). Compiled peripheral
   assemblies now default to `$XDG_CACHE_HOME/tardigrade/peripherals` (or
   `~/.cache/tardigrade/peripherals`), and multi-profile audits reuse a single
-  persistent Renode session across profiles while reloading the platform only
-  when it differs.
+  persistent Renode process across profiles, recreating the machine from the
+  platform description for each profile.
 - Top-level `emulation.advance_immediately` profile option (boolean, default
   `true`) and report provenance (`emulation.advance_immediately`), running
   `emulation SetGlobalAdvanceImmediately true` for execute-mode sessions
@@ -1536,6 +1536,20 @@ or a `Changelog: none` line in the PR description or commit message).
   atomically renamed over the cache file (logged as `cache=replaced`), and a
   cached assembly is now written and fsynced under a temporary name before it
   becomes visible under the cache name.
+- A profile audited second or later in a multi-profile session (repeatable
+  `--profile`) now starts from the same machine state as in a session of its
+  own. When the next profile had the same platform description, watchdog
+  frequency, and machine properties, the session kept the machine and cleared
+  only memory named `sram`, `boot`, `boot_alias`, or `flash_boot_alias` and
+  the primary NVM backend, so RAM under other names (`ram`, `sram1`..`sram4`,
+  `secureRam`) and other persistent regions (`uicr`, `nvm`, OTP) kept
+  what the previous profile left. `scripts/run_runtime_fault_sweep.resc` now
+  recreates the machine from the platform description on every reconfigure,
+  the in-place reset and wipe in `_cleanup_before_reconfigure`
+  (`scripts/run_runtime_fault_sweep.py`) are gone, and
+  `PersistentAuditSession.reconfigure` no longer takes
+  `force_platform_reload`. The emulator process and its compiled peripherals
+  are still shared; `platform_reloaded` is `true` for every reused profile.
 - `interrupted_erase` trace replay (`run_trace_replay_fault` in
   `scripts/run_runtime_fault_sweep.py`) now rebuilds an erase cut only when the
   calibration write trace holds every write that completed before the erase

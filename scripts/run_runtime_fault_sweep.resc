@@ -253,11 +253,6 @@ for _tg_p in _tg_read_mvar('peripheral_sources_csv', '').split(','):
 _tg_session_state = {
     'seq': 0,
     'ready_written': False,
-    'platform_repl': _tg_read_mvar('platform_repl', ''),
-    'watchdog_frequency': _tg_read_mvar('watchdog_frequency', ''),
-    'machine_properties_b64': _tg_read_mvar('machine_properties_b64', ''),
-    'setup_once_per_machine': _tg_read_mvar('setup_once_per_machine', 'false').lower() in ('1', 'true', 'yes'),
-    'bootloader_elf': _tg_read_mvar('bootloader_elf', ''),
     'loaded_peripherals': _tg_loaded_peripherals,
     'init_result_file': _tg_read_mvar('result_file', ''),
     'pending_reconfigure': None,
@@ -334,55 +329,12 @@ while True:
 
         _tg_new_repl = str(_tg_req.get('platform_repl') or '').strip()
         _tg_new_wdt = str(_tg_req.get('watchdog_frequency') or '').strip()
-        _tg_new_mprops = str(_tg_req.get('machine_properties_b64') or '').strip()
-        _tg_new_setup_once = bool(_tg_req.get('setup_once_per_machine', False))
-        _tg_prev_setup_once = bool(_tg_session_state.get('setup_once_per_machine', False))
-        _tg_force_reload = bool(_tg_req.get('force_platform_reload', False))
-        _tg_need_reload = (
-            _tg_force_reload
-            or _tg_new_repl != _tg_session_state.get('platform_repl', '')
-            or _tg_new_wdt != _tg_session_state.get('watchdog_frequency', '')
-            or _tg_new_mprops != _tg_session_state.get('machine_properties_b64', '')
-            or _tg_prev_setup_once
-            or _tg_new_setup_once
-        )
-        if _tg_need_reload:
-            monitor.Parse('Clear')
-            monitor.Parse('mach create')
-            monitor.Parse('mach set 0')
-            monitor.Parse('machine LoadPlatformDescription @{}'.format(_tg_new_repl))
-            if _tg_new_wdt:
-                monitor.Parse('watchdogNs ClockFrequency {}'.format(_tg_new_wdt))
-            _tg_platform_reloaded = True
-        else:
-            try:
-                monitor.Parse('machine Pause')
-            except Exception:
-                pass
-            try:
-                _tg_cpu = monitor.Machine['sysbus.cpu']
-                _tg_cpu.IsHalted = True
-                if hasattr(_tg_cpu, 'RemoveAllHooks'):
-                    _tg_cpu.RemoveAllHooks()
-                if hasattr(_tg_cpu, 'ClearHookAtInterruptBegin'):
-                    _tg_cpu.ClearHookAtInterruptBegin()
-                if hasattr(_tg_cpu, 'SetHookAtBlockBegin'):
-                    _tg_cpu.SetHookAtBlockBegin(None)
-                if hasattr(_tg_cpu, 'SetHookAtMemoryAccess'):
-                    _tg_cpu.SetHookAtMemoryAccess(None)
-            except Exception:
-                pass
-            monitor.Parse('machine Reset')
-            for _tg_zero_name in ('sysbus.sram', 'sysbus.boot', 'sysbus.boot_alias', 'sysbus.flash_boot_alias'):
-                if _tg_zero_name != 'sysbus.sram' and str(_tg_req.get('bootloader_elf') or '').strip() == _tg_session_state.get('bootloader_elf', ''):
-                    continue
-                try:
-                    _tg_mem = monitor.Machine[_tg_zero_name]
-                    if _tg_mem is not None and hasattr(_tg_mem, 'ZeroAll'):
-                        _tg_mem.ZeroAll()
-                except Exception:
-                    pass
-            _tg_platform_reloaded = False
+        monitor.Parse('Clear')
+        monitor.Parse('mach create')
+        monitor.Parse('mach set 0')
+        monitor.Parse('machine LoadPlatformDescription @{}'.format(_tg_new_repl))
+        if _tg_new_wdt:
+            monitor.Parse('watchdogNs ClockFrequency {}'.format(_tg_new_wdt))
 
         _tg_monitor_vars = _tg_req.get('monitor_vars') or {}
         for _tg_mv_k, _tg_mv_v in _tg_monitor_vars.items():
@@ -414,16 +366,11 @@ while True:
             _tg_bus.LoadELF(_tg_new_bl_elf)
             _tg_observed_image_loads.add(('bootloader', _tg_new_bl_elf, None))
 
-        _tg_session_state['platform_repl'] = _tg_new_repl
-        _tg_session_state['watchdog_frequency'] = _tg_new_wdt
-        _tg_session_state['machine_properties_b64'] = _tg_new_mprops
-        _tg_session_state['setup_once_per_machine'] = _tg_new_setup_once
-        _tg_session_state['bootloader_elf'] = _tg_new_bl_elf
         _tg_session_state['pending_reconfigure_ack'] = {
             'resp_path': _tg_resp_path,
             'req_path': _tg_req_path,
             'seq': _tg_req_seq,
-            'platform_reloaded': _tg_platform_reloaded,
+            'platform_reloaded': True,
             'reconfigure_t0': _tg_reconf_t0,
         }
     except Exception as _tg_reconf_exc:
