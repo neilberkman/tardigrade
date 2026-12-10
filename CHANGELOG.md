@@ -1331,6 +1331,15 @@ or a `Changelog: none` line in the PR description or commit message).
   profiles were refused with `slot ... lies outside every memory region` since
   the check was added. Slots beyond every registered peripheral are still
   refused.
+- Declared every field the audit writes under `summary.chain_corpus` in
+  `schemas/audit-report.schema.json` (`scripts/report_schema.py`,
+  `docs/report-fields.md`): `configured`, `plan_only`, `replay_boots`,
+  `replay_boots_counted_in_states_booted`, and `prefix_boots_reused` were
+  missing, and `runtime_sweep_results[].corpus_replay_step` was typed as an
+  integer or object although replay rows carry `true`. Reports from a profile
+  with a chain corpus were rejected by
+  `scripts/check_report_formats.py --report`; unsharded, shard, plan-only, and
+  `merge-state-search` reports now validate.
 - Reported a seed resolved to its keyed chain as a re-key in the `--summary`
   and stdout of `tardigrade corpus merge` without `--working` or `--profile`
   (`build_merge_publication_summary` in `scripts/chain_corpus.py`). The summary

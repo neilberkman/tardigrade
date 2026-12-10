@@ -2179,11 +2179,10 @@
         },
         "corpus_replay_step": {
           "type": [
-            "integer",
-            "object",
+            "boolean",
             "null"
           ],
-          "description": "Step index or metadata when row belongs to a corpus replay chain.",
+          "description": "True when the row is a recovery boot of a chain-corpus replay (a prefix step or the final cut of an entry).",
           "x-stability": "diagnostic"
         },
         "signals": {
@@ -2519,6 +2518,16 @@
               "description": "Canonical SHA-256 digest of the input corpus base.",
               "x-stability": "stable"
             },
+            "configured": {
+              "type": "boolean",
+              "description": "Whether a chain corpus was configured for this state search.",
+              "x-stability": "stable"
+            },
+            "plan_only": {
+              "type": "boolean",
+              "description": "True when the state search only planned its states (state_search.plan_only), so no corpus update was applied.",
+              "x-stability": "stable"
+            },
             "replay_only": {
               "type": "boolean",
               "description": "Whether the state search ran in replay-only mode.",
@@ -2579,6 +2588,23 @@
             "entries_recorded": {
               "type": "integer",
               "description": "Entries recorded in merged shard corpus output.",
+              "x-stability": "diagnostic",
+              "minimum": 0
+            },
+            "replay_boots": {
+              "type": "integer",
+              "description": "Recovery boots performed to replay corpus entries.",
+              "x-stability": "stable",
+              "minimum": 0
+            },
+            "replay_boots_counted_in_states_booted": {
+              "type": "boolean",
+              "description": "Whether replay_boots are included in recovery_state_search.states_booted.",
+              "x-stability": "stable"
+            },
+            "prefix_boots_reused": {
+              "type": "integer",
+              "description": "Replay boots avoided because an earlier replay in the same run had already booted the same chain prefix.",
               "x-stability": "diagnostic",
               "minimum": 0
             },
