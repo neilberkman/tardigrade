@@ -4930,6 +4930,10 @@ initial_states:
       copy_done: 1
 ```
 
+The [seeded initial-state example](../examples/seeded_initial_states/README.md)
+runs the same three explicitly configured cuts for five starting states
+and records the child verdicts in `initial_state_results`.
+
 ### Extra peripherals
 
 Load custom Renode C# peripherals (e.g., flash controllers with non-standard behavior):

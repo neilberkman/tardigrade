@@ -1480,6 +1480,9 @@ or a `Changelog: none` line in the PR description or commit message).
   handoff's `hard_fault` control outcome. The direct example uses heuristic
   tiers in quick runs, and the controller-only example selects points by
   write count without requiring a CLI range or an address trace.
+- The seeded initial-state example expects the copy fixture to boot with both
+  replicas erased and runs the same three interrupted-copy points per state
+  in quick and full runs.
 - The corpus merge of the scheduled `.github/workflows/zephyr-fcb-head-hunt.yml`
   is no longer refused. Its shards stop at `state_search.max_new_states` by
   design, so every shard delta was `failed` and `tardigrade corpus merge`
