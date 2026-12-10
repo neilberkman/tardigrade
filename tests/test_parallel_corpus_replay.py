@@ -113,7 +113,13 @@ def _deterministic_corpus_boot(state: PersistentState, chain, generation: int):
 
 
 class _ParallelReplayWorker:
-    """Async stub worker recording per-boot timestamps and supporting variable delays."""
+    """Async stub worker recording per-boot timestamps and supporting variable delays.
+
+    A peer with ``ready_when`` reports ready on the first ``poll_ready`` for
+    which that callable is true. With ``dispatch_log``, the host's
+    ``submit_boot`` and the ``poll_boot`` that hands a result over append
+    ``(step, worker_id, seq, corpus_replay)`` to it, in the host's own order.
+    """
 
     def __init__(
         self,
@@ -127,7 +133,8 @@ class _ParallelReplayWorker:
         delay_fn,
         events: list,
         events_lock: threading.Lock,
-        startup_delay_s: float = 0.0,
+        ready_when=None,
+        dispatch_log: list | None = None,
         boot_fn=None,
     ) -> None:
         self._boot_fn = boot_fn or _deterministic_corpus_boot
@@ -143,10 +150,9 @@ class _ParallelReplayWorker:
         self._delay_fn = delay_fn
         self._events = events
         self._events_lock = events_lock
-        self._startup_delay_s = float(startup_delay_s)
+        self._ready_when = ready_when
+        self._dispatch_log = dispatch_log
 
-        self.launch_t = 0.0
-        self.ready_t = 0.0
         self.startup_s = 0.0
         self.ready_info = None
         self.flash_base = FLASH_BASE
@@ -155,6 +161,7 @@ class _ParallelReplayWorker:
         self._lock = threading.Lock()
         self._pending_result = None
         self._pending_error = None
+        self._pending_replay = False
         self._busy = False
 
     def _ready_payload(self):
@@ -191,31 +198,30 @@ class _ParallelReplayWorker:
             "renode_version": "1.17.1",
             "image_loads": [],
             "resolved_volatile_regions": None,
-            "startup_s": self._startup_delay_s,
+            "startup_s": 0.0,
             "recovery_coverage_enabled": False,
             "phase2_wall_timeout_s": 60.0,
         }
 
     def start(self) -> None:
-        self.launch_t = time.monotonic()
+        pass
 
     def poll_ready(self, *, deadline=None, timeout_s=None):
         if self.ready_info is not None:
             return self.ready_info
-        now = time.monotonic()
-        if now - self.launch_t >= self._startup_delay_s:
-            self.ready_t = now
-            self.startup_s = max(self._startup_delay_s, now - self.launch_t)
+        if self._ready_when is None or self._ready_when():
             self.ready_info = self._ready_payload()
+            if self._dispatch_log is not None:
+                self._dispatch_log.append(("ready", self.worker_id, 0, False))
             return self.ready_info
         return None
 
     def wait_ready(self, timeout_s: float = 180.0):
-        while True:
-            info = self.poll_ready()
-            if info is not None:
-                return info
-            time.sleep(0.005)
+        info = self.poll_ready()
+        assert info is not None, (
+            f"the host blocked on worker {self.worker_id}, which is still starting"
+        )
+        return info
 
     def run_preflight(self, samples, remaining_wall_s, *, on_wait=None):
         if on_wait is not None:
@@ -237,6 +243,9 @@ class _ParallelReplayWorker:
         seq = self._seq
         self._busy = True
         chain_copy = [dict(c) for c in chain]
+        self._pending_replay = bool(corpus_replay)
+        if self._dispatch_log is not None:
+            self._dispatch_log.append(("submit", self.worker_id, seq, bool(corpus_replay)))
 
         def _work():
             try:
@@ -278,6 +287,10 @@ class _ParallelReplayWorker:
             if payload is not None:
                 self._pending_result = None
                 self._busy = False
+                if self._dispatch_log is not None:
+                    self._dispatch_log.append(
+                        ("deliver", self.worker_id, payload[0], self._pending_replay)
+                    )
                 return payload
         return None
 
@@ -297,7 +310,8 @@ def _run_corpus_search(
     max_cuts: int = 3,
     replay_max_entries: int = 50,
     replay_max_wall_time_s: float | None = None,
-    peer_startup_delay_s: float = 0.0,
+    peer_ready_when=None,
+    dispatch_log: list | None = None,
     determinism_preflight: int = 1,
     boot_fn=None,
 ):
@@ -352,7 +366,8 @@ def _run_corpus_search(
                 delay_fn=delay_fn,
                 events=events,
                 events_lock=events_lock,
-                startup_delay_s=0.0 if wid == 0 else peer_startup_delay_s,
+                ready_when=None if wid == 0 else peer_ready_when,
+                dispatch_log=dispatch_log,
                 boot_fn=boot_fn,
             )
 
@@ -376,9 +391,29 @@ def _run_corpus_search(
     return rows, events
 
 
-def test_parallel_corpus_replay_uses_both_workers_and_cuts_elapsed_time() -> None:
-    """Acceptance test 1: two workers both execute replay boots and replay_elapsed_s scales down."""
-    # Four independent 2-cut chains (8 replay boots total at 0.08s each -> ~0.64s serial, ~0.32s with 2 workers).
+def _replay_boots_in_flight_together(dispatch_log: list) -> list[tuple[int, int]]:
+    """Pairs of workers that each had a replay boot with the host at the same time.
+
+    A boot is in flight from the host's ``submit_boot`` until the ``poll_boot``
+    that hands its result over. The pair ``(a, b)`` means worker ``b`` was
+    given a replay boot while worker ``a``'s replay boot was in flight.
+    """
+    in_flight: set[int] = set()
+    pairs: list[tuple[int, int]] = []
+    for step, worker_id, _seq, corpus_replay in dispatch_log:
+        if not corpus_replay:
+            continue
+        if step == "submit":
+            pairs.extend((other, worker_id) for other in sorted(in_flight))
+            in_flight.add(worker_id)
+        elif step == "deliver":
+            in_flight.discard(worker_id)
+    return pairs
+
+
+def test_parallel_corpus_replay_runs_replay_boots_on_both_workers_at_once() -> None:
+    """Acceptance test 1: two workers both execute replay boots, and their boots overlap."""
+    # Four independent 2-cut chains: 8 replay boots.
     entries = [
         _make_entry([
             _key(f"cal_write_{i}", i * 16, i),
@@ -387,20 +422,21 @@ def test_parallel_corpus_replay_uses_both_workers_and_cuts_elapsed_time() -> Non
         for i in range(4)
     ]
 
-    def _delay(_wid, _chain, _gen, is_replay):
-        return 0.08 if is_replay else 0.005
+    def _no_delay(_wid, _chain, _gen, _is_replay):
+        return 0.0
 
+    dispatch_1: list = []
+    dispatch_2: list = []
     rows_1, events_1 = _run_corpus_search(
-        num_workers=1, corpus_entries=entries, delay_fn=_delay, max_new_states=2
+        num_workers=1, corpus_entries=entries, delay_fn=_no_delay, max_new_states=2,
+        dispatch_log=dispatch_1,
     )
     rows_2, events_2 = _run_corpus_search(
-        num_workers=2, corpus_entries=entries, delay_fn=_delay, max_new_states=2
+        num_workers=2, corpus_entries=entries, delay_fn=_no_delay, max_new_states=2,
+        dispatch_log=dispatch_2,
     )
 
-    sum_1 = rows_1[0]["recovery_state_search_summary"]
     sum_2 = rows_2[0]["recovery_state_search_summary"]
-    replay_1_s = sum_1["corpus"]["replay_elapsed_s"]
-    replay_2_s = sum_2["corpus"]["replay_elapsed_s"]
 
     replay_events_2 = [e for e in events_2 if e["corpus_replay"]]
     workers_seen = {e["worker_id"] for e in replay_events_2}
@@ -416,9 +452,15 @@ def test_parallel_corpus_replay_uses_both_workers_and_cuts_elapsed_time() -> Non
         == 8
     )
 
-    # Parallel replay wall time drops well below serial (roughly halved for 4 balanced chains on 2 workers).
-    assert replay_2_s < replay_1_s * 0.72
+    # With two workers the host gives worker 1 a replay boot while worker 0's
+    # is still in flight. With one worker no two replay boots are ever in
+    # flight together, for the same eight boots.
+    assert (0, 1) in _replay_boots_in_flight_together(dispatch_2)
+    assert _replay_boots_in_flight_together(dispatch_1) == []
     assert len([e for e in events_1 if e["corpus_replay"]]) == 8
+    assert sorted(e["chain_sig"] for e in events_1 if e["corpus_replay"]) == sorted(
+        e["chain_sig"] for e in replay_events_2
+    )
 
 
 def test_parallel_corpus_replay_matches_serial_resolutions_reuse_and_corpus_bytes() -> None:
@@ -555,14 +597,28 @@ def test_peer_admitted_mid_replay_joins_parallel_corpus_replay_and_wall_cap_defe
     def _delay(_wid, _chain, _gen, is_replay):
         return 0.05 if is_replay else 0.005
 
-    # Peer 1 becomes ready 0.04s after launch (during worker 0's first replay boot) and joins replay!
+    # Peer 1 finishes starting once worker 0 has been given its first replay
+    # boot, so the host admits it while replay is under way, and it joins.
+    dispatch: list = []
+
+    def _replay_under_way() -> bool:
+        return any(step == "submit" and replay for step, _wid, _seq, replay in dispatch)
+
     rows_admit, _ = _run_corpus_search(
         num_workers=2,
         corpus_entries=entries,
-        delay_fn=_delay,
+        delay_fn=lambda _wid, _chain, _gen, _is_replay: 0.0,
         max_new_states=2,
-        peer_startup_delay_s=0.04,
+        peer_ready_when=_replay_under_way,
+        dispatch_log=dispatch,
     )
+    replay_submits = [
+        index for index, (step, _wid, _seq, replay) in enumerate(dispatch)
+        if step == "submit" and replay
+    ]
+    peer_ready = dispatch.index(("ready", 1, 0, False))
+    assert replay_submits[0] < peer_ready < replay_submits[-1]
+    assert dispatch[replay_submits[0]][1] == 0
     pw = rows_admit[0]["recovery_state_search_summary"]["worker_utilization"]["per_worker"]
     assert pw[0]["replay_boots_completed"] > 0
     assert pw[1]["replay_boots_completed"] > 0
