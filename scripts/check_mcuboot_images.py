@@ -174,7 +174,7 @@ PROVENANCE_SPECS: dict[str, ImageProvenanceSpec] = {
         expected_header_size=0x200,
         align=8,
         slot_size=0x20000,
-        build_source="scripts/build_mcuboot_head_matrix.sh:629",
+        build_source="scripts/build_mcuboot_head_matrix.sh:719",
     ),
     "zephyr_head_move_stm32f4_slot0.bin": ImageProvenanceSpec(
         family="head_move_stm32f4",
@@ -222,7 +222,7 @@ PROVENANCE_SPECS: dict[str, ImageProvenanceSpec] = {
         expected_header_size=0x200,
         align=8,
         slot_size=0x20000,
-        build_source="scripts/build_mcuboot_head_matrix.sh:668",
+        build_source="scripts/build_mcuboot_head_matrix.sh:758",
     ),
     "zephyr_head_offset_stm32f4_slot0.bin": ImageProvenanceSpec(
         family="head_offset_stm32f4",
@@ -278,7 +278,7 @@ PROVENANCE_SPECS: dict[str, ImageProvenanceSpec] = {
         expected_header_size=0x200,
         align=8,
         slot_size=0x20000,
-        build_source="scripts/build_mcuboot_head_matrix.sh:638",
+        build_source="scripts/build_mcuboot_head_matrix.sh:728",
     ),
     "zephyr_head_scratch_stm32f4_mirrored_slot0.bin": ImageProvenanceSpec(
         family="head_scratch_stm32f4",
