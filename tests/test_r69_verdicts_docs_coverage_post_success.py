@@ -143,6 +143,39 @@ def test_item434_finding_bearing_fail_preserved_across_all_auxiliary_inconclusiv
         assert [cause["id"] for cause in causes] == ["sweep_findings", cause_id]
 
 
+def test_finding_bearing_fail_exits_as_incomplete_when_an_auxiliary_campaign_lost_results() -> None:
+    """The exit status is 3 for the sources whose note reads "campaign incomplete"."""
+    from audit_bootloader import _verdict_reports_incomplete_campaign
+
+    exits_as_incomplete = {
+        cause_id: _verdict_reports_incomplete_campaign(
+            _assembled_verdict(bricks=40, **inputs)[1]
+        )
+        for inputs, _reason, _fail_note, cause_id in _INCOMPLETE_AUXILIARY_SOURCES
+        if cause_id != "auxiliary_infrastructure"
+    }
+    assert exits_as_incomplete == {
+        "geometry_preflight": False,
+        "terminal_error_infrastructure": True,
+        "authorization_review_incomplete": False,
+    }
+    by_campaign = {
+        causes[-1]["campaign"]: (
+            causes[-1].get("kind"),
+            _verdict_reports_incomplete_campaign(causes),
+        )
+        for causes in (
+            _assembled_verdict(bricks=40, **inputs)[1]
+            for inputs, _reason, _fail_note, cause_id in _INCOMPLETE_AUXILIARY_SOURCES
+            if cause_id == "auxiliary_infrastructure"
+        )
+    }
+    assert by_campaign == {
+        "state_fuzz": ("infrastructure_errors", True),
+        "fuzz_crash": (None, False),
+    }
+
+
 def test_item434_pass_still_downgrades_to_inconclusive_on_auxiliary_incompleteness() -> None:
     """Item 434: base PASS still becomes INCONCLUSIVE for each auxiliary incompleteness source."""
     assert _assembled_verdict()[0] == "PASS \u2014 whole-device layout not assessed"

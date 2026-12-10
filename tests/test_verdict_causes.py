@@ -285,6 +285,75 @@ def test_stopped_state_search_is_coverage_incomplete_with_its_stopped_reason() -
     ]
 
 
+@pytest.mark.parametrize(
+    ("rows", "kwargs", "incomplete"),
+    [
+        ([_control(), _point(0, "timeout", timeout=True), _point(1)], {}, True),
+        (
+            [_control(), _point(0, "infra_error", infrastructure_error=True), _point(1)],
+            {},
+            True,
+        ),
+        ([_control(), _point(0), _point(1)], {"expected_fault_points": 3}, True),
+        ([_control(), _point(0), _point(1, fault_injected=False)], {}, True),
+        (
+            [_control(), _point(0), _point(1, "skipped", fault_injected=False)],
+            {},
+            True,
+        ),
+        ([_control()], {}, True),
+        (
+            [_control()] + _state_search_rows(1),
+            {"expected_fault_points": 1, "planned_fault_types": ["rs"]},
+            True,
+        ),
+        # None of the requested faults fired: an assertion failure, as before.
+        (
+            [
+                _control(),
+                _point(0, fault_injected=False),
+                _point(1, fault_injected=False),
+            ],
+            {},
+            False,
+        ),
+        ([_control(), _point(0, "no_boot"), _point(1)], {}, False),
+        ([_control("no_boot"), _point(0), _point(1)], {}, False),
+        (
+            [_control(), _point(0), _point(1)],
+            {"expect": ExpectConfig(should_find_issues=True)},
+            False,
+        ),
+    ],
+)
+def test_incomplete_campaign_causes_select_the_infrastructure_exit_status(
+    rows, kwargs, incomplete
+) -> None:
+    """The audit exits 3, not 1, on a cause that reports missing evidence."""
+    from audit_bootloader import _verdict_reports_incomplete_campaign
+
+    verdict, causes = _assemble(rows, **kwargs)
+    assert verdict.startswith("FAIL")
+    assert _verdict_reports_incomplete_campaign(causes) is incomplete
+
+
+def test_complete_search_policy_cause_separates_findings_from_other_requirements() -> None:
+    """Only a search that met every other requirement failed on its findings."""
+    rows = [_control()] + _state_search_rows(100)
+    rows[1]["boot_outcome"] = "no_boot"
+    # No corpus accounting is recorded, which the policy also requires.
+    verdict, causes = _assemble(
+        rows,
+        expected_fault_points=1,
+        planned_fault_types=["rs"],
+        require_complete_state_search=True,
+    )
+    assert [cause["id"] for cause in causes] == [
+        "sweep_findings",
+        "complete_state_search_policy",
+    ]
+
+
 def test_policy_causes_are_listed_beside_the_cause_of_a_failing_sweep() -> None:
     """A policy that leaves a failing verdict's text alone is still a cause."""
     verdict, causes = _assemble(

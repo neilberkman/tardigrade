@@ -397,7 +397,10 @@ def test_new_shard_run_owns_all_later_delta_transitions(tmp_path):
 _MODEL_FRAMES = ("write_image", "boot_go")
 _MODEL_CALIBRATION_WRITES = ((0, 1), (0, 2))
 # The state the model device reaches two recovery cuts after its first cut.
+# Both shards of a two-shard search boot it.
 _MODEL_DEEP_STATE = 20
+# A state one recovery cut after the first, which only shard 1 of two boots.
+_MODEL_SHARD_1_STATE = 5
 # The state left by a cut at the first calibration write, which
 # _model_corpus_entry(0) records.
 _MODEL_ENTRY_STATE = 1
@@ -962,6 +965,7 @@ def test_findings_replay_shard_refusal_names_the_record_that_breaks_the_policy(
         ("trigger_discovery_failure", audit_bootloader.EXIT_ASSERTION_FAILURE),
         ("sweep_error", audit_bootloader.EXIT_INFRA_FAILURE),
     ],
+    ids=["geometry_preflight_mismatch", "trigger_discovery_failure", "sweep_error"],
 )
 def test_audit_that_ends_before_completing_its_sweep_fails_the_claimed_delta(
     tmp_path, monkeypatch, ending, expected_exit
@@ -1022,3 +1026,265 @@ def test_audit_that_ends_before_completing_its_sweep_fails_the_claimed_delta(
         (item["rule"], item["audit_status"]) for item in summary["refused"]
     ] == [("audit_failed", "failed")]
     assert not output_path.exists()
+
+
+def _delta_audit(output_path, shard_index):
+    return load_delta(_shard_delta_path(output_path, shard_index))["provenance"]["audit"]
+
+
+def _cause_ids(report):
+    return [cause["id"] for cause in report["summary"]["verdict_causes"]]
+
+
+def _failure_entries(corpus_path):
+    return [
+        entry
+        for entry in load_corpus(corpus_path)["entries"]
+        if "failure" in entry["purposes"]
+    ]
+
+
+def test_shard_that_fails_only_on_findings_publishes_its_discoveries(
+    tmp_path, monkeypatch
+):
+    entry = _model_corpus_entry()
+    output_path, profile_for = _model_campaign(tmp_path, entries=[entry])
+    report_paths = [tmp_path / "shard-0.json", tmp_path / "shard-1.json"]
+    exits = [
+        _run_model_audit(
+            tmp_path,
+            monkeypatch,
+            profile_for(shard_index),
+            report_paths[shard_index],
+            failing_states={_MODEL_SHARD_1_STATE},
+        )
+        for shard_index in range(2)
+    ]
+    assert exits == [0, audit_bootloader.EXIT_ASSERTION_FAILURE]
+
+    assert _cause_ids(_read_json(report_paths[1])) == ["sweep_findings"]
+    assert _delta_audit(output_path, 0)["status"] == "passed"
+    delta_paths = [_shard_delta_path(output_path, index) for index in range(2)]
+    findings_delta = load_delta(delta_paths[1])
+    assert findings_delta["provenance"]["audit"] == {
+        "status": "failed_findings",
+        "report_sha256": hashlib.sha256(report_paths[1].read_bytes()).hexdigest(),
+        "delta_sha256": delta_payload_sha256(findings_delta),
+    }
+
+    status, summary = _publish(tmp_path, "merge", delta_paths, profile_for(0))
+
+    assert status == 0
+    assert summary["status"] == "published"
+    failures = _failure_entries(output_path)
+    assert len(failures) == 1 and failures[0]["last_outcome"] == "fail"
+    assert failures[0]["id"] in summary["discoveries"]
+    published = {item["id"]: item for item in load_corpus(output_path)["entries"]}
+    # The passing replay shard's update is applied.
+    assert published[entry["id"]]["pass_streak"] == 2
+
+    status, summary = _publish(
+        tmp_path, "publish-shard", delta_paths[:1], profile_for(0), "--siblings"
+    )
+
+    assert status == 0
+    assert summary["skipped_siblings"] == []
+    assert [item["shard_index"] for item in summary["siblings"]] == [0, 1]
+    assert [item["id"] for item in _failure_entries(output_path)] == [
+        failures[0]["id"]
+    ]
+
+
+def test_complete_search_that_fails_only_on_unclassified_findings_publishes_them(
+    tmp_path, monkeypatch
+):
+    entry = _model_corpus_entry()
+    output_path, profile_for = _model_campaign(tmp_path, entries=[entry])
+    for shard_index in range(2):
+        report_path = tmp_path / f"shard-{shard_index}.json"
+        assert _run_model_audit(
+            tmp_path,
+            monkeypatch,
+            profile_for(shard_index),
+            report_path,
+            flags=(
+                "--require-complete-state-search",
+                "--fail-on-unclassified-findings",
+            ),
+            failing_states={_MODEL_DEEP_STATE},
+        ) == audit_bootloader.EXIT_ASSERTION_FAILURE
+        report = _read_json(report_path)
+        assert _cause_ids(report) == [
+            "sweep_findings",
+            "unclassified_findings",
+            "complete_search_unclassified_findings",
+        ]
+        assert report["summary"]["verdict_causes"][-1]["reason"] == (
+            "unclassified_findings must be zero, got 1"
+        )
+        search = report["summary"]["runtime_sweep"]["recovery_state_search"]
+        assert search["stopped_reason"] == "complete"
+        assert _delta_audit(output_path, shard_index)["status"] == "failed_findings"
+
+    delta_paths = [_shard_delta_path(output_path, index) for index in range(2)]
+    status, summary = _publish(tmp_path, "merge", delta_paths, profile_for(0))
+
+    assert status == 0
+    assert summary["status"] == "published"
+    failures = _failure_entries(output_path)
+    assert failures and all(item["last_outcome"] == "fail" for item in failures)
+    assert {item["id"] for item in failures} <= set(summary["discoveries"])
+
+
+_UNMET_EXPECTED_POINT = {
+    "points": {
+        "w[5]": {"status": "cut_and_judged", "effective_outcome": "success"},
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "cause_id, campaign, flags, failing_state",
+    [
+        pytest.param(
+            "expected_points_mismatch",
+            {"expect": _UNMET_EXPECTED_POINT},
+            (),
+            _MODEL_DEEP_STATE,
+            id="expected_points_mismatch",
+        ),
+        pytest.param(
+            "required_issue_reason_missing",
+            {
+                "expect": {
+                    "should_find_issues": True,
+                    "required_issue_reasons": ["image_hash_mismatch"],
+                }
+            },
+            (),
+            _MODEL_DEEP_STATE,
+            id="required_issue_reason_missing",
+        ),
+        pytest.param(
+            "chain_corpus_policy",
+            {"corpus": {"error_on_regression": True}},
+            (),
+            _MODEL_ENTRY_STATE,
+            id="chain_corpus_policy",
+        ),
+        pytest.param(
+            "complete_state_search_policy",
+            {"corpus": {"replay_max_entries": 1}},
+            ("--require-complete-state-search",),
+            _MODEL_DEEP_STATE,
+            id="complete_state_search_policy",
+        ),
+    ],
+)
+def test_shard_with_a_cause_other_than_its_findings_is_failed_and_refused(
+    tmp_path, monkeypatch, cause_id, campaign, flags, failing_state
+):
+    output_path, profile_for = _model_campaign(
+        tmp_path,
+        entries=[_model_corpus_entry(0), _model_corpus_entry(1)],
+        **campaign,
+    )
+    profile_path = profile_for(0)
+    report_path = tmp_path / "shard-0.json"
+
+    assert _run_model_audit(
+        tmp_path,
+        monkeypatch,
+        profile_path,
+        report_path,
+        flags=flags,
+        failing_states={failing_state},
+    ) == audit_bootloader.EXIT_ASSERTION_FAILURE
+
+    report = _read_json(report_path)
+    # The sweep found something, and that is not all the verdict rests on.
+    assert report["summary"]["runtime_sweep"]["issue_points"] >= 1
+    assert cause_id in _cause_ids(report)
+    assert _delta_audit(output_path, 0) == {
+        "status": "failed",
+        "report_sha256": hashlib.sha256(report_path.read_bytes()).hexdigest(),
+    }
+
+    status, summary = _publish(
+        tmp_path, "publish-shard", [_shard_delta_path(output_path, 0)], profile_path
+    )
+
+    assert status == 1
+    assert [item["rule"] for item in summary["refused"]] == ["audit_failed"]
+    assert not output_path.exists()
+
+
+def test_search_stopped_by_its_wall_time_limit_is_failed_as_incomplete_evidence(
+    tmp_path, monkeypatch
+):
+    output_path, profile_for = _model_campaign(
+        tmp_path, entries=[_model_corpus_entry()]
+    )
+    report_path = tmp_path / "shard-0.json"
+
+    assert _run_model_audit(
+        tmp_path,
+        monkeypatch,
+        profile_for(0),
+        report_path,
+        wall_time_after_boots=2,
+    ) == audit_bootloader.EXIT_INFRA_FAILURE
+
+    causes = _read_json(report_path)["summary"]["verdict_causes"]
+    assert [
+        (cause["id"], cause["kind"], cause["stopped_reason"]) for cause in causes
+    ] == [("coverage_incomplete", "stopped", "max_wall_time_s")]
+    assert _delta_audit(output_path, 0)["status"] == "failed"
+
+
+def test_delta_status_is_failed_unless_every_cause_is_a_sweep_finding(
+    tmp_path, monkeypatch
+):
+    from audit_bootloader import _chain_corpus_delta_audit_status
+    from audit_report import SWEEP_FINDING_VERDICT_CAUSES, _verdict_cause
+    from report_enums import VERDICT_CAUSES
+
+    output_path, profile_for = _model_campaign(
+        tmp_path, entries=[_model_corpus_entry()]
+    )
+    report_path = tmp_path / "shard-1.json"
+    _run_model_audit(
+        tmp_path,
+        monkeypatch,
+        profile_for(1),
+        report_path,
+        failing_states={_MODEL_DEEP_STATE},
+    )
+    summary = _read_json(report_path)["summary"]
+    assert _chain_corpus_delta_audit_status(summary) == "failed_findings"
+
+    def status_with(**changes):
+        changed = dict(summary, **changes)
+        return _chain_corpus_delta_audit_status(
+            {key: value for key, value in changed.items() if value is not None}
+        )
+
+    findings = list(summary["verdict_causes"])
+    assert status_with(verdict_causes=None) == "failed"
+    assert status_with(verdict_causes=[]) == "failed"
+    assert status_with(verdict_status="error") == "failed"
+    assert status_with(
+        verdict_causes=findings + [{"id": "not_a_declared_cause", "reason": "x"}]
+    ) == "failed"
+    for cause_id in VERDICT_CAUSES:
+        expected = (
+            "failed_findings" if cause_id in SWEEP_FINDING_VERDICT_CAUSES else "failed"
+        )
+        assert status_with(
+            verdict_causes=findings + [_verdict_cause(cause_id, "reason")]
+        ) == expected, cause_id
+    assert SWEEP_FINDING_VERDICT_CAUSES == {
+        "sweep_findings",
+        "unclassified_findings",
+        "complete_search_unclassified_findings",
+    }

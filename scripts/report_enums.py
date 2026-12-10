@@ -59,6 +59,7 @@ VERDICT_CAUSES = (
     "sweep_findings",
     # Command-line policies.
     "unclassified_findings",
+    "complete_search_unclassified_findings",
     "complete_state_search_policy",
     # Preflight and auxiliary campaigns.
     "geometry_preflight",

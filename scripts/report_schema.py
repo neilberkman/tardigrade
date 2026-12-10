@@ -1028,7 +1028,7 @@ def build_audit_report_schema() -> Dict[str, Any]:
                                     "Stable identifier of the source. An identifier never covers both a finding and an incomplete or failed check.",
                                     stability="stable",
                                 ),
-                                "reason": _prop("string", "Text this source contributes to the verdict (for complete_state_search_policy, the policy's own reason).", stability="stable"),
+                                "reason": _prop("string", "Text this source contributes to the verdict (for complete_state_search_policy and complete_search_unclassified_findings, the policy's own reason).", stability="stable"),
                                 "kind": _prop("string", "Condition within the source (for example timeouts, result_cardinality, stopped).", stability="diagnostic"),
                                 "campaign": _prop("string", "Campaign the cause belongs to when it is not the main sweep (multi_fault, partial_staging, state_fuzz, fuzz_crash).", stability="diagnostic"),
                                 "stopped_reason": _prop("string", "State-search stopped_reason behind a coverage_incomplete cause.", stability="stable"),

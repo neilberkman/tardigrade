@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Neil Berkman
 # SPDX-License-Identifier: Apache-2.0
 
-"""Acceptance tests for round 70 items 450, 451, 452, 453, and 454."""
+"""Acceptance tests for round 70 items 450, 451, 452, and 454."""
 
 from __future__ import annotations
 
@@ -214,133 +214,6 @@ def test_item_452_protected_breakdown_keys_match_docs() -> None:
         assert f"`{bucket}`" in doc
     assert "ever_passed: true" in doc
     assert "new discoveries from the current run" in doc
-
-
-# ---------------------------------------------------------------------------
-# Item 453: Findings-failed shard publishes discoveries (not replay updates)
-# ---------------------------------------------------------------------------
-
-
-def _signed_shard_delta(
-    base: dict,
-    rows: list,
-    records: list,
-    *,
-    shard_index: int,
-    shard_count: int,
-    status: str,
-) -> dict:
-    prov = {
-        "firmware_sha256": "1" * 64,
-        "campaign_sha256": "2" * 64,
-        "shard_index": shard_index,
-        "shard_count": shard_count,
-        "audit": {
-            "status": status,
-            "report_sha256": "3" * 64,
-        },
-    }
-    delta = chain_corpus.make_delta(base, rows, records, provenance=prov)
-    if status in ("passed", "failed_findings"):
-        delta["provenance"]["audit"]["delta_sha256"] = chain_corpus.delta_payload_sha256(
-            delta
-        )
-    return delta
-
-
-def test_item_453_findings_failed_shard_publishes_discoveries_only(tmp_path: Path) -> None:
-    existing_keys = key_chain(function="existing_fn", indices=(1,))
-    existing_entry = corpus_entry(existing_keys, outcome="pass", ever_passed=True)
-    base = chain_corpus.normalize_corpus(
-        {"schema_version": 1, "entries": [existing_entry], "retired": []}
-    )
-
-    # Shard 0 passed (replay shard).
-    replay_row0 = row(existing_keys, entry=existing_entry["id"], outcome="success")
-    replay_row0["corpus_replay_step"] = True
-    replay_row0["corpus_replay"]["final"] = True
-    replay_row0["corpus_replay"]["resolutions"] = [
-        {"status": "exact", "observed_key": existing_keys[0]}
-    ]
-    rec0 = {
-        "entry_id": existing_entry["id"],
-        "status": "replayed",
-        "resolved_keys": existing_keys,
-        "resolutions": [{"status": "exact", "observed_key": existing_keys[0]}],
-    }
-    delta0 = _signed_shard_delta(
-        base, [replay_row0], [rec0], shard_index=0, shard_count=2, status="passed"
-    )
-
-    # Shard 1 failed strictly on a new exploration finding (marked failed_findings).
-    finding_keys = key_chain(function="new_bug_fn", indices=(9,))
-    finding_row1 = row(finding_keys, outcome="wrong_image", state="c" * 64)
-    # Include a bogus not_found replay record on shard 1 to prove replay updates from
-    # failed_findings shards are ignored while discoveries ARE kept.
-    bogus_replay_rec = {"entry_id": existing_entry["id"], "status": "not_found"}
-    delta1 = _signed_shard_delta(
-        base,
-        [finding_row1],
-        [bogus_replay_rec],
-        shard_index=1,
-        shard_count=2,
-        status="failed_findings",
-    )
-
-    merged, summary = chain_corpus.publish_deltas(
-        base,
-        [delta0, delta1],
-        require_provenance=True,
-        expected_shard_count=2,
-        expected_replay_shard=0,
-    )
-    assert summary["refused"] == []
-    by_id = {e["id"]: e for e in merged["entries"]}
-    finding_id = chain_corpus.entry_id(finding_keys)
-    assert finding_id in by_id
-    assert "failure" in by_id[finding_id]["purposes"]
-    # Existing entry kept shard 0's passing replay (not shard 1's ignored not_found).
-    assert by_id[existing_entry["id"]]["not_found_runs"] == 0
-
-    # Also verify _is_findings_only_verdict_failure classifies findings-only vs infra/policy failures.
-    finding_payload = {
-        "verdict": "FAIL — 1 fault point failed",
-        "summary": {"verdict_status": "fail"},
-        "runtime_sweep_results": [finding_row1],
-    }
-    assert (
-        audit_bootloader._is_findings_only_verdict_failure(
-            finding_payload,
-            {"issue_points": 1, "infrastructure_error_points": 0, "timeout_points": 0},
-            finding_payload["verdict"],
-        )
-        is True
-    )
-    assert (
-        audit_bootloader._is_findings_only_verdict_failure(
-            finding_payload,
-            {"issue_points": 1, "infrastructure_error_points": 1, "timeout_points": 0},
-            "FAIL — 1 infrastructure error",
-        )
-        is False
-    )
-    assert (
-        audit_bootloader._is_findings_only_verdict_failure(
-            {"verdict": "FAIL — chain corpus regression", "summary": {"chain_corpus": {"policy_failure": "regression"}}},
-            {"issue_points": 1, "infrastructure_error_points": 0, "timeout_points": 0},
-            "FAIL — chain corpus regression",
-        )
-        is False
-    )
-
-    # Verify publish-shard --siblings gathers failed_findings siblings cleanly.
-    p0 = tmp_path / "chains.yaml.shard-0.delta.yaml"
-    p1 = tmp_path / "chains.yaml.shard-1.delta.yaml"
-    chain_corpus.write_delta_atomic(p0, delta0)
-    chain_corpus.write_delta_atomic(p1, delta1)
-    paths, deltas, skipped = chain_corpus.gather_compatible_sibling_deltas(p0, delta0)
-    assert skipped == []
-    assert len(paths) == 2 and len(deltas) == 2
 
 
 # ---------------------------------------------------------------------------

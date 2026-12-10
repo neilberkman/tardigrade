@@ -66,13 +66,14 @@ from trigger_discovery import (
     validate_compiled_flash_map,
 )
 from audit_report import (
+    SWEEP_FINDING_VERDICT_CAUSES,
     _VerdictState,
     _apply_authorization_review,
     _apply_ownership_assessment,
     _apply_unclassified_finding_policy,
     _verdict_cause,
     assemble_audit_verdict,
-    complete_state_search_policy_reason,
+    complete_state_search_policy_cause,
     finalize_runtime_sweep_summary,
     git_metadata,
     non_ignored_issue_counts,
@@ -1095,20 +1096,16 @@ def assemble_multi_component_verdict(
         )
     if require_complete_state_search:
         for component_name, summary in sorted(component_summaries.items()):
-            policy_reason = complete_state_search_policy_reason(
+            cause = complete_state_search_policy_cause(
                 summary,
                 allow_empty_corpus=allow_empty_corpus,
                 allow_deferred_corpus_replay=allow_deferred_corpus_replay,
+                component=component_name,
             )
-            if policy_reason is None:
+            if cause is None:
                 continue
             gated = "FAIL \u2014 complete state-search policy: {}".format(
-                policy_reason
-            )
-            cause = _verdict_cause(
-                "complete_state_search_policy",
-                policy_reason,
-                component=component_name,
+                cause["reason"]
             )
             if state.status == "PASS":
                 state.status = "FAIL"
@@ -3968,89 +3965,64 @@ def _write_owned_chain_corpus_delta(
         context["delta_phase"] = next_phase
 
 
-def _is_findings_only_verdict_failure(payload, sweep_summary, verdict):
-    """Return True when a shard failed strictly on findings (not infra, control, or policy)."""
-    if is_pass_verdict(verdict):
-        return False
-    verdict_text = str(verdict or "").strip()
-    verdict_upper = verdict_text.upper()
-    if not verdict_upper.startswith("FAIL"):
-        return False
-    summary = payload.get("summary") if isinstance(payload, dict) else {}
-    if isinstance(summary, dict) and summary.get("verdict_status") == "error":
-        return False
-    if isinstance(summary, dict):
-        corpus_block = summary.get("chain_corpus")
-        if isinstance(corpus_block, dict) and (
-            corpus_block.get("policy_failure") or corpus_block.get("refused")
-        ):
-            return False
-    if isinstance(sweep_summary, dict):
-        if int(sweep_summary.get("infrastructure_error_points", 0) or 0) > 0:
-            return False
-        if int(sweep_summary.get("timeout_points", 0) or 0) > 0:
-            return False
-        integrity = sweep_summary.get("campaign_integrity")
-        if isinstance(integrity, dict) and integrity.get("complete") is False:
-            return False
-        search = sweep_summary.get("recovery_state_search")
-        if isinstance(search, dict):
-            stopped = str(search.get("stopped_reason") or "")
-            if stopped in (
-                "determinism_preflight",
-                "first_cut_selection_error",
-                "point_budget_exceeded",
-                "recovery_state_cross_check_mismatch",
-                "recovery_state_read_set_mismatch",
-                "recovery_state_determinism_preflight",
-                "recovery_coverage_parity",
-                "recovery_state_cross_check_cut_not_reached",
-            ):
-                return False
-    non_finding_markers = (
-        "CAMPAIGN INCOMPLETE",
-        "CAMPAIGN RESULT COVERAGE IS INCOMPLETE",
-        "CAMPAIGN EXECUTED NO FAULT POINTS",
-        "COMPLETE STATE-SEARCH POLICY",
-        "CHAIN CORPUS ",
-        "EXPECTED POINTS",
-        "EXPECT.POINTS",
-        "CLEAN CONTROL",
-        "CONTROL BOOT",
-        "SNAPSHOT_COLD_BOOT_MISMATCH",
-        "CROSS_CHECK",
-        "DETERMINISM_PREFLIGHT",
-        "COVERAGE_PARITY",
-        "READ_SET_MISMATCH",
-    )
-    if any(marker in verdict_upper for marker in non_finding_markers):
-        return False
-    if isinstance(sweep_summary, dict):
+def _chain_corpus_delta_audit_status(summary):
+    """Return the audit status a shard delta records for a non-PASS verdict.
+
+    The decision is made from ``summary.verdict_causes``.  ``failed_findings``
+    needs a FAIL verdict whose every cause is a finding of the sweep
+    (``SWEEP_FINDING_VERDICT_CAUSES``).  Any other cause, a cause this
+    function does not know, and a missing or empty cause list give ``failed``.
+    """
+    if not isinstance(summary, dict) or summary.get("verdict_status") != "fail":
+        return "failed"
+    causes = summary.get("verdict_causes")
+    if not isinstance(causes, list) or not causes:
+        return "failed"
+    for cause in causes:
         if (
-            int(sweep_summary.get("issue_points", 0) or 0) > 0
-            or int(sweep_summary.get("unclassified_findings", 0) or 0) > 0
-            or int(sweep_summary.get("failed_points", 0) or 0) > 0
-            or int(sweep_summary.get("hard_fault_points", 0) or 0) > 0
-            or int(sweep_summary.get("bus_fault_points", 0) or 0) > 0
-            or int(sweep_summary.get("no_boot_points", 0) or 0) > 0
-            or int(sweep_summary.get("wrong_slot_points", 0) or 0) > 0
-            or int(sweep_summary.get("security_bypass_points", 0) or 0) > 0
-            or int(sweep_summary.get("invariant_violation_points", 0) or 0) > 0
+            not isinstance(cause, dict)
+            or cause.get("id") not in SWEEP_FINDING_VERDICT_CAUSES
         ):
+            return "failed"
+    return "failed_findings"
+
+
+# Verdict causes that report an incomplete or unusable campaign, by ``kind``.
+# A non-PASS verdict carrying one exits EXIT_INFRA_FAILURE; a FAIL without one
+# exits EXIT_ASSERTION_FAILURE.
+_INCOMPLETE_CAMPAIGN_CAUSE_KINDS = {
+    "infrastructure": frozenset({
+        "result_cardinality",
+        "protocol_errors",
+        "malformed_results",
+        "oom_kills",
+        "infrastructure_errors",
+        "timeouts",
+    }),
+    "coverage_incomplete": frozenset({"skipped_points", "not_injected", "stopped"}),
+    "no_points_executed": frozenset({"none_requested"}),
+    "auxiliary_infrastructure": frozenset({"infrastructure_errors", "timeouts"}),
+}
+
+
+def _verdict_reports_incomplete_campaign(causes):
+    """Whether a verdict cause says a campaign did not produce its evidence."""
+    for cause in causes or ():
+        if not isinstance(cause, dict):
+            continue
+        cause_id = cause.get("id")
+        if cause_id == "terminal_error_infrastructure":
             return True
-    rows = payload.get("runtime_sweep_results") if isinstance(payload, dict) else None
-    if isinstance(rows, list):
-        for row in rows:
-            if not isinstance(row, dict) or row.get("is_control"):
-                continue
-            if int(row.get("issue_count", 0) or 0) > 0:
-                return True
-            if str(row.get("effective_outcome") or row.get("boot_outcome") or "") not in (
-                "",
-                "success",
-                "skipped",
-            ):
-                return True
+        if cause.get("kind") not in _INCOMPLETE_CAMPAIGN_CAUSE_KINDS.get(cause_id, ()):
+            continue
+        if (
+            cause_id == "no_points_executed"
+            and cause.get("campaign") == "partial_staging"
+        ):
+            # A partial-staging campaign that planned no points is a profile
+            # expectation failure, as before.
+            continue
+        return True
     return False
 
 
@@ -7248,19 +7220,17 @@ def _main_single(
         if _assert_expected_points_failed(args, [sweep_summary]):
             return EXIT_ASSERTION_FAILURE
         if not is_pass_verdict(verdict):
-            if _is_findings_only_verdict_failure(payload, sweep_summary, verdict):
+            delta_audit_status = _chain_corpus_delta_audit_status(payload["summary"])
+            if delta_audit_status != "failed":
                 _record_chain_corpus_delta_audit(
-                    chain_corpus_context, args.output, "failed_findings"
+                    chain_corpus_context, args.output, delta_audit_status
                 )
             if not args.no_assert_verdict:
-                verdict_upper = verdict.strip().upper()
-                if (
-                    payload["summary"].get("verdict_status") == "error"
-                    or verdict_upper.startswith(("INCONCLUSIVE", "ERROR"))
-                    or "CAMPAIGN INCOMPLETE" in verdict_upper
-                    or "CAMPAIGN RESULT COVERAGE IS INCOMPLETE" in verdict_upper
-                    or "CAMPAIGN EXECUTED NO FAULT POINTS" in verdict_upper
-                ):
+                # ``verdict_status`` is "error" for an ERROR or INCONCLUSIVE
+                # verdict and for one with infrastructure error points.
+                if payload["summary"].get(
+                    "verdict_status"
+                ) == "error" or _verdict_reports_incomplete_campaign(verdict_causes):
                     return EXIT_INFRA_FAILURE
                 return EXIT_ASSERTION_FAILURE
             # Exit suppression does not turn failed audit evidence into a
