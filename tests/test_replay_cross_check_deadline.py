@@ -89,7 +89,7 @@ def test_deadline_mid_batch_reports_sweep_deadline_exceeded_not_missing():
     assert summary["status"] == "sweep_deadline_exceeded"
     assert summary["missing_cuts"] == []
     assert summary["deadline_skipped_cuts"] == [
-        {"kind": "erase", "index": 9000, "reason": "sweep_deadline_exceeded"}
+        {"kind": "erase", "index": 9000, "fault_type": "e", "reason": "sweep_deadline_exceeded"}
     ]
     assert summary["checked"] == 3
     assert summary["matched"] == 3
@@ -110,7 +110,7 @@ def test_deadline_mid_batch_reports_sweep_deadline_exceeded_not_missing():
     assert cc["status"] == "sweep_deadline_exceeded"
     assert cc["missing_cuts"] == []
     assert cc["deadline_skipped_cuts"] == [
-        {"kind": "erase", "index": 9000, "reason": "sweep_deadline_exceeded"}
+        {"kind": "erase", "index": 9000, "fault_type": "e", "reason": "sweep_deadline_exceeded"}
     ]
     assert cc["checked"] == 3
 
@@ -132,10 +132,10 @@ def test_deadline_before_any_batch_lists_every_selected_cut_as_deadline_skipped(
     assert summary["checked"] == 0
     assert summary["missing_cuts"] == []
     assert summary["deadline_skipped_cuts"] == [
-        {"kind": "program", "index": 0, "reason": "sweep_deadline_exceeded"},
-        {"kind": "program", "index": 9000, "reason": "sweep_deadline_exceeded"},
-        {"kind": "erase", "index": 0, "reason": "sweep_deadline_exceeded"},
-        {"kind": "erase", "index": 9000, "reason": "sweep_deadline_exceeded"},
+        {"kind": "program", "index": 0, "fault_type": "w", "reason": "sweep_deadline_exceeded"},
+        {"kind": "program", "index": 9000, "fault_type": "w", "reason": "sweep_deadline_exceeded"},
+        {"kind": "erase", "index": 0, "fault_type": "e", "reason": "sweep_deadline_exceeded"},
+        {"kind": "erase", "index": 9000, "fault_type": "e", "reason": "sweep_deadline_exceeded"},
     ]
     assert summary["error_kind"] == "trace_replay_cross_check_sweep_deadline_exceeded"
 
@@ -157,7 +157,7 @@ def test_real_omission_on_executed_cut_still_reports_missing():
     summary = evaluate_replay_cross_check_summary(rows, cross_check_plan=plan)
     assert summary["applicable"] is True
     assert summary["status"] == "missing"
-    assert summary["missing_cuts"] == [{"kind": "erase", "index": 9000}]
+    assert summary["missing_cuts"] == [{"kind": "erase", "index": 9000, "fault_type": "e"}]
     assert summary["deadline_skipped_cuts"] == []
     assert summary["error_kind"] == "trace_replay_cross_check_missing"
     assert "erase:9000" in (summary["error"] or "")
@@ -187,7 +187,7 @@ def test_non_deadline_synthetic_not_run_infra_row_is_not_reported_as_missing():
     summary = evaluate_replay_cross_check_summary(rows, cross_check_plan=plan)
     assert summary["missing_cuts"] == []
     assert summary["deadline_skipped_cuts"] == [
-        {"kind": "erase", "index": 9000, "reason": "worker_oom_kill"}
+        {"kind": "erase", "index": 9000, "fault_type": "e", "reason": "worker_oom_kill"}
     ]
     assert summary["status"] != "missing"
 
