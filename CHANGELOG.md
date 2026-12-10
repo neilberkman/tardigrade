@@ -1301,6 +1301,19 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Unified trace-replay write/read helpers (`_trace_replay_read_value`,
+  `_trace_replay_write_value`, `_trace_replay_flash_torn_value`, and
+  `_build_trace_replay_power_loss_snapshot` in
+  `scripts/run_runtime_fault_sweep.py`) and clean write-trace CSV/cache loaders
+  (`scripts/trace_utils.py`, `scripts/calibration_cache.py`, and
+  `load_trace_data` / `parse_write_trace_map` in
+  `scripts/run_runtime_fault_sweep.py`) to accept any positive bounded
+  power-of-two program width up to 1 MiB (such as 16- and 32-byte
+  `CustomMemoryFaultTracker` units) so `interrupted_erase` trace replay, live
+  cross-checks, post-sweep trace analysis, and calibration caching succeed on
+  wide-unit backends, while reporting unsupported widths separately
+  (`unsupported trace write width <N>`) from out-of-bounds image accesses
+  (`trace write event is outside the replay image`).
 - Preserved real program/erase fault type names (`bit_corruption`,
   `silent_write_failure`, `write_rejection`, `multi_sector_atomicity`, etc.) in
   `failure_explanation.cuts` and passing-sibling grouping

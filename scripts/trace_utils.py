@@ -29,6 +29,16 @@ MAX_EXACT_PROGRAM_WIDTH = 1 << 20
 SUPPORTED_WRITE_TRACE_WIDTHS = (1, 2, 4, 8, 16)
 
 
+def is_supported_write_trace_width(width: Any) -> bool:
+    """Return True when *width* is a positive, bounded power-of-two byte width."""
+    return (
+        isinstance(width, int)
+        and not isinstance(width, bool)
+        and 1 <= width <= MAX_EXACT_PROGRAM_WIDTH
+        and (width & (width - 1)) == 0
+    )
+
+
 def _mram_trace_base(profile: Any, repo_root: Optional[Path]) -> Optional[int]:
     platform = getattr(profile, "platform", None)
     backend = str(getattr(profile, "flash_backend", None) or "").removeprefix("sysbus.")
@@ -265,7 +275,7 @@ def load_clean_write_trace(
                         width = int(str(raw_width).strip(), 0)
                     except (TypeError, ValueError) as exc:
                         raise ValueError("malformed write width: {}".format(exc))
-                    if width not in SUPPORTED_WRITE_TRACE_WIDTHS:
+                    if not is_supported_write_trace_width(width):
                         raise ValueError("unsupported write width {}".format(width))
                     if capacity is not None and (
                         flash_offset > capacity or width > capacity - flash_offset

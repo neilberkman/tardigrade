@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Optional
 
 from renode_runner import CalibrationResult, validate_barrier_audit
 from trace_utils import (
-    SUPPORTED_WRITE_TRACE_WIDTHS,
+    is_supported_write_trace_width,
     parse_exact_program_trace_csv,
 )
 from writeback_reconstruction import (
@@ -289,14 +289,14 @@ def _parse_trace_csv(
                 )
         elif has_width:
             width = values[width_index]
-            if width not in SUPPORTED_WRITE_TRACE_WIDTHS:
+            if not is_supported_write_trace_width(width):
                 raise ValueError(
                     "{} row {} has unsupported write width {}".format(
                         name, line_number, width
                     )
                 )
             value = values[2]
-            if value is None or value < 0 or value > (1 << (width * 8)) - 1:
+            if value is None or value < 0 or value.bit_length() > width * 8:
                 raise ValueError(
                     "{} row {} value exceeds width {}".format(
                         name, line_number, width
