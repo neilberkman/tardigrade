@@ -1492,7 +1492,7 @@
         },
         "recovered_after_failure_points": {
           "type": "integer",
-          "description": "Points that recovered on a follow-up boot cycle.",
+          "description": "Issue points whose effective boot passed although another boot cycle failed.",
           "x-stability": "diagnostic",
           "minimum": 0
         },

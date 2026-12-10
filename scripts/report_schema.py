@@ -583,7 +583,7 @@ def _runtime_sweep_summary_schema() -> Dict[str, Any]:
             "phase2_skip_reasons": _int_map("Reasons phase-2 cuts were skipped.", stability="diagnostic"),
             "rc_injection": _prop("object", "Return-code injection summary.", stability="diagnostic", nullable=True, additionalProperties=True),
             "read_fault": _prop("object", "Read-fault campaign summary.", stability="diagnostic", nullable=True, additionalProperties=True),
-            "recovered_after_failure_points": _nonneg_int("Points that recovered on a follow-up boot cycle.", stability="diagnostic"),
+            "recovered_after_failure_points": _nonneg_int("Issue points whose effective boot passed although another boot cycle failed.", stability="diagnostic"),
             "recovery_coverage": _prop("object", "Recovery code-coverage summary.", stability="diagnostic", nullable=True, additionalProperties=True),
             "recovery_state_search": _prop("object", "Recovery state-search summary (including stopped_reason, states_booted, worker_utilization).", stability="diagnostic", nullable=True, additionalProperties=True),
             "region_breakdown": _prop("object", "Issue breakdown by flash/MRAM address region.", stability="diagnostic", nullable=True, additionalProperties=True),

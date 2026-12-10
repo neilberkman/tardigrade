@@ -26,8 +26,68 @@ from fault_classification import (
     result_is_timeout,
     result_issue_reasons,
 )
-from audit_report import summarize_runtime_sweep
+from fault_classification import result_recovered_after_failure
+from audit_report import compute_verdict, summarize_runtime_sweep
+from boot_cycle_analysis import analyze_boot_cycles
+from profile_loader import ExpectConfig
 from result_checks import annotate_result_checks
+
+
+def _multi_cycle_row(
+    outcomes,
+    *,
+    fault_at=1,
+    fault_type="w",
+    slots=None,
+    target_slot=None,
+    expected_rollback_at_cycle=None,
+    **extra,
+):
+    """Build a fault row from per-cycle outcomes the way the sweep fills it.
+
+    Top-level outcome, slot and signals mirror cycle 0, the final fields mirror
+    the cycle analysis, and ``multi_boot_analysis`` comes from the real
+    analyzer.
+    """
+    cycles = []
+    for index, outcome in enumerate(outcomes):
+        slot = (
+            slots[index]
+            if slots is not None
+            else ("exec" if outcome == "success" else None)
+        )
+        cycles.append(
+            {
+                "cycle": index,
+                "boot_outcome": outcome,
+                "boot_slot": slot,
+                "signals": {"execution_observed": True},
+            }
+        )
+    analysis = analyze_boot_cycles(
+        cycles,
+        len(cycles),
+        target_slot=target_slot,
+        expected_rollback_at_cycle=expected_rollback_at_cycle,
+    )
+    row = {
+        "is_control": False,
+        "fault_at": fault_at,
+        "fault_requested": fault_at,
+        "fault_type": fault_type,
+        "fault_injected": True,
+        "boot_outcome": cycles[0]["boot_outcome"],
+        "boot_slot": cycles[0]["boot_slot"],
+        "initial_boot_outcome": cycles[0]["boot_outcome"],
+        "initial_boot_slot": cycles[0]["boot_slot"],
+        "final_boot_outcome": analysis["final_outcome"],
+        "final_boot_slot": analysis["final_slot"],
+        "signals": dict(cycles[0]["signals"]),
+        "boot_cycles": cycles,
+        "multi_boot_analysis": analysis,
+    }
+    row.update(extra)
+    return row
 
 
 class EffectiveBootResultTests(unittest.TestCase):
@@ -702,6 +762,116 @@ class SummarizeRuntimeSweepTests(unittest.TestCase):
         self.assertEqual(summary["bricks"], 0)
         self.assertEqual(summary["issue_points"], 0)
         self.assertEqual(summary["recoveries"], 0)
+
+
+class FailingCycleBeforeRecoveryTests(unittest.TestCase):
+    """A failing boot cycle is a finding wherever it sits in the sequence."""
+
+    _CONTROL = {
+        "is_control": True,
+        "fault_at": 0,
+        "fault_type": "none",
+        "fault_injected": False,
+        "boot_outcome": "success",
+        "boot_slot": "exec",
+    }
+
+    def test_failing_cycle_after_a_successful_first_boot_is_recovered_after_failure(self):
+        cases = (
+            (["hard_fault", "success"], "recovered_after_failure"),
+            (["success", "hard_fault", "success"], "oscillating"),
+            (["success", "no_boot", "success", "success"], "converged"),
+            (["success", "memory_checks_unmet", "success", "success"], "converged"),
+            (["hard_fault", "success", "success"], "converged"),
+            (
+                ["success", "hard_fault", "success", "hard_fault", "success", "success"],
+                "converged",
+            ),
+        )
+        for outcomes, status in cases:
+            with self.subTest(outcomes=outcomes):
+                row = _multi_cycle_row(outcomes)
+                self.assertEqual(row["multi_boot_analysis"]["status"], status)
+                self.assertEqual(_effective_boot_result(row), ("success", "exec"))
+                self.assertTrue(result_recovered_after_failure(row, "success"))
+                self.assertEqual(
+                    result_issue_reasons(row, "success"), ["recovered_after_failure"]
+                )
+                self.assertEqual(
+                    classify_issue_category(row, "success"), "recovered_after_failure"
+                )
+                self.assertFalse(result_is_brick(row))
+                summary = summarize_runtime_sweep(
+                    [dict(self._CONTROL), row], expected_fault_points=1
+                )
+                self.assertEqual(summary["issue_points"], 1)
+                self.assertEqual(summary["recovered_after_failure_points"], 1)
+                self.assertEqual(
+                    compute_verdict(summary, ExpectConfig(should_find_issues=False)),
+                    "FAIL \u2014 found 1 issue points (0 boot mismatches, "
+                    "1 recovered after failure, 0 semantic, 0 invariant)",
+                )
+
+    def test_all_successful_cycles_have_no_issue(self):
+        for outcomes in (["success", "success"], ["success", "success", "success"]):
+            with self.subTest(outcomes=outcomes):
+                row = _multi_cycle_row(outcomes)
+                self.assertFalse(result_recovered_after_failure(row, "success"))
+                self.assertEqual(result_issue_reasons(row, "success"), [])
+
+    def test_failure_that_persists_to_the_last_cycle_stays_a_boot_mismatch(self):
+        for outcomes in (
+            ["success", "hard_fault", "hard_fault"],
+            ["success", "success", "hard_fault"],
+        ):
+            with self.subTest(outcomes=outcomes):
+                row = _multi_cycle_row(outcomes)
+                self.assertFalse(result_recovered_after_failure(row, "success"))
+                self.assertEqual(result_issue_reasons(row, "success"), ["boot_outcome"])
+                self.assertTrue(result_is_brick(row))
+
+    def test_scheduled_rollback_between_slots_is_not_a_failing_cycle(self):
+        row = _multi_cycle_row(
+            ["success", "success", "success"],
+            slots=["staging", "exec", "exec"],
+            target_slot="exec",
+            expected_rollback_at_cycle=1,
+        )
+        self.assertEqual(row["multi_boot_analysis"]["status"], "rollback_converged")
+        self.assertFalse(result_recovered_after_failure(row, "success"))
+        self.assertEqual(result_issue_reasons(row, "success"), [])
+
+    def test_crashed_cycle_in_a_scheduled_rollback_is_recovered_after_failure(self):
+        row = _multi_cycle_row(
+            ["success", "hard_fault", "success", "success"],
+            slots=["staging", None, "exec", "exec"],
+            target_slot="exec",
+            expected_rollback_at_cycle=2,
+        )
+        self.assertEqual(row["multi_boot_analysis"]["status"], "rollback_converged")
+        self.assertEqual(_effective_boot_result(row), ("success", "exec"))
+        self.assertEqual(
+            result_issue_reasons(row, "success"), ["recovered_after_failure"]
+        )
+
+    def test_instruction_skip_crash_on_a_later_cycle_follows_the_severity_model(self):
+        outcomes = ["success", "hard_fault", "success"]
+        security = _multi_cycle_row(outcomes, fault_type="i:0x8000")
+        self.assertEqual(result_issue_reasons(security, "success"), [])
+        availability = _multi_cycle_row(
+            outcomes,
+            fault_type="i:0x8000",
+            instruction_skip_severity_model="availability",
+        )
+        self.assertEqual(
+            result_issue_reasons(availability, "success"), ["recovered_after_failure"]
+        )
+        unmet = _multi_cycle_row(
+            ["success", "memory_checks_unmet", "success"], fault_type="i:0x8000"
+        )
+        self.assertEqual(
+            result_issue_reasons(unmet, "success"), ["recovered_after_failure"]
+        )
 
 
 if __name__ == "__main__":

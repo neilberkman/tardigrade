@@ -396,6 +396,41 @@ def annotate_instruction_skip_severity(
     return severity_info
 
 
+def _followup_timeout_is_tolerated(result: Dict[str, Any]) -> bool:
+    """Return whether a judged row carries an opted-in follow-up timeout."""
+    return (
+        result.get("followup_timeout_tolerated") is True
+        and str(result.get("status") or "").strip().lower() == "cut_and_judged"
+    )
+
+
+def _final_failure_after_tolerated_timeout(
+    result: Dict[str, Any],
+) -> Optional[Tuple[Any, Any]]:
+    """Return the final cycle's failing ``(outcome, slot)`` on a tolerated row.
+
+    The opt-in tolerates the timed-out cycle only.  When an earlier follow-up
+    cycle timed out and the last cycle then ended in a concrete failure after
+    a successful initial boot, that failure is the row's outcome, as it is for
+    ``failed_after_success``.
+    """
+    if not _followup_timeout_is_tolerated(result):
+        return None
+    cycles = result.get("boot_cycles")
+    if not isinstance(cycles, list) or len(cycles) < 2:
+        return None
+    last = cycles[-1]
+    if not isinstance(last, dict) or cycle_has_unresolved_timeout(last):
+        return None
+    raw_outcome = str(
+        result.get("initial_boot_outcome") or result.get("boot_outcome") or ""
+    ).strip().lower()
+    final_outcome = str(last.get("boot_outcome") or "").strip().lower()
+    if raw_outcome == "success" and final_outcome in _FAILURE_BOOT_OUTCOMES:
+        return (last.get("boot_outcome"), last.get("boot_slot"))
+    return None
+
+
 def _should_promote_multi_boot_final(
     mba: Dict[str, Any],
     raw_outcome: Any,
@@ -440,13 +475,17 @@ def _effective_boot_result(result: Dict[str, Any]) -> Tuple[str, Optional[str]]:
       - stuck_revert
       - oscillating
       - timeout
+
+    A tolerated follow-up timeout (``followup_timeout_tolerated``) keeps the
+    initial boot outcome, unless the last cycle ran to a concrete failure
+    after a successful initial boot; that failure is then the result.
     """
     raw_outcome = result.get("initial_boot_outcome") or result.get("boot_outcome") or "unknown"
     raw_slot = result.get("initial_boot_slot") or result.get("boot_slot")
-    if (
-        result.get("followup_timeout_tolerated") is True
-        and str(result.get("status") or "").strip().lower() == "cut_and_judged"
-    ):
+    if _followup_timeout_is_tolerated(result):
+        later_failure = _final_failure_after_tolerated_timeout(result)
+        if later_failure is not None:
+            return later_failure
         return (raw_outcome, raw_slot)
     if result.get("timeout", False):
         return ("timeout", raw_slot)
@@ -476,6 +515,8 @@ def _effective_boot_result(result: Dict[str, Any]) -> Tuple[str, Optional[str]]:
 
 def _effective_boot_cycle_is_final(result: Dict[str, Any]) -> bool:
     """Return whether ``_effective_boot_result`` resolves to the final boot cycle."""
+    if _followup_timeout_is_tolerated(result):
+        return _final_failure_after_tolerated_timeout(result) is not None
     if result.get("timeout", False):
         return False
     mba = result.get("multi_boot_analysis")
@@ -701,11 +742,14 @@ def result_recovered_after_failure(
     result: Dict[str, Any],
     expected_outcome: str = "success",
 ) -> bool:
-    """Return True when cycle 0 failed but the effective/final cycle recovered.
+    """Return True when a boot cycle failed in a row whose effective boot passed.
 
     Distinguishes transient recovery failures (for example ``['hard_fault',
-    'success']`` or ``['memory_checks_unmet', 'success']``) from permanent
-    bricks and from expected ``rollback_converged`` transitions.
+    'success']``, ``['memory_checks_unmet', 'success']`` or ``['success',
+    'hard_fault', 'success']``) from permanent bricks and from expected
+    ``rollback_converged`` transitions.  The failing cycle can be at any
+    position other than the effective one: every recorded cycle is judged,
+    and an unresolved follow-up timeout excuses only the cycle that timed out.
     """
     if result_is_invalidated_finding(result):
         return False
@@ -726,45 +770,67 @@ def result_recovered_after_failure(
         if isinstance(mba, dict)
         else ""
     )
+    availability_rc = rc_injection_availability_model(result)
+    effective_slot = _normalize_slot_name(eff_slot)
+
+    def _cycle_failed(outcome: str, slot: Optional[str], signals: Dict[str, Any]) -> bool:
+        if outcome in _INITIAL_FAILURE_OUTCOMES:
+            return True
+        if outcome == "bus_fault" and availability_rc:
+            return True
+        if outcome in {"wrong_image", "previous_image"} and slot == effective_slot:
+            return bool(
+                signals.get("memory_checks_ok") is False
+                or signals.get("config_checks_ok") is False
+                or signals.get("bootloader_integrity_ok") is False
+            )
+        return False
+
+    boot_cycles = result.get("boot_cycles")
+    effective_is_final = _effective_boot_cycle_is_final(result)
+    if isinstance(boot_cycles, list) and len(boot_cycles) >= 2:
+        # A skipped instruction is transient: under the security model a
+        # crash or hang on any boot it leaves behind is denial of service,
+        # like a crashed initial boot, not a finding.
+        dos_only = model == "security" and _base_fault_type_code(result) == "i"
+        effective_index = len(boot_cycles) - 1 if effective_is_final else 0
+        for index, cycle in enumerate(boot_cycles):
+            if index == effective_index or not isinstance(cycle, dict):
+                continue
+            if cycle_has_unresolved_timeout(cycle):
+                continue
+            outcome = str(cycle.get("boot_outcome") or "").strip().lower()
+            if dos_only and outcome in _INSTRUCTION_SKIP_DOS_OUTCOMES:
+                continue
+            signals = (
+                _initial_boot_signals(result) if index == 0 else cycle.get("signals")
+            )
+            if _cycle_failed(
+                outcome,
+                _normalize_slot_name(cycle.get("boot_slot")),
+                signals if isinstance(signals, dict) else {},
+            ):
+                return True
+        return mba_status in _RECOVERED_AFTER_FAILURE_STATUSES
     if mba_status == "rollback_converged":
         return False
     if mba_status in _RECOVERED_AFTER_FAILURE_STATUSES:
         return True
-    if not _effective_boot_cycle_is_final(result):
+    if not effective_is_final:
         return False
-    boot_cycles = result.get("boot_cycles")
-    if (
-        isinstance(boot_cycles, list)
-        and len(boot_cycles) >= 2
-        and isinstance(boot_cycles[0], dict)
-    ):
-        initial_outcome = str(boot_cycles[0].get("boot_outcome") or "").strip().lower()
-        initial_slot = _normalize_slot_name(boot_cycles[0].get("boot_slot"))
-    else:
-        initial_outcome = str(
-            result.get("initial_boot_outcome")
-            or (mba.get("initial_outcome") if isinstance(mba, dict) else None)
-            or result.get("boot_outcome")
-            or ""
-        ).strip().lower()
-        initial_slot = _normalize_slot_name(
-            result.get("initial_boot_slot")
-            or (mba.get("initial_slot") if isinstance(mba, dict) else None)
-            or result.get("boot_slot")
-        )
-    if initial_outcome in _INITIAL_FAILURE_OUTCOMES:
-        return True
-    if initial_outcome == "bus_fault" and rc_injection_availability_model(result):
-        return True
-    if initial_outcome in {"wrong_image", "previous_image"} and initial_slot == _normalize_slot_name(eff_slot):
-        init_signals = _initial_boot_signals(result)
-        if (
-            init_signals.get("memory_checks_ok") is False
-            or init_signals.get("config_checks_ok") is False
-            or init_signals.get("bootloader_integrity_ok") is False
-        ):
-            return True
-    return False
+    # Rows without per-cycle records carry only the initial and final boots.
+    initial_outcome = str(
+        result.get("initial_boot_outcome")
+        or (mba.get("initial_outcome") if isinstance(mba, dict) else None)
+        or result.get("boot_outcome")
+        or ""
+    ).strip().lower()
+    initial_slot = _normalize_slot_name(
+        result.get("initial_boot_slot")
+        or (mba.get("initial_slot") if isinstance(mba, dict) else None)
+        or result.get("boot_slot")
+    )
+    return _cycle_failed(initial_outcome, initial_slot, _initial_boot_signals(result))
 
 
 def result_issue_reasons(result: Dict[str, Any], expected_outcome: str) -> List[str]:

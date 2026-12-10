@@ -245,7 +245,7 @@ Aggregated fault-sweep counters, integrity checks, control baseline, and diagnos
 | `phase2_skip_reasons` | object | `diagnostic` | no | — | Reasons phase-2 cuts were skipped. |
 | `rc_injection` | object \\| null | `diagnostic` | no | — | Return-code injection summary. |
 | `read_fault` | object \\| null | `diagnostic` | no | — | Read-fault campaign summary. |
-| `recovered_after_failure_points` | integer | `diagnostic` | no | — | Points that recovered on a follow-up boot cycle. |
+| `recovered_after_failure_points` | integer | `diagnostic` | no | — | Issue points whose effective boot passed although another boot cycle failed. |
 | `recovery_coverage` | object \\| null | `diagnostic` | no | — | Recovery code-coverage summary. |
 | `recovery_state_search` | object \\| null | `diagnostic` | no | — | Recovery state-search summary (including stopped_reason, states_booted, worker_utilization). |
 | `region_breakdown` | object \\| null | `diagnostic` | no | — | Issue breakdown by flash/MRAM address region. |

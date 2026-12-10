@@ -16,6 +16,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from audit_report import compute_verdict, summarize_runtime_sweep  # noqa: E402
+from boot_cycle_analysis import analyze_boot_cycles  # noqa: E402
 from fault_classification import result_is_timeout, result_issue_reasons  # noqa: E402
 from profile_loader import ProfileError, load_profile  # noqa: E402
 from report_security_status import build_security_aggregate  # noqa: E402
@@ -369,3 +370,152 @@ def test_bus_fault_cycle0_with_followup_timeout_counts_timeout_and_documents_dos
     flagged_row = copy.deepcopy(fault_row)
     flagged_row["timeout"] = True
     assert result_is_timeout(flagged_row) is True
+
+
+def _rows_with_cycle_outcomes(outcomes: List[str]) -> List[Dict[str, Any]]:
+    """Return a clean control and one fault row whose cycles ended as given.
+
+    The fault row's top-level fields mirror cycle 0, its final fields mirror
+    the cycle analysis, and ``multi_boot_analysis`` comes from the real
+    analyzer, as in a sweep result.
+    """
+    cycles: List[Dict[str, Any]] = []
+    for index, outcome in enumerate(outcomes):
+        cycle: Dict[str, Any] = {
+            "cycle": index,
+            "boot_outcome": outcome,
+            "boot_slot": "exec" if outcome == "success" else None,
+            "signals": {"execution_observed": True},
+        }
+        if outcome == "timeout":
+            cycle["stop_reason"] = "wall_timeout(10s)"
+        cycles.append(cycle)
+    analysis = analyze_boot_cycles(cycles, len(cycles))
+    fault_row = {
+        "fault_at": 4,
+        "fault_type": "w",
+        "is_control": False,
+        "fault_injected": True,
+        "boot_outcome": cycles[0]["boot_outcome"],
+        "boot_slot": cycles[0]["boot_slot"],
+        "initial_boot_outcome": cycles[0]["boot_outcome"],
+        "initial_boot_slot": cycles[0]["boot_slot"],
+        "final_boot_outcome": analysis["final_outcome"],
+        "final_boot_slot": analysis["final_slot"],
+        "signals": dict(cycles[0]["signals"]),
+        "boot_cycles": cycles,
+        "multi_boot_analysis": analysis,
+    }
+    return [_two_cycle_hang_results()[0], fault_row]
+
+
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        ["success", "hard_fault", "timeout"],
+        ["success", "no_boot", "no_boot", "timeout"],
+        ["success", "timeout", "hard_fault", "success"],
+    ],
+)
+def test_tolerated_followup_timeout_still_reports_another_failing_cycle(
+    tmp_path: Path, outcomes: List[str]
+) -> None:
+    """The opt-in excuses the timed-out cycle, not a failure on another cycle."""
+    prof = load_profile(
+        _write_profile(
+            tmp_path,
+            {
+                "fault_sweep": {
+                    "boot_cycles": len(outcomes),
+                    "allow_followup_timeout": True,
+                }
+            },
+        )
+    )
+    rows = _rows_with_cycle_outcomes(outcomes)
+    annotate_result_checks(rows, prof, repo_root=ROOT)
+    fault_row = rows[1]
+
+    assert fault_row["multi_boot_analysis"]["status"] == "timeout"
+    assert fault_row["status"] == "cut_and_judged"
+    assert fault_row["followup_timeout_tolerated"] is True
+    assert fault_row["effective_outcome"] == "success"
+    assert result_is_timeout(fault_row) is False
+    assert result_issue_reasons(fault_row, "success") == ["recovered_after_failure"]
+
+    summary = summarize_runtime_sweep(rows, total_writes=10, profile=prof)
+    assert summary["timeout_points"] == 0
+    assert summary["issue_points"] == 1
+    assert summary["recovered_after_failure_points"] == 1
+    assert summary["tolerated_followup_timeouts"]["count"] == 1
+    assert compute_verdict(summary, prof.expect) == (
+        "FAIL \u2014 found 1 issue points (0 boot mismatches, "
+        "1 recovered after failure, 0 semantic, 0 invariant)"
+    )
+
+
+def test_tolerated_followup_timeout_does_not_hide_a_failing_last_cycle(
+    tmp_path: Path,
+) -> None:
+    """A concrete failure on the last cycle is the outcome of a tolerated row."""
+    prof = load_profile(
+        _write_profile(
+            tmp_path,
+            {"fault_sweep": {"boot_cycles": 3, "allow_followup_timeout": True}},
+        )
+    )
+    rows = _rows_with_cycle_outcomes(["success", "timeout", "hard_fault"])
+    annotate_result_checks(rows, prof, repo_root=ROOT)
+    fault_row = rows[1]
+
+    assert fault_row["status"] == "cut_and_judged"
+    assert fault_row["followup_timeout_tolerated"] is True
+    assert fault_row["followup_timeout_cycles"] == [1]
+    assert fault_row["effective_outcome"] == "hard_fault"
+    assert result_issue_reasons(fault_row, "success") == ["boot_outcome"]
+
+    summary = summarize_runtime_sweep(rows, total_writes=10, profile=prof)
+    assert summary["bricks"] == 1
+    assert summary["issue_points"] == 1
+    assert compute_verdict(summary, prof.expect) == (
+        "FAIL \u2014 found 1 issue points (1 boot mismatches, 0 semantic, 0 invariant)"
+    )
+
+
+def test_tolerated_followup_timeout_after_clean_cycles_still_passes(
+    tmp_path: Path,
+) -> None:
+    prof = load_profile(
+        _write_profile(
+            tmp_path,
+            {"fault_sweep": {"boot_cycles": 3, "allow_followup_timeout": True}},
+        )
+    )
+    rows = _rows_with_cycle_outcomes(["success", "success", "timeout"])
+    annotate_result_checks(rows, prof, repo_root=ROOT)
+    assert rows[1]["effective_outcome"] == "success"
+    assert result_issue_reasons(rows[1], "success") == []
+    summary = summarize_runtime_sweep(rows, total_writes=10, profile=prof)
+    assert summary["issue_points"] == 0
+    assert compute_verdict(summary, prof.expect) == "PASS"
+
+
+def test_default_followup_timeout_keeps_an_earlier_failing_cycle_as_a_finding(
+    tmp_path: Path,
+) -> None:
+    """Without the opt-in the row is unverified and the failing cycle is still counted."""
+    prof = load_profile(_write_profile(tmp_path, {"fault_sweep": {"boot_cycles": 3}}))
+    rows = _rows_with_cycle_outcomes(["success", "hard_fault", "timeout"])
+    annotate_result_checks(rows, prof, repo_root=ROOT)
+    fault_row = rows[1]
+
+    assert fault_row["status"] == "infrastructure_failure"
+    assert fault_row["error_kind"] == "followup_timeout"
+    assert result_issue_reasons(fault_row, "success") == ["recovered_after_failure"]
+
+    summary = summarize_runtime_sweep(rows, total_writes=10, profile=prof)
+    assert summary["timeout_points"] == 1
+    assert summary["issue_points"] == 1
+    assert compute_verdict(summary, prof.expect).startswith(
+        "FAIL \u2014 campaign incomplete: 1 fault point(s) timed out"
+    )
