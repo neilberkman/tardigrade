@@ -1,13 +1,21 @@
 from __future__ import annotations
 
 import ast
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 
 ROOT = Path(__file__).resolve().parents[1]
-RUNTIME = ROOT / "scripts" / "run_runtime_fault_sweep.py"
+SCRIPTS = ROOT / "scripts"
+RUNTIME = SCRIPTS / "run_runtime_fault_sweep.py"
 FIXTURE = ROOT / "examples" / "recovery_vector_fault"
+
+# The runtime script puts its own directory on sys.path when it is loaded. A
+# function extracted from it runs without that step and still imports the
+# script's sibling modules, such as success_checks, when it is called.
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
 
 
 def _load_runtime_function(name: str, namespace: dict):
@@ -501,9 +509,6 @@ def test_runtime_erased_vector_and_real_lockup_classify_identically():
 
 
 def test_erased_vector_fixture_loads_and_targets_erased_reset_and_hardfault():
-    import sys
-
-    sys.path.insert(0, str(ROOT / "scripts"))
     from profile_loader import load_profile
 
     profile = load_profile(FIXTURE / "profile_erased_vector.yaml", strict=True)
