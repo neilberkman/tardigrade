@@ -81,7 +81,7 @@ and trace fixtures for engine validation and self-testing:
 | `nxboot_style`           | Modeled nxboot family for adapter/probe/invariant development      |
 | `esp_idf_ota`            | Standalone model of ESP-IDF OTA slot-selection behavior            |
 | `bootloader_self_update` | Bootloader-region integrity and self-update fault modeling         |
-| `nvs_config_migration`   | Config/NVS-region corruption and migration validation              |
+| [NVS configuration](../examples/nvs_config_migration/README.md) | Detects modeled interrupted configuration updates after boot |
 | `firmware_otp_harness`   | OTP programming and fuse-fault validation                          |
 | `cbmc_bridge`            | Formal-counterexample and crash-input conversion fixtures          |
 | `fuzzer_harness`         | End-to-end parser fuzzing and regression-profile example           |

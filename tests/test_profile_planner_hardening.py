@@ -499,11 +499,23 @@ memory:
 """
             )
 
-    def test_nvs_example_generates_variants_without_attribute_error(self) -> None:
-        profile = load_profile(ROOT / "examples/nvs_config_migration/profile.yaml")
-        plan = build_fault_plan(profile, CalibrationInputs(max_writes=2))
-        nvs_codes = [code for code in plan.fault_types_list or [] if code.startswith("nv:")]
-        self.assertEqual(nvs_codes, ["nv:{}".format(i) for i in range(8)])
+    def test_nvs_example_plans_interrupted_config_updates_without_calibration(self) -> None:
+        profile = load_profile(ROOT / "examples/nvs_config_migration/profile.yaml", strict=True)
+        plan = build_fault_plan(profile, CalibrationInputs(max_writes=0), quick=True)
+        self.assertEqual(plan.fault_types_list, ["nv:0", "nv:1"])
+        self.assertEqual(profile.expect.required_issue_reasons, ["config_check"])
+
+        region = profile.nvs_region
+        baseline = {write.address: write.u32 for write in profile.pre_boot_state}
+        checks = profile.success_criteria.config_checks
+        self.assertEqual(len(checks), 3)
+        self.assertTrue(all(check.evaluate(baseline[check.address]) for check in checks))
+        variants = profile.fault_sweep.nvs_corruption.variant_specs()
+        for cut_index, variant in enumerate(variants, start=1):
+            self.assertEqual(variant["mode"], "truncate")
+            self.assertEqual(region.address + variant["truncate_offset"], checks[cut_index].address)
+            # The completed prefix is valid, and the zero-filled tail is rejected.
+            self.assertTrue(all(not check.evaluate(0) for check in checks[cut_index:]))
 
     def test_nvs_tuning_values_drive_plan_and_runtime_transport(self) -> None:
         profile = self._load(

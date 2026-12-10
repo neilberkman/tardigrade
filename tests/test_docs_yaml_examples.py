@@ -15,6 +15,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import pytest
 import yaml
+from elftools.elf.elffile import ELFFile
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -729,3 +730,26 @@ def test_docs_yaml_examples_pass_runtime_validation(block: DocYamlBlock, tmp_pat
         repo_root=tmp_path,
     )
     assert loaded.name
+
+
+def test_shipped_nvs_example_has_boot_vectors_and_a_separate_config_region() -> None:
+    profile = profile_loader.load_profile(
+        ROOT / "examples/nvs_config_migration/profile.yaml",
+        strict=True,
+        validate_runtime=True,
+        repo_root=ROOT,
+    )
+    with Path(profile.resolve_path(ROOT, profile.bootloader_elf)).open("rb") as firmware:
+        elf = ELFFile(firmware)
+        vectors = elf.get_section_by_name(".isr_vector")
+        assert vectors is not None
+        assert vectors["sh_addr"] == profile.bootloader_entry
+        stack, reset = struct.unpack_from("<II", vectors.data())
+        assert profile.memory.sram_start < stack <= profile.memory.sram_end
+        assert reset & 1 and reset == elf["e_entry"]
+
+    region = profile.nvs_region
+    for slot in profile.memory.slots.values():
+        assert region.address + region.size <= slot.base or slot.base + slot.size <= region.address
+    for check in profile.success_criteria.config_checks:
+        assert region.address <= check.address <= region.address + region.size - 4
