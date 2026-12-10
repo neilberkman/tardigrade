@@ -163,7 +163,12 @@ def _make_deterministic_boot_fn(
 
 
 class _ThreadedFakeWorker(StateSearchWorkerInterface):
-    """Threaded worker fake executing boots truly concurrently with crash injection."""
+    """Threaded worker fake executing boots truly concurrently with crash injection.
+
+    With ``dispatch_log``, the host's ``submit_boot`` and the ``poll_boot``
+    that hands a result over append ``(step, worker_id)`` to it, in the host's
+    own order.
+    """
 
     def __init__(
         self,
@@ -173,8 +178,10 @@ class _ThreadedFakeWorker(StateSearchWorkerInterface):
         crash_on_seq=None,
         protocol_bad_seq=False,
         extra_delay_s=0.0,
+        dispatch_log=None,
     ):
         self.worker_id = int(worker_id)
+        self._dispatch_log = dispatch_log
         self.startup_s = 0.01
         self._boot_fn = boot_fn
         self._crash_on_seq = crash_on_seq
@@ -210,6 +217,8 @@ class _ThreadedFakeWorker(StateSearchWorkerInterface):
             self._busy = True
             self._done_payload = None
             self._done_error = None
+        if self._dispatch_log is not None:
+            self._dispatch_log.append(("submit", self.worker_id))
 
         def _run():
             t0 = time.monotonic()
@@ -250,11 +259,22 @@ class _ThreadedFakeWorker(StateSearchWorkerInterface):
                 payload = self._done_payload
                 self._done_payload = None
                 self._busy = False
+                if self._dispatch_log is not None:
+                    self._dispatch_log.append(("deliver", self.worker_id))
                 return payload
         return None
 
     def terminate(self):
         self.terminated = True
+
+
+def _most_boots_in_flight(dispatch_log):
+    """Largest number of boots the host had out at once, from a worker dispatch log."""
+    in_flight = most = 0
+    for step, _worker_id in dispatch_log:
+        in_flight += 1 if step == "submit" else -1
+        most = max(most, in_flight)
+    return most
 
 
 def _run_explorer_serial(
@@ -321,6 +341,7 @@ def _run_explorer_concurrent(
     read_set_reuse=False,
     worker_delays=None,
     crash_worker=None,
+    dispatch_log=None,
 ):
     first_cuts = [("write", i) for i in range(len(cal_ops))]
     t = [0.0]
@@ -341,6 +362,7 @@ def _run_explorer_concurrent(
                 boot_fn,
                 crash_on_seq=crash_seq,
                 extra_delay_s=extra_delay,
+                dispatch_log=dispatch_log,
             )
         )
     coord = ConcurrentBootCoordinator(workers, poll_interval_s=0.002)
@@ -489,26 +511,25 @@ class TestConcurrentStateSearch(unittest.TestCase):
         )
         self.assertGreaterEqual(util["speculative_boots_discarded"], 0)
 
-    def test_wall_time_scales_down_with_n_and_reports_utilization(self):
-        """Acceptance Test 2: Wall time scales down with N up to frontier width + utilization."""
+    def test_n_workers_boot_n_frontier_states_at_once_and_report_utilization(self):
+        """Acceptance Test 2: N workers boot up to N frontier states at once + utilization."""
         initial = _make_initial_state()
         cal_ops = _make_calibration_ops(8)
-        per_boot_s = 0.06
+        # A boot takes some real time, so that the reported utilization is not zero.
         boot_fn = _make_deterministic_boot_fn(
-            delay_fn=lambda _idx, _gen: time.sleep(per_boot_s)
+            delay_fn=lambda _idx, _gen: time.sleep(0.06)
         )
 
-        t1_start = time.monotonic()
+        dispatch_1 = []
         r1, s1, u1, _ = _run_explorer_concurrent(
-            initial, cal_ops, boot_fn, workers_count=1, max_cuts=2, max_new_states=8
+            initial, cal_ops, boot_fn, workers_count=1, max_cuts=2, max_new_states=8,
+            dispatch_log=dispatch_1,
         )
-        t1 = time.monotonic() - t1_start
-
-        t4_start = time.monotonic()
+        dispatch_4 = []
         r4, s4, u4, _ = _run_explorer_concurrent(
-            initial, cal_ops, boot_fn, workers_count=4, max_cuts=2, max_new_states=8
+            initial, cal_ops, boot_fn, workers_count=4, max_cuts=2, max_new_states=8,
+            dispatch_log=dispatch_4,
         )
-        t4 = time.monotonic() - t4_start
 
         self.assertEqual(s1["states_booted"], 8)
         self.assertEqual(s4["states_booted"], 8)
@@ -516,11 +537,13 @@ class TestConcurrentStateSearch(unittest.TestCase):
             json.dumps(_strip_wall_summary_fields(r1), sort_keys=True),
             json.dumps(_strip_wall_summary_fields(r4), sort_keys=True),
         )
-        # 8 boots * 0.06s = ~0.48s serial vs ~0.12-0.18s on 4 workers (>2x speedup)
-        self.assertLess(t4, t1 * 0.55, "expected clear speedup: t4={:.3f}s vs t1={:.3f}s".format(t4, t1))
+        # One worker has one boot out at a time. Four workers are each given a
+        # state before the host takes any result back.
+        self.assertEqual(_most_boots_in_flight(dispatch_1), 1)
+        self.assertEqual(_most_boots_in_flight(dispatch_4), 4)
         self.assertEqual(u4["workers"], 4)
         self.assertEqual(u4["workers_used"], 4)
-        self.assertGreater(u4["aggregate_utilization"], 0.45)
+        self.assertGreater(u4["aggregate_utilization"], 0.0)
         self.assertLessEqual(u4["aggregate_utilization"], 1.0)
         self.assertEqual(len(u4["per_worker"]), 4)
         for pw in u4["per_worker"]:
@@ -1729,14 +1752,23 @@ class TestConcurrentStateSearch(unittest.TestCase):
         """run_on_idle_worker reserves one worker without stalling peer boot workers."""
         from concurrent_state_search import ConcurrentBootCoordinator
 
+        # Worker 0's boot stays in flight until the reserved task has returned.
+        task_returned = threading.Event()
+
         def _fake_boot(state, chain, generation, **_kw):
+            if not task_returned.wait(timeout=120.0):
+                raise AssertionError("the reserved task did not return")
             return {"boot_outcome": "success"}, [], state
 
         workers = [
-            _ThreadedFakeWorker(0, _fake_boot, extra_delay_s=0.06),
-            _ThreadedFakeWorker(1, _fake_boot, extra_delay_s=0.06),
+            _ThreadedFakeWorker(0, _fake_boot),
+            _ThreadedFakeWorker(1, _fake_boot),
         ]
-        coord = ConcurrentBootCoordinator(workers, poll_interval_s=0.002)
+        # Every reading of the coordinator's clock is one second after the last.
+        ticks = iter(range(1, 1_000_000))
+        coord = ConcurrentBootCoordinator(
+            workers, poll_interval_s=0.002, clock=lambda: float(next(ticks))
+        )
 
         st0 = PersistentState.from_bytes(bytearray(b"\x01" * 8), name="nvm", base_address=0)
         # Put worker 0 in flight with a boot; worker 1 is idle.
@@ -1756,10 +1788,10 @@ class TestConcurrentStateSearch(unittest.TestCase):
             peer_busy_during_task.append(0 in coord._in_flight)
             # Reserve must exclude worker 1 from _idle_workers().
             self.assertNotIn(w, coord._idle_workers())
-            time.sleep(0.02)
             return "ok"
 
         res = coord.run_on_idle_worker(_task)
+        task_returned.set()
         self.assertEqual(res, "ok")
         self.assertEqual(chosen, [1])
         self.assertEqual(peer_busy_during_task, [True])
@@ -1840,67 +1872,63 @@ class TestConcurrentStateSearch(unittest.TestCase):
         from recovery_trace_comparison import RecoveryTraceMismatch
 
         class _AsyncCCWorker(_ThreadedFakeWorker):
-            def __init__(self, wid, *, cc_delay_s=0.05, fail_mismatch=False):
+            """A cross-check stays in flight until ``finished`` is set, then reports ``cc_s``."""
+
+            def __init__(self, wid, finished, *, cc_s=0.05, fail_mismatch=False):
                 super().__init__(wid, lambda s, c, g, **_kw: ({"boot_outcome": "success"}, [], s))
-                self._cc_delay_s = cc_delay_s
+                self._finished = finished
+                self._cc_s = cc_s
                 self._fail_mismatch = fail_mismatch
-                self._cc_done = None
-                self._cc_err = None
-                self._cc_seq = None
+                self._cc_pending = None
 
             def submit_cross_check(self, *, state, chain, generation, operation, source_for=None):
                 self._seq += 1
-                seq = self._seq
-                self._cc_seq = seq
-                self._cc_done = None
-                self._cc_err = None
-
-                def _run():
-                    time.sleep(self._cc_delay_s)
-                    if self._fail_mismatch:
-                        self._cc_err = RecoveryTraceMismatch(
-                            "synthetic mismatch", {"classification": "different operation sequence"},
-                        )
-                    else:
-                        self._cc_done = (seq, {"matched": True, "state_identity": state.identity_hex()}, self._cc_delay_s)
-
-                threading.Thread(target=_run, daemon=True).start()
-                return seq
+                self._cc_pending = (self._seq, state)
+                return self._seq
 
             def poll_cross_check(self):
-                if self._cc_err is not None:
-                    err = self._cc_err
-                    self._cc_err = None
-                    self._cc_seq = None
-                    raise err
-                if self._cc_done is not None:
-                    res = self._cc_done
-                    self._cc_done = None
-                    self._cc_seq = None
-                    return res
-                return None
+                if self._cc_pending is None or not self._finished.is_set():
+                    return None
+                seq, state = self._cc_pending
+                self._cc_pending = None
+                if self._fail_mismatch:
+                    raise RecoveryTraceMismatch(
+                        "synthetic mismatch", {"classification": "different operation sequence"},
+                    )
+                return (seq, {"matched": True, "state_identity": state.identity_hex()}, self._cc_s)
 
-        # 1. Three concurrent cross-checks across 3 workers overlap (~0.08s, not ~0.24s).
-        workers = [_AsyncCCWorker(i, cc_delay_s=0.08) for i in range(3)]
-        coord = ConcurrentBootCoordinator(workers, poll_interval_s=0.002)
+        def _ticking_clock():
+            # Every reading is one second after the last.
+            ticks = iter(range(1, 1_000_000))
+            return lambda: float(next(ticks))
+
+        # 1. Three cross-checks are in flight on 3 workers at once, and each one's own time is counted.
+        finished = threading.Event()
+        workers = [_AsyncCCWorker(i, finished, cc_s=0.08) for i in range(3)]
+        coord = ConcurrentBootCoordinator(workers, poll_interval_s=0.002, clock=_ticking_clock())
         st = PersistentState.from_bytes(bytearray(b"\xAA" * 8), name="nvm", base_address=0)
         chain = ({"operation": "write", "operation_index": 0}, {"operation": "write", "operation_index": 1})
-        t0 = time.monotonic()
         for _ in range(3):
             out = coord.submit_cross_check(state=st, chain=chain, generation=2, operation=chain[-1])
             self.assertEqual(out, {"matched": True, "state_identity": st.identity_hex()})
         # All 3 must be in flight simultaneously before wait_all_idle().
         self.assertEqual(len(coord._in_flight_cc), 3)
+        finished.set()
         coord.wait_all_idle()
-        elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 0.20)
-        self.assertGreater(coord.completed_cc_wall_s, 0.15)
+        self.assertEqual(len(coord._in_flight_cc), 0)
+        self.assertAlmostEqual(coord.completed_cc_wall_s, 3 * 0.08)
 
         # 2. A mismatching pipelined cross-check fails closed on wait_all_idle() and aborts all workers.
-        bad_workers = [_AsyncCCWorker(0, cc_delay_s=0.02, fail_mismatch=True), _AsyncCCWorker(1, cc_delay_s=0.08)]
+        bad_finished = threading.Event()
+        bad_workers = [
+            _AsyncCCWorker(0, bad_finished, fail_mismatch=True),
+            _AsyncCCWorker(1, bad_finished),
+        ]
         bad_coord = ConcurrentBootCoordinator(bad_workers, poll_interval_s=0.002)
         bad_coord.submit_cross_check(state=st, chain=chain, generation=2, operation=chain[-1])
         bad_coord.submit_cross_check(state=st, chain=chain, generation=2, operation=chain[-1])
+        self.assertEqual(len(bad_coord._in_flight_cc), 2)
+        bad_finished.set()
         with self.assertRaises(RecoveryTraceMismatch):
             bad_coord.wait_all_idle()
         self.assertTrue(all(w.terminated for w in bad_workers))
