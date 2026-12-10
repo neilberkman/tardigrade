@@ -2112,9 +2112,15 @@ def validate_parsed_args(
             )
         args._progress_stall_explicit = args.progress_stall_timeout_s is not None
         if args.progress_stall_timeout_s is None:
-            args.progress_stall_timeout_s = parse_env_float(
-                "OTA_PROGRESS_STALL_TIMEOUT_S", default=20.0
+            env_stall_timeout = parse_env_float(
+                "OTA_PROGRESS_STALL_TIMEOUT_S", default=None
             )
+            args._progress_stall_env_explicit = env_stall_timeout is not None
+            args.progress_stall_timeout_s = (
+                env_stall_timeout if env_stall_timeout is not None else 20.0
+            )
+        else:
+            args._progress_stall_env_explicit = False
         if args.renode_remote_server_dir is None:
             args.renode_remote_server_dir = os.environ.get(
                 "RENODE_REMOTE_SERVER_DIR", ""
@@ -2629,6 +2635,7 @@ _FAULT_PHASE_ONLY_CALIBRATION_ROBOT_VARS = frozenset((
     "PHASE2_WALL_TIMEOUT_S",
     "POSTMORTEM_LAYOUT_B64",
     "PROGRESS_STALL_TIMEOUT_S",
+    "PROGRESS_STALL_TIMEOUT_CONFIGURED",
     "RC_INJECTION_REQUIRE_APPLIED",
     "RC_INJECTION_RETURN_REGISTER",
     "RC_INJECTION_RETURN_VALUE",
@@ -3438,22 +3445,55 @@ def _cleanup_generated_robot_files(robot_vars: List[str]) -> None:
                     pass
 
 
+def _resolve_progress_stall_timeout(
+    args: argparse.Namespace,
+    profile: ProfileConfig,
+    argv: Optional[Iterable[str]] = None,
+) -> Tuple[float, bool]:
+    """Return ``(stall_timeout_s, configured)`` with precedence CLI > profile > env > default."""
+    cli_argv = sys.argv if argv is None else argv
+    cli_explicitly_set = bool(
+        getattr(args, "_progress_stall_explicit", False)
+        or any(str(a).startswith("--progress-stall-timeout") for a in cli_argv)
+    )
+    if cli_explicitly_set:
+        return float(args.progress_stall_timeout_s), True
+    profile_stall = profile.fault_sweep.progress_stall_timeout_s
+    if profile_stall is not None:
+        return float(profile_stall), True
+    env_explicitly_set = bool(getattr(args, "_progress_stall_env_explicit", False))
+    if env_explicitly_set:
+        return float(args.progress_stall_timeout_s), True
+    return float(args.progress_stall_timeout_s), False
+
+
 def _common_robot_vars(
     profile: ProfileConfig,
     repo_root: Path,
     *,
     evaluation_mode: str,
     stall_timeout: float,
+    stall_timeout_configured: Optional[bool] = None,
     extra_robot_vars: List[str],
 ) -> List[str]:
     # Overlay child-run variables by key so a follow-up's N-1 transport value
     # replaces the resolved candidate default rather than relying on Robot's
     # duplicate-variable precedence.
+    if stall_timeout_configured is None:
+        stall_timeout_configured = (
+            profile.fault_sweep.progress_stall_timeout_s is not None
+        )
     robot_vars = merge_robot_vars(profile.robot_vars(repo_root), list(extra_robot_vars))
-    robot_vars.append("EVALUATION_MODE:{}".format(evaluation_mode))
-    robot_vars.append("PROGRESS_STALL_TIMEOUT_S:{:.6f}".format(stall_timeout))
-    robot_vars.append(
-        "EXPECT_CONTROL_OUTCOME:{}".format(profile.expect.control_outcome)
+    robot_vars = merge_robot_vars(
+        robot_vars,
+        [
+            "EVALUATION_MODE:{}".format(evaluation_mode),
+            "PROGRESS_STALL_TIMEOUT_S:{:.6f}".format(stall_timeout),
+            "PROGRESS_STALL_TIMEOUT_CONFIGURED:{}".format(
+                "true" if stall_timeout_configured else "false"
+            ),
+            "EXPECT_CONTROL_OUTCOME:{}".format(profile.expect.control_outcome),
+        ],
     )
     return robot_vars
 
@@ -3461,12 +3501,13 @@ def _common_robot_vars(
 def _multi_component_campaign_robot_vars(
     extra_robot_vars: List[str],
     stall_timeout: float,
+    stall_timeout_configured: bool = False,
 ) -> List[str]:
     """Return only profile-independent variables for component overlays."""
-    return merge_robot_vars(
-        extra_robot_vars,
-        ["PROGRESS_STALL_TIMEOUT_S:{:.6f}".format(stall_timeout)],
-    )
+    overlay = ["PROGRESS_STALL_TIMEOUT_S:{:.6f}".format(stall_timeout)]
+    if stall_timeout_configured:
+        overlay.append("PROGRESS_STALL_TIMEOUT_CONFIGURED:true")
+    return merge_robot_vars(extra_robot_vars, overlay)
 
 
 def run_state_fuzz_campaign(
@@ -3479,6 +3520,7 @@ def run_state_fuzz_campaign(
     renode_remote_server_dir: str,
     evaluation_mode: str,
     stall_timeout: float,
+    stall_timeout_configured: Optional[bool] = None,
     extra_robot_vars: List[str],
     keep_run_artifacts: bool,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
@@ -3515,6 +3557,7 @@ def run_state_fuzz_campaign(
             repo_root,
             evaluation_mode=evaluation_mode,
             stall_timeout=stall_timeout,
+            stall_timeout_configured=stall_timeout_configured,
             extra_robot_vars=extra_robot_vars,
         )
         try:
@@ -3576,8 +3619,11 @@ def _build_fuzz_audit_command(
         str(getattr(args, "_workers_sentinel", None) or args.workers),
         "--max-batch-points",
         str(args.max_batch_points),
-        "--progress-stall-timeout-s",
-        str(args.progress_stall_timeout_s),
+        *(
+            ["--progress-stall-timeout-s", str(args.progress_stall_timeout_s)]
+            if getattr(args, "_progress_stall_explicit", False)
+            else []
+        ),
         "--no-assert-verdict",
         "--no-assert-control-boots",
     ]
@@ -4884,19 +4930,21 @@ def _main_single(
         renode_test = ensure_tool(args.renode_test)
 
         # Stall timeout: CLI overrides profile, profile overrides env/default.
-        stall_timeout = args.progress_stall_timeout_s
-        cli_explicitly_set = bool(
+        stall_timeout, stall_timeout_configured = _resolve_progress_stall_timeout(
+            args, profile
+        )
+        campaign_stall_configured = bool(
             getattr(args, "_progress_stall_explicit", False)
             or any(a.startswith("--progress-stall-timeout") for a in sys.argv)
+            or getattr(args, "_progress_stall_env_explicit", False)
         )
-        if not cli_explicitly_set and profile.fault_sweep.progress_stall_timeout_s is not None:
-            stall_timeout = profile.fault_sweep.progress_stall_timeout_s
         extra_robot_vars = parse_robot_vars(args.robot_var)
         robot_vars = _common_robot_vars(
             profile,
             repo_root,
             evaluation_mode=eval_mode,
             stall_timeout=stall_timeout,
+            stall_timeout_configured=stall_timeout_configured,
             extra_robot_vars=extra_robot_vars,
         )
         if profile.is_multi_component and (
@@ -5010,6 +5058,7 @@ def _main_single(
                 robot_vars_base=_multi_component_campaign_robot_vars(
                     extra_robot_vars,
                     stall_timeout,
+                    stall_timeout_configured=campaign_stall_configured,
                 ),
                 work_dir=work_dir,
                 renode_remote_server_dir=args.renode_remote_server_dir,
@@ -5223,6 +5272,9 @@ def _main_single(
                     repo_root,
                     evaluation_mode=eval_mode,
                     stall_timeout=min(float(stall_timeout), 10.0),
+                    stall_timeout_configured=(
+                        stall_timeout_configured or float(stall_timeout) > 10.0
+                    ),
                     extra_robot_vars=extra_robot_vars,
                 ),
             )
@@ -6570,6 +6622,7 @@ def _main_single(
                 renode_remote_server_dir=args.renode_remote_server_dir,
                 evaluation_mode=eval_mode,
                 stall_timeout=stall_timeout,
+                stall_timeout_configured=stall_timeout_configured,
                 extra_robot_vars=extra_robot_vars,
                 keep_run_artifacts=args.keep_run_artifacts,
             )
