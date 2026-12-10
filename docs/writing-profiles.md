@@ -2499,8 +2499,12 @@ absent path (including an out-of-range list index or missing `state_probe`
 output) fails closed with `semantic_observation_failures`: on a non-timed-out
 faulted row this records the `semantic_observation` issue reason and counts as
 an issue point in `issue_points` and `security_aggregate` (causing a clean
-audit to `FAIL`); in `control` scope it sets `effective_outcome: checks_failed`
-and fails control checks. In addition to exact dotted-path equality,
+audit to `FAIL`); in `control` scope it records the same issue reason on the
+control row, sets `effective_outcome: checks_failed` and
+`summary.runtime_sweep.control.issue_count`, and makes the report verdict
+`FAIL — control checks failed`, exactly as a control assertion mismatch does
+(`security_aggregate.status` is not `CLEAN`, and `tardigrade report --rejudge`
+reaches the same verdict). In addition to exact dotted-path equality,
 `allowed_keys_under` (and its `forbidden_prefix_except` alias) enforces
 prefix-scoped key whitelists across `control`, `faulted`, `all_cycles`,
 `clean_phases`, and named phases so unexpected keys appearing beneath a

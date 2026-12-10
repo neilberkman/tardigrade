@@ -180,7 +180,7 @@ def test_item420_list_index_out_of_range_affects_only_missing_row(tmp_path: Path
     assert verdict.startswith("FAIL")
 
 
-def test_item420_control_scope_absent_path_preserves_control_handling_and_timeout_not_issue(tmp_path: Path) -> None:
+def test_item420_control_scope_absent_path_fails_control_checks_and_timeout_not_issue(tmp_path: Path) -> None:
     profile = load_profile(
         _write_profile(
             tmp_path,
@@ -218,13 +218,98 @@ def test_item420_control_scope_absent_path_preserves_control_handling_and_timeou
     rows = [ctrl, timed_out]
     annotate_result_checks(rows, profile)
 
-    # Control scope keeps existing control handling: checks_failed + observation failure, not a faulted issue reason.
+    # An absent control path is a failed control check, like a control assertion mismatch.
     assert ctrl["effective_outcome"] == "checks_failed"
     assert len(ctrl.get("semantic_observation_failures", [])) == 1
-    assert result_issue_reasons(ctrl, "success") == []
+    assert result_issue_reasons(ctrl, "success") == ["semantic_observation"]
 
     # Timed-out faulted row is not turned into a semantic_observation issue.
     assert result_issue_reasons(timed_out, "success") == []
+
+
+_CONTROL_ASSERTION_PROFILE = """
+    schema_version: 1
+    name: control_assertion_scope
+    description: control semantic assertion scope
+    platform: platforms/cortex_m4_flash_fast.repl
+    bootloader:
+      elf: examples/vulnerable_ota/firmware.elf
+      entry: 0x10000000
+    memory:
+      sram: { start: 0x20000000, end: 0x20020000 }
+      write_granularity: 4
+      slots:
+        exec: { base: 0x10000000, size: 0x1000 }
+        staging: { base: 0x10001000, size: 0x1000 }
+    images:
+      staging: examples/vulnerable_ota/firmware.bin
+    success_criteria:
+      vtor_in_slot: exec
+    semantic_assertions:
+      control:
+        semantic_state.records.key1: 1
+    expect:
+      should_find_issues: false
+"""
+
+
+@pytest.mark.parametrize(
+    ("control_state", "failure_field"),
+    [
+        ({}, "semantic_observation_failures"),
+        ({"records": {"key1": 2}}, "semantic_assertion_failures"),
+    ],
+)
+def test_control_semantic_path_missing_or_mismatched_fails_the_report_verdict(
+    tmp_path: Path, control_state: dict, failure_field: str
+) -> None:
+    """A control assertion that cannot be observed fails like one that mismatches."""
+    profile = load_profile(_write_profile(tmp_path, _CONTROL_ASSERTION_PROFILE))
+    control = _clean_control()
+    control["semantic_state"] = control_state
+    rows = [control] + [_faulted_row(i) for i in range(4)]
+    annotate_result_checks(rows, profile)
+    assert control[failure_field]
+
+    summary = summarize_runtime_sweep(
+        rows,
+        total_writes=4,
+        expected_fault_points=4,
+        profile=profile,
+        calibration_coverage={"status": "slot_activity", "reason": "ok"},
+    )
+    assert summary["issue_points"] == 0
+    assert summary["control"]["effective_outcome"] == "checks_failed"
+    assert summary["control"]["issue_count"] == 1
+    assert summary["control"][failure_field]
+
+    verdict = compute_verdict(summary, profile.expect)
+    assert verdict == "FAIL \u2014 control checks failed"
+    aggregate = build_security_aggregate(
+        {
+            "summary": {"runtime_sweep": summary},
+            "verdict": verdict,
+            "expect": {"should_find_issues": False, "control_outcome": "success"},
+        }
+    )
+    assert aggregate["status"] != "CLEAN"
+
+
+def test_control_semantic_path_present_and_matching_passes(tmp_path: Path) -> None:
+    profile = load_profile(_write_profile(tmp_path, _CONTROL_ASSERTION_PROFILE))
+    control = _clean_control()
+    control["semantic_state"] = {"records": {"key1": 1}}
+    rows = [control] + [_faulted_row(i) for i in range(4)]
+    annotate_result_checks(rows, profile)
+    summary = summarize_runtime_sweep(
+        rows,
+        total_writes=4,
+        expected_fault_points=4,
+        profile=profile,
+        calibration_coverage={"status": "slot_activity", "reason": "ok"},
+    )
+    assert summary["control"]["issue_count"] == 0
+    assert compute_verdict(summary, profile.expect) == "PASS"
 
 
 # ---------------------------------------------------------------------------

@@ -411,3 +411,108 @@ def test_rejudge_reapplies_success_criteria_and_invariant_config(tmp_path: Path)
         )
     assert "runtime_sweep_results[0]" in str(exc_info.value)
     assert "signals.pc_ok" in str(exc_info.value)
+
+
+def test_rejudge_fails_a_report_whose_control_assertion_path_is_absent(tmp_path: Path):
+    """An unobservable ``semantic_assertions.control`` path fails the saved and the rejudged verdict."""
+    profile_dict = _base_profile_dict()
+    profile_dict.pop("invariants")
+    profile_dict.pop("invariant_config")
+    profile_dict["success_criteria"] = {"vtor_in_slot": "exec"}
+    profile_dict["semantic_assertions"] = {
+        "control": {"semantic_state.records.key1": 1}
+    }
+    profile_dict["expect"] = {"should_find_issues": False, "mode": "regression"}
+    profile_path = tmp_path / "p.yaml"
+    profile_path.write_text(yaml.safe_dump(profile_dict, sort_keys=False), encoding="utf-8")
+    profile = load_profile(profile_path, repo_root=ROOT)
+
+    def _signals() -> dict:
+        return {"vtor": "0x10100000", "vtor_ok": True, "expectations_met": True}
+
+    rows = [
+        {
+            "is_control": True,
+            "fault_at": -1,
+            "fault_requested": -1,
+            "fault_type": "control",
+            "fault_injected": False,
+            "boot_outcome": "success",
+            "boot_slot": "exec",
+            "semantic_state": {"records": {}},
+            "signals": _signals(),
+        }
+    ]
+    for index in range(2):
+        rows.append(
+            {
+                "point_id": "w[{}]".format(index),
+                "fault_at": index,
+                "fault_requested": index,
+                "fault_type": "w",
+                "fault_injected": True,
+                "is_control": False,
+                "boot_outcome": "success",
+                "boot_slot": "exec",
+                "semantic_state": {"records": {}},
+                "signals": _signals(),
+            }
+        )
+    annotate_result_checks(rows, profile, repo_root=ROOT)
+    sweep_summary = summarize_runtime_sweep(
+        rows,
+        total_writes=4,
+        profile=profile,
+        expected_fault_points=2,
+        expected_control_points=1,
+        planned_fault_types=["w", "w"],
+        repo_root=ROOT,
+        calibration_coverage={"status": "slot_activity", "reason": "ok"},
+    )
+    verdict = compute_verdict(sweep_summary, profile.expect)
+    assert verdict == "FAIL \u2014 control checks failed"
+    report = {
+        "engine": "renode-test",
+        "profile": profile.name,
+        "profile_path": str(profile_path),
+        "schema_version": 1,
+        "calibrated_writes": 4,
+        "fault_points_tested": 2,
+        "verdict": verdict,
+        "expect": {
+            "should_find_issues": False,
+            "mode": "regression",
+            "control_outcome": "success",
+            "findings_per_mode": False,
+            "points": {},
+        },
+        "runtime_sweep_plan": [
+            {"fault_at": 0, "fault_type": "w", "torn_word_mode": None},
+            {"fault_at": 1, "fault_type": "w", "torn_word_mode": None},
+        ],
+        "runtime_sweep_results": rows,
+        "summary": {"runtime_sweep": sweep_summary},
+    }
+    attach_security_aggregate(report)
+    assert report["security_aggregate"]["status"] != "CLEAN"
+    assert report["summary"]["verdict_status"] == "fail"
+
+    report_path = tmp_path / "report.json"
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    rejudged_path = tmp_path / "rejudged.json"
+    rc = cli.main([
+        "report",
+        "--rejudge",
+        "--profile",
+        str(profile_path),
+        "--repo-root",
+        str(ROOT),
+        str(report_path),
+        "--output",
+        str(rejudged_path),
+    ])
+    assert rc == 1
+    rejudged = json.loads(rejudged_path.read_text(encoding="utf-8"))
+    assert rejudged["verdict"] == "FAIL \u2014 control checks failed"
+    assert rejudged["summary"]["runtime_sweep"]["control"]["issue_count"] == 1
+    assert rejudged["security_aggregate"]["status"] != "CLEAN"
