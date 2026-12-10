@@ -310,7 +310,7 @@ ENV_OPTIONS: Tuple[EnvOption, ...] = (
         name="TARDIGRADE_PGID_REGISTRY_DIR",
         value_type="path",
         default="unset",
-        effect="Internal process-group registry directory shared between parent CLI and child audit process.",
+        effect="Internal process-group registry directory shared between a parent (the tardigrade audit CLI or scripts/run_scenario.py) and its child audit process.",
         commands=("audit",),
         internal=True,
     ),

@@ -114,6 +114,11 @@ def terminate_registered_process_groups(
 ) -> int:
     """Terminate all registered child process groups (SIGTERM -> grace -> SIGKILL).
 
+    A group's registry entry is removed once the group is gone or has been
+    sent SIGKILL, not before: a caller that is killed during the grace period
+    leaves the entries of the groups that may still be running to the process
+    that shares the registry.
+
     Returns the count of live process groups that were stopped.
     """
     pgids: Set[int] = set()
@@ -126,23 +131,43 @@ def terminate_registered_process_groups(
             try:
                 pgids.add(int(entry.stem))
             except ValueError:
-                pass
-            try:
-                entry.unlink(missing_ok=True)
-            except OSError:
-                pass
+                try:
+                    entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _forget(pgid: int) -> None:
+        if rdir is None:
+            return
+        try:
+            (rdir / f"{pgid}.pgid").unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _still_alive(candidates: List[int]) -> List[int]:
+        alive: List[int] = []
+        for pgid in candidates:
+            if _pgid_alive(pgid):
+                alive.append(pgid)
+            else:
+                _forget(pgid)
+        return alive
 
     own_pgid = 0
     try:
         own_pgid = os.getpgrp()
     except OSError:
         own_pgid = 0
-    pgids.discard(own_pgid)
+    if own_pgid in pgids:
+        pgids.discard(own_pgid)
+        _forget(own_pgid)
 
     live: List[int] = []
     for pgid in sorted(pgids):
         if _pgid_alive(pgid) and signal_process_group(pgid, signal.SIGTERM):
             live.append(pgid)
+        else:
+            _forget(pgid)
 
     if not live:
         return 0
@@ -150,12 +175,13 @@ def terminate_registered_process_groups(
     deadline = time.monotonic() + max(0.0, float(grace_s))
     remaining = list(live)
     while remaining and time.monotonic() < deadline:
-        remaining = [pgid for pgid in remaining if _pgid_alive(pgid)]
+        remaining = _still_alive(remaining)
         if remaining:
             time.sleep(0.05)
 
     for pgid in remaining:
         signal_process_group(pgid, signal.SIGKILL)
+        _forget(pgid)
     if remaining:
         kill_deadline = time.monotonic() + 0.5
         while time.monotonic() < kill_deadline:

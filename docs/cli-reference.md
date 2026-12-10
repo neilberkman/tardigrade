@@ -504,7 +504,7 @@ Boolean variables accept `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`
 
 | Variable | Type | Default | Commands | Effect |
 | --- | --- | --- | --- | --- |
-| `TARDIGRADE_PGID_REGISTRY_DIR` | `path` | `unset` | `audit` | Internal process-group registry directory shared between parent CLI and child audit process. |
+| `TARDIGRADE_PGID_REGISTRY_DIR` | `path` | `unset` | `audit` | Internal process-group registry directory shared between a parent (the tardigrade audit CLI or scripts/run_scenario.py) and its child audit process. |
 | `TARDIGRADE_DEMO_IN_DOCKER` | `bool` | `false` | `demo` | Internal marker set by ./demo --docker when executing inside the runner container. |
 | `GITHUB_WORKSPACE` | `path` | `unset` | `report` | GitHub Actions checkout root used for relative SARIF URIs when set. |
 | `GITHUB_STEP_SUMMARY` | `path` | `unset` | — | GitHub Actions step summary path used by CI summary scripts. |

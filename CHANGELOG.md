@@ -1422,6 +1422,19 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- `scripts/run_scenario.py` stops the Renode processes of the running audit
+  step when it receives `SIGINT` or `SIGTERM`. It gave the step 2 s after
+  `SIGTERM` and then killed it; Renode runs in a session of its own, so a
+  `renode-test` that the step had not stopped by then kept running after the
+  scenario runner had exited. The runner now gives its audit steps a
+  process-group registry (`TARDIGRADE_PGID_REGISTRY_DIR`, as `tardigrade
+  audit` does, or the registry it was started with) and stops every group
+  still registered once a step is gone, however the step ended.
+- `terminate_registered_process_groups` (`scripts/process_cleanup.py`) keeps
+  a process group's registry entry until the group is gone or has been sent
+  `SIGKILL`. It removed every entry before it sent the first `SIGTERM`, so an
+  audit that was killed during its grace period left a Renode group running
+  that `tardigrade audit` could no longer find in the registry.
 - `tardigrade bisect` records a build or trial that completed with its own
   exit status when the cleanup of its process group is refused (`execute` in
   `tardigrade/verdict_bisect.py`). After each command the bisector sends
