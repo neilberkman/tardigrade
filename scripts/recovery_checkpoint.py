@@ -302,14 +302,60 @@ _JOURNAL_META_KEYS = frozenset((
 
 
 def checkpoint_journal_path(checkpoint_path):
-    """Return the append-only delta journal sidecar path for a checkpoint."""
+    """Return the default delta journal sidecar path for a checkpoint.
+
+    A checkpoint's stub names the journal it reads. A writer whose checkpoint
+    path already has a journal on disk starts its own under a numbered name
+    (see ``checkpoint_journal_files``).
+    """
     return str(checkpoint_path) + ".journal.jsonl"
 
 
-def cleanup_checkpoint_journal(checkpoint_path):
-    """Remove any incremental journal sidecar associated with checkpoint_path."""
-    journal_path = checkpoint_journal_path(checkpoint_path)
-    if os.path.isfile(journal_path):
+def _numbered_journal_path(checkpoint_path, index):
+    if index == 0:
+        return checkpoint_journal_path(checkpoint_path)
+    return "{}.journal.{}.jsonl".format(checkpoint_path, index)
+
+
+def checkpoint_journal_files(checkpoint_path):
+    """Return every journal sidecar on disk that belongs to checkpoint_path."""
+    path_str = str(checkpoint_path)
+    directory = os.path.dirname(os.path.abspath(path_str))
+    prefix = os.path.basename(path_str) + ".journal."
+    suffix = "jsonl"
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return []
+    found = []
+    for name in names:
+        if not name.startswith(prefix) or not name.endswith(suffix):
+            continue
+        index = name[len(prefix):len(name) - len(suffix)]
+        if index == "" or (index.endswith(".") and index[:-1].isdigit()):
+            found.append(os.path.join(directory, name))
+    return sorted(found)
+
+
+def _unused_journal_path(checkpoint_path):
+    """Return a journal sidecar path that no file on disk has yet."""
+    index = 0
+    while True:
+        candidate = _numbered_journal_path(str(checkpoint_path), index)
+        if not os.path.exists(candidate):
+            return candidate
+        index += 1
+
+
+def cleanup_checkpoint_journal(checkpoint_path, keep=None):
+    """Remove the incremental journal sidecars associated with checkpoint_path.
+
+    ``keep`` names one journal to leave in place.
+    """
+    kept = os.path.abspath(str(keep)) if keep else None
+    for journal_path in checkpoint_journal_files(checkpoint_path):
+        if kept is not None and os.path.abspath(journal_path) == kept:
+            continue
         try:
             os.unlink(journal_path)
         except OSError:
@@ -320,9 +366,9 @@ def checkpoint_total_size_bytes(checkpoint_path):
     """Return total serialized bytes for a monolithic or journaled checkpoint."""
     path_str = str(checkpoint_path)
     total = os.path.getsize(path_str) if os.path.isfile(path_str) else 0
-    journal_path = checkpoint_journal_path(path_str)
-    if os.path.isfile(journal_path):
-        total += os.path.getsize(journal_path)
+    for journal_path in checkpoint_journal_files(path_str):
+        if os.path.isfile(journal_path):
+            total += os.path.getsize(journal_path)
     return total
 
 
@@ -365,11 +411,17 @@ class IncrementalCheckpointWriter(object):
 
     Eliminates O(N^2) full-document JSON re-serialization inside IronPython
     while keeping the checkpoint file atomically resumable after any crash.
+
+    The first save writes its journal under a name no file has yet, switches
+    the stub to it atomically, and only then removes the journals of earlier
+    writers. A checkpoint already at ``checkpoint_path`` (the one a resumed
+    search was restored from, when both use the same path) therefore stays
+    loadable until this writer's first save is complete.
     """
 
     def __init__(self, checkpoint_path, default=None, write_stub=None):
         self.checkpoint_path = str(checkpoint_path)
-        self.journal_path = checkpoint_journal_path(self.checkpoint_path)
+        self.journal_path = None
         self.default = default
         self._write_stub = write_stub
         self.snapshot_writer = SnapshotWriter()
@@ -449,8 +501,10 @@ class IncrementalCheckpointWriter(object):
             if key not in excluded:
                 record[key] = value
 
-        mode = "a" if self._initialized else "w"
-        with open(self.journal_path, mode) as stream:
+        first_save = not self._initialized
+        if first_save:
+            self.journal_path = _unused_journal_path(self.checkpoint_path)
+        with open(self.journal_path, "w" if first_save else "a") as stream:
             write_checkpoint_json(stream, record, default=self.default)
             stream.write("\n")
             stream.flush()
@@ -488,6 +542,9 @@ class IncrementalCheckpointWriter(object):
             _atomic_write_checkpoint_file(
                 self.checkpoint_path, stub, default=self.default
             )
+        if first_save:
+            # The stub now reads this writer's journal; earlier ones are unused.
+            cleanup_checkpoint_journal(self.checkpoint_path, keep=self.journal_path)
         return stub
 
 

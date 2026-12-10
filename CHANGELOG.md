@@ -1480,6 +1480,17 @@ or a `Changelog: none` line in the PR description or commit message).
   `scripts/profile_schema.py` (rendered in `docs/writing-profiles.md`): the
   reference listed `after_cut` and `after_repeat` with no default, while the
   loader accepts only `final` and `fault_snapshot` and defaults to `final`.
+- Kept the previous journal-format state-search checkpoint loadable while a
+  resumed search writes its first save to the same checkpoint path
+  (`IncrementalCheckpointWriter` in `scripts/recovery_checkpoint.py`). Each
+  writer truncated `<name>.checkpoint.json.journal.jsonl` for its first
+  record before replacing the stub, so a run killed during that save left
+  `checkpoint journal contained no valid records` and nothing to resume. The
+  first save now goes to a journal name no file has yet
+  (`.journal.jsonl`, `.journal.1.jsonl`, ...), the stub is switched to it
+  atomically, and earlier journals are removed afterwards;
+  `cleanup_checkpoint_journal`, `checkpoint_total_size_bytes`, and checkpoint
+  compaction cover every journal of the checkpoint.
 - Replaced an unloadable compiled peripheral assembly in the shared cache
   (`scripts/load_peripherals.py`) with the fresh build instead of scanning the
   same bad `peripherals-<key>.dll` again, which failed every later audit with
