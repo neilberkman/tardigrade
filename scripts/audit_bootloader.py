@@ -2776,6 +2776,56 @@ def _calibration_update_sequence_material(profile: ProfileConfig) -> List[Dict[s
     return phases
 
 
+_RUNTIME_IMPORT_RE = re.compile(
+    r"^\s*(?:from\s+([A-Za-z_][A-Za-z0-9_]*)(?:\.[A-Za-z0-9_]+)*\s+import\b"
+    r"|import\s+([A-Za-z_][A-Za-z0-9_]*(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?"
+    r"(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?)*))"
+)
+
+
+def _calibration_runtime_helper_files(scripts_dir: Path) -> Dict[str, str]:
+    """Return local scripts/*.py helpers transitively imported by the runtime."""
+    entry_name = "run_runtime_fault_sweep.py"
+    entry_path = scripts_dir / entry_name
+    if not entry_path.is_file():
+        return {}
+    visited = set()
+    queue = [entry_name]
+    while queue:
+        name = queue.pop(0)
+        if name in visited:
+            continue
+        path = scripts_dir / name
+        if not path.is_file():
+            continue
+        visited.add(name)
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            match = _RUNTIME_IMPORT_RE.match(line)
+            if not match:
+                continue
+            if match.group(1):
+                mods = [match.group(1)]
+            else:
+                mods = [
+                    part.strip().split()[0].split(".", 1)[0]
+                    for part in match.group(2).split(",")
+                    if part.strip()
+                ]
+            for mod in mods:
+                candidate = "{}.py".format(mod)
+                if candidate not in visited and (scripts_dir / candidate).is_file():
+                    queue.append(candidate)
+    return {
+        "runtime_helper:{}".format(name): str((scripts_dir / name).resolve())
+        for name in sorted(visited)
+        if name != entry_name
+    }
+
+
 def _compute_calibration_cache_key(
     profile: ProfileConfig,
     repo_root: Path,
@@ -2820,6 +2870,9 @@ def _compute_calibration_cache_key(
             (REPO_ROOT / "scripts" / "run_runtime_fault_sweep.py").resolve()
         ),
     }
+    platform_files.update(
+        _calibration_runtime_helper_files(REPO_ROOT / "scripts")
+    )
     # Platform descriptions and setup scripts can include other repo-native
     # files.  Hash the full public platform/RESC surface conservatively so an
     # indirect include can never leave a stale trace cache valid.
