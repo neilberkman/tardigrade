@@ -930,7 +930,9 @@ def result_issue_reasons(result: Dict[str, Any], expected_outcome: str) -> List[
         reasons.append("recovered_after_failure")
     if result.get("semantic_assertion_failures"):
         reasons.append("semantic_assertion")
-    if result.get("semantic_observation_failures") and not result.get("is_control"):
+    if result.get("semantic_observation_failures"):
+        # An absent path fails closed in every scope: on the clean control it
+        # is a failed control check, like a control assertion mismatch.
         reasons.append("semantic_observation")
     if result.get("invariant_violations"):
         reasons.append("invariant")

@@ -1622,6 +1622,16 @@ or a `Changelog: none` line in the PR description or commit message).
   then reaches success and enters its deliberate crash handler, classifies as
   `hard_fault` with `earlier_fault_not_suppressed: true` again instead of
   `success` with `post_success_fault_suppressed: true`.
+- A clean control whose `semantic_assertions.control` path is absent now fails
+  the report verdict (`result_issue_reasons` in
+  `scripts/fault_classification.py`). The control row already reported
+  `effective_outcome: checks_failed`, but `summary.runtime_sweep.control.issue_count`
+  stayed `0`, so the verdict was `PASS`, `security_aggregate.status` was
+  `CLEAN`, and `tardigrade report --rejudge` exited `0`; only the post-report
+  control assertion caught it, and `--no-assert-control-boots` disabled that.
+  The control row now carries the `semantic_observation` issue reason and the
+  verdict is `FAIL — control checks failed`, as for a control assertion
+  mismatch.
 - A failing follow-up boot cycle is no longer dropped when the row's effective
   boot passes (`result_recovered_after_failure`, `_effective_boot_result` in
   `scripts/fault_classification.py`; `scripts/result_checks.py`). Any
