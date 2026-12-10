@@ -2214,6 +2214,16 @@ cycle, an omitted `stimulus_status` fails with `missing_stimulus_status` and a
 missing or non-`"completed"` required exchange label fails with
 `missing_required_exchange`.
 
+The faulted outcome filters `only_on_success_boots` and `ignore_boot_outcomes`
+exempt one physical boot per filtered cycle: the boot whose `stimulus_status`
+that cycle record carries, identified by its `boot_index`. A logical cycle
+number is never read as a boot index, because a firmware reset inside an
+earlier cycle advances the boot index without advancing the cycle. Every other
+boot is still checked from the row's `stimulus_status.by_boot`, so a rejected
+or unanswered frame on a boot that reset before a filtered cycle is reported as
+`stimulus_incomplete` with that `boot_index`. A filtered cycle whose record has
+no `stimulus_status` (its boot queued no stimulus) exempts no boot.
+
 `setup_script` accepts native Python `.py` modules in addition to `.resc`
 scripts, with optional `setup_phases` and `setup_on_recovery` filters (either
 as inline mapping fields `{script: ..., phases: [...], on_recovery: true}` or

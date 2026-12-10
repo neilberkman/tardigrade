@@ -1674,3 +1674,176 @@ def test_stimulus_completion_pre_reset_sub_boot_exempt_from_require_exchanges() 
     assert miss_exc.value.invariant_name == "stimulus_completion"
     assert miss_exc.value.details["reason"] == "missing_required_exchange"
     assert miss_exc.value.details["cycle"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Outcome filters and boots that reset inside a logical cycle
+# ---------------------------------------------------------------------------
+
+
+class _RuntimeBootTree:
+    """A real StimulusAPI driven by the runtime's own reset and cycle-record code."""
+
+    def __init__(self) -> None:
+        self.role: Dict[str, Any] = {"cycle": 0, "reset_kind": "power_on"}
+        self.api = StimulusAPI(
+            peripheral_resolver=lambda _name: (lambda _data: None),
+            hook_installer=lambda symbol, _callback: symbol,
+            hook_remover=lambda _token: None,
+            boot_index_provider=lambda: int(self.role["cycle"]),
+            reset_kind_provider=lambda: str(self.role["reset_kind"]),
+        )
+        path = SCRIPTS / "run_runtime_fault_sweep.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        wanted = {
+            "_firmware_requested_reset",
+            "_stimulus_machine_reset_observed",
+            "build_cycle_record",
+        }
+        nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
+        assert {n.name for n in nodes} == wanted
+        self.runtime: Dict[str, Any] = {
+            "stimulus": self.api,
+            "power_domain": None,
+            "_current_boot_role": self.role,
+            "_sync_boot_role_globals": lambda role: dict(role),
+            "_trial_boot_reset_kinds": [],
+            "_next_reset_kind": "power_on",
+            "_current_boot_reset_kind": "power_on",
+            "collect_semantic_state": lambda _context: None,
+        }
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), self.runtime)
+
+    def firmware_reset(self) -> None:
+        """The firmware requests a reset inside the running cycle."""
+        self.runtime["_firmware_requested_reset"]()
+        self.runtime["_stimulus_machine_reset_observed"]()
+
+    def next_cycle(self, cycle_index: int) -> None:
+        """The runtime resets the machine to start a follow-up cycle."""
+        self.api.begin_machine_reset()
+        self.role["cycle"] = int(cycle_index)
+        self.role["reset_kind"] = "warm"
+        self.runtime["_stimulus_machine_reset_observed"]()
+
+    def cycle_record(self, cycle_index: int, boot_outcome: str) -> Dict[str, Any]:
+        return self.runtime["build_cycle_record"](cycle_index, boot_outcome, "exec", {})
+
+    def row(self, cycles: List[Dict[str, Any]]) -> Dict[str, Any]:
+        row: Dict[str, Any] = {
+            "fault_at": 3,
+            "fault_type": "w",
+            "is_control": False,
+            "fault_injected": True,
+            "boot_outcome": cycles[0]["boot_outcome"],
+            "boot_slot": "exec",
+            "signals": {},
+            "boot_cycles": cycles,
+        }
+        # The runtime attaches the whole-tree status when any stimulus was queued.
+        status = self.api.status("all")
+        if status.get("has_stimulus") or status.get("sessions"):
+            row["stimulus_status"] = status
+        return row
+
+
+def _cycle_with_two_firmware_resets(tree: _RuntimeBootTree, boot1_response: bytes) -> Dict[str, Any]:
+    """Cycle 0 spans boots 0, 1, 2; the device answers boot 1's frame with ``boot1_response``."""
+    for boot in (0, 1, 2):
+        tree.api.queue_frame(
+            "uart",
+            b"REQ%d" % boot,
+            boot_index=boot,
+            response_predicate=lambda response: response == b"OK",
+            label="req{}".format(boot),
+        )
+    tree.api.observe_response(b"OK")
+    tree.firmware_reset()
+    tree.api.observe_response(boot1_response)
+    tree.firmware_reset()
+    tree.api.observe_response(b"OK")
+    return tree.cycle_record(0, "success")
+
+
+@pytest.mark.parametrize(
+    "stimulus_config,final_cycle_outcome",
+    [
+        ({"only_on_success_boots": True}, "hard_fault"),
+        ({"ignore_boot_outcomes": ["hard_fault"]}, "hard_fault"),
+        ({}, "unreached"),
+    ],
+    ids=["only_on_success_boots", "ignore_boot_outcomes", "unreached_cycle"],
+)
+def test_filtered_later_cycle_does_not_hide_a_failed_sub_boot_of_an_earlier_cycle(
+    tmp_path: Path, stimulus_config: Dict[str, Any], final_cycle_outcome: str
+) -> None:
+    prof = load_profile(
+        _write_basic_profile(
+            tmp_path, {"stimulus": dict(stimulus_config, require_completion=True)}
+        )
+    )
+    tree = _RuntimeBootTree()
+    cycle0 = _cycle_with_two_firmware_resets(tree, boot1_response=b"NAK")
+    # Cycle 1 is physical boot 3. It queues no frames, so its record carries no
+    # stimulus_status, and its outcome is one the profile does not judge.
+    tree.next_cycle(1)
+    cycle1 = tree.cycle_record(1, final_cycle_outcome)
+    assert cycle0["stimulus_status"]["boot_index"] == 2
+    assert tree.api.boot_index == 3
+    assert "stimulus_status" not in cycle1
+    row = tree.row([cycle0, cycle1])
+    assert sorted(row["stimulus_status"]["by_boot"]) == ["0", "1", "2"]
+
+    annotate_result_checks([row], prof, repo_root=ROOT)
+
+    violations = [v for v in row["invariant_violations"] if v["name"] == "stimulus_completion"]
+    assert len(violations) == 1
+    details = violations[0]["details"]
+    assert details["finding_code"] == "stimulus_incomplete"
+    assert details["reason"] == "response_rejected"
+    assert details["boot_index"] == 1
+
+
+def test_outcome_filter_still_exempts_the_boot_its_cycle_recorded(tmp_path: Path) -> None:
+    prof = load_profile(
+        _write_basic_profile(
+            tmp_path,
+            {"stimulus": {"require_completion": True, "ignore_boot_outcomes": ["hard_fault"]}},
+        )
+    )
+    tree = _RuntimeBootTree()
+    cycle0 = _cycle_with_two_firmware_resets(tree, boot1_response=b"OK")
+    # Cycle 1 is physical boot 3: its frame is never answered and the boot hard-faults.
+    tree.next_cycle(1)
+    tree.api.queue_frame(
+        "uart", b"REQ3", response_predicate=lambda response: response == b"OK", label="req3"
+    )
+    cycle1 = tree.cycle_record(1, "hard_fault")
+    assert cycle1["stimulus_status"]["boot_index"] == 3
+    assert cycle1["stimulus_status"]["pending"] == 1
+    row = tree.row([cycle0, cycle1])
+
+    annotate_result_checks([row], prof, repo_root=ROOT)
+
+    assert "invariant_violations" not in row
+
+
+def test_by_boot_entry_that_names_no_boot_is_an_evaluation_error(tmp_path: Path) -> None:
+    prof = load_profile(
+        _write_basic_profile(
+            tmp_path,
+            {"stimulus": {"require_completion": True, "ignore_boot_outcomes": ["hard_fault"]}},
+        )
+    )
+    tree = _RuntimeBootTree()
+    cycle0 = _cycle_with_two_firmware_resets(tree, boot1_response=b"NAK")
+    tree.next_cycle(1)
+    cycle1 = tree.cycle_record(1, "hard_fault")
+    row = tree.row([cycle0, cycle1])
+    by_boot = row["stimulus_status"]["by_boot"]
+    by_boot["first-reset"] = by_boot.pop("1")
+
+    annotate_result_checks([row], prof, repo_root=ROOT)
+
+    assert [v["name"] for v in row["invariant_violations"]] == ["invariant_evaluation_error"]
+    assert "by_boot" in row["invariant_violations"][0]["description"]

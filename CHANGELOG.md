@@ -1383,6 +1383,18 @@ or a `Changelog: none` line in the PR description or commit message).
   `write_corpus_atomic_if_unchanged` is exclusive between processes that run
   with different `TMPDIR` values or as different users. The lock still adds no
   file to the corpus directory.
+- `stimulus_completion` (`scripts/invariants.py`) no longer drops a failed
+  boot when a later cycle is filtered by `only_on_success_boots` or
+  `ignore_boot_outcomes`, or is `skipped` / `unreached`. A cycle whose record
+  had no `stimulus_status` was identified by its logical cycle number, and the
+  `stimulus_status.by_boot` entry with that number was skipped: with two
+  firmware resets inside cycle 0 and a filtered cycle 1, a `response_rejected`
+  frame on physical boot 1 produced no finding. A cycle is now identified only
+  by the `boot_index` of the status it recorded, a filtered cycle without one
+  exempts no boot, the failed boot is reported as `stimulus_incomplete` with
+  its `boot_index`, a `by_boot` key that is not a boot index is an
+  `invariant_evaluation_error`, and a row status without `by_boot` is checked
+  as a whole instead of being skipped (`docs/writing-profiles.md`).
 - `reference_state_atomicity` `append_once` rules (`scripts/invariants.py`)
   now judge faulted rows with the boot cycle count of their clean control. The
   per-boot delta was split by the control's real cycle count only on the
