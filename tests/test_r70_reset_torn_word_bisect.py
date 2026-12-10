@@ -211,6 +211,150 @@ def _git(repo: Path, *args: str) -> str:
     return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
 
 
+# A tracked ELF with DWARF: dir_set is called from dir_store, log_append from kv_put.
+_SYMBOL_ELF = ROOT / "examples" / "log_kv_recovery" / "firmware.elf"
+
+
+def _runtime_cut_row(fault_address: str, pc: int, lr: int, boot_outcome: str = "success") -> dict:
+    """The fields a runtime sweep row carries for an injected program cut.
+
+    ``fault_call_context`` is the tracker's capture:
+    ``0x<pc>@0x<lr>@0x<sp>@0x<r7>@0x<r11>@<stack bytes>``.
+    """
+    stack_bytes = "".join("{:02x}".format(byte) for byte in lr.to_bytes(4, "little"))
+    return {
+        "fault_at": 1,
+        "fault_type": "w",
+        "fault_injected": True,
+        "fault_address": fault_address,
+        "fault_pc": "0x{:08X}".format(pc),
+        "fault_call_context": "0x{:08X}@0x{:08X}@0x20001F80@0x20001F90@0x00000000@{}".format(
+            pc, lr, stack_bytes
+        ),
+        "boot_outcome": boot_outcome,
+    }
+
+
+def _commit_revisions(repo: Path, revisions: list) -> list:
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    commits = []
+    for idx, spec in enumerate(revisions):
+        (repo / "rev.json").write_text(json.dumps(spec), encoding="utf-8")
+        _git(repo, "add", "rev.json")
+        _git(repo, "commit", "-qm", f"rev {idx}")
+        commits.append(_git(repo, "rev-parse", "HEAD"))
+    return commits
+
+
+def _write_row_trial(path: Path) -> Path:
+    """A trial that reports the cut identity the built-in runner derives from a sweep row."""
+    path.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\nfrom pathlib import Path\n"
+        f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+        "from record_recovery_trial import _extract_cut_identity\n"
+        "spec = json.loads(Path('rev.json').read_text())\n"
+        f"identity = _extract_cut_identity(spec['row'], elf_path={str(_SYMBOL_ELF)!r})\n"
+        "payload = {'verdict': spec['verdict'], 'cut_identity': identity}\n"
+        "Path(os.environ['BISECT_RESULT']).write_text(json.dumps(payload))\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+def _bisect_raw_point(repo: Path, commits: list, profile: Path, driver: Path, state_dir: Path) -> dict:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/verdict_bisect.py"),
+            "--repo", str(repo),
+            "--good", commits[0],
+            "--bad", commits[-1],
+            "--build", 'cp rev.json "$BISECT_OUT/rev.json"',
+            "--profile", str(profile),
+            "--point", "w1",
+            "--repeat", "1",
+            "--trial", str(driver),
+            "--state-dir", str(state_dir),
+            "--timeout", "30",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=ROOT,
+        timeout=90,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return json.loads((state_dir / "report.json").read_text(encoding="utf-8"))
+
+
+def test_bisect_keeps_the_point_when_only_code_around_the_same_write_moved(
+    tmp_path: Path,
+) -> None:
+    profile = tmp_path / "profile.yaml"
+    profile.write_text("name: record\n", encoding="utf-8")
+    # The same write at the same index and address, from the same function and
+    # caller.  An unrelated edit moved the code by eight bytes in the second
+    # revision, so the PC, link register and stack bytes all differ.
+    revisions = [
+        {"verdict": "pass", "row": _runtime_cut_row("0x10100040", 0x10000060, 0x100000F1)},
+        {
+            "verdict": "fail",
+            "row": _runtime_cut_row("0x10100040", 0x10000068, 0x100000F9, "hard_fault"),
+        },
+    ]
+    repo = tmp_path / "repo"
+    commits = _commit_revisions(repo, revisions)
+
+    report_data = _bisect_raw_point(
+        repo, commits, profile, _write_row_trial(tmp_path / "row-trial.py"), tmp_path / "bisect"
+    )
+
+    identities = [step["cut_identity"] for step in report_data["steps"]]
+    assert {identity["function"] for identity in identities} == {"dir_set"}
+    assert {tuple(identity["call_chain"]) for identity in identities} == {("dir_store",)}
+    assert len({identity["fault_pc"] for identity in identities}) == 2
+    assert len({identity["fault_call_context"] for identity in identities}) == 2
+    assert "point_moved" not in report_data
+    assert "point_moved_commits" not in report_data
+    assert "warnings" not in report_data
+    assert not any(step.get("point_moved") for step in report_data["steps"])
+    assert report_data["first_changed_commit"] == commits[1]
+
+
+def test_bisect_compares_the_pc_only_when_no_function_was_resolved() -> None:
+    # Without an ELF the runner resolves no function, so the PC is the only
+    # code identity either revision has.
+    reference = oracle._extract_cut_identity(_runtime_cut_row("0x10100040", 0x10000060, 0x100000F1))
+    same_pc_other_stack = oracle._extract_cut_identity(
+        _runtime_cut_row("0x10100040", 0x10000060, 0x100000F9)
+    )
+    other_pc = oracle._extract_cut_identity(_runtime_cut_row("0x10100040", 0x10000170, 0x100001A9))
+    assert "function" not in reference
+
+    assert verdict_bisect._cut_identities_differ(reference, same_pc_other_stack) is None
+    assert verdict_bisect._cut_identities_differ(reference, other_pc) == (
+        "fault_pc changed from 0x10000060 to 0x10000170"
+    )
+
+    # One revision resolved a function and the other did not: the PCs of two
+    # builds are not comparable, so only the write address is compared.
+    resolved = oracle._extract_cut_identity(
+        _runtime_cut_row("0x10100040", 0x10000170, 0x100001A9), elf_path=str(_SYMBOL_ELF)
+    )
+    assert resolved["function"] == "log_append"
+    assert verdict_bisect._cut_identities_differ(reference, resolved) is None
+    moved_write = oracle._extract_cut_identity(
+        _runtime_cut_row("0x10100020", 0x10000170, 0x100001A9), elf_path=str(_SYMBOL_ELF)
+    )
+    assert verdict_bisect._cut_identities_differ(reference, moved_write) == (
+        "fault_address changed from 0x10100040 to 0x10100020"
+    )
+
+
 def test_item_444_key_based_bisect_resolves_shifted_write_and_raw_index_warns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -297,33 +441,18 @@ def test_item_444_key_based_bisect_resolves_shifted_write_and_raw_index_warns(
         assert res["verdict"] == ("fail" if expected_outcome != "success" else "pass")
 
     # Part B: end-to-end verdict_bisect Git history with raw index w1 -> moved-point warning in report.json.
+    # In the second revision index w1 lands on another write: another address,
+    # reached from another function and caller.
     repo = tmp_path / "repo"
-    repo.mkdir()
-    _git(repo, "init", "-q")
-    _git(repo, "config", "user.name", "Test")
-    _git(repo, "config", "user.email", "test@example.invalid")
-
-    commits = []
     revisions = [
-        {"verdict": "pass", "addr": "0x10100040", "fn": "commit_record"},
-        {"verdict": "fail", "addr": "0x10100020", "fn": "write_extra"},
+        {"verdict": "pass", "row": _runtime_cut_row("0x10100040", 0x10000060, 0x100000F1)},
+        {
+            "verdict": "fail",
+            "row": _runtime_cut_row("0x10100020", 0x10000170, 0x100001A9, "hard_fault"),
+        },
     ]
-    for idx, spec in enumerate(revisions):
-        (repo / "rev.json").write_text(json.dumps(spec), encoding="utf-8")
-        _git(repo, "add", "rev.json")
-        _git(repo, "commit", "-qm", f"rev {idx}")
-        commits.append(_git(repo, "rev-parse", "HEAD"))
-
-    driver = tmp_path / "raw-driver.py"
-    driver.write_text(
-        f"#!{sys.executable}\n"
-        "import json, os\nfrom pathlib import Path\n"
-        "spec = json.loads(Path('rev.json').read_text())\n"
-        "payload = {'verdict': spec['verdict'], 'cut_identity': {'fault_address': spec['addr'], 'function': spec['fn']}}\n"
-        "Path(os.environ['BISECT_RESULT']).write_text(json.dumps(payload))\n",
-        encoding="utf-8",
-    )
-    driver.chmod(0o755)
+    commits = _commit_revisions(repo, revisions)
+    driver = _write_row_trial(tmp_path / "raw-driver.py")
 
     state_dir = tmp_path / "bisect-raw"
     proc = subprocess.run(
