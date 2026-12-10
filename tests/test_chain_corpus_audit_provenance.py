@@ -41,6 +41,7 @@ from recovery_search import RecoveryStateExplorer  # noqa: E402
 from recovery_search_shard import ShardedRecoveryStateExplorer  # noqa: E402
 from recovery_state import PersistentState, merge_operation_traces  # noqa: E402
 from renode_runner import CalibrationResult  # noqa: E402
+from trigger_discovery import TriggerDiscoveryResult  # noqa: E402
 from verdicts import is_pass_verdict  # noqa: E402
 
 
@@ -571,6 +572,7 @@ def _run_model_audit(
     flags=(),
     failing_states=(),
     wall_time_after_boots=None,
+    sweep_error=None,
 ):
     """Run one audit of the model and return its exit status."""
     trace_csv = tmp_path / "trace.csv"
@@ -595,6 +597,8 @@ def _run_model_audit(
     )
 
     def fake_run_runtime_sweep(*_args, **kwargs):
+        if sweep_error is not None:
+            raise sweep_error
         rows = _model_sweep_rows(
             kwargs["profile"],
             kwargs["robot_vars"],
@@ -948,4 +952,73 @@ def test_findings_replay_shard_refusal_names_the_record_that_breaks_the_policy(
     assert [(item["rule"], item["entry_ids"]) for item in summary["refused"]] == [
         ("error_on_deferred", deferred)
     ]
+    assert not output_path.exists()
+
+
+@pytest.mark.parametrize(
+    "ending, expected_exit",
+    [
+        ("geometry_preflight_mismatch", audit_bootloader.EXIT_ASSERTION_FAILURE),
+        ("trigger_discovery_failure", audit_bootloader.EXIT_ASSERTION_FAILURE),
+        ("sweep_error", audit_bootloader.EXIT_INFRA_FAILURE),
+    ],
+)
+def test_audit_that_ends_before_completing_its_sweep_fails_the_claimed_delta(
+    tmp_path, monkeypatch, ending, expected_exit
+):
+    output_path, profile_for = _model_campaign(
+        tmp_path, entries=[_model_corpus_entry()]
+    )
+    profile_path = profile_for(0)
+    report_path = tmp_path / "report.json"
+    sweep_error = None
+    if ending == "geometry_preflight_mismatch":
+        monkeypatch.setattr(
+            audit_bootloader,
+            "validate_compiled_flash_map",
+            lambda *_args, **_kwargs: {
+                "status": "mismatch",
+                "reason": "compiled flash map does not match declared slot layout",
+                "mismatches": ["exec: compiled offset differs"],
+            },
+        )
+    elif ending == "trigger_discovery_failure":
+        monkeypatch.setattr(
+            audit_bootloader,
+            "should_auto_discover_trigger",
+            lambda _profile, _eval_mode: True,
+        )
+        monkeypatch.setattr(
+            audit_bootloader,
+            "discover_update_trigger",
+            lambda *_args, **_kwargs: TriggerDiscoveryResult(
+                selected_profile=None,
+                selected_robot_vars=None,
+                selected_calibration=None,
+                selected_strategy=None,
+                failure_reason="no strategy moved the staged image",
+            ),
+        )
+    else:
+        sweep_error = RuntimeError("renode-test exited before the first result")
+
+    assert _run_model_audit(
+        tmp_path, monkeypatch, profile_path, report_path, sweep_error=sweep_error
+    ) == expected_exit
+
+    assert not is_pass_verdict(_read_json(report_path)["verdict"])
+    delta_path = _shard_delta_path(output_path, 0)
+    delta = load_delta(delta_path)
+    assert delta["provenance"]["audit"] == {
+        "status": "failed",
+        "report_sha256": hashlib.sha256(report_path.read_bytes()).hexdigest(),
+    }
+    assert delta["rows"] == [] and delta["replay_records"] == []
+
+    status, summary = _publish(tmp_path, "publish-shard", [delta_path], profile_path)
+
+    assert status == 1
+    assert [
+        (item["rule"], item["audit_status"]) for item in summary["refused"]
+    ] == [("audit_failed", "failed")]
     assert not output_path.exists()
