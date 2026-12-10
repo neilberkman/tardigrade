@@ -5168,6 +5168,11 @@ nvs_region:
 
 Used with `nvs_corruption` fault sweep config for NVS-specific fault injection modes (bit flip, partial erase, truncation).
 
+The [NVS configuration example](../examples/nvs_config_migration/README.md)
+seeds a configuration record, models interrupted updates by truncating it at
+two field boundaries, and detects the missing fields with post-boot
+`config_checks`.
+
 ### Bootloader region
 
 Model the bootloader's own code region for self-update or integrity fault scenarios:

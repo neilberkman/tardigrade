@@ -1422,6 +1422,9 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- The NVS configuration example boots the checked-in MRAM fixture at its
+  linked address and checks a seeded record after two simulated interrupted
+  updates. Each truncation leaves required fields at the erased value.
 - Runtime NVS corruption points convert the faulted data to a CLR byte array
   before writing it to the emulator. Passing a length to IronPython's array
   constructor failed before any NVS variant could boot.

@@ -1,68 +1,57 @@
-# Example profile demonstrating NVS/config region fault injection.
-#
-# Tests what happens when new firmware encounters old or corrupted
-# persistent configuration data in the NVS region.  The nvs_region
-# block identifies the config storage area, and config_checks in
-# success_criteria verify that firmware reads sane config values
-# after boot.
-#
-# This is a SCHEMA EXAMPLE -- it references placeholder binaries.
-# To run a real audit, replace bootloader.elf, images, and
-# nvs_region.snapshot with actual firmware artifacts.
-
 schema_version: 1
 name: nvs_config_migration_example
 description: >
-  Demonstrates NVS config region corruption testing.  Injects
-  bit flips, partial erases, truncation, and scramble faults
-  into the NVS region, then checks whether the bootloader and
-  application handle corrupted config gracefully.
+  Models interrupted NVS configuration updates by truncating a seeded record
+  at two field boundaries, then checks its contents after the fixture boots.
 
-platform: platforms/cortex_m4_flash_fast.repl
-flash_backend: faultFlash
+platform: platforms/cortex_m0_mram_tracked.repl
+flash_backend: mramTracker
 
 bootloader:
-  elf: examples/vulnerable_ota/firmware.elf
-  entry: 0x00000000
+  elf: examples/phase2_mram_parity/firmware.elf
+  entry: 0x10000000
 
 memory:
-  sram: { start: 0x20000000, end: 0x20040000 }
-  write_granularity: 4
+  sram: { start: 0x20000000, end: 0x20002000 }
+  write_granularity: 8
   slots:
-    exec:    { base: 0x0000C000, size: 0x74000 }
-    staging: { base: 0x00080000, size: 0x74000 }
+    exec:    { base: 0x10100000, size: 0x2000 }
+    staging: { base: 0x10102000, size: 0x1000 }
 
 images:
-  exec:    examples/test_image.bin
-  staging: examples/test_image.bin
+  exec: examples/phase2_mram_parity/slot.bin
 
-# NVS region: the persistent config storage area.
-# 'snapshot' (optional) is a binary dump of the NVS contents from
-# the previous firmware version -- used as the baseline that gets
-# corrupted during fault injection.
+# Keep the config region separate from the two firmware slots.
 nvs_region:
-  address: 0x000F4000
-  size: 0x2000
-  # snapshot: old_firmware_nvs_dump.bin
+  address: 0x10103000
+  size: 0x1000
+
+pre_boot_state:
+  - { address: 0x10103F00, u32: 0x01 }
+  - { address: 0x10103F08, u32: 0x01 }
+  - { address: 0x10103F10, u32: 0x2A }
 
 success_criteria:
   vtor_in_slot: exec
-  # Config checks run after every boot.  If a check fails on a
-  # faulted run, the result is classified as 'config_lost'.
+  marker_address: 0x20000100
+  marker_value: 0x50325041
   config_checks:
-    - { address: 0x000F4010, expected: 0x01 }
-    - { address: 0x000F4100, nonzero: true }
-    - address: 0x000F4200
-      range: { min: 0, max: 255 }
+    - { address: 0x10103F00, expected: 0x01 }
+    - { address: 0x10103F08, nonzero: true }
+    - address: 0x10103F10
+      range: { min: 1, max: 255 }
 
 fault_sweep:
   mode: runtime
-  fault_types: [power_loss, nvs_corruption]
+  evaluation_mode: execute
+  fault_types: [nvs_corruption]
   nvs_corruption:
     enabled: true
-    modes: [bit_flip, partial_erase, truncate, scramble]
-  max_writes: auto
-  run_duration: "1.0"
+    modes: [truncate]
+    # Preserve one or two fields and leave the rest in erased MRAM (zero).
+    truncate_offsets: [0xF08, 0xF10]
+  run_duration: "0.1"
 
 expect:
   should_find_issues: true
+  required_issue_reasons: [config_check]

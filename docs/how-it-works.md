@@ -108,7 +108,7 @@ Real upstream firmware means a bootloader ELF under
 - Seven types run only against synthetic firmware under `examples/`:
   `reset_at_time`, `command_drop`, `otp_partial_program`, `otp_stuck_bit`,
   `otp_read_disturb`, `otp_blow_nop`, and `nvs_corruption`. The last one
-  appears only in `examples/nvs_config_migration/profile.yaml`.
+  is used by the [NVS configuration example](../examples/nvs_config_migration/README.md).
 - Nine types appear in no profile and are exercised only by the pytest suites
   under `tests/`: `security_state_erase`, `read_bit_flip`,
   `timed_bit_corruption`, `otp_overblow`, and all five `i2c_*` types.
