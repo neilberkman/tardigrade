@@ -14980,8 +14980,20 @@ def collect_recovery_execution_evidence(
         and fault_timing.get('checks_held_before_fault') is True
         and not fault_timing.get('uncorrectable_read_triggered_fault')
     )
+    # A fault entered before the success checks first held (or triggered by an
+    # uncorrectable read) is never suppressed. Once one was taken in this boot,
+    # nonzero CFSR/HFSR cannot be attributed to the post-success handler alone,
+    # so the active fault is judged like any other.
+    earlier_fault_status_unsuppressed = bool(
+        fault_timing is not None
+        and isinstance(fault_timing.get('first_fault_without_checks_held'), dict)
+        and has_fault_status_regs
+        and (cfsr != 0 or hfsr != 0)
+    )
     suppress_post_success_fault = bool(
-        allow_fault_after_success and checks_held_before_fault
+        allow_fault_after_success
+        and checks_held_before_fault
+        and not earlier_fault_status_unsuppressed
     )
     if fault_timing is not None:
         evidence['fault_timing'] = dict(fault_timing)
@@ -14990,6 +15002,13 @@ def collect_recovery_execution_evidence(
         evidence['post_success_fault_suppressed'] = bool(
             fault_exception_active and suppress_post_success_fault
         )
+        if (
+            allow_fault_after_success
+            and checks_held_before_fault
+            and fault_exception_active
+            and earlier_fault_status_unsuppressed
+        ):
+            evidence['earlier_fault_not_suppressed'] = True
     fault_exception_fatal = bool(
         fault_exception_active and not suppress_post_success_fault
     )
@@ -17790,6 +17809,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         sticky_pc['captured'] = False
         fault_timing_state['checks_first_held'] = None
         fault_timing_state['fault_first_active'] = None
+        fault_timing_state['first_fault_without_checks_held'] = None
         fault_timing_state['checks_held_before_fault'] = None
         fault_timing_state['uncorrectable_read_triggered_fault'] = False
 
@@ -17867,6 +17887,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 if (
                     _ft_now.get('checks_held_before_fault') is True
                     and not _ft_now.get('uncorrectable_read_triggered_fault')
+                    and _ft_now.get('first_fault_without_checks_held') is None
                 ):
                     return False
             return True
@@ -17909,6 +17930,11 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         'seen_uncorrectable_reads': _current_uncorrectable_read_count(),
         'checks_first_held': None,
         'fault_first_active': None,
+        # First fault of this boot that post-success suppression never covers:
+        # entered before the success checks first held, or triggered by an
+        # uncorrectable read. Kept after the fault returns and after later
+        # fault entries replace fault_first_active.
+        'first_fault_without_checks_held': None,
         'checks_held_before_fault': None,
         'uncorrectable_read_triggered_fault': False,
         'interrupt_hook_installed': False,
@@ -18457,6 +18483,14 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         finally:
             fault_timing_state['evaluating'] = False
 
+    def _remember_fault_without_checks_held(fault_rec):
+        if (
+            fault_rec.get('checks_held_at_entry')
+            or fault_timing_state['first_fault_without_checks_held'] is not None
+        ):
+            return
+        fault_timing_state['first_fault_without_checks_held'] = dict(fault_rec)
+
     def _on_interrupt_begin_for_timing(exc_idx):
         try:
             exc_num = int(exc_idx)
@@ -18620,6 +18654,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             'uncorrectable_read_triggered': uncorr_triggered,
         }
         fault_timing_state['uncorrectable_read_triggered_fault'] = uncorr_triggered
+        _remember_fault_without_checks_held(fault_timing_state['fault_first_active'])
         if (
             not lockup_state['detected']
             and target_vec is not None
@@ -18717,6 +18752,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                     'uncorrectable_read_triggered': uncorr_triggered,
                 }
                 fault_timing_state['uncorrectable_read_triggered_fault'] = uncorr_triggered
+                _remember_fault_without_checks_held(fault_timing_state['fault_first_active'])
         else:
             if fault_timing_state['fault_first_active'] is not None:
                 # Previous fault exception returned to non-fault execution.
@@ -18725,6 +18761,34 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             if uncorr_now > fault_timing_state['seen_uncorrectable_reads']:
                 fault_timing_state['seen_uncorrectable_reads'] = uncorr_now
             if fault_timing_state['checks_first_held'] is None:
+                if (
+                    _has_fault_status_regs
+                    and fault_timing_state['first_fault_without_checks_held'] is None
+                    and bool(
+                        (effective_criteria or {}).get(
+                            'allow_fault_after_success',
+                            globals().get('success_allow_fault_after_success', False),
+                        )
+                    )
+                ):
+                    # Thread mode with CFSR/HFSR already set and no success
+                    # recorded yet: a fault was taken and returned from inside
+                    # a slice, where polling never saw it active.
+                    _cfsr_poll = as_int(bus.ReadDoubleWord(0xE000ED28)) & 0xFFFFFFFF
+                    _hfsr_poll = as_int(bus.ReadDoubleWord(0xE000ED2C)) & 0xFFFFFFFF
+                    if _cfsr_poll != 0 or _hfsr_poll != 0:
+                        _remember_fault_without_checks_held({
+                            'emulated_s': now_s,
+                            'instructions': now_insns,
+                            'iter': iter_index + 1,
+                            'exception': None,
+                            'source': 'slice_poll_fault_status',
+                            'seq': _next_timing_seq(),
+                            'checks_held_at_entry': False,
+                            'uncorrectable_read_triggered': False,
+                            'cfsr': fmt_u32(_cfsr_poll),
+                            'hfsr': fmt_u32(_hfsr_poll),
+                        })
                 if _success_checks_hold_now(vtor_val, pc_val):
                     fault_timing_state['checks_first_held'] = {
                         'emulated_s': now_s,
@@ -18778,6 +18842,11 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         return {
             'checks_first_held': dict(checks_rec) if checks_rec is not None else None,
             'fault_first_active': dict(fault_rec) if fault_rec is not None else None,
+            'first_fault_without_checks_held': (
+                dict(fault_timing_state['first_fault_without_checks_held'])
+                if fault_timing_state['first_fault_without_checks_held'] is not None
+                else None
+            ),
             'checks_held_before_fault': checks_held_before_fault,
             'fault_exception_active_at_stop': fault_active_now,
             'uncorrectable_read_triggered_fault': uncorr_triggered,
