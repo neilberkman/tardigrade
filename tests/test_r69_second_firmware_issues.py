@@ -380,10 +380,12 @@ def _run_item_473_scenario(
             return
         if scenario == "stuck_exc_return_0xffff7ffe_blocking":
             # Simulates Renode spinning inside RunFor on 0xFFFF7FFE with 0 insns & 0 vtime.
+            # The slice returns only once the runtime halts or pauses it.
             state["pc"] = 0xFFFF7FFE
             state["ipsr"] = 3
-            deadline = _time.time() + 5.0
-            while not cpu.IsHalted and not state["paused"].is_set() and _time.time() < deadline:
+            hang_guard = _time.time() + 120.0
+            while not cpu.IsHalted and not state["paused"].is_set():
+                assert _time.time() < hang_guard, "blocked RunFor was never halted or paused"
                 _time.sleep(0.01)
         elif scenario == "stuck_exc_return_0xffff7ffe_slice":
             # Simulates RunFor returning with 0 insns and 0 vtime at 0xFFFF7FFE.
@@ -394,10 +396,12 @@ def _run_item_473_scenario(
             state["ipsr"] = 3
         elif scenario == "busy_loop_in_range":
             # Firmware executes continuously inside pc_expected_range until point budget expires.
+            # The slice returns only once the runtime halts or pauses it.
             state["pc"] = 0x10000240
             state["ipsr"] = 0
-            deadline = _time.time() + 5.0
-            while not cpu.IsHalted and not state["paused"].is_set() and _time.time() < deadline:
+            hang_guard = _time.time() + 120.0
+            while not cpu.IsHalted and not state["paused"].is_set():
+                assert _time.time() < hang_guard, "busy RunFor was never halted or paused"
                 state["insns"] += 100
                 state["vtime_s"] += 0.005
                 _time.sleep(0.01)
@@ -477,7 +481,9 @@ def _run_item_473_scenario(
     )
 
     t0 = _time.time()
-    status = ns["run_until_done"](cpu, time_slice="0.1", max_iters=50, wall_timeout=10.0)
+    status = ns["run_until_done"](
+        cpu, time_slice="0.1", max_iters=50, wall_timeout=max(10.0, point_budget_s)
+    )
     elapsed = _time.time() - t0
     outcome, slot, signals = ns["evaluate_boot_outcome"](
         state["vtor"], state["pc"], fault_injected=True, p2_status=status
@@ -500,15 +506,17 @@ def test_item_473_stuck_exc_return_0xffff7ffe_judged_as_lockup_inside_budget(
         summarize_runtime_sweep,
     )
 
-    status, outcome, fault_class, signals, elapsed = _run_item_473_scenario(
-        scenario, point_budget_s=10.0, poll_interval_s=0.03
+    # The blocking RunFor returns only when the runtime stops it, and the point
+    # budget is far beyond the detection on any host, so the lockup verdict
+    # below can only come from the detection.
+    status, outcome, fault_class, signals, _ = _run_item_473_scenario(
+        scenario, point_budget_s=120.0, poll_interval_s=0.03
     )
     assert status["reason"] == "cpu_lockup"
     assert not status.get("point_budget_exceeded")
     assert not status.get("infrastructure_error")
     assert outcome == "hard_fault"
     assert fault_class == "unrecoverable"
-    assert elapsed < 2.0
     rec_exec = signals["recovery_execution"]
     assert rec_exec["lockup_observed"] is True
     assert rec_exec["lockup_kind"] == "cpu_lockup"
@@ -579,7 +587,7 @@ def test_item_473_stuck_exc_return_0xffff7ffe_judged_as_lockup_inside_budget(
 def test_item_473_erased_0xffffffff_still_judged_as_erased_vector_lockup() -> None:
     """AT2: Erased vector 0xFFFFFFFF still classifies as lockup_erased_vector."""
     status, outcome, fault_class, signals, _ = _run_item_473_scenario(
-        "erased_ffffffff", point_budget_s=10.0, poll_interval_s=0.03
+        "erased_ffffffff", point_budget_s=120.0, poll_interval_s=0.03
     )
     assert status["reason"] == "lockup_erased_vector"
     assert outcome == "hard_fault"

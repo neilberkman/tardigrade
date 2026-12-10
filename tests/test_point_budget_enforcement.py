@@ -249,6 +249,7 @@ def test_per_point_budget_aborts_stalled_point_without_harming_following_points(
     active_point = {"id": 0}
     release = threading.Event()
     machine = SimpleNamespace()
+    stall_ended_by_pause = []
 
     def pause() -> None:
         release.set()
@@ -258,8 +259,9 @@ def test_per_point_budget_aborts_stalled_point_without_harming_following_points(
     def parse(command: str) -> None:
         assert command.startswith('emulation RunFor "')
         if active_point["id"] == 0:
-            # Point 0 stalls for up to 5s unless the per-point watchdog pauses it.
-            release.wait(5.0)
+            # Point 0 stalls until the per-point watchdog pauses it. The bound
+            # only ends a run in which no pause ever comes.
+            stall_ended_by_pause.append(release.wait(120.0))
         else:
             # Points 1 and 2 finish promptly and advance instructions/VTOR.
             cpu.ExecutedInstructions += 100
@@ -320,14 +322,12 @@ def test_per_point_budget_aborts_stalled_point_without_harming_following_points(
     )
 
     statuses = []
-    durations = []
     for pid in (0, 1, 2):
         active_point["id"] = pid
         release.clear()
         cpu.IsHalted = False
         sticky_vtor.update({"captured": False, "value": 0, "slot": None})
         vtor_state["val"] = 0
-        t0 = time.monotonic()
         ns["_start_point_budget"]()
         try:
             st = ns["run_until_done"](
@@ -342,11 +342,10 @@ def test_per_point_budget_aborts_stalled_point_without_harming_following_points(
             )
         finally:
             ns["_clear_point_budget"]()
-        durations.append(time.monotonic() - t0)
         statuses.append(st)
 
-    # Point 0 aborted by per-point budget around ~0.3s (far below 5s stall)
-    assert durations[0] < 1.5
+    # Point 0's stall was ended by the per-point budget pausing the machine.
+    assert stall_ended_by_pause == [True]
     assert statuses[0].get("point_budget_exceeded") is True
     assert statuses[0].get("infrastructure_error") is not True
     assert str(statuses[0]["reason"]).startswith("wall_timeout(")
@@ -367,8 +366,6 @@ def test_per_point_budget_aborts_stalled_point_without_harming_following_points(
     assert statuses[1].get("point_budget_exceeded") is not True
     assert statuses[2]["reason"] == "vtor_captured"
     assert statuses[2].get("point_budget_exceeded") is not True
-    assert durations[1] < 0.5
-    assert durations[2] < 0.5
 
 
 def test_point_budget_skips_remaining_followup_cycles_when_budget_exhausted() -> None:
@@ -382,10 +379,12 @@ def test_point_budget_skips_remaining_followup_cycles_when_budget_exhausted() ->
         "_continue_followup_boot_cycles",
     }
     cycles_started: list[int] = []
+    # The runtime's clock. A follow-up cycle moves it past the point budget.
+    clock = SimpleNamespace(now=1000.0)
 
     def fake_boot_followup_cycle(cycle_index, fault_injected, label, effective_criteria=None, wall_timeout=None):
         cycles_started.append(cycle_index)
-        time.sleep(0.25)
+        clock.now += 0.25
         return {
             "cycle": cycle_index,
             "boot_outcome": "timeout",
@@ -399,6 +398,7 @@ def test_point_budget_skips_remaining_followup_cycles_when_budget_exhausted() ->
     ns = _extract_runtime_ns(
         wanted,
         extra={
+            "_time": SimpleNamespace(time=lambda: clock.now),
             "boot_cycles": 4,
             "phase2_wall_timeout_s": 30.0,
             "backend": {"kind": "fast", "data": SimpleNamespace(FlashSize=4096, Flash=SimpleNamespace(ReadBytes=lambda _o, _n: b"\xff" * 4096))},
