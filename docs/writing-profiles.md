@@ -6302,7 +6302,7 @@ Calibration trace CSV headers are defined in one shared schema (`scripts/writeba
     - `write_index,flash_offset,value,width`
     - `write_index,flash_offset,value,pc`
     - `write_index,flash_offset,value,width,pc`
-  - Column rules: `write_index` (`1..0xFFFFFFFF`, strictly increasing), `flash_offset` (`0..0xFFFFFFFF`), `width` (optional column; when present, every row must be in `{1, 2, 4, 8, 16}`), `value` (`0..(1 << (width * 8)) - 1` when `width` is present, otherwise `0..0xFFFFFFFF`), and `pc` (optional column; when present, each cell is either empty when no PC was recorded for that event or a non-zero 32-bit unsigned address in `1..0xFFFFFFFF`). When the native binary companion (`write_trace.bin`) is present, its `<III` records `(write_index, flash_offset, value)` must match the CSV row-for-row and every `width` (when present) must be `4`.
+  - Column rules: `write_index` (`1..0xFFFFFFFF`, strictly increasing), `flash_offset` (`0..0xFFFFFFFF`), `width` (optional column; when present, every row must be a positive power of two in `1..1048576`), `value` (`0..(1 << (width * 8)) - 1` when `width` is present, otherwise `0..0xFFFFFFFF`), and `pc` (optional column; when present, each cell is either empty when no PC was recorded for that event or a non-zero 32-bit unsigned address in `1..0xFFFFFFFF`). When the native binary companion (`write_trace.bin`) is present, its `<III` records `(write_index, flash_offset, value)` must match the CSV row-for-row and every `width` (when present) must be `4`.
 - **Clean erase trace (`erase_trace.csv`)**:
   - Accepted headers:
     - `erase_index,flash_offset,writes_at_this_point,erase_size`
