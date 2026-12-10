@@ -330,6 +330,10 @@ def operation_kind_for_fault_type(fault_type: Any):
         if leaf.startswith(prefix):
             leaf = leaf.rsplit(":", 1)[-1]
             break
+    for label_prefix in ("metadata_", "hook_", "confirm_", "cascading_", "phase2_"):
+        if leaf.startswith(label_prefix):
+            leaf = leaf[len(label_prefix):]
+            break
     base = leaf.split(":", 1)[0]
     if base in _ERASE_OPERATION_CODES:
         return "erase"
