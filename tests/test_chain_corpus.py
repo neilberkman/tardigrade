@@ -4549,17 +4549,21 @@ def test_point_budget_boot_fixture_has_the_fields_the_runtime_sets():
 
 
 def _replay_explorer(
-    entries, boot, *, max_cuts=2, replay_only=False, first_cuts=(), sharded=False
+    entries, boot, *, max_cuts=2, replay_only=False, first_cuts=(), sharded=False,
+    max_new_states=10, unreplayed_first_keys=(),
 ):
-    """Explorer whose calibration trace has one write per distinct first cut of ``entries``."""
+    """Explorer whose calibration trace has one write per distinct first cut of ``entries``.
+
+    ``unreplayed_first_keys`` adds calibration writes that no entry cuts.
+    """
     from recovery_search import RecoveryStateExplorer
     from recovery_search_shard import ShardedRecoveryStateExplorer
     from recovery_state import PersistentState
 
     first_keys = []
-    for entry in entries:
-        if entry["keys"][0] not in first_keys:
-            first_keys.append(entry["keys"][0])
+    for key in [entry["keys"][0] for entry in entries] + list(unreplayed_first_keys):
+        if key not in first_keys:
+            first_keys.append(key)
     explorer_class = RecoveryStateExplorer
     shard_options = {}
     if sharded:
@@ -4575,7 +4579,8 @@ def _replay_explorer(
             for key in first_keys
         ],
         first_cuts=list(first_cuts), max_cuts=max_cuts,
-        max_new_states=0 if replay_only else 10, max_wall_time_s=60, clock=lambda: 0,
+        max_new_states=0 if replay_only else max_new_states, max_wall_time_s=60,
+        clock=lambda: 0,
         boot_state=boot, flash_base=0x1000, backend_kind="mram",
         torn_word_mode="programmed", corpus_entries=entries,
         corpus_replay_max_entries=len(entries), replay_only=replay_only,
@@ -4709,3 +4714,47 @@ def test_error_on_deferred_refuses_update_when_point_budget_stopped_a_replay():
         entries=base["entries"],
     )
     assert failure == "deferred: " + entry["id"]
+
+
+@pytest.mark.parametrize("flag_saved", [True, False])
+def test_resume_after_point_budget_stopped_a_replay_reports_point_budget_exceeded(flag_saved):
+    keys = key_chain(indices=(0, 4))
+    stopped = corpus_entry(keys)
+    unreplayed = key_chain(function="unreplayed", indices=(2,))
+    inputs = {"profile_sha256": "profile"}
+
+    def search(max_new_states, boots):
+        def boot(_state, _chain, generation):
+            boots.append(generation)
+            if len(boots) == 1:
+                return point_budget_stopped_boot(), []
+            return {"fault_injected": True, "boot_outcome": "success", "signals": {}}, ()
+
+        return _replay_explorer(
+            [stopped], boot, first_cuts=[("write", 0), ("write", 2)],
+            max_new_states=max_new_states, unreplayed_first_keys=unreplayed,
+        )
+
+    _, expected = search(10, []).run()
+    assert (expected["complete"], expected["stopped_reason"]) == (False, "point_budget_exceeded")
+
+    # The first leg replays the entry and stops before it may boot a new state.
+    first_boots = []
+    first = search(0, first_boots)
+    _, first_summary = first.run()
+    assert first_boots == [1]
+    assert first_summary["stopped_reason"] == "max_new_states"
+    checkpoint = json.loads(json.dumps(first.checkpoint(inputs)))
+    assert checkpoint["results"][0]["corpus_replay"]["final"] is False
+    if not flag_saved:
+        checkpoint.pop("point_budget_truncated", None)
+
+    resumed_boots = [1]
+    resumed = search(10, resumed_boots)
+    resumed.restore(checkpoint, inputs)
+    _, summary = resumed.run()
+
+    assert resumed_boots == [1, 1]
+    assert (summary["complete"], summary["stopped_reason"]) == (False, "point_budget_exceeded")
+    if flag_saved:
+        assert checkpoint["point_budget_truncated"] is True

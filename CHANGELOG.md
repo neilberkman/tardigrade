@@ -1480,6 +1480,14 @@ or a `Changelog: none` line in the PR description or commit message).
   `scripts/profile_schema.py` (rendered in `docs/writing-profiles.md`): the
   reference listed `after_cut` and `after_repeat` with no default, while the
   loader accepts only `final` and `fault_snapshot` and defaults to `final`.
+- Carried the point-budget truncation of a state search across
+  `--resume-state-search` (`checkpoint` / `restore` in
+  `scripts/recovery_search.py`). The flag lived only in the running explorer,
+  so a search whose boot was stopped by `--point-budget-s` before a checkpoint
+  reported `stopped_reason: point_budget_exceeded` when run in one leg and
+  `complete: true` when resumed. The checkpoint now saves
+  `point_budget_truncated`, and `restore` also recomputes it from the restored
+  rows, so checkpoints written earlier resume with the right stop reason.
 - Applied the `--point-budget-s` state-search guards to corpus replay boots
   (`_commit_corpus_boot` / `_replay_corpus` in `scripts/recovery_search.py`,
   `run_parallel_corpus_replay` in `scripts/concurrent_state_search.py`,

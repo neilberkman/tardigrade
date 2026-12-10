@@ -547,3 +547,72 @@ def test_journal_helpers_cover_numbered_journals_of_one_checkpoint_only(tmp_path
     assert not journal.exists()
     assert other_journal.is_file() and lookalike.is_file()
     assert checkpoint_total_size_bytes(ckpt_path) == ckpt_path.stat().st_size
+
+
+def _search_whose_first_boot_the_point_budget_stops(limit, boots):
+    """Two first cuts; the first boot is stopped after one recovery write."""
+    from test_chain_corpus import point_budget_stopped_boot
+
+    def trace(offsets):
+        return merge_operation_traces([
+            {"write_index": i + 1, "offset": offset, "width": 4, "value": offset + 1}
+            for i, offset in enumerate(offsets)
+        ], [])
+
+    def boot(state, chain, generation):
+        boots.append(generation)
+        if len(boots) == 1:
+            return point_budget_stopped_boot(), trace([16]), state
+        return {"fault_injected": True, "boot_outcome": "success", "signals": {}}, [], state
+
+    return RecoveryStateExplorer(
+        PersistentState.from_bytes(bytearray(b"\xff" * 64), name="nvm", base_address=0x08000000),
+        trace([0, 8]), first_cuts=[("write", 0), ("write", 1)], max_cuts=2,
+        max_new_states=limit, max_wall_time_s=60.0, boot_state=boot,
+        clock=lambda: 0.0, flash_base=0x08000000,
+    )
+
+
+@pytest.mark.parametrize("checkpoint_kind", ["monolithic", "journal", "written_without_flag"])
+def test_resumed_search_still_reports_point_budget_exceeded(tmp_path, checkpoint_kind):
+    from recovery_checkpoint import IncrementalCheckpointWriter, load_checkpoint_file
+
+    expected_rows, expected = _search_whose_first_boot_the_point_budget_stops(10, []).run()
+    assert (expected["complete"], expected["stopped_reason"]) == (False, "point_budget_exceeded")
+
+    # The first leg stops on its state limit right after the stopped boot.
+    first_boots = []
+    first = _search_whose_first_boot_the_point_budget_stops(1, first_boots)
+    _, first_summary = first.run()
+    assert first_boots == [1]
+    assert first_summary["stopped_reason"] == "max_new_states"
+
+    if checkpoint_kind == "journal":
+        path = tmp_path / "search.checkpoint.json"
+        writer = IncrementalCheckpointWriter(path)
+        writer.write_delta(
+            first.checkpoint(INPUTS, compact_traces=True, snapshot_writer=writer.snapshot_writer)
+        )
+        saved_checkpoint = load_checkpoint_file(path)
+    else:
+        saved_checkpoint = saved(first)
+    flag_saved = saved_checkpoint.get("point_budget_truncated")
+    if checkpoint_kind == "written_without_flag":
+        saved_checkpoint.pop("point_budget_truncated", None)
+
+    resumed_boots = [1]
+    resumed = _search_whose_first_boot_the_point_budget_stops(10, resumed_boots)
+    resumed.restore(saved_checkpoint, INPUTS)
+    rows, summary = resumed.run()
+
+    assert resumed_boots == [1, 1]
+    assert (summary["complete"], summary["stopped_reason"]) == (
+        expected["complete"], expected["stopped_reason"],
+    )
+    for row in rows:
+        row["recovery_state_search"].pop("resume_origin")
+        row.pop("recovery_state_search_summary", None)
+    for row in expected_rows:
+        row.pop("recovery_state_search_summary", None)
+    assert rows == expected_rows
+    assert flag_saved is True
