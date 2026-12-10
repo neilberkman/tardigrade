@@ -1439,6 +1439,21 @@ or a `Changelog: none` line in the PR description or commit message).
   supplied traces determine their authorization verdicts. The fixed trace
   passes, the vulnerable trace reports a mismatch, and missing trace evidence
   is incomplete.
+- Four nRF52 MCUboot security-counter profiles now match the image version
+  headers and downgrade-rejection erase behavior of
+  `oss_mcuboot_head_move_nrf52_seccounter.elf`
+  (`profiles/mcuboot_head_move_nrf52_upgrade_seccounter.yaml`,
+  `profiles/mcuboot_head_move_nrf52_upgrade_seccounter_phase2fault.yaml`,
+  `profiles/mcuboot_head_move_nrf52_downgrade_rejected_seccounter.yaml`,
+  `profiles/mcuboot_head_move_nrf52_downgrade_rejected_seccounter_phase2fault.yaml`).
+  Both upgrade profiles now check `marker_value: 0x00000002` (v2.0.0) instead
+  of `0x00000001` (v1.0.0) and state in their descriptions that their checks
+  verify VTOR and the v2 header version word rather than the protected
+  `SEC_CNT` TLV or an image digest. Both downgrade-rejection profiles now
+  assert `marker_value: 0x00000002` at `0x0000C014` and enable
+  `interrupted_erase` (and erase-to-erase `phase2_fault` with `max_points: 1`
+  for the phase-2 profile) so campaigns exercise the 118-sector erase-only
+  rejection path instead of planning zero write faults.
 - A `SIGINT` or `SIGTERM` that arrives right after a Renode child is launched
   stops that child before the interrupt propagates. `run_renode_subprocess`
   (`scripts/renode_runner.py`) registered the child and took its first

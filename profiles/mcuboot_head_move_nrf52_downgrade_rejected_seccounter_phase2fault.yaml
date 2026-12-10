@@ -25,12 +25,17 @@ update_trigger:
   slot: staging
 success_criteria:
   vtor_in_slot: exec
+  marker_address: 0x0000C014
+  marker_value: 0x00000002
 security_policy:
   anti_rollback: true
   minimum_version: 2
 fault_sweep:
   mode: runtime
   evaluation_mode: execute
+  # Downgrade prevention rejects v1 by erasing staging with 0 NVM writes; recovery
+  # after any interrupted erase calls swap_erase_trailer_sectors (erase-only).
+  fault_types: [interrupted_erase]
   max_writes: auto
   max_writes_cap: 200000
   run_duration: "20.0"
@@ -38,8 +43,9 @@ fault_sweep:
   sweep_hash_bypass_symbols: ["bootutil_img_validate"]
   phase2_fault:
     enabled: true
-    fault_types: [power_loss]
-    max_points: 12
+    first_fault_types: [interrupted_erase]
+    fault_types: [interrupted_erase]
+    max_points: 1
 skip_self_test: true
 expect:
   should_find_issues: false
