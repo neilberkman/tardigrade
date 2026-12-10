@@ -2732,6 +2732,29 @@ class RecoveryStateExplorer(object):
                     return True
         return False
 
+    def _restored_rows_truncated_by_point_budget(self):
+        """Recompute ``_point_budget_truncated`` from restored result rows.
+
+        Applies the conditions ``_boot`` and ``_commit_corpus_boot`` apply when
+        a boot is committed, so a resumed search reports what the uninterrupted
+        one does even when its checkpoint did not save the flag.
+        """
+        for result in self.results:
+            if not self._result_timed_out_by_point_budget(result):
+                continue
+            generation = int(result["recovery_state_search"]["generation"])
+            if not result.get("corpus_replay_step"):
+                if generation < self.max_cuts:
+                    return True
+                continue
+            replay = result.get("corpus_replay")
+            if isinstance(replay, dict) and replay.get("final") is False:
+                # The entry had a further cut to resolve in this boot's trace.
+                return True
+            if self._reuse_corpus_states and generation < self.max_cuts:
+                return True
+        return False
+
     def _record_boot_read_set(
         self, parent, state, chain, generation, result, trace_base_state, obs
     ):
@@ -4870,6 +4893,7 @@ class RecoveryStateExplorer(object):
                                   for (parent, index), state in self._computed_frontier.items()],
             "trace_queue": frames, "snapshots": snapshots.states, "chunks": snapshots.chunks,
             "corpus_replayed": self._corpus_replayed,
+            "point_budget_truncated": bool(self._point_budget_truncated),
             "cross_check_position": self._deeper_cross_check_candidates,
             "counters": self.summary,
             "elapsed_s": self._elapsed if elapsed_s is None else elapsed_s,
@@ -4945,6 +4969,12 @@ class RecoveryStateExplorer(object):
                 continue
             self._seen[metadata["state_identity"]] = result
             self._state_result_index[metadata["state_identity"]] = idx
+        # A checkpoint written before the flag was saved carries it only in
+        # its rows.
+        self._point_budget_truncated = bool(
+            checkpoint.get("point_budget_truncated")
+            or self._restored_rows_truncated_by_point_budget()
+        )
         self._pending = deque((parent, index, snapshots[key])
                               for parent, index, key in checkpoint["pending_visits"])
         self._frames = deque((parent, index, snapshots[key], erases)
