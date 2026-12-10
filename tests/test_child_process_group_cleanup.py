@@ -28,9 +28,15 @@ SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+import audit_session  # noqa: E402
+import concurrent_state_search  # noqa: E402
+import memory_telemetry  # noqa: E402
 import process_cleanup  # noqa: E402
+import renode_runner  # noqa: E402
+from profile_loader import load_profile  # noqa: E402
 
 PROFILE = ROOT / "profiles" / "naive_bare_copy.yaml"
+ROBOT_SUITE = "tests/ota_fault_point.robot"
 
 # Bound on a wait for another process to reach a state. It ends a run that
 # hangs; a healthy run reaches the state long before, however loaded the host.
@@ -127,6 +133,20 @@ def _release_and_wait_until_gone(stand_in: SimpleNamespace, pids: list[int]) -> 
                     break
             assert time.monotonic() < hang_guard, f"stand-in {pid} did not end after its release"
             time.sleep(0.02)
+
+
+def _interrupt_first_sample(monkeypatch) -> list[int]:
+    """Raise KeyboardInterrupt from ProcessTreeSampler.start(), as a signal
+    that arrives while the first sample is taken does. Returns the list that
+    receives the PID each sampler was started for."""
+    sampled: list[int] = []
+
+    def start(self):
+        sampled.append(self.pid)
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(memory_telemetry.ProcessTreeSampler, "start", start)
+    return sampled
 
 
 @pytest.mark.parametrize(
@@ -254,3 +274,78 @@ def test_registry_entry_outlives_a_terminating_process_killed_during_the_grace_p
         group.wait()
         process_cleanup.unregister_child_pgid(group.pid, registry_dir=registry)
     assert _pids(stand_in.outlived) == []
+
+
+def test_run_renode_subprocess_stops_its_child_when_the_first_sample_is_interrupted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    stand_in = _write_stand_in(tmp_path / "renode-test")
+    sampled = _interrupt_first_sample(monkeypatch)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            renode_runner.run_renode_subprocess(
+                [str(stand_in.path)],
+                cwd=str(tmp_path),
+                env=os.environ.copy(),
+                timeout_s=None,
+            )
+    finally:
+        _release_and_wait_until_gone(stand_in, sampled)
+    assert len(sampled) == 1
+    assert _pids(stand_in.outlived) == [], "the child was running after the interrupt propagated"
+
+
+def test_audit_session_start_stops_its_child_when_the_first_sample_is_interrupted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    stand_in = _write_stand_in(tmp_path / "renode-test")
+    sampled = _interrupt_first_sample(monkeypatch)
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    session = audit_session.PersistentAuditSession(
+        repo_root=ROOT,
+        renode_test=str(stand_in.path),
+        robot_suite=ROBOT_SUITE,
+        profile=load_profile(PROFILE),
+        robot_vars=[],
+        work_dir=work_dir,
+    )
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            session.start()
+    finally:
+        _release_and_wait_until_gone(stand_in, sampled)
+        session.close()
+    assert len(sampled) == 1
+    assert _pids(stand_in.outlived) == [], "the child was running after the interrupt propagated"
+
+
+def test_state_search_worker_start_stops_its_child_when_registration_is_interrupted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    stand_in = _write_stand_in(tmp_path / "renode-test")
+    worker = concurrent_state_search.RenodeStateSearchWorker(
+        worker_id=1,
+        repo_root=ROOT,
+        renode_test=str(stand_in.path),
+        robot_suite=ROBOT_SUITE,
+        profile=load_profile(PROFILE),
+        robot_vars=[],
+        work_dir=tmp_path / "work",
+        renode_remote_server_dir="",
+    )
+    launched: list[int] = []
+
+    def interrupted(pgid, **_kwargs):
+        launched.append(pgid)
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(concurrent_state_search, "register_child_pgid", interrupted)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            worker.start()
+    finally:
+        _release_and_wait_until_gone(stand_in, launched)
+        worker.terminate()
+    assert len(launched) == 1
+    assert _pids(stand_in.outlived) == [], "the child was running after the interrupt propagated"

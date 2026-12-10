@@ -877,6 +877,7 @@ def run_renode_subprocess(
     group on timeout.
     """
     oom_before = read_cgroup_oom_kill_count()
+    sampler: Optional[ProcessTreeSampler] = None
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
@@ -886,10 +887,12 @@ def run_renode_subprocess(
         env=env,
         start_new_session=True,
     )
-    register_child_pgid(proc.pid)
-    sampler = ProcessTreeSampler(proc.pid)
-    sampler.start()
+    # Everything after the launch runs inside the try: an interrupt that
+    # arrives while the child is registered or first sampled stops it too.
     try:
+        register_child_pgid(proc.pid)
+        sampler = ProcessTreeSampler(proc.pid)
+        sampler.start()
         if progress_file is None:
             stdout, stderr = proc.communicate(timeout=timeout_s)
         else:
@@ -912,7 +915,7 @@ def run_renode_subprocess(
         raise
     finally:
         unregister_child_pgid(proc.pid)
-        peak_rss_bytes = sampler.stop()
+        peak_rss_bytes = sampler.stop() if sampler is not None else 0
         active_tracker = get_active_memory_tracker()
         if active_tracker is not None and peak_rss_bytes > 0:
             active_tracker.record_subprocess_peak(peak_rss_bytes)
