@@ -1622,6 +1622,12 @@ or a `Changelog: none` line in the PR description or commit message).
   then reaches success and enters its deliberate crash handler, classifies as
   `hard_fault` with `earlier_fault_not_suppressed: true` again instead of
   `success` with `post_success_fault_suppressed: true`.
+- `known_findings` classification (`summarize_known_findings` in
+  `scripts/audit_report.py`) reads the finding validator's `finding_stage` /
+  `finding_validation.stage` when it excludes dismissed rows from raw
+  candidate discovery. A dismissed row that still carries an invariant
+  violation is no longer reported as a `finding_without_failure` unclassified
+  state and no longer fails `--fail-on-unclassified-findings`.
 - Completed the claimed shard chain-corpus delta with empty rows and replay
   records before returning from `_finish_chain_corpus` in
   `scripts/audit_bootloader.py` when a sharded state search stops on

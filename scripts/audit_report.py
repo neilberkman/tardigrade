@@ -1314,13 +1314,9 @@ def summarize_known_findings(
     def _row_is_non_reportable_candidate(row: Dict[str, Any]) -> bool:
         if result_has_initial_timeout(row):
             return True
-        validation = row.get("validation")
-        if (
-            isinstance(validation, dict)
-            and str(validation.get("stage") or "").strip().lower() == "dismissed"
-        ):
-            return True
-        return False
+        # The finding validator records its stage as ``finding_stage`` and
+        # ``finding_validation.stage``.
+        return finding_validation_stage(row) == "dismissed"
 
     candidate_states = set(failure_states).union(ambiguous_point_states)
     for identity, rows in rows_by_state.items():
