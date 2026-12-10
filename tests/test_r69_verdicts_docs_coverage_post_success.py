@@ -19,6 +19,7 @@ if str(ROOT / "scripts") not in sys.path:
 import audit_bootloader  # noqa: E402
 import audit_report  # noqa: E402
 import fault_classification  # noqa: E402
+import finding_validator  # noqa: E402
 import profile_loader  # noqa: E402
 import trigger_discovery  # noqa: E402
 import verdicts  # noqa: E402
@@ -310,17 +311,39 @@ def test_item438_unclassified_counts_distinct_states_and_excludes_dismissed_cand
     assert sweep["issue_points"] == 2
     assert sweep["unclassified_findings"] == 1
 
-    # Dismissed row carrying invariant violations does not trigger finding_without_failure.
+    # A row the finding validator dismissed still carries its invariant
+    # violation, and does not trigger finding_without_failure.
     dismissed_row = {
         "point_id": "i[1]",
+        "fault_at": 1,
+        "fault_type": "i:0x8000",
+        "fault_injected": True,
+        "boot_outcome": "hard_fault",
+        "boot_slot": None,
         "state_identity": "dismissed-state",
         "invariant_violations": [{"name": "inv1", "finding_code": "INV_FAIL"}],
-        "validation": {"stage": "dismissed", "disposition": "dos_not_security_bypass"},
     }
+
+    def _no_rerun(*_args, **_kwargs):
+        raise AssertionError("a denial-of-service skip is dismissed without a rerun")
+
+    finding_validator._apply_validation(
+        dismissed_row,
+        finding_validator._validate_instruction_skip(
+            dismissed_row,
+            expected_outcome="success",
+            rerun_point=_no_rerun,
+            annotate_checks=_no_rerun,
+        ),
+    )
+    assert dismissed_row["finding_stage"] == "dismissed"
+    assert "validation" not in dismissed_row
+    assert not fault_classification.result_has_issues(dismissed_row, "success")
     known_with_dismissed = audit_report.summarize_known_findings(
         [dismissed_row], [], [{"name": "catchall", "finding_codes": ["INV_FAIL"]}]
     )
     assert known_with_dismissed["unclassified"] == 0
+    assert known_with_dismissed["unclassified_states"] == []
 
     # Semantic-observation-only row IS classified as a failure (item 420) and matched by a class.
     obs_row = {

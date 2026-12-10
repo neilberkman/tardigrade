@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,9 +16,24 @@ SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from audit_report import summarize_known_findings  # noqa: E402
+from audit_report import (  # noqa: E402
+    apply_unclassified_finding_policy,
+    compute_verdict,
+    summarize_known_findings,
+    summarize_runtime_sweep,
+)
+from boot_cycle_analysis import analyze_boot_cycles  # noqa: E402
 from chain_keys import digest, entry_id  # noqa: E402
-from profile_loader import ProfileError, _parse_known_findings  # noqa: E402
+from finding_validator import (  # noqa: E402
+    _apply_validation,
+    _validate_instruction_skip,
+)
+from profile_loader import (  # noqa: E402
+    ProfileError,
+    _parse_known_findings,
+    load_profile,
+)
+from result_checks import annotate_result_checks  # noqa: E402
 
 
 def _failure(point_id: str, state: str) -> dict:
@@ -1977,3 +1993,147 @@ def test_legacy_alternative_code_does_not_require_cut_word_evidence() -> None:
     )
     assert summary["counts"] == {"known": 1}
     assert summary["unclassified"] == 0
+
+
+def test_validator_dismissed_row_with_finding_evidence_is_not_unclassified(
+    tmp_path: Path,
+) -> None:
+    """A dismissed instruction-skip row keeps its invariant violation without
+    becoming a ``finding_without_failure`` state."""
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "name": "dismissed_candidate",
+                "platform": "platforms/cortex_m0_mram_tracked.repl",
+                "flash_backend": "mramTracker",
+                "bootloader": {
+                    "elf": "examples/phase2_mram_parity/firmware.elf",
+                    "entry": 0x10000000,
+                },
+                "memory": {
+                    "sram": {"start": 0x20000000, "end": 0x20002000},
+                    "write_granularity": 8,
+                    "page_size": 0x1000,
+                    "slots": {
+                        "exec": {"base": 0x10100000, "size": 0x2000},
+                        "staging": {"base": 0x10102000, "size": 0x2000},
+                    },
+                },
+                "images": {"exec": "examples/phase2_mram_parity/slot.bin"},
+                "success_criteria": {"vtor_in_slot": "exec"},
+                "invariants": ["multi_boot_converges"],
+                "known_findings": {
+                    "known_loss": {"finding_codes": ["RECORD_LOSS"]},
+                },
+                "fault_sweep": {
+                    "mode": "runtime",
+                    "evaluation_mode": "execute",
+                    "fault_types": ["instruction_skip"],
+                    "instruction_skip_config": {
+                        "target_addresses": [
+                            {"start": 0x10000100, "end": 0x10000104}
+                        ],
+                        "skip_count": 1,
+                    },
+                    "max_writes": 4,
+                },
+                "expect": {"should_find_issues": False},
+                "skip_self_test": True,
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    profile = load_profile(profile_path, repo_root=ROOT)
+
+    def _signals() -> dict:
+        return {
+            "vtor": "0x10100000",
+            "vtor_ok": True,
+            "expectations_met": True,
+            "execution_observed": True,
+        }
+
+    control = {
+        "is_control": True,
+        "fault_at": -1,
+        "fault_requested": -1,
+        "fault_type": "control",
+        "fault_injected": False,
+        "boot_outcome": "success",
+        "boot_slot": "exec",
+        "signals": _signals(),
+    }
+    cycles = [
+        {
+            "cycle": 0,
+            "boot_outcome": "hard_fault",
+            "boot_slot": None,
+            "signals": {"execution_observed": True},
+        },
+        {
+            "cycle": 1,
+            "boot_outcome": "hard_fault",
+            "boot_slot": None,
+            "signals": {"execution_observed": True},
+        },
+        {
+            "cycle": 2,
+            "boot_outcome": "success",
+            "boot_slot": "exec",
+            "signals": _signals(),
+        },
+    ]
+    skipped = {
+        "is_control": False,
+        "fault_at": 0x10000100,
+        "fault_requested": 0x10000100,
+        "fault_type": "i:0x10000100",
+        "fault_injected": True,
+        "boot_outcome": "hard_fault",
+        "boot_slot": None,
+        "signals": {"execution_observed": True},
+        "boot_cycles": cycles,
+        "initial_boot_outcome": "hard_fault",
+        "final_boot_outcome": "success",
+        "final_boot_slot": "exec",
+        "multi_boot_analysis": analyze_boot_cycles(cycles, len(cycles)),
+    }
+    rows = [control, skipped]
+    annotate_result_checks(rows, profile, repo_root=ROOT)
+    assert [item["name"] for item in skipped["invariant_violations"]] == [
+        "multi_boot_converges"
+    ]
+
+    def _no_rerun(*_args, **_kwargs):
+        raise AssertionError("a denial-of-service skip is dismissed without a rerun")
+
+    _apply_validation(
+        skipped,
+        _validate_instruction_skip(
+            skipped,
+            expected_outcome="success",
+            rerun_point=_no_rerun,
+            annotate_checks=_no_rerun,
+        ),
+    )
+    assert skipped["finding_stage"] == "dismissed"
+
+    sweep = summarize_runtime_sweep(
+        rows,
+        total_writes=4,
+        profile=profile,
+        expected_fault_points=1,
+        expected_control_points=1,
+        planned_fault_types=["i:0x10000100"],
+        repo_root=ROOT,
+    )
+    assert sweep["issue_points"] == 0
+    assert sweep["known_findings"]["unclassified_states"] == []
+    assert sweep["unclassified_findings"] == 0
+    verdict = apply_unclassified_finding_policy(
+        compute_verdict(sweep, profile.expect), sweep["unclassified_findings"]
+    )
+    assert verdict.startswith("PASS")
