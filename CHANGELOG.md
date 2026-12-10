@@ -1422,6 +1422,20 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- `tardigrade bisect` records a build or trial that completed with its own
+  exit status when the cleanup of its process group is refused (`execute` in
+  `tardigrade/verdict_bisect.py`). After each command the bisector sends
+  `SIGKILL` to the command's process group to stop helpers left behind. On
+  macOS that call raises `PermissionError` while the group holds only
+  unreaped members, and only `ProcessLookupError` was handled: a build or
+  trial that had exited `0` was recorded with
+  `error: "[Errno 1] Operation not permitted"`, its revision became `skip`,
+  and the session ended `ambiguous` or `endpoint_mismatch` with exit status
+  `2`. A group that has already exited now leaves the recorded result as it
+  is (`signal_process_group` in `scripts/process_cleanup.py`); a command that
+  cannot be launched is still recorded as an error. The same refusal after an
+  interrupted `git bisect run` no longer replaces the interrupt, so the
+  session still exits `130`.
 - The corpus merge of the scheduled `.github/workflows/zephyr-fcb-head-hunt.yml`
   is no longer refused. Its shards stop at `state_search.max_new_states` by
   design, so every shard delta was `failed` and `tardigrade corpus merge`

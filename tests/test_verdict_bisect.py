@@ -1,6 +1,9 @@
 """Exercise verdict bisection through a real Git history and subprocesses."""
+import errno
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 
@@ -303,3 +306,92 @@ def test_bare_source_and_paths_with_spaces(history, tmp_path):
     result = invoke([*args, "--repo", str(bare), "--state-dir", str(tmp_path / "a session")])
     assert result.returncode == 0, result.stderr
     assert json.loads((tmp_path / "a session/report.json").read_text())["first_changed_commit"] == commits[2]
+
+
+@pytest.mark.parametrize("status", [0, 3])
+def test_refused_group_cleanup_keeps_a_completed_commands_exit_status(tmp_path, monkeypatch, status):
+    monkeypatch.syspath_prepend(str(ROOT))
+    from tardigrade import verdict_bisect
+
+    refused = []
+
+    def killpg(pgid, sig):
+        # What macOS answers for a group that holds only unreaped members.
+        refused.append(sig)
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    run = verdict_bisect.execute(["/bin/sh", "-c", f"exit {status}"], tmp_path, dict(os.environ),
+                                 60.0, tmp_path / "run.log")
+    assert refused == [signal.SIGKILL]
+    assert (run["exit_code"], run["error"]) == (status, None)
+
+    # A command that cannot be launched is still an error with no exit status.
+    missing = verdict_bisect.execute([str(tmp_path / "missing")], tmp_path, dict(os.environ),
+                                     60.0, tmp_path / "missing.log")
+    assert missing["exit_code"] is None and missing["error"]
+
+
+def test_bisect_answer_is_the_same_when_group_cleanup_is_refused(history, tmp_path, monkeypatch):
+    _, commits, _, args = history
+    reference = invoke([*args, "--state-dir", str(tmp_path / "reference")])
+    assert reference.returncode == 0, reference.stderr
+    expected = json.loads((tmp_path / "reference/report.json").read_text())
+
+    # Every Python process of the second session, the callbacks Git runs
+    # included, gets PermissionError from os.killpg and logs the call.
+    refusals = tmp_path / "refusals.log"
+    inject = tmp_path / "inject"
+    inject.mkdir()
+    (inject / "sitecustomize.py").write_text(
+        "import errno, os\n"
+        "def killpg(pgid, sig):\n"
+        f"    with open({str(refusals)!r}, 'a') as log:\n"
+        "        log.write('{}\\n'.format(int(sig)))\n"
+        "    raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))\n"
+        "os.killpg = killpg\n"
+    )
+    monkeypatch.setenv("PYTHONPATH", str(inject), prepend=os.pathsep)
+    result = invoke(args)
+    assert result.returncode == 0, result.stderr
+    data = report(tmp_path)
+
+    commands = sum(1 + len(row["runs"]) for row in data["steps"])
+    assert refusals.read_text().split() == [str(int(signal.SIGKILL))] * commands
+    assert data["status"] == expected["status"] == "found"
+    assert data["first_changed_commit"] == expected["first_changed_commit"] == commits[2]
+    assert ([(row["commit"], row["verdict"]) for row in data["steps"]]
+            == [(row["commit"], row["verdict"]) for row in expected["steps"]])
+    for row in data["steps"]:
+        assert (row["build"]["exit_code"], row["build"]["error"]) == (0, None)
+        assert all((run["exit_code"], run["error"]) == (0, None) for run in row["runs"])
+
+
+def test_interrupt_after_git_bisect_run_has_exited_still_ends_the_session_as_interrupted(
+        history, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT))
+    from tardigrade import verdict_bisect
+
+    _, _, _, args = history
+    real_wait = subprocess.Popen.wait
+    real_killpg = os.killpg
+    exited = []
+
+    def wait(self, timeout=None):
+        if not exited and self.args[0] == "git" and {"bisect", "run"} <= set(self.args):
+            # The interrupt arrives once Git has exited.
+            real_wait(self)
+            exited.append(self.pid)
+            raise KeyboardInterrupt
+        return real_wait(self, timeout)
+
+    def killpg(pgid, sig):
+        if pgid in exited:
+            raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+        return real_killpg(pgid, sig)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", wait)
+    monkeypatch.setattr(os, "killpg", killpg)
+    assert verdict_bisect.main(args) == 130
+    assert len(exited) == 1
+    assert report(tmp_path)["status"] == "running"
