@@ -740,16 +740,11 @@ def _is_trace_replay_batch(
     trace_file_bin: Optional[str],
     fault_types_list: Optional[List[str]],
     program_trace_file: Optional[str] = None,
-    erase_trace_file: Optional[str] = None,
-    erase_trace_file_bin: Optional[str] = None,
 ) -> bool:
-    if not (
-        trace_file
-        or trace_file_bin
-        or program_trace_file
-        or erase_trace_file
-        or erase_trace_file_bin
-    ):
+    # An erase trace does not count here.  On its own it rebuilds an erase cut
+    # only when no write completed before it; every other cut then runs live,
+    # so a batch without a write trace gets the live runtime estimate.
+    if not (trace_file or trace_file_bin or program_trace_file):
         return False
     if not fault_types_list:
         return True
@@ -2158,8 +2153,6 @@ def run_batch(
         trace_file=trace_file,
         trace_file_bin=trace_file_bin,
         program_trace_file=program_trace_file,
-        erase_trace_file=erase_trace_file,
-        erase_trace_file_bin=erase_trace_file_bin,
         fault_types_list=fault_types_list,
     )
     estimated_s = _estimate_batch_runtime_seconds(

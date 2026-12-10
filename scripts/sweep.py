@@ -955,18 +955,19 @@ def _is_trace_replay_execute_batch(
     program_trace_file: Optional[str] = None,
     erase_trace_file: Optional[str] = None,
     erase_trace_file_bin: Optional[str] = None,
+    calibration_total_writes: Optional[int] = None,
 ) -> bool:
     # Writeback power-loss points use Python trace reconstruction followed by
     # recovery/follow-up boots.  They remain trace-replay batches, but their
     # expensive runtime is handled explicitly by the planner below.
-    if not (
-        trace_file
-        or trace_file_bin
-        or program_trace_file
-        or erase_trace_file
-        or erase_trace_file_bin
-    ):
-        return False
+    if not (trace_file or trace_file_bin or program_trace_file):
+        # An erase trace on its own rebuilds an erase cut only when no write
+        # completed before it.  Unless calibration counted zero writes, those
+        # cuts run live, and so does every program cut.
+        if not (erase_trace_file or erase_trace_file_bin):
+            return False
+        if calibration_total_writes is None or int(calibration_total_writes) != 0:
+            return False
     if not fault_types_list:
         return True
     return all(_base_fault_type_code(ft) in TRACE_REPLAY_WIRE_CODES for ft in fault_types_list)
@@ -1034,6 +1035,7 @@ def _auto_execute_batch_points(
         erase_trace_file=erase_trace_file,
         erase_trace_file_bin=erase_trace_file_bin,
         fault_types_list=fault_types_list,
+        calibration_total_writes=calibration_total_writes,
     ) and not has_full_execute_only_points:
         platform = str(getattr(profile, "platform", "") or "").lower()
         is_stm32f4 = "stm32f4" in platform
