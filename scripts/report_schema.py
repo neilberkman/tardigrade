@@ -635,6 +635,7 @@ def _chain_corpus_report_summary_schema() -> Dict[str, Any]:
             "replay_only": _prop("boolean", "Whether the state search ran in replay-only mode.", stability="stable"),
             "replay_shard": _prop(["integer", "string", "null"], "Configured replay shard index or 'all'.", stability="stable"),
             "replayed_here": _prop("boolean", "Whether this shard replayed the corpus.", stability="stable"),
+            "skipped_reason": _prop("string", "Reason corpus replay was skipped before execution (for example first_cut_selection_error).", stability="stable", nullable=True),
             "entries_available": _nonneg_int("Active corpus and seed entries available to replay.", stability="stable"),
             "entries_replayed": _nonneg_int("Active corpus entries replayed in this run.", stability="stable"),
             "entries_deferred": _nonneg_int("Active corpus entries deferred by replay limits.", stability="stable"),

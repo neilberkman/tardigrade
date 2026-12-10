@@ -366,6 +366,7 @@ Recovery chain-corpus replay, policy, and update summary.
 | `replay_only` | boolean | `stable` | no | — | Whether the state search ran in replay-only mode. |
 | `replay_shard` | integer \\| string \\| null | `stable` | no | — | Configured replay shard index or 'all'. |
 | `replayed_here` | boolean | `stable` | no | — | Whether this shard replayed the corpus. |
+| `skipped_reason` | string \\| null | `stable` | no | — | Reason corpus replay was skipped before execution (for example first_cut_selection_error). |
 | `entries_available` | integer | `stable` | no | — | Active corpus and seed entries available to replay. |
 | `entries_replayed` | integer | `stable` | no | — | Active corpus entries replayed in this run. |
 | `entries_deferred` | integer | `stable` | no | — | Active corpus entries deferred by replay limits. |

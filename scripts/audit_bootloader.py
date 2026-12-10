@@ -4201,12 +4201,41 @@ def _finish_chain_corpus(context, profile, rows):
         == "first_cut_selection_error"
         for row in rows
     )
+    target_corpus_path = Path(context.get("output_path") or context["path"])
     if stopped_before_replay:
+        delta_name = None
+        if search.shard_count > 1:
+            # Complete the claimed shard delta with empty rows and replay
+            # records so _record_chain_corpus_delta_audit can durably mark it
+            # 'failed' (audit_failed rather than crashing from campaign_bound).
+            delta = make_delta(
+                base,
+                [],
+                [],
+                expected,
+                provenance=context.get("provenance"),
+            )
+            path = context.get("delta_path") or target_corpus_path.with_name(
+                target_corpus_path.name + ".shard-{}.delta.yaml".format(search.shard_index)
+            )
+            if context.get("delta_path") is None:
+                context["delta_bytes"] = write_delta_atomic(path, delta)
+                context["delta"] = delta
+            else:
+                _write_owned_chain_corpus_delta(
+                    context,
+                    delta,
+                    expected_phases=(
+                        "pending_claimed", "campaign_bound", "completed_pending"
+                    ),
+                    next_phase="completed_pending",
+                )
+            delta_name = path.name
         summary = corpus_summary(base["entries"])
         summary["not_found"] = 0
         summary["entries_not_found"] = 0
         summary["entries_approximate"] = 0
-        return {
+        report = {
             **budget,
             "replayed_here": False,
             "skipped_reason": "first_cut_selection_error",
@@ -4215,8 +4244,12 @@ def _finish_chain_corpus(context, profile, rows):
             "file": context["path"].name,
             "policy": policy,
             "summary": summary,
-        }, None
-    target_corpus_path = Path(context.get("output_path") or context["path"])
+        }
+        if delta_name is not None:
+            report["delta"] = delta_name
+            report["replay_shard"] = config.replay_shard
+            report["base_sha256"] = json_digest(base)
+        return report, None
     if search.shard_count > 1:
         delta = make_delta(
             base,
