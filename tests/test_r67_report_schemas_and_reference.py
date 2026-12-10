@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import textwrap
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -19,6 +20,7 @@ if str(SCRIPTS) not in sys.path:
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import audit_bootloader  # noqa: E402
 import audit_report  # noqa: E402
 import chain_corpus  # noqa: E402
 import check_report_formats  # noqa: E402
@@ -29,7 +31,10 @@ import rejudge_report  # noqa: E402
 import report_enums  # noqa: E402
 import report_schema  # noqa: E402
 from clause_evidence import clause_evidence  # noqa: E402
+from renode_runner import CalibrationResult  # noqa: E402
 from report_security_status import attach_security_aggregate  # noqa: E402
+from tardigrade import cli  # noqa: E402
+from tests.test_state_search_shards import model  # noqa: E402
 
 
 EXAMPLE_PROFILE = ROOT / "profiles/naive_bare_copy.yaml"
@@ -201,6 +206,238 @@ def test_real_audit_rejudge_merge_and_early_error_reports_validate_against_schem
     err_report = json.loads(err_json.read_text(encoding="utf-8"))
     assert err_report["report_schema_version"] == report_enums.REPORT_SCHEMA_VERSION
     check_report_formats.validate_audit_report_schema(err_report)
+
+
+def _write_corpus_audit_profile(
+    path: Path, corpus_path: Path, *, shard_index: int | None = None
+) -> Path:
+    shard_lines = (
+        ""
+        if shard_index is None
+        else f"      shard_count: 2\n      shard_index: {shard_index}\n"
+    )
+    path.write_text(
+        f"""\
+schema_version: 1
+name: corpus_audit
+description: state search with a chain corpus
+platform: platforms/stm32f4_fast.repl
+flash_backend: faultFlash
+bootloader:
+  elf: examples/vulnerable_ota/firmware.elf
+  entry: 0x08000000
+memory:
+  sram: {{ start: 0x20000000, end: 0x20020000 }}
+  slots:
+    exec: {{ base: 0x08020000, size: 0x20000 }}
+    staging: {{ base: 0x08040000, size: 0x20000 }}
+fault_sweep:
+  fault_types: [power_loss]
+  phase2_fault:
+    enabled: true
+    state_search:
+      enabled: true
+      max_cuts: 4
+{shard_lines}      corpus:
+        path: {corpus_path}
+        seed_chains: ["w[0]"]
+expect:
+  should_find_issues: true
+""",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _run_corpus_audit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    corpus_path: Path,
+    *,
+    shard_index: int | None = None,
+    plan_only: bool = False,
+) -> Path:
+    """Run ``audit_bootloader`` over a modeled device and return its report path.
+
+    Renode is replaced at the calibration and sweep calls. The sweep runs the
+    real state explorer on the device model from ``test_state_search_shards``
+    with the corpus entries the audit scheduled for it, so the rows, replay
+    records and search summary are the explorer's own.
+    """
+    trace_csv = tmp_path / "trace.csv"
+    trace_csv.write_text(
+        "write_index,flash_offset,value,width,pc\n"
+        "1,0x21000,0x11223344,4,0x08000100\n",
+        encoding="utf-8",
+    )
+    erase_csv = tmp_path / "erase.csv"
+    erase_csv.write_text(
+        "erase_index,flash_offset,writes_at_this_point,erase_size,pc\n",
+        encoding="utf-8",
+    )
+    calibration = CalibrationResult(
+        total_writes=1,
+        total_erases=0,
+        setup_writes=0,
+        trace_file=str(trace_csv),
+        erase_trace_file=str(erase_csv),
+        trace_file_bin=None,
+        erase_trace_file_bin=None,
+    )
+
+    def run_state_search(**kwargs):
+        envelope = next(
+            item.split(":", 1)[1]
+            for item in kwargs["robot_vars"]
+            if item.startswith("CHAIN_CORPUS_FILE:")
+        )
+        entries = json.loads(Path(envelope).read_text(encoding="utf-8"))["entries"]
+        explorer = model(
+            shard_index,
+            count=2,
+            corpus_entries=entries,
+            plan_only=plan_only,
+            explorer_only=True,
+        )
+        rows, _summary = explorer.run()
+        if shard_index is not None:
+            rows[0]["state_search_shard"] = dict(
+                explorer.partition, renode_version="1.17.1"
+            )
+        rows = json.loads(json.dumps(rows))
+        if kwargs.get("include_control"):
+            rows.append(
+                {
+                    "fault_at": 1000000,
+                    "fault_requested": 1000000,
+                    "fault_type": "control",
+                    "operation_kind": "control",
+                    "is_control": True,
+                    "fault_injected": False,
+                    "boot_outcome": "success",
+                    "boot_slot": "exec",
+                    "fault_class": "recoverable",
+                    "signals": {},
+                }
+            )
+        return rows
+
+    profile_path = _write_corpus_audit_profile(
+        tmp_path / f"{name}.yaml", corpus_path, shard_index=shard_index
+    )
+    report_path = tmp_path / f"{name}.json"
+    monkeypatch.setattr(audit_bootloader, "ensure_tool", lambda _arg: "renode-test")
+    monkeypatch.setattr(audit_bootloader, "run_calibration", lambda **_kw: calibration)
+    monkeypatch.setattr(audit_bootloader, "run_runtime_sweep", run_state_search)
+    monkeypatch.setattr(
+        audit_bootloader,
+        "_should_reuse_single_worker_audit_session",
+        lambda *_a, **_kw: False,
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "audit_bootloader.py",
+            "--profile",
+            str(profile_path),
+            "--repo-root",
+            str(ROOT),
+            "--output",
+            str(report_path),
+            "--workers",
+            "1",
+            *(["--plan-only"] if plan_only else []),
+        ],
+    )
+    audit_bootloader._main_single()
+    return report_path
+
+
+@pytest.fixture(scope="module")
+def corpus_audit(tmp_path_factory: pytest.TempPathFactory) -> SimpleNamespace:
+    """Audit the modeled device over one chain corpus, once for the module.
+
+    The first audit resolves the configured seed and writes the corpus. The
+    later audits replay that corpus unsharded, on the replaying shard, on a
+    shard that does not replay, and in plan-only mode.
+    """
+    tmp_path = tmp_path_factory.mktemp("corpus_audit")
+    corpus_path = tmp_path / "chains.yaml"
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        report_paths = {
+            name: _run_corpus_audit(tmp_path, monkeypatch, name, corpus_path, **options)
+            for name, options in (
+                ("seed", {}),
+                ("replay", {}),
+                ("shard-0", {"shard_index": 0}),
+                ("shard-1", {"shard_index": 1}),
+                ("plan", {"shard_index": 0, "plan_only": True}),
+            )
+        }
+    return SimpleNamespace(
+        tmp_path=tmp_path, corpus_path=corpus_path, report_paths=report_paths
+    )
+
+
+def test_corpus_audit_reports_validate_against_schema(
+    corpus_audit: SimpleNamespace, tmp_path: Path
+) -> None:
+    report_paths = dict(corpus_audit.report_paths)
+    report_paths["merged"] = tmp_path / "merged.json"
+    assert (
+        cli.main(
+            [
+                "merge-state-search",
+                str(report_paths["shard-0"]),
+                str(report_paths["shard-1"]),
+                "--output",
+                str(report_paths["merged"]),
+            ]
+        )
+        == 0
+    )
+
+    reports = {
+        name: json.loads(path.read_text(encoding="utf-8"))
+        for name, path in report_paths.items()
+    }
+    corpora = {name: report["summary"]["chain_corpus"] for name, report in reports.items()}
+    replay = corpora["replay"]
+    assert replay["configured"] is True
+    assert replay["entries_replayed"] == replay["entries_available"] > 0
+    assert replay["replay_boots"] > 0
+    assert replay["replay_boots_counted_in_states_booted"] is True
+    assert replay["prefix_boots_reused"] == 0
+    assert replay["replay_only"] is False
+    assert any(
+        row.get("corpus_replay_step") is True
+        for row in reports["replay"]["runtime_sweep_results"]
+    )
+    assert corpora["shard-0"]["replayed_here"] is True
+    assert corpora["shard-0"]["delta"] == "chains.yaml.shard-0.delta.yaml"
+    assert corpora["shard-0"]["replay_boots_counted_in_states_booted"] is False
+    assert corpora["shard-1"]["replayed_here"] is False
+    assert corpora["shard-1"]["replay_boots"] == 0
+    assert corpora["plan"]["plan_only"] is True
+    assert corpora["merged"]["replay_boots"] == corpora["shard-0"]["replay_boots"]
+
+    for name, report in reports.items():
+        check_report_formats.validate_audit_report_schema(report)
+        check_report_formats.validate_report_json(report)
+        chk = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS / "check_report_formats.py"),
+                "--report",
+                str(report_paths[name]),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert chk.returncode == 0, name + ": " + chk.stderr + chk.stdout
 
 
 def test_corpus_and_corpus_summary_validate_against_schemas(tmp_path: Path) -> None:
@@ -407,6 +644,96 @@ def test_static_scan_emitted_report_keys_are_declared_in_audit_schema() -> None:
     rs_keys.update(_dict_keys_assigned(SCRIPTS / "audit_bootloader.py", {"sweep_summary"}))
     rs_keys.update(_dict_keys_assigned(SCRIPTS / "rejudge_report.py", {"sweep_summary"}))
     assert not (rs_keys - declared_rs), f"Undeclared summary.runtime_sweep keys: {sorted(rs_keys - declared_rs)}"
+
+
+def test_static_scan_emitted_chain_corpus_keys_are_declared_in_audit_schema() -> None:
+    """Every summary.chain_corpus key written by the state search, the audit, or the shard merge is declared."""
+    schema = json.loads((ROOT / "schemas/audit-report.schema.json").read_text(encoding="utf-8"))
+    declared = set(
+        schema["properties"]["summary"]["properties"]["chain_corpus"]["properties"]
+    )
+
+    def _literal_keys(node: ast.Dict) -> set[str]:
+        return {
+            key.value
+            for key in node.keys
+            if isinstance(key, ast.Constant) and isinstance(key.value, str)
+        }
+
+    def _is_corpus_block(node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.slice, ast.Constant)
+            and node.slice.value == "corpus"
+        )
+
+    emitted: set[str] = set()
+
+    # The state search builds the block as its summary's "corpus" entry: dict
+    # literals under that key, and fields stored into <summary>["corpus"].
+    for script in ("recovery_search.py", "concurrent_state_search.py"):
+        tree = ast.parse((SCRIPTS / script).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Dict):
+                for key, value in zip(node.keys, node.values):
+                    if (
+                        isinstance(key, ast.Constant)
+                        and key.value == "corpus"
+                        and isinstance(value, ast.Dict)
+                    ):
+                        emitted |= _literal_keys(value)
+            elif isinstance(node, (ast.Assign, ast.AugAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    if _is_corpus_block(target) and isinstance(node.value, ast.Dict):
+                        emitted |= _literal_keys(node.value)
+                    elif (
+                        isinstance(target, ast.Subscript)
+                        and _is_corpus_block(target.value)
+                        and isinstance(target.slice, ast.Constant)
+                        and isinstance(target.slice.value, str)
+                    ):
+                        emitted.add(target.slice.value)
+
+    # The audit and the shard-report merge extend that block in these
+    # functions, through the named variables and returned dict literals.
+    for script, function_name, variables in (
+        ("audit_bootloader.py", "_search_corpus_records", set()),
+        ("audit_bootloader.py", "_finish_chain_corpus", {"budget", "report"}),
+        ("merge_state_search.py", "merge_corpus_reports", {"merged"}),
+    ):
+        tree = ast.parse((SCRIPTS / script).read_text(encoding="utf-8"))
+        function = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == function_name
+        )
+        for node in ast.walk(function):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if (
+                        isinstance(target, ast.Name)
+                        and target.id in variables
+                        and isinstance(node.value, ast.Dict)
+                    ):
+                        emitted |= _literal_keys(node.value)
+                    elif (
+                        isinstance(target, ast.Subscript)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id in variables
+                        and isinstance(target.slice, ast.Constant)
+                        and isinstance(target.slice.value, str)
+                    ):
+                        emitted.add(target.slice.value)
+            elif isinstance(node, ast.Return) and node.value is not None:
+                value = node.value
+                if isinstance(value, ast.Tuple) and value.elts:
+                    value = value.elts[0]
+                if isinstance(value, ast.Dict):
+                    emitted |= _literal_keys(value)
+
+    assert {"configured", "replay_boots", "plan_only", "delta", "policy"} <= emitted
+    assert not (emitted - declared), f"Undeclared summary.chain_corpus keys: {sorted(emitted - declared)}"
 
 
 def test_report_schema_version_guards_breaking_removals() -> None:

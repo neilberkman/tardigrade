@@ -363,6 +363,8 @@ Recovery chain-corpus replay, policy, and update summary.
 | `output_file` | string \\| null | `stable` | no | — | Output corpus file path written by the audit. |
 | `delta` | string \\| null | `stable` | no | — | Sharded corpus delta file path when running in sharded mode. |
 | `base_sha256` | string \\| null | `stable` | no | — | Canonical SHA-256 digest of the input corpus base. |
+| `configured` | boolean | `stable` | no | — | Whether a chain corpus was configured for this state search. |
+| `plan_only` | boolean | `stable` | no | — | True when the state search only planned its states (state_search.plan_only), so no corpus update was applied. |
 | `replay_only` | boolean | `stable` | no | — | Whether the state search ran in replay-only mode. |
 | `replay_shard` | integer \\| string \\| null | `stable` | no | — | Configured replay shard index or 'all'. |
 | `replayed_here` | boolean | `stable` | no | — | Whether this shard replayed the corpus. |
@@ -373,6 +375,9 @@ Recovery chain-corpus replay, policy, and update summary.
 | `entries_approximate` | integer | `stable` | no | — | Replayed entries resolved via approximate key matching. |
 | `entries_not_found` | integer | `stable` | no | — | Replayed entries whose keys were not found. |
 | `entries_recorded` | integer | `diagnostic` | no | — | Entries recorded in merged shard corpus output. |
+| `replay_boots` | integer | `stable` | no | — | Recovery boots performed to replay corpus entries. |
+| `replay_boots_counted_in_states_booted` | boolean | `stable` | no | — | Whether replay_boots are included in recovery_state_search.states_booted. |
+| `prefix_boots_reused` | integer | `diagnostic` | no | — | Replay boots avoided because an earlier replay in the same run had already booted the same chain prefix. |
 | `exploration_boots` | integer | `stable` | no | — | Additional exploration boots performed beyond corpus replay. |
 | `replay_elapsed_s` | number \\| null | `diagnostic` | no | — | Wall-clock seconds spent replaying corpus entries. |
 | `records` | array | `stable` | no | — | Per-entry replay records produced during corpus replay. |
@@ -474,7 +479,7 @@ Core outcome, classification, check, and evidence fields emitted per fault or co
 | `marginal_operations` | object \\| null | `stable` | no | — | Marginal write/erase stress evidence when configured. |
 | `failure_explanation` | object | `stable` | no | — | Structured root-cause explanation attached to failing rows. |
 | `corpus_replay` | object \\| null | `stable` | no | — | Chain-corpus replay resolution record for this row. |
-| `corpus_replay_step` | integer \\| object \\| null | `diagnostic` | no | — | Step index or metadata when row belongs to a corpus replay chain. |
+| `corpus_replay_step` | boolean \\| null | `diagnostic` | no | — | True when the row is a recovery boot of a chain-corpus replay (a prefix step or the final cut of an entry). |
 | `signals` | object | `diagnostic` | no | — | Raw evaluator/emulator signals dictionary. |
 | `boot_cycles` | array | `diagnostic` | no | — | Per-boot-cycle observation list for multi-boot rows. |
 
