@@ -4208,15 +4208,6 @@ def _finish_chain_corpus(context, profile, rows):
         for entry in base.get("entries") or ()
         if entry.get("id")
     }
-    entries_approximate = count_approximate_records(records)
-    budget["entries_approximate"] = entries_approximate
-    entries_not_found = int(budget.get("entries_not_found", 0) or 0)
-    budget["entries_not_found"] = entries_not_found
-    budget["replayed_here"] = bool(
-        search.shard_count <= 1
-        or config.replay_shard == "all"
-        or search.shard_index == config.replay_shard
-    )
     policy = {
         "error_on_regression": config.error_on_regression,
         "error_on_different_failure": config.error_on_different_failure,
@@ -4227,6 +4218,20 @@ def _finish_chain_corpus(context, profile, rows):
             getattr(config, "accept_group_size_change", False)
         ),
     }
+    # A group_size-only replay that accept_group_size_change accepts is exact
+    # for the corpus update, so the count the complete-search policy reads
+    # leaves it out as well.
+    entries_approximate = count_approximate_records(
+        records, policy=policy, entries=base.get("entries") or ()
+    )
+    budget["entries_approximate"] = entries_approximate
+    entries_not_found = int(budget.get("entries_not_found", 0) or 0)
+    budget["entries_not_found"] = entries_not_found
+    budget["replayed_here"] = bool(
+        search.shard_count <= 1
+        or config.replay_shard == "all"
+        or search.shard_index == config.replay_shard
+    )
     refusal = None
     structured_refusals = None
     policy_error = None

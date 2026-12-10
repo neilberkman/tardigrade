@@ -2682,7 +2682,7 @@
             },
             "entries_approximate": {
               "type": "integer",
-              "description": "Replayed entries resolved via approximate key matching.",
+              "description": "Replayed entries resolved via approximate key matching, without the group_size-only replays that corpus.accept_group_size_change accepts as exact.",
               "x-stability": "stable",
               "minimum": 0
             },

@@ -375,7 +375,7 @@ Recovery chain-corpus replay, policy, and update summary.
 | `entries_available` | integer | `stable` | no | — | Active corpus and seed entries available to replay. |
 | `entries_replayed` | integer | `stable` | no | — | Active corpus entries replayed in this run. |
 | `entries_deferred` | integer | `stable` | no | — | Active corpus entries without a complete replay in this run: deferred by replay limits, or stopped by the point budget before their last cut. |
-| `entries_approximate` | integer | `stable` | no | — | Replayed entries resolved via approximate key matching. |
+| `entries_approximate` | integer | `stable` | no | — | Replayed entries resolved via approximate key matching, without the group_size-only replays that corpus.accept_group_size_change accepts as exact. |
 | `entries_not_found` | integer | `stable` | no | — | Replayed entries whose keys were not found. |
 | `entries_recorded` | integer | `diagnostic` | no | — | Entries recorded in merged shard corpus output. |
 | `replay_boots` | integer | `stable` | no | — | Recovery boots performed to replay corpus entries. |
