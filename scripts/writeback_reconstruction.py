@@ -7,6 +7,8 @@ unit-testable.
 
 from collections import deque
 
+from recovery_state import completed_writes_before_cut
+
 
 class AmbiguousWriteEvent(ValueError):
     """Raised when an event does not carry a supported program width."""
@@ -535,8 +537,9 @@ def reconstruct_committed_snapshot(
             apply_erase(offset, size)
             erase_index[0] += 1
 
+    completed_writes = completed_writes_before_cut("write", fault_at)
     for write_index, offset, value, width in normalized_trace:
-        if write_index > int(fault_at):
+        if write_index > completed_writes:
             break
         process_erases_before(write_index)
         event = (write_index, offset, value, width)
@@ -551,7 +554,7 @@ def reconstruct_committed_snapshot(
 
     while erase_index[0] < len(pending_erases):
         writes_at, offset, size = pending_erases[erase_index[0]]
-        if writes_at > int(fault_at):
+        if writes_at > completed_writes:
             break
         if erase_flushes_domain:
             flush_pending()
@@ -561,7 +564,7 @@ def reconstruct_committed_snapshot(
         erase_index[0] += 1
 
     if torn_word_mode is not None:
-        target_write_index = int(fault_at) + 1
+        target_write_index = completed_writes + 1
         for write_index, offset, value, width in normalized_trace:
             if write_index != target_write_index:
                 continue

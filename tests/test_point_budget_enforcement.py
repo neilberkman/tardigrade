@@ -25,6 +25,7 @@ import audit_session  # noqa: E402
 import fault_classification  # noqa: E402
 import profile_loader  # noqa: E402
 import renode_runner  # noqa: E402
+from recovery_state import completed_writes_before_cut  # noqa: E402
 
 
 def _write_minimal_profile(tmp_path: Path, name: str = "budget_test") -> Path:
@@ -705,6 +706,7 @@ def test_recovery_skipped_for_point_budget_reports_skip_reason_and_distinct_cate
             "writeback_active": lambda: False,
             "run_trace_replay_fault_native": lambda *_a, **_kw: None,
             "_validated_writeback_trace": lambda t: list(t),
+            "completed_writes_before_cut": completed_writes_before_cut,
             "reload_images_cached": _fake_reload,
             "_clear_mram_uncorrectable_words": lambda: None,
             "capture_metadata_delta_snapshot": lambda: None,

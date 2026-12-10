@@ -5,6 +5,8 @@
 
 from __future__ import division
 
+from recovery_state import RecoveryStateError, completed_writes_before_cut
+
 
 class ReplayCrossCheckError(ValueError):
     pass
@@ -703,8 +705,9 @@ def first_interrupted_operation_difference(
     if cut_index < 0:
         raise ReplayCrossCheckError("cut index must be non-negative")
 
-    target_index = cut_index + 1
     if cut_kind == "write":
+        # The interrupted write is the one after the completed prefix.
+        target_index = completed_writes_before_cut("write", cut_index) + 1
         wanted_writes = [_normalize_write(item) for item in expected_writes]
         actual_writes = [_normalize_write(item) for item in observed_writes]
         expected_matches = [
@@ -734,6 +737,7 @@ def first_interrupted_operation_difference(
             }
         return None
 
+    target_index = cut_index + 1
     wanted_erases = [
         _normalize_erase(item, position)
         for position, item in enumerate(expected_erases, start=1)
@@ -797,19 +801,14 @@ def first_pre_cut_trace_difference(
         for position, item in enumerate(observed_erases, start=1)
     ]
 
-    if cut_kind == "write":
-        completed_writes = cut_index
-    else:
-        target_erase = cut_index + 1
-        target = next(
-            (item for item in wanted_erases if item[0] == target_erase),
-            None,
+    try:
+        completed_writes = completed_writes_before_cut(
+            cut_kind,
+            cut_index,
+            dict((item[0], item[2]) for item in wanted_erases),
         )
-        if target is None:
-            raise ReplayCrossCheckError(
-                "calibration has no erase at zero-based index {}".format(cut_index)
-            )
-        completed_writes = target[2]
+    except RecoveryStateError as exc:
+        raise ReplayCrossCheckError(str(exc))
 
     wanted_write_prefix = [item for item in wanted_writes if item[0] <= completed_writes]
     actual_write_prefix = [item for item in actual_writes if item[0] <= completed_writes]
@@ -820,8 +819,14 @@ def first_pre_cut_trace_difference(
         return difference
 
     if cut_kind == "write":
-        wanted_erase_prefix = [item for item in wanted_erases if item[2] <= cut_index]
-        actual_erase_prefix = [item for item in actual_erases if item[2] <= cut_index]
+        # An erase that began with at most the completed writes behind it
+        # precedes the interrupted write.
+        wanted_erase_prefix = [
+            item for item in wanted_erases if item[2] <= completed_writes
+        ]
+        actual_erase_prefix = [
+            item for item in actual_erases if item[2] <= completed_writes
+        ]
     else:
         wanted_erase_prefix = [item for item in wanted_erases if item[0] <= cut_index]
         actual_erase_prefix = [item for item in actual_erases if item[0] <= cut_index]

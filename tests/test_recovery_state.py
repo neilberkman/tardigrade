@@ -17,6 +17,7 @@ from recovery_state import (
     RecoveryStateError,
     apply_completed_operation,
     apply_interrupted_operation,
+    completed_writes_before_cut,
     merge_operation_traces,
 )
 
@@ -98,6 +99,69 @@ def test_merge_operation_traces_rejects_invalid_program_width(width):
 def test_merge_operation_traces_rejects_ambiguous_order():
     with pytest.raises(RecoveryStateError, match="strictly increasing"):
         merge_operation_traces([write(1), write(1, 4)], [])
+
+
+def test_a_write_cut_follows_exactly_its_index_in_completed_writes():
+    # No bound applies: an index past any write limit still names its own write.
+    for cut_index in (0, 1, 255, 256, 19684):
+        assert completed_writes_before_cut("write", cut_index) == cut_index
+        assert completed_writes_before_cut("WRITE", cut_index, [3, 9]) == cut_index
+
+
+def test_an_erase_cut_follows_the_writes_its_erase_recorded():
+    counts = [0, 0, 6, 6, 10]
+    assert [
+        completed_writes_before_cut("erase", cut_index, counts)
+        for cut_index in range(len(counts))
+    ] == counts
+    # Keyed by the one-based erase number, as a trace with erase_index has it.
+    assert completed_writes_before_cut("erase", 2, {1: 0, 3: 6}) == 6
+    with pytest.raises(RecoveryStateError, match="no erase at zero-based index 5"):
+        completed_writes_before_cut("erase", 5, counts)
+    with pytest.raises(RecoveryStateError, match="no erase at zero-based index 1"):
+        completed_writes_before_cut("erase", 1, {1: 0, 3: 6})
+    with pytest.raises(RecoveryStateError, match="no erase at zero-based index 0"):
+        completed_writes_before_cut("erase", 0)
+
+
+@pytest.mark.parametrize(
+    "cut_kind, cut_index, message",
+    [
+        ("write", -1, "non-negative"),
+        ("erase", -1, "non-negative"),
+        ("program", 0, "write or erase"),
+    ],
+)
+def test_completed_writes_before_cut_rejects_what_is_not_a_cut(
+    cut_kind, cut_index, message
+):
+    with pytest.raises(RecoveryStateError, match=message):
+        completed_writes_before_cut(cut_kind, cut_index, [0])
+
+
+def test_completed_writes_before_cut_agrees_with_the_merged_device_order():
+    writes = [write(index=index, offset=4 * index) for index in range(1, 7)]
+    erases = [
+        erase(index=1, offset=64, writes_at=0),
+        erase(index=2, offset=72, writes_at=0),
+        erase(index=3, offset=80, writes_at=2),
+        erase(index=4, offset=88, writes_at=2),
+        erase(index=5, offset=96, writes_at=6),
+    ]
+    operations = merge_operation_traces(writes, erases)
+    counts = [item["writes_at_this_point"] for item in erases]
+
+    assert len(operations) == len(writes) + len(erases)
+    for position, operation in enumerate(operations):
+        writes_before = sum(
+            1 for earlier in operations[:position] if earlier["kind"] == "write"
+        )
+        assert (
+            completed_writes_before_cut(
+                operation["kind"], operation["operation_index"], counts
+            )
+            == writes_before
+        )
 
 
 def test_completed_operations_replay_write_and_erase_and_clear_ecc_marks():
