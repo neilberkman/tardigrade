@@ -9,12 +9,27 @@ on:
   workflow_dispatch:
     inputs:
       max_profiles:
-        description: Optional limit on profiles to run (0 = all)
+        description: Optional limit on profiles to run per shard (0 = all)
         required: false
         default: "0"
+      mode:
+        description: >-
+          manifest runs each profile in its manifest mode; quick or full
+          measures every selected profile in that mode
+        required: false
+        type: choice
+        default: manifest
+        options:
+          - manifest
+          - quick
+          - full
+      profiles:
+        description: Optional space-separated profile paths to run (empty = all)
+        required: false
+        default: ""
 
 concurrency:
-  group: tracked-profiles-sweep-${{ github.ref }}
+  group: tracked-profiles-sweep-${{ github.ref }}-${{ github.event.inputs.mode || 'manifest' }}
   cancel-in-progress: true
 
 jobs:
@@ -62,68 +77,34 @@ jobs:
       - name: Install Python dependencies
         run: python3 -m pip install --user -r requirements.txt
 
-      - name: Run unmarked tracked profiles shard ${{ matrix.shard }}/4
+      - name: Run tracked profiles shard ${{ matrix.shard }}/4
         env:
-          SHARD_INDEX: ${{ matrix.shard }}
-          SHARD_TOTAL: "4"
+          SHARD: ${{ matrix.shard }}/4
           MAX_PROFILES: ${{ github.event.inputs.max_profiles || '0' }}
+          FORCE_MODE: ${{ github.event.inputs.mode || 'manifest' }}
+          ONLY_PROFILES: ${{ github.event.inputs.profiles || '' }}
         run: |
-          python3 - <<'PY'
-          import os
-          import subprocess
-          import sys
-          from pathlib import Path
-          import yaml
+          set -euo pipefail
+          args=(
+            --shard "${SHARD}"
+            --max-profiles "${MAX_PROFILES}"
+            --renode-test "${RUNNER_TEMP}/renode/renode-test"
+            --results-dir results/tracked_sweep
+            --github-groups
+          )
+          if [ "${FORCE_MODE}" != "manifest" ]; then
+            args+=(--force-mode "${FORCE_MODE}")
+          fi
+          read -r -a only_profiles <<< "${ONLY_PROFILES}"
+          for profile in "${only_profiles[@]}"; do
+            args+=(--profile "${profile}")
+          done
+          python3 scripts/run_tracked_profiles.py "${args[@]}"
 
-          root = Path(".").resolve()
-          shard_idx = int(os.environ["SHARD_INDEX"]) - 1
-          shard_total = int(os.environ["SHARD_TOTAL"])
-          max_profiles = int(os.environ.get("MAX_PROFILES", "0") or "0")
-
-          tracked = subprocess.check_output(
-              ["git", "ls-files", "profiles/*.yaml", "examples/**/*.yaml", "examples/*.yaml"],
-              text=True,
-          ).splitlines()
-          runnable = []
-          for rel in sorted(tracked):
-              raw = yaml.safe_load((root / rel).read_text(encoding="utf-8"))
-              if not isinstance(raw, dict):
-                  continue
-              if not any(k in raw for k in ("platform", "base_profile", "multi_component")):
-                  continue
-              if raw.get("requires_build"):
-                  continue
-              runnable.append(rel)
-
-          selected = [rel for i, rel in enumerate(runnable) if i % shard_total == shard_idx]
-          if max_profiles > 0:
-              selected = selected[:max_profiles]
-
-          out_dir = Path("results/tracked_sweep")
-          out_dir.mkdir(parents=True, exist_ok=True)
-          failures = []
-          for rel in selected:
-              out_file = out_dir / (rel.replace("/", "__") + ".json")
-              cmd = [
-                  sys.executable,
-                  "scripts/audit_bootloader.py",
-                  "--profile",
-                  rel,
-                  "--renode-test",
-                  os.path.join(os.environ["RUNNER_TEMP"], "renode", "renode-test"),
-                  "--output",
-                  str(out_file),
-                  "--quick",
-                  "--workers",
-                  "2",
-              ]
-              print(f"::group::{rel}", flush=True)
-              proc = subprocess.run(cmd)
-              print("::endgroup::", flush=True)
-              if proc.returncode != 0:
-                  failures.append((rel, proc.returncode))
-          if failures:
-              print("Failed tracked profiles:", failures, file=sys.stderr)
-              raise SystemExit(1)
-          print(f"All {len(selected)} profiles in shard {shard_idx + 1}/{shard_total} passed.")
-          PY
+      - name: Upload sweep summary
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tracked-profiles-sweep-summary-${{ matrix.shard }}
+          if-no-files-found: warn
+          path: results/tracked_sweep/summary-*.json

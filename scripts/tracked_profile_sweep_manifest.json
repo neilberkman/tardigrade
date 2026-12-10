@@ -1,0 +1,971 @@
+{
+  "version": 1,
+  "default_seconds": 30,
+  "profiles": {
+    "profiles/authorization_review_fixed.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "error",
+      "verdict_causes": [
+        "authorization_review_incomplete"
+      ],
+      "observed": "authorization review evidence is incomplete"
+    },
+    "profiles/authorization_review_vulnerable.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "error",
+      "verdict_causes": [
+        "authorization_review_incomplete"
+      ],
+      "observed": "authorization review evidence is incomplete"
+    },
+    "profiles/esp_idf_fault_crc_covers_state_crc_schema_guard.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "error",
+      "verdict_causes": [
+        "clean_control"
+      ],
+      "observed": "clean control ends in wrong_image where success is expected"
+    },
+    "profiles/esp_idf_fault_no_abort_rollback_guard.yaml": {
+      "mode": "quick",
+      "exit_status": 1,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "control_checks"
+      ],
+      "observed": "clean control fails its checks"
+    },
+    "profiles/esp_idf_fault_no_crc_crc_guard.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "error",
+      "verdict_causes": [
+        "clean_control"
+      ],
+      "observed": "clean control ends in wrong_image where success is expected"
+    },
+    "profiles/esp_idf_fault_no_fallback_fallback_guard.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "error",
+      "verdict_causes": [],
+      "observed": "verdict \"ERROR — Calibration did not complete cleanly (reason='budget', writes=3, erases=1). Refusing to run a partial sweep.\" with no recorded causes"
+    },
+    "profiles/esp_idf_fault_single_sector_ss_guard.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "error",
+      "verdict_causes": [
+        "clean_control"
+      ],
+      "observed": "clean control ends in wrong_image where success is expected"
+    },
+    "profiles/esp_idf_ota_no_rollback.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "no_points_executed:none_requested"
+      ],
+      "observed": "campaign executes no fault points"
+    },
+    "profiles/esp_idf_ota_rollback_phase2fault.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:not_injected"
+      ],
+      "observed": "some requested faults do not fire"
+    },
+    "profiles/esp_idf_ota_upgrade_confirm_cycle.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:skipped_points"
+      ],
+      "observed": "some fault points are skipped"
+    },
+    "profiles/esp_idf_ota_upgrade_hook_fault.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:not_injected"
+      ],
+      "observed": "some requested faults do not fire"
+    },
+    "profiles/esp_idf_ota_upgrade_instruction_skip.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "infrastructure:timeouts"
+      ],
+      "observed": "some fault points time out"
+    },
+    "profiles/esp_idf_ota_upgrade_multifault.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:skipped_points"
+      ],
+      "observed": "multi_fault campaign: some fault points are skipped"
+    },
+    "profiles/examples/instruction_skip_symbols.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "error",
+      "verdict_causes": [
+        "clean_control"
+      ],
+      "observed": "clean control ends in hard_fault where success is expected"
+    },
+    "profiles/fault_residual_image_naive.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "error",
+      "verdict_causes": [
+        "clean_control"
+      ],
+      "observed": "clean control ends in success where wrong_image is expected"
+    },
+    "profiles/firmware_otp_blow_nop_harness.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "error",
+      "verdict_causes": [
+        "infrastructure:infrastructure_errors"
+      ],
+      "observed": "some fault points end in an infrastructure error"
+    },
+    "profiles/mcuboot_head_move_nrf52_revert_best_first.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:stopped:max_new_states",
+        "sweep_findings"
+      ],
+      "observed": "state search stops at its configured max_new_states bound; findings where the profile expects none"
+    },
+    "profiles/mcuboot_head_move_nrf52_revert_phase2fault.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:not_injected"
+      ],
+      "observed": "some requested faults do not fire"
+    },
+    "profiles/mcuboot_head_move_nrf52_revert_state_search.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:stopped:max_new_states"
+      ],
+      "observed": "state search stops at its configured max_new_states bound"
+    },
+    "profiles/mcuboot_head_move_nrf52_seccounter_downgrade_rc_injection.yaml": {
+      "mode": "quick",
+      "exit_status": 1,
+      "verdict_status": "error",
+      "verdict_causes": [
+        "geometry_preflight"
+      ],
+      "observed": "compiled flash map differs from the declared slot layout"
+    },
+    "profiles/mcuboot_head_move_nrf52_upgrade_extended_selftest.yaml": {
+      "mode": "quick",
+      "exit_status": 1,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "expected_findings_missing"
+      ],
+      "observed": "no findings where the profile expects some"
+    },
+    "profiles/mcuboot_head_move_nrf52_upgrade_phase2fault.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:not_injected"
+      ],
+      "observed": "some requested faults do not fire"
+    },
+    "profiles/mcuboot_head_move_nrf52_upgrade_seccounter_phase2fault.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:not_injected"
+      ],
+      "observed": "some requested faults do not fire"
+    },
+    "profiles/mcuboot_head_move_nrf52_upgrade_state_search.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:stopped:max_new_states"
+      ],
+      "observed": "state search stops at its configured max_new_states bound"
+    },
+    "profiles/mcuboot_head_move_nrf52_writeback.yaml": {
+      "mode": "quick",
+      "exit_status": 1,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "expected_findings_missing"
+      ],
+      "observed": "no findings where the profile expects some"
+    },
+    "profiles/mcuboot_head_move_stm32f4_fast_revert.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "error",
+      "verdict_causes": [
+        "infrastructure:infrastructure_errors"
+      ],
+      "observed": "some fault points end in an infrastructure error"
+    },
+    "profiles/mcuboot_head_move_stm32f4_fast_upgrade.yaml": {
+      "mode": "quick",
+      "exit_status": 1,
+      "verdict_status": "error",
+      "verdict_causes": [],
+      "unstable_outcomes": [
+        {
+          "exit_status": 3,
+          "verdict_status": "error",
+          "verdict_causes": [
+            "infrastructure:infrastructure_errors"
+          ]
+        }
+      ],
+      "observed": "verdict 'INCONCLUSIVE — could not trigger firmware update.' with no recorded causes or some fault points end in an infrastructure error"
+    },
+    "profiles/mcuboot_head_move_stm32f4_revert_state_search.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:stopped:max_new_states"
+      ],
+      "unstable_outcomes": [
+        {
+          "exit_status": 3,
+          "verdict_status": "fail",
+          "verdict_causes": [
+            "coverage_incomplete:stopped:max_wall_time_s"
+          ]
+        }
+      ],
+      "observed": "state search stops at its configured max_new_states bound or state search stops at its configured max_wall_time_s bound"
+    },
+    "profiles/mcuboot_head_move_stm32f4_upgrade_state_search.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:stopped:max_new_states"
+      ],
+      "unstable_outcomes": [
+        {
+          "exit_status": 3,
+          "verdict_status": "fail",
+          "verdict_causes": [
+            "coverage_incomplete:stopped:max_wall_time_s"
+          ]
+        }
+      ],
+      "observed": "state search stops at its configured max_new_states bound or state search stops at its configured max_wall_time_s bound"
+    },
+    "profiles/mcuboot_head_offset_nrf52_revert_best_first.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:stopped:max_new_states",
+        "sweep_findings"
+      ],
+      "observed": "state search stops at its configured max_new_states bound; findings where the profile expects none"
+    },
+    "profiles/mcuboot_head_offset_nrf52_revert_phase2fault.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:not_injected"
+      ],
+      "observed": "some requested faults do not fire"
+    },
+    "profiles/mcuboot_head_offset_nrf52_revert_state_search.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:stopped:max_new_states"
+      ],
+      "observed": "state search stops at its configured max_new_states bound"
+    },
+    "profiles/mcuboot_head_offset_nrf52_upgrade_phase2fault.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:not_injected"
+      ],
+      "observed": "some requested faults do not fire"
+    },
+    "profiles/mcuboot_head_offset_nrf52_upgrade_state_search.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:stopped:max_new_states"
+      ],
+      "observed": "state search stops at its configured max_new_states bound"
+    },
+    "profiles/mcuboot_head_offset_stm32f4_fast_revert.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "error",
+      "verdict_causes": [
+        "infrastructure:infrastructure_errors"
+      ],
+      "observed": "some fault points end in an infrastructure error"
+    },
+    "profiles/mcuboot_head_offset_stm32f4_fast_upgrade.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "error",
+      "verdict_causes": [
+        "infrastructure:infrastructure_errors"
+      ],
+      "observed": "some fault points end in an infrastructure error"
+    },
+    "profiles/mcuboot_head_offset_stm32f4_revert_state_search.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:stopped:max_wall_time_s"
+      ],
+      "observed": "state search stops at its configured max_wall_time_s bound"
+    },
+    "profiles/mcuboot_head_offset_stm32f4_upgrade.yaml": {
+      "mode": "quick",
+      "exit_status": 1,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "sweep_findings"
+      ],
+      "observed": "findings where the profile expects none"
+    },
+    "profiles/mcuboot_head_offset_stm32f4_upgrade_state_search.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:stopped:max_new_states"
+      ],
+      "unstable_outcomes": [
+        {
+          "exit_status": 3,
+          "verdict_status": "fail",
+          "verdict_causes": [
+            "coverage_incomplete:stopped:max_wall_time_s"
+          ]
+        }
+      ],
+      "observed": "state search stops at its configured max_new_states bound or state search stops at its configured max_wall_time_s bound"
+    },
+    "profiles/mcuboot_head_scratch_nrf52_revert_best_first.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:stopped:max_new_states"
+      ],
+      "observed": "state search stops at its configured max_new_states bound"
+    },
+    "profiles/mcuboot_head_scratch_nrf52_revert_phase2fault.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:not_injected"
+      ],
+      "observed": "some requested faults do not fire"
+    },
+    "profiles/mcuboot_head_scratch_nrf52_revert_state_search.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:stopped:max_new_states"
+      ],
+      "observed": "state search stops at its configured max_new_states bound"
+    },
+    "profiles/mcuboot_head_scratch_nrf52_upgrade_phase2fault.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:not_injected"
+      ],
+      "observed": "some requested faults do not fire"
+    },
+    "profiles/mcuboot_head_scratch_nrf52_upgrade_state_search.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:stopped:max_new_states"
+      ],
+      "observed": "state search stops at its configured max_new_states bound"
+    },
+    "profiles/mcuboot_head_scratch_nrf52_writeback.yaml": {
+      "mode": "quick",
+      "exit_status": 1,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "expected_findings_missing"
+      ],
+      "observed": "no findings where the profile expects some"
+    },
+    "profiles/mcuboot_head_scratch_stm32f4_fast_upgrade.yaml": {
+      "mode": "quick",
+      "exit_status": 1,
+      "verdict_status": "error",
+      "verdict_causes": [],
+      "unstable_outcomes": [
+        {
+          "exit_status": 0,
+          "verdict_status": "pass",
+          "verdict_causes": []
+        }
+      ],
+      "observed": "verdict 'INCONCLUSIVE — could not trigger firmware update.' with no recorded causes or passes"
+    },
+    "profiles/mcuboot_head_scratch_stm32f4_upgrade_state_search.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:stopped:max_new_states",
+        "sweep_findings"
+      ],
+      "unstable_outcomes": [
+        {
+          "exit_status": 3,
+          "verdict_status": "fail",
+          "verdict_causes": [
+            "coverage_incomplete:stopped:max_wall_time_s"
+          ]
+        }
+      ],
+      "observed": "state search stops at its configured max_new_states bound; findings where the profile expects none or state search stops at its configured max_wall_time_s bound"
+    },
+    "profiles/mcuboot_scratch_broken.yaml": {
+      "mode": "quick",
+      "exit_status": 1,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "expected_findings_missing"
+      ],
+      "observed": "no findings where the profile expects some"
+    },
+    "profiles/mcuboot_scratch_broken_discovery.yaml": {
+      "mode": "quick",
+      "exit_status": 1,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "expected_findings_missing"
+      ],
+      "observed": "no findings where the profile expects some"
+    },
+    "profiles/nxboot_style_hook_fault.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:skipped_points"
+      ],
+      "observed": "some fault points are skipped"
+    },
+    "profiles/nxboot_style_instruction_skip.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "infrastructure:timeouts"
+      ],
+      "observed": "some fault points time out"
+    },
+    "profiles/nxboot_style_instruction_skip_bad_image.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "infrastructure:timeouts"
+      ],
+      "observed": "some fault points time out"
+    },
+    "profiles/nxboot_style_instruction_skip_boot_logic.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "infrastructure:timeouts"
+      ],
+      "observed": "some fault points time out"
+    },
+    "profiles/nxboot_style_instruction_skip_probe.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "infrastructure:timeouts"
+      ],
+      "observed": "some fault points time out"
+    },
+    "profiles/nxboot_style_instruction_skip_severity.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "infrastructure:timeouts"
+      ],
+      "observed": "some fault points time out"
+    },
+    "profiles/nxboot_style_update_multifault.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:skipped_points"
+      ],
+      "observed": "multi_fault campaign: some fault points are skipped"
+    },
+    "profiles/security_otp_blow_nop.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "error",
+      "verdict_causes": [
+        "infrastructure:infrastructure_errors"
+      ],
+      "observed": "some fault points end in an infrastructure error"
+    },
+    "profiles/security_toctou_no_protection.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "error",
+      "verdict_causes": [
+        "clean_control"
+      ],
+      "observed": "clean control times out"
+    },
+    "profiles/security_toctou_with_protection.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "error",
+      "verdict_causes": [
+        "clean_control"
+      ],
+      "observed": "clean control times out"
+    },
+    "profiles/zephyr_fcb_raw_internal_head_rotation_sweep.yaml": {
+      "mode": "full",
+      "exit_status": 0,
+      "verdict_status": "pass",
+      "verdict_causes": [],
+      "observed": "passes only without --quick"
+    },
+    "profiles/zephyr_fcb_raw_internal_rotation_sweep.yaml": {
+      "mode": "full",
+      "exit_status": 0,
+      "verdict_status": "pass",
+      "verdict_causes": [],
+      "observed": "passes only without --quick"
+    },
+    "profiles/zephyr_fcb_raw_spi_nor_head_rotation_sweep.yaml": {
+      "mode": "full",
+      "exit_status": 0,
+      "verdict_status": "pass",
+      "verdict_causes": [],
+      "observed": "passes only without --quick"
+    },
+    "profiles/zephyr_fcb_raw_spi_nor_rotation_sweep.yaml": {
+      "mode": "full",
+      "exit_status": 0,
+      "verdict_status": "pass",
+      "verdict_causes": [],
+      "observed": "passes only without --quick"
+    },
+    "profiles/zephyr_settings_fcb_internal_compaction_sweep.yaml": {
+      "mode": "full",
+      "exit_status": 0,
+      "verdict_status": "pass",
+      "verdict_causes": [],
+      "observed": "passes only without --quick"
+    },
+    "profiles/zephyr_settings_fcb_internal_head_compaction_sweep.yaml": {
+      "mode": "full",
+      "exit_status": 0,
+      "verdict_status": "pass",
+      "verdict_causes": [],
+      "observed": "passes only without --quick"
+    },
+    "profiles/zephyr_settings_fcb_internal_two_cut_breadth_first.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:stopped:max_new_states"
+      ],
+      "observed": "state search stops at its configured max_new_states bound"
+    },
+    "profiles/zephyr_settings_fcb_internal_two_cut_write_site.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "coverage_incomplete:stopped:max_new_states"
+      ],
+      "observed": "state search stops at its configured max_new_states bound"
+    },
+    "profiles/zephyr_settings_fcb_spi_nor_compaction_sweep.yaml": {
+      "mode": "full",
+      "exit_status": 0,
+      "verdict_status": "pass",
+      "verdict_causes": [],
+      "observed": "passes only without --quick"
+    },
+    "profiles/zephyr_settings_fcb_spi_nor_head_compaction_sweep.yaml": {
+      "mode": "full",
+      "exit_status": 0,
+      "verdict_status": "pass",
+      "verdict_causes": [],
+      "observed": "passes only without --quick"
+    },
+    "profiles/zephyr_settings_fcb_spi_nor_head_ordinary_sweep.yaml": {
+      "mode": "full",
+      "exit_status": 0,
+      "verdict_status": "pass",
+      "verdict_causes": [],
+      "observed": "passes only without --quick"
+    },
+    "profiles/zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml": {
+      "mode": "quick",
+      "exit_status": 3,
+      "verdict_status": "error",
+      "verdict_causes": [
+        "infrastructure:infrastructure_errors"
+      ],
+      "observed": "some fault points end in an infrastructure error"
+    },
+    "profiles/zephyr_settings_fcb_spi_nor_ordinary_sweep.yaml": {
+      "mode": "full",
+      "exit_status": 0,
+      "verdict_status": "pass",
+      "verdict_causes": [],
+      "observed": "passes only without --quick"
+    }
+  },
+  "seconds": {
+    "examples/cbmc_bridge/template.yaml": 24,
+    "examples/erase_before_program/profile.yaml": 20,
+    "examples/erase_before_program/profile_erase_erased.yaml": 29,
+    "examples/erase_before_program/profile_erase_uncorrectable.yaml": 23,
+    "examples/erase_before_program/profile_erase_untouched.yaml": 24,
+    "examples/erase_before_program/profile_with_erases.yaml": 26,
+    "examples/heuristic_mram_trace/profile.yaml": 19,
+    "examples/heuristic_mram_trace/profile_traceless.yaml": 15,
+    "examples/log_kv_recovery/profile.yaml": 18,
+    "examples/log_kv_recovery/profile_corrupted.yaml": 22,
+    "examples/marginal_verify/nrf52_swap_move.yaml": 52,
+    "examples/marginal_verify/profile.yaml": 26,
+    "examples/marginal_verify/stm32l4.yaml": 25,
+    "examples/mram_ecc_record_recovery/profile_handled.yaml": 20,
+    "examples/mram_ecc_record_recovery/profile_unhandled.yaml": 18,
+    "examples/nvs_config_migration/profile.yaml": 15,
+    "examples/phase2_mram_parity/profile_counter.yaml": 16,
+    "examples/phase2_mram_parity/profile_counter_plan.yaml": 9,
+    "examples/phase2_mram_parity/profile_deferred_gate_not_reached.yaml": 12,
+    "examples/phase2_mram_parity/profile_deferred_state_search_16_corrupted.yaml": 18,
+    "examples/phase2_mram_parity/profile_deferred_state_search_16_half.yaml": 10,
+    "examples/phase2_mram_parity/profile_deferred_state_search_16_uncorrectable.yaml": 22,
+    "examples/phase2_mram_parity/profile_deferred_trace_replay_16_half.yaml": 18,
+    "examples/phase2_mram_parity/profile_followup.yaml": 16,
+    "examples/phase2_mram_parity/profile_request_recovery_reset.yaml": 11,
+    "examples/phase2_mram_parity/profile_state_search.yaml": 10,
+    "examples/phase2_mram_parity/profile_state_search_16_corrupted.yaml": 16,
+    "examples/phase2_mram_parity/profile_state_search_16_half.yaml": 9,
+    "examples/phase2_mram_parity/profile_state_search_16_uncorrectable.yaml": 11,
+    "examples/phase2_mram_parity/profile_state_search_coverage.yaml": 14,
+    "examples/phase2_mram_parity/profile_trace_replay_16_half.yaml": 17,
+    "examples/phase2_mram_parity/profile_uncorrectable.yaml": 14,
+    "examples/recovery_boot_path_parity/profile.yaml": 11,
+    "examples/recovery_coverage_parity/profile.yaml": 12,
+    "examples/recovery_coverage_parity/profile_fault_loop.yaml": 14,
+    "examples/recovery_vector_fault/profile.yaml": 16,
+    "examples/recovery_vector_fault/profile_erased_vector.yaml": 24,
+    "examples/recovery_vector_fault/profile_erased_vector_with_erase_points.yaml": 31,
+    "examples/seeded_initial_states.yaml": 109,
+    "examples/volatile_marker_recovery/profile.yaml": 14,
+    "examples/volatile_marker_recovery/profile_marker_only.yaml": 16,
+    "profiles/authorization_review_fixed.yaml": 11,
+    "profiles/authorization_review_vulnerable.yaml": 8,
+    "profiles/demo_mcuboot_offset_upgrade.yaml": 42,
+    "profiles/esp_idf_fault_crc_covers_state.yaml": 38,
+    "profiles/esp_idf_fault_crc_covers_state_crc_schema_guard.yaml": 11,
+    "profiles/esp_idf_fault_no_abort.yaml": 39,
+    "profiles/esp_idf_fault_no_abort_rollback_guard.yaml": 35,
+    "profiles/esp_idf_fault_no_crc.yaml": 36,
+    "profiles/esp_idf_fault_no_crc_copy_guard.yaml": 48,
+    "profiles/esp_idf_fault_no_crc_crc_guard.yaml": 8,
+    "profiles/esp_idf_fault_no_fallback.yaml": 33,
+    "profiles/esp_idf_fault_no_fallback_fallback_guard.yaml": 8,
+    "profiles/esp_idf_fault_single_sector.yaml": 29,
+    "profiles/esp_idf_fault_single_sector_ss_guard.yaml": 8,
+    "profiles/esp_idf_ota_crc_guard.yaml": 30,
+    "profiles/esp_idf_ota_crc_schema_guard.yaml": 36,
+    "profiles/esp_idf_ota_fallback_guard.yaml": 31,
+    "profiles/esp_idf_ota_no_rollback.yaml": 8,
+    "profiles/esp_idf_ota_rollback.yaml": 29,
+    "profiles/esp_idf_ota_rollback_guard.yaml": 29,
+    "profiles/esp_idf_ota_rollback_phase2fault.yaml": 39,
+    "profiles/esp_idf_ota_rollback_state_search.yaml": 10,
+    "profiles/esp_idf_ota_ss_guard.yaml": 24,
+    "profiles/esp_idf_ota_upgrade.yaml": 36,
+    "profiles/esp_idf_ota_upgrade_confirm_cycle.yaml": 30,
+    "profiles/esp_idf_ota_upgrade_confirm_hook.yaml": 23,
+    "profiles/esp_idf_ota_upgrade_copy_guard.yaml": 41,
+    "profiles/esp_idf_ota_upgrade_full_fault_coverage.yaml": 108,
+    "profiles/esp_idf_ota_upgrade_hook_fault.yaml": 32,
+    "profiles/esp_idf_ota_upgrade_instruction_skip.yaml": 277,
+    "profiles/esp_idf_ota_upgrade_multifault.yaml": 45,
+    "profiles/esp_idf_ota_upgrade_reset_at_time.yaml": 21,
+    "profiles/esp_idf_ota_upgrade_security_policy.yaml": 38,
+    "profiles/esp_idf_ota_upgrade_state_search.yaml": 39,
+    "profiles/esp_idf_ota_upgrade_write_rejection.yaml": 20,
+    "profiles/examples/instruction_skip_symbols.yaml": 8,
+    "profiles/examples/multi_component_app_radio.yaml": 44,
+    "profiles/examples/multi_component_dual_mcu.yaml": 45,
+    "profiles/fault_copy_before_validate.yaml": 18,
+    "profiles/fault_copy_before_validate_selftest.yaml": 15,
+    "profiles/fault_no_crc.yaml": 22,
+    "profiles/fault_no_crc_selftest.yaml": 15,
+    "profiles/fault_no_fallback.yaml": 20,
+    "profiles/fault_no_fallback_selftest.yaml": 15,
+    "profiles/fault_no_meta_replication.yaml": 22,
+    "profiles/fault_no_meta_replication_selftest.yaml": 15,
+    "profiles/fault_no_vector_check.yaml": 22,
+    "profiles/fault_no_vector_check_selftest.yaml": 15,
+    "profiles/fault_residual_image_erased.yaml": 15,
+    "profiles/fault_residual_image_naive.yaml": 7,
+    "profiles/fault_single_replica.yaml": 18,
+    "profiles/fault_single_replica_selftest.yaml": 15,
+    "profiles/fault_staging_overlap.yaml": 21,
+    "profiles/fault_staging_overlap_selftest.yaml": 15,
+    "profiles/fault_wrong_slot_order.yaml": 19,
+    "profiles/fault_wrong_slot_order_selftest.yaml": 15,
+    "profiles/firmware_otp_blow_nop_harness.yaml": 62,
+    "profiles/mcuboot_head_move_nrf52_downgrade_rejected_seccounter.yaml": 24,
+    "profiles/mcuboot_head_move_nrf52_downgrade_rejected_seccounter_phase2fault.yaml": 28,
+    "profiles/mcuboot_head_move_nrf52_revert.yaml": 52,
+    "profiles/mcuboot_head_move_nrf52_revert_best_first.yaml": 167,
+    "profiles/mcuboot_head_move_nrf52_revert_extended.yaml": 113,
+    "profiles/mcuboot_head_move_nrf52_revert_extended_selftest.yaml": 97,
+    "profiles/mcuboot_head_move_nrf52_revert_full_fault_coverage_nohashbypass.yaml": 422,
+    "profiles/mcuboot_head_move_nrf52_revert_instruction_skip.yaml": 73,
+    "profiles/mcuboot_head_move_nrf52_revert_nohashbypass.yaml": 51,
+    "profiles/mcuboot_head_move_nrf52_revert_phase2fault.yaml": 109,
+    "profiles/mcuboot_head_move_nrf52_revert_phase2fault_selftest.yaml": 72,
+    "profiles/mcuboot_head_move_nrf52_revert_power_and_controller_faults.yaml": 186,
+    "profiles/mcuboot_head_move_nrf52_revert_rc_injection.yaml": 73,
+    "profiles/mcuboot_head_move_nrf52_revert_rc_injection_multiboot.yaml": 72,
+    "profiles/mcuboot_head_move_nrf52_revert_rc_injection_selftest.yaml": 58,
+    "profiles/mcuboot_head_move_nrf52_revert_state_search.yaml": 111,
+    "profiles/mcuboot_head_move_nrf52_revert_write_faults.yaml": 195,
+    "profiles/mcuboot_head_move_nrf52_revert_write_faults_long.yaml": 199,
+    "profiles/mcuboot_head_move_nrf52_revert_write_faults_nohashbypass.yaml": 214,
+    "profiles/mcuboot_head_move_nrf52_revert_write_faults_selftest.yaml": 183,
+    "profiles/mcuboot_head_move_nrf52_seccounter_downgrade_rc_injection.yaml": 1,
+    "profiles/mcuboot_head_move_nrf52_upgrade.yaml": 54,
+    "profiles/mcuboot_head_move_nrf52_upgrade_extended.yaml": 115,
+    "profiles/mcuboot_head_move_nrf52_upgrade_extended_selftest.yaml": 124,
+    "profiles/mcuboot_head_move_nrf52_upgrade_multifault.yaml": 122,
+    "profiles/mcuboot_head_move_nrf52_upgrade_multifault_selftest.yaml": 90,
+    "profiles/mcuboot_head_move_nrf52_upgrade_phase2fault.yaml": 124,
+    "profiles/mcuboot_head_move_nrf52_upgrade_seccounter.yaml": 44,
+    "profiles/mcuboot_head_move_nrf52_upgrade_seccounter_phase2fault.yaml": 83,
+    "profiles/mcuboot_head_move_nrf52_upgrade_state_search.yaml": 94,
+    "profiles/mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_candidates.yaml": 17,
+    "profiles/mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_critical.yaml": 66,
+    "profiles/mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_full.yaml": 91,
+    "profiles/mcuboot_head_move_nrf52_verify_instruction_skip.yaml": 79,
+    "profiles/mcuboot_head_move_nrf52_verify_instruction_skip_probe.yaml": 38,
+    "profiles/mcuboot_head_move_nrf52_writeback.yaml": 66,
+    "profiles/mcuboot_head_move_small_upgrade.yaml": 60,
+    "profiles/mcuboot_head_move_stm32f4_fast_revert.yaml": 1669,
+    "profiles/mcuboot_head_move_stm32f4_fast_upgrade.yaml": 1859,
+    "profiles/mcuboot_head_move_stm32f4_revert.yaml": 127,
+    "profiles/mcuboot_head_move_stm32f4_revert_driver_error.yaml": 64,
+    "profiles/mcuboot_head_move_stm32f4_revert_driver_error_selftest.yaml": 47,
+    "profiles/mcuboot_head_move_stm32f4_revert_selftest.yaml": 113,
+    "profiles/mcuboot_head_move_stm32f4_revert_state_search.yaml": 238,
+    "profiles/mcuboot_head_move_stm32f4_upgrade.yaml": 140,
+    "profiles/mcuboot_head_move_stm32f4_upgrade_state_search.yaml": 230,
+    "profiles/mcuboot_head_move_stm32f4_writeback.yaml": 134,
+    "profiles/mcuboot_head_offset_nrf52_revert.yaml": 41,
+    "profiles/mcuboot_head_offset_nrf52_revert_best_first.yaml": 143,
+    "profiles/mcuboot_head_offset_nrf52_revert_extended.yaml": 76,
+    "profiles/mcuboot_head_offset_nrf52_revert_nohashbypass.yaml": 40,
+    "profiles/mcuboot_head_offset_nrf52_revert_phase2fault.yaml": 86,
+    "profiles/mcuboot_head_offset_nrf52_revert_rc_injection_multiboot.yaml": 54,
+    "profiles/mcuboot_head_offset_nrf52_revert_state_search.yaml": 61,
+    "profiles/mcuboot_head_offset_nrf52_upgrade.yaml": 51,
+    "profiles/mcuboot_head_offset_nrf52_upgrade_multifault.yaml": 91,
+    "profiles/mcuboot_head_offset_nrf52_upgrade_phase2fault.yaml": 91,
+    "profiles/mcuboot_head_offset_nrf52_upgrade_state_search.yaml": 88,
+    "profiles/mcuboot_head_offset_small_upgrade.yaml": 49,
+    "profiles/mcuboot_head_offset_stm32f4_fast_revert.yaml": 1265,
+    "profiles/mcuboot_head_offset_stm32f4_fast_upgrade.yaml": 1241,
+    "profiles/mcuboot_head_offset_stm32f4_revert.yaml": 71,
+    "profiles/mcuboot_head_offset_stm32f4_revert_state_search.yaml": 218,
+    "profiles/mcuboot_head_offset_stm32f4_upgrade.yaml": 112,
+    "profiles/mcuboot_head_offset_stm32f4_upgrade_state_search.yaml": 236,
+    "profiles/mcuboot_head_revert.yaml": 38,
+    "profiles/mcuboot_head_scratch_nrf52_revert.yaml": 52,
+    "profiles/mcuboot_head_scratch_nrf52_revert_best_first.yaml": 220,
+    "profiles/mcuboot_head_scratch_nrf52_revert_extended.yaml": 112,
+    "profiles/mcuboot_head_scratch_nrf52_revert_phase2fault.yaml": 108,
+    "profiles/mcuboot_head_scratch_nrf52_revert_rc_injection_multiboot.yaml": 75,
+    "profiles/mcuboot_head_scratch_nrf52_revert_state_search.yaml": 117,
+    "profiles/mcuboot_head_scratch_nrf52_upgrade.yaml": 60,
+    "profiles/mcuboot_head_scratch_nrf52_upgrade_extended.yaml": 95,
+    "profiles/mcuboot_head_scratch_nrf52_upgrade_multifault.yaml": 112,
+    "profiles/mcuboot_head_scratch_nrf52_upgrade_phase2fault.yaml": 124,
+    "profiles/mcuboot_head_scratch_nrf52_upgrade_state_search.yaml": 141,
+    "profiles/mcuboot_head_scratch_nrf52_writeback.yaml": 70,
+    "profiles/mcuboot_head_scratch_small_upgrade.yaml": 59,
+    "profiles/mcuboot_head_scratch_stm32f4_fast_upgrade.yaml": 2126,
+    "profiles/mcuboot_head_scratch_stm32f4_upgrade.yaml": 122,
+    "profiles/mcuboot_head_scratch_stm32f4_upgrade_state_search.yaml": 243,
+    "profiles/mcuboot_head_scratch_stm32f4_writeback.yaml": 138,
+    "profiles/mcuboot_head_upgrade.yaml": 50,
+    "profiles/mcuboot_offset_revert.yaml": 50,
+    "profiles/mcuboot_offset_upgrade.yaml": 53,
+    "profiles/mcuboot_partial_staging.yaml": 96,
+    "profiles/mcuboot_pr2100_broken.yaml": 186,
+    "profiles/mcuboot_pr2100_broken_discovery.yaml": 186,
+    "profiles/mcuboot_pr2100_fixed.yaml": 165,
+    "profiles/mcuboot_pr2100_fixed_discovery.yaml": 184,
+    "profiles/mcuboot_pr2109_scratch_broken.yaml": 70,
+    "profiles/mcuboot_pr2109_scratch_fixed.yaml": 66,
+    "profiles/mcuboot_pr2109_scratch_fixed_bit_corruption.yaml": 77,
+    "profiles/mcuboot_pr2109_scratch_fixed_silent.yaml": 84,
+    "profiles/mcuboot_pr2199_move_broken.yaml": 22,
+    "profiles/mcuboot_pr2199_move_fixed.yaml": 26,
+    "profiles/mcuboot_pr2206_scratch_geom_broken.yaml": 37,
+    "profiles/mcuboot_pr2206_scratch_geom_fixed.yaml": 49,
+    "profiles/mcuboot_pr2214_offset_broken.yaml": 9,
+    "profiles/mcuboot_pr2214_offset_fixed.yaml": 145,
+    "profiles/mcuboot_pr2214_offset_geom_broken.yaml": 8,
+    "profiles/mcuboot_pr2214_offset_geom_fixed.yaml": 42,
+    "profiles/mcuboot_pr3011_move_broken.yaml": 48,
+    "profiles/mcuboot_pr3011_move_broken_state_search.yaml": 106,
+    "profiles/mcuboot_pr3011_move_fixed.yaml": 50,
+    "profiles/mcuboot_pr3011_move_fixed_state_search.yaml": 88,
+    "profiles/mcuboot_pr3011_offset_broken.yaml": 22,
+    "profiles/mcuboot_pr3011_offset_fixed.yaml": 23,
+    "profiles/mcuboot_scratch_broken.yaml": 49,
+    "profiles/mcuboot_scratch_broken_discovery.yaml": 55,
+    "profiles/mcuboot_scratch_fixed.yaml": 55,
+    "profiles/mcuboot_scratch_fixed_discovery.yaml": 56,
+    "profiles/mcuboot_stm32f103_upgrade.yaml": 34,
+    "profiles/mcuboot_stm32f103_upgrade_control.yaml": 11,
+    "profiles/mcuboot_stm32f4_upgrade.yaml": 99,
+    "profiles/mcuboot_stm32l476_upgrade.yaml": 43,
+    "profiles/mcuboot_stm32l476_upgrade_control.yaml": 8,
+    "profiles/mcuboot_stm32l476_upgrade_state_search.yaml": 60,
+    "profiles/mcuboot_swap_current.yaml": 42,
+    "profiles/mcuboot_zephyr_spi_nor_state_search.yaml": 46,
+    "profiles/mcuboot_zephyr_spi_nor_upgrade.yaml": 47,
+    "profiles/naive_bare_copy.yaml": 22,
+    "profiles/naive_copy_small_image.yaml": 16,
+    "profiles/naive_copy_with_marker.yaml": 22,
+    "profiles/naive_partial_staging.yaml": 44,
+    "profiles/nxboot_style_hook_fault.yaml": 23,
+    "profiles/nxboot_style_instruction_skip.yaml": 59,
+    "profiles/nxboot_style_instruction_skip_bad_image.yaml": 54,
+    "profiles/nxboot_style_instruction_skip_boot_logic.yaml": 38,
+    "profiles/nxboot_style_instruction_skip_probe.yaml": 32,
+    "profiles/nxboot_style_instruction_skip_severity.yaml": 57,
+    "profiles/nxboot_style_no_crc.yaml": 16,
+    "profiles/nxboot_style_no_recovery.yaml": 16,
+    "profiles/nxboot_style_no_revert.yaml": 15,
+    "profiles/nxboot_style_partial_staging.yaml": 58,
+    "profiles/nxboot_style_update.yaml": 153,
+    "profiles/nxboot_style_update_erase_fault.yaml": 124,
+    "profiles/nxboot_style_update_multifault.yaml": 66,
+    "profiles/nxboot_style_update_phase2fault.yaml": 175,
+    "profiles/resilient_instruction_skip_severity.yaml": 40,
+    "profiles/security_otp_blow_nop.yaml": 56,
+    "profiles/security_otp_rollback_counter.yaml": 23,
+    "profiles/security_otp_security_fuses.yaml": 22,
+    "profiles/security_rollback_no_protection.yaml": 21,
+    "profiles/security_rollback_with_protection.yaml": 19,
+    "profiles/security_toctou_no_protection.yaml": 10,
+    "profiles/security_toctou_with_protection.yaml": 10,
+    "profiles/update_protocol_artifact_binding_fixed.yaml": 22,
+    "profiles/update_protocol_artifact_binding_vulnerable.yaml": 17,
+    "profiles/zephyr_fcb_raw_internal_head_ordinary_sweep.yaml": 22,
+    "profiles/zephyr_fcb_raw_internal_head_rotation_control.yaml": 8,
+    "profiles/zephyr_fcb_raw_internal_head_rotation_sweep.yaml": 40,
+    "profiles/zephyr_fcb_raw_internal_head_state_search.yaml": 18,
+    "profiles/zephyr_fcb_raw_internal_ordinary_sweep.yaml": 23,
+    "profiles/zephyr_fcb_raw_internal_rotation_control.yaml": 8,
+    "profiles/zephyr_fcb_raw_internal_rotation_sweep.yaml": 43,
+    "profiles/zephyr_fcb_raw_internal_state_search.yaml": 18,
+    "profiles/zephyr_fcb_raw_spi_nor_head_ordinary_sweep.yaml": 39,
+    "profiles/zephyr_fcb_raw_spi_nor_head_rotation_control.yaml": 14,
+    "profiles/zephyr_fcb_raw_spi_nor_head_rotation_sweep.yaml": 72,
+    "profiles/zephyr_fcb_raw_spi_nor_head_state_search.yaml": 34,
+    "profiles/zephyr_fcb_raw_spi_nor_ordinary_sweep.yaml": 35,
+    "profiles/zephyr_fcb_raw_spi_nor_rotation_control.yaml": 12,
+    "profiles/zephyr_fcb_raw_spi_nor_rotation_sweep.yaml": 85,
+    "profiles/zephyr_fcb_raw_spi_nor_state_search.yaml": 34,
+    "profiles/zephyr_i2c_eeprom_storage_sweep.yaml": 32,
+    "profiles/zephyr_settings_fcb_internal_compaction_control.yaml": 9,
+    "profiles/zephyr_settings_fcb_internal_compaction_sweep.yaml": 39,
+    "profiles/zephyr_settings_fcb_internal_head_compaction_control.yaml": 9,
+    "profiles/zephyr_settings_fcb_internal_head_compaction_sweep.yaml": 42,
+    "profiles/zephyr_settings_fcb_internal_head_ordinary_sweep.yaml": 23,
+    "profiles/zephyr_settings_fcb_internal_head_state_search.yaml": 26,
+    "profiles/zephyr_settings_fcb_internal_ordinary_sweep.yaml": 19,
+    "profiles/zephyr_settings_fcb_internal_state_search.yaml": 26,
+    "profiles/zephyr_settings_fcb_internal_two_cut_breadth_first.yaml": 44,
+    "profiles/zephyr_settings_fcb_internal_two_cut_write_site.yaml": 45,
+    "profiles/zephyr_settings_fcb_spi_nor_compaction_control.yaml": 12,
+    "profiles/zephyr_settings_fcb_spi_nor_compaction_sweep.yaml": 136,
+    "profiles/zephyr_settings_fcb_spi_nor_head_compaction_control.yaml": 16,
+    "profiles/zephyr_settings_fcb_spi_nor_head_compaction_sweep.yaml": 208,
+    "profiles/zephyr_settings_fcb_spi_nor_head_ordinary_sweep.yaml": 53,
+    "profiles/zephyr_settings_fcb_spi_nor_head_state_search.yaml": 83,
+    "profiles/zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml": 23,
+    "profiles/zephyr_settings_fcb_spi_nor_ordinary_sweep.yaml": 57,
+    "profiles/zephyr_settings_fcb_spi_nor_state_search.yaml": 83,
+    "profiles/zephyr_spi_nor_nvs_broken.yaml": 45,
+    "profiles/zephyr_spi_nor_nvs_fixed.yaml": 47
+  }
+}

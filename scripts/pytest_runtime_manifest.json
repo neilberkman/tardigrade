@@ -307,6 +307,7 @@
     "tests/test_tfm_bl2_target_package.py": 0.32,
     "tests/test_thumb_classify.py": 0.13,
     "tests/test_torn_word_mode_planning.py": 0.75,
+    "tests/test_tracked_profile_sweep.py": 25.0,
     "tests/test_transaction_state_isolation.py": 0.1,
     "tests/test_transient_artifact_cleanup.py": 1.04,
     "tests/test_trigger_discovery.py": 0.8,
