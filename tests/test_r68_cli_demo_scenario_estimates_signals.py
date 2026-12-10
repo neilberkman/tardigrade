@@ -31,6 +31,10 @@ import run_demo  # noqa: E402
 import run_scenario  # noqa: E402
 import sweep  # noqa: E402
 from tardigrade import cli  # noqa: E402
+from test_errors_signals_and_output import (  # noqa: E402
+    HANG_GUARD_S,
+    _children_start_with_default_sigint,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -161,10 +165,10 @@ def test_item356_run_scenario_accepts_quick_and_fault_range_flags(tmp_path: Path
 
 
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
-def test_item356_run_scenario_removes_tempdir_and_child_on_signal(
+def test_run_scenario_signaled_during_an_audit_step_removes_its_tempdir(
     tmp_path: Path, sig: int
 ) -> None:
-    """Item 356: SIGINT and SIGTERM clean up tardigrade_scenario_* temp dirs and stop children."""
+    """SIGINT and SIGTERM during an audit step clean up tardigrade_scenario_* temp dirs."""
     scenario_file = tmp_path / "slow_scenario.yaml"
     scenario_file.write_text(
         yaml.safe_dump(
@@ -178,13 +182,18 @@ def test_item356_run_scenario_removes_tempdir_and_child_on_signal(
         ),
         encoding="utf-8",
     )
+    # The fake renode-test publishes the marker, complete, once it runs, then
+    # stays until it is stopped.
     marker = tmp_path / "started.txt"
     fake_renode = tmp_path / "fake_renode_sleep.py"
     fake_renode.write_text(
         f"#!{sys.executable}\n"
-        "import os, pathlib, time\n"
-        f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid()) + '\\n', encoding='utf-8')\n"
-        "time.sleep(60)\n",
+        "import os, pathlib, threading\n"
+        f"marker = pathlib.Path({str(marker)!r})\n"
+        "tmp = marker.with_name('.started.{}.tmp'.format(os.getpid()))\n"
+        "tmp.write_text(str(os.getpid()) + '\\n', encoding='utf-8')\n"
+        "os.replace(tmp, marker)\n"
+        "threading.Event().wait()\n",
         encoding="utf-8",
     )
     fake_renode.chmod(0o755)
@@ -195,42 +204,48 @@ def test_item356_run_scenario_removes_tempdir_and_child_on_signal(
     sub_tmp.mkdir()
     tmp_env["TMPDIR"] = str(sub_tmp)
 
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            str(ROOT / "scripts" / "run_scenario.py"),
-            "--scenario",
-            str(scenario_file),
-            "--output",
-            str(tmp_path / "out.json"),
-            "--renode-test",
-            str(fake_renode),
-            "--quick",
-        ],
-        cwd=str(ROOT),
-        env=tmp_env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
+    with _children_start_with_default_sigint():
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "run_scenario.py"),
+                "--scenario",
+                str(scenario_file),
+                "--output",
+                str(tmp_path / "out.json"),
+                "--renode-test",
+                str(fake_renode),
+                "--quick",
+            ],
+            cwd=str(ROOT),
+            env=tmp_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
     try:
-        deadline = time.monotonic() + 15.0
-        while time.monotonic() < deadline:
-            if list(sub_tmp.glob("tardigrade_scenario_*")) and marker.is_file():
-                break
-            if proc.poll() is not None:
-                break
+        # The signal is sent once the audit step has launched renode-test.
+        hang_guard = time.monotonic() + HANG_GUARD_S
+        while not marker.is_file():
+            assert proc.poll() is None, f"run_scenario exited before renode-test ran (rc={proc.returncode})"
+            assert time.monotonic() < hang_guard, "the audit step never launched renode-test"
             time.sleep(0.05)
         created = list(sub_tmp.glob("tardigrade_scenario_*"))
-        assert created, f"scenario tempdir never created (rc={proc.poll()})"
+        assert created, "renode-test ran without a scenario tempdir"
 
         os.kill(proc.pid, sig)
-        proc.communicate(timeout=15)
+        proc.communicate(timeout=HANG_GUARD_S)
     finally:
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait(timeout=5)
+            proc.wait(timeout=HANG_GUARD_S)
+        # Nothing stops a renode-test whose audit was killed before it could.
+        if marker.is_file():
+            try:
+                os.kill(int(marker.read_text(encoding="utf-8")), signal.SIGKILL)
+            except OSError:
+                pass
 
     assert proc.returncode == 128 + int(sig)
     leftovers = list(sub_tmp.glob("tardigrade_scenario_*"))
