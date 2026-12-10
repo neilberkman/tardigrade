@@ -9,7 +9,24 @@ ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "phase2_mram_parity"
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from fault_plan import CalibrationInputs, build_fault_plan  # noqa: E402
 from profile_loader import load_profile  # noqa: E402
+
+
+def test_counter_profile_plans_a_live_pair_for_the_counter_and_completion_writes() -> None:
+    profile = load_profile(EXAMPLE / "profile_counter.yaml", strict=True)
+    calibration = CalibrationInputs(max_writes=1, backend_name="mramTracker")
+
+    for quick in (False, True):
+        plan = build_fault_plan(profile, calibration, quick=quick)
+        assert plan.fault_points == [0]
+        assert plan.fault_types_list == ["p2:0:1:w:w"]
+
+    diagnostic = load_profile(EXAMPLE / "profile_counter_plan.yaml", strict=True)
+    search = diagnostic.fault_sweep.phase2_fault.state_search
+    assert search.plan_only is True
+    assert search.cross_check_every == 1
+    assert search.address_ranges == [(0x10100120, 0x10100127)]
 
 
 def test_uncorrectable_profile_targets_one_phase_two_pair() -> None:

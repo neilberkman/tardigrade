@@ -3665,6 +3665,10 @@ stateful harness hook can all break that assumption. For example, writing a
 timestamp to a journal can change its contents while leaving every write
 address unchanged.
 
+The [free-running counter example](../examples/phase2_mram_parity/RUNNING.md)
+uses an explicit live pair when the value at the recovery write depends on
+elapsed time. Its separate plan shows the computed search candidates.
+
 On a mismatch, `recovery_trace_comparison` records both starting-state
 digests, the lengths of the two streams through the cut, the full length of
 the computed-source trace, and the first differing operation (zero-based).

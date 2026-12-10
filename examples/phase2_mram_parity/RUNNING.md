@@ -42,7 +42,20 @@ python3 scripts/audit_bootloader.py \
 ```
 
 The counter example reads a free-running microsecond counter during recovery
-and persists it before writing a completion word. Build with
-`make -C examples/phase2_mram_parity counter.elf`. Use `profile_counter.yaml`
-for the sampled cross-check and `profile_counter_plan.yaml` for the plan.
-Both produce an infrastructure error naming the counter write.
+and persists it before writing a completion word. `profile_counter.yaml`
+uses a live pair of cuts, at the initial write and at the recovery completion
+write. The two cuts leave the final boot able to complete. The checked-in
+`counter.elf` and `slot.bin` are ready to run.
+
+```sh
+python3 scripts/audit_bootloader.py \
+  --profile examples/phase2_mram_parity/profile_counter.yaml \
+  --quick --workers 2 --renode-test "$RENODE_TEST" \
+  --output /tmp/phase2-counter.json
+```
+
+`profile_counter_plan.yaml` plans the computed search for the same recovery
+write. To reproduce the parity rejection, set `plan_only: false` in a copy
+of that profile next to the original and run it in place of
+`profile_counter.yaml`. The live cross-check should reject the computed
+state and identify the earlier counter write.
