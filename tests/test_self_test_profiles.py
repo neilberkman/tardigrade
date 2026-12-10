@@ -411,6 +411,25 @@ class SelfTestProfileDiscoveryTests(unittest.TestCase):
                 expect = raw.get("expect", {}) or {}
                 self.assertFalse(expect.get("should_find_issues", False), relpath)
 
+    def test_mcuboot_scratch_fixed_profiles_expect_no_issues(self):
+        for suffix in ("", "_discovery"):
+            fixed_name = f"mcuboot_scratch_fixed{suffix}.yaml"
+            broken_name = f"mcuboot_scratch_broken{suffix}.yaml"
+            with self.subTest(profile=fixed_name):
+                fixed = load_profile(ROOT / "profiles" / fixed_name, strict=True)
+                self.assertFalse(fixed.expect.should_find_issues)
+                self.assertFalse(expectation_requires_findings(fixed.expect))
+                self.assertTrue(
+                    str(fixed.bootloader_elf).endswith("oss_mcuboot_scratch_fixed.elf")
+                )
+            with self.subTest(profile=broken_name):
+                broken = load_profile(ROOT / "profiles" / broken_name, strict=True)
+                self.assertTrue(broken.expect.should_find_issues)
+                self.assertTrue(expectation_requires_findings(broken.expect))
+                self.assertTrue(
+                    str(broken.bootloader_elf).endswith("oss_mcuboot_scratch_broken.elf")
+                )
+
     def test_generic_stm32f4_offset_profile_stays_discovery_driven(self):
         raw = yaml.safe_load(
             (
