@@ -13,6 +13,21 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- `failed_search_bound` shard delta status and `--allow-bounded-search` on
+  `tardigrade corpus merge` and `tardigrade corpus publish-shard`
+  (`scripts/audit_bootloader.py`, `scripts/chain_corpus.py`,
+  `tardigrade/cli.py`). A sharded audit whose state search stopped at its
+  configured `state_search.max_new_states` bound records `failed_search_bound`
+  (signed with `delta_sha256`) instead of `failed` when
+  `summary.verdict_causes` holds that `coverage_incomplete` cause and nothing
+  else but sweep finding causes, and the sweep is incomplete for no other
+  reason (`require_clean_bounded_state_search_evidence` in
+  `scripts/audit_report.py`). Both commands refuse such a delta with the new
+  rule `audit_search_bound` unless `--allow-bounded-search` is passed;
+  `publish-shard --siblings` gathers such siblings only with the option. With
+  it the delta publishes as a `failed_findings` delta does: its exploration
+  discoveries, without its replay updates. `DELTA_AUDIT_STATUSES` in
+  `scripts/chain_corpus.py` lists the statuses.
 - `skip_echo` option on `stimulus.queue_exchange()` with a session default on
   `UartSession` / `stimulus.uart_session(..., skip_echo=True)`
   (`scripts/stimulus.py`, default off): for every frame an exchange sends, the
@@ -625,6 +640,20 @@ or a `Changelog: none` line in the PR description or commit message).
   `status: "refused"` summary with rule `write_failed`, prints the refusal,
   and exits `1`. A `--summary` write that fails still exits `2`, now after the
   corpus has been replaced.
+- `summary.verdict_causes` lists, after the `coverage_incomplete` cause of a
+  state search that stopped at its configured `max_new_states` bound, the cause
+  the gathered evidence raises on its own, such as `sweep_findings`,
+  `control_checks` or `expected_findings_missing` (`_base_verdict` in
+  `scripts/audit_report.py`). The bound hid those sources before. The verdict
+  text is unchanged, and other stop reasons list one cause as before.
+- `scripts/action_helpers.py require-bounded-state-search-report` reads
+  `summary.verdict_causes` instead of the verdict text. It accepts a report
+  whose causes are the `max_new_states` bound, with or without sweep finding
+  causes, and rejects one that lists any other source, such as a state-fuzz
+  campaign that the verdict only appended as a note. Its evidence conditions
+  are the ones the audit applies before recording `failed_search_bound`;
+  first-cut coverage, the configured bound, replay accounting and the findings
+  each evidence policy allows remain the gate's own.
 - `summary.verdict_causes` records a failed `--require-complete-state-search`
   policy as `complete_search_unclassified_findings` when the search met every
   requirement except zero unclassified findings, and as
@@ -1384,6 +1413,14 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- The corpus merge of the scheduled `.github/workflows/zephyr-fcb-head-hunt.yml`
+  is no longer refused. Its shards stop at `state_search.max_new_states` by
+  design, so every shard delta was `failed` and `tardigrade corpus merge`
+  refused all four with `audit_failed` after the bounded-search gate had
+  accepted their reports. The shards' deltas are now `failed_search_bound`
+  and the workflow's merge passes `--allow-bounded-search`, which publishes
+  the chains the shards discovered. Their replay updates are not applied, as
+  for any shard whose verdict is not a `PASS`.
 - A shard's chain-corpus delta is marked `failed_findings` only when findings
   are all its verdict rests on (`_chain_corpus_delta_audit_status` in
   `scripts/audit_bootloader.py`). The decision matched substrings of the

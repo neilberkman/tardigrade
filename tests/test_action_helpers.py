@@ -39,6 +39,7 @@ from action_helpers import (  # noqa: E402
     validate_runner,
     validate_sha256,
 )
+from audit_report import _campaign_integrity_gate, _verdict_cause  # noqa: E402
 
 
 def _bounded_report() -> dict:
@@ -66,7 +67,7 @@ def _bounded_report() -> dict:
         "infrastructure_error": 0, "timeout": 0, "missing": 0,
         "issues": 0, "skipped": 0, "skip_reasons": {},
     }
-    return {
+    report = {
         "verdict": "FAIL — campaign result coverage is incomplete",
         "state_search_shard": {"max_new_states": 192},
         "summary": {
@@ -156,6 +157,11 @@ def _bounded_report() -> dict:
             },
         },
     }
+    # The cause the verdict assembly records for this sweep summary.
+    report["summary"]["verdict_causes"] = [
+        _campaign_integrity_gate(report["summary"]["runtime_sweep"])
+    ]
+    return report
 
 
 class TestBoundedStateSearchPolicy(unittest.TestCase):
@@ -252,6 +258,48 @@ class TestBoundedStateSearchPolicy(unittest.TestCase):
 
     def test_accepts_clean_bounded_best_first_frontier(self):
         self._check_best_first(self._best_first_report())
+
+    def test_verdict_causes_decide_whether_the_verdict_is_the_bounded_one(self):
+        report = _bounded_report()
+        causes = report["summary"]["verdict_causes"]
+        self.assertEqual(
+            [(cause["id"], cause["stopped_reason"]) for cause in causes],
+            [("coverage_incomplete", "max_new_states")],
+        )
+        # The verdict text is not read.
+        report["verdict"] = "FAIL"
+        self._check(report)
+        # Classified findings may accompany the bound.
+        causes.append(_verdict_cause("sweep_findings", "found 2 issue points"))
+        self._check(report)
+
+        for name, other in (
+            ("another_source", _verdict_cause("control_checks", "control checks failed")),
+            ("unknown_cause", {"id": "not_a_declared_cause", "reason": "x"}),
+            (
+                "other_stop",
+                _verdict_cause(
+                    "coverage_incomplete",
+                    "campaign result coverage is incomplete",
+                    kind="stopped",
+                    stopped_reason="max_wall_time_s",
+                ),
+            ),
+        ):
+            report = _bounded_report()
+            report["summary"]["verdict_causes"].append(other)
+            with self.subTest(name=name), self.assertRaisesRegex(
+                ValueError, "bounded incomplete-coverage verdict"
+            ):
+                self._check(report)
+
+        for name, causes in (("empty", []), ("findings_only", [causes[-1]])):
+            report = _bounded_report()
+            report["summary"]["verdict_causes"] = causes
+            with self.subTest(name=name), self.assertRaisesRegex(
+                ValueError, "bounded incomplete-coverage verdict"
+            ):
+                self._check(report)
 
     def test_complete_policy_accepts_classified_findings(self):
         self._check_complete(self._complete_report())
@@ -433,7 +481,7 @@ class TestBoundedStateSearchPolicy(unittest.TestCase):
 
     def test_rejects_absent_required_evidence(self):
         paths = (
-            ("verdict",),
+            ("summary", "verdict_causes"),
             ("state_search_shard", "max_new_states"),
             ("summary", "runtime_sweep", "campaign_integrity"),
             ("summary", "runtime_sweep", "recovery_state_search", "cross_checks_run"),

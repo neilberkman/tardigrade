@@ -66,13 +66,13 @@ from trigger_discovery import (
     validate_compiled_flash_map,
 )
 from audit_report import (
-    SWEEP_FINDING_VERDICT_CAUSES,
     _VerdictState,
     _apply_authorization_review,
     _apply_ownership_assessment,
     _apply_unclassified_finding_policy,
     _verdict_cause,
     assemble_audit_verdict,
+    classify_failed_verdict_causes,
     complete_state_search_policy_cause,
     finalize_runtime_sweep_summary,
     git_metadata,
@@ -81,6 +81,7 @@ from audit_report import (
     ownership_plan_for_report,
     qualify_ownership_verdict,
     report_skip_reasons,
+    require_clean_bounded_state_search_evidence,
     required_issue_reasons_missing,
     summarize_runtime_sweep,
 )
@@ -91,7 +92,9 @@ from recovery_checkpoint import (
     validate_checkpoint,
 )
 from chain_corpus import (
+    DELTA_AUDIT_STATUSES,
     POINT_BUDGET_REPLAY_REASON,
+    SIGNED_DELTA_AUDIT_STATUSES,
     ChainCorpusError,
     CorpusSizeLimitError,
     corpus_history_refusals,
@@ -3965,26 +3968,58 @@ def _write_owned_chain_corpus_delta(
         context["delta_phase"] = next_phase
 
 
+def _bounded_search_evidence_error(summary):
+    """Return why a sweep is incomplete beyond its new-state bound, or None."""
+    try:
+        require_clean_bounded_state_search_evidence(summary.get("runtime_sweep"))
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
 def _chain_corpus_delta_audit_status(summary):
     """Return the audit status a shard delta records for a non-PASS verdict.
 
     The decision is made from ``summary.verdict_causes``.  ``failed_findings``
-    needs a FAIL verdict whose every cause is a finding of the sweep
-    (``SWEEP_FINDING_VERDICT_CAUSES``).  Any other cause, a cause this
-    function does not know, and a missing or empty cause list give ``failed``.
+    needs a FAIL verdict whose every cause is a finding of the sweep.
+    ``failed_search_bound`` needs one cause to be the state search stopping
+    at its configured ``max_new_states`` bound, every other cause to be a
+    sweep finding, and sweep evidence that is incomplete for no other reason.
+    Any other cause, a cause that is not recognized, and a missing or empty
+    cause list give ``failed``.
     """
     if not isinstance(summary, dict) or summary.get("verdict_status") != "fail":
         return "failed"
-    causes = summary.get("verdict_causes")
-    if not isinstance(causes, list) or not causes:
-        return "failed"
-    for cause in causes:
-        if (
-            not isinstance(cause, dict)
-            or cause.get("id") not in SWEEP_FINDING_VERDICT_CAUSES
-        ):
-            return "failed"
-    return "failed_findings"
+    rests_on = classify_failed_verdict_causes(summary.get("verdict_causes"))
+    if rests_on == "findings":
+        return "failed_findings"
+    if rests_on == "search_bound" and _bounded_search_evidence_error(summary) is None:
+        return "failed_search_bound"
+    return "failed"
+
+
+def _record_failed_verdict_on_chain_corpus_delta(context, report_path, summary):
+    """Record the publishable status a non-PASS verdict allows on a shard delta.
+
+    The delta is already ``failed``.  It becomes ``failed_findings`` or
+    ``failed_search_bound`` when the verdict rests on nothing else.
+    """
+    if context is None or context.get("delta_path") is None:
+        return
+    status = _chain_corpus_delta_audit_status(summary)
+    if status != "failed":
+        _record_chain_corpus_delta_audit(context, report_path, status)
+    elif (
+        classify_failed_verdict_causes(summary.get("verdict_causes")) == "search_bound"
+    ):
+        print(
+            "Chain corpus shard delta stays failed: the state search stopped at "
+            "max_new_states, and {}".format(
+                _bounded_search_evidence_error(summary)
+                or "the verdict status is not fail"
+            ),
+            file=sys.stderr,
+        )
 
 
 # Verdict causes that report an incomplete or unusable campaign, by ``kind``.
@@ -4030,13 +4065,13 @@ def _record_chain_corpus_delta_audit(context, report_path, status):
     """Record a durable audit result on a shard delta."""
     if context is None or context.get("delta_path") is None:
         return
-    if status not in ("failed", "failed_findings", "passed"):
+    if status not in DELTA_AUDIT_STATUSES or status == "pending":
         raise ValueError("invalid chain corpus shard audit status {!r}".format(status))
     delta = copy.deepcopy(context.get("delta"))
     if not isinstance(delta, dict):
         raise ValueError("chain corpus shard delta was not completed")
     report_bytes = Path(report_path).read_bytes()
-    if status in ("passed", "failed_findings"):
+    if status in SIGNED_DELTA_AUDIT_STATUSES:
         try:
             report = json.loads(report_bytes)
         except (TypeError, ValueError) as exc:
@@ -4047,9 +4082,10 @@ def _record_chain_corpus_delta_audit(context, report_path, status):
             raise ValueError(
                 "chain corpus shard audit report does not contain a passing verdict"
             )
-        if status == "failed_findings" and is_pass_verdict(report.get("verdict")):
+        if status != "passed" and is_pass_verdict(report.get("verdict")):
             raise ValueError(
-                "chain corpus shard audit report with failed_findings must not contain a passing verdict"
+                "chain corpus shard audit report with {} must not contain a "
+                "passing verdict".format(status)
             )
     report_sha256 = hashlib.sha256(report_bytes).hexdigest()
     provenance = copy.deepcopy(delta.get("provenance") or {})
@@ -4058,7 +4094,7 @@ def _record_chain_corpus_delta_audit(context, report_path, status):
         "report_sha256": report_sha256,
     }
     delta["provenance"] = provenance
-    if status in ("passed", "failed_findings"):
+    if status in SIGNED_DELTA_AUDIT_STATUSES:
         provenance["audit"]["delta_sha256"] = delta_payload_sha256(delta)
     expected_phases = (
         ("completed_pending",)
@@ -7220,11 +7256,9 @@ def _main_single(
         if _assert_expected_points_failed(args, [sweep_summary]):
             return EXIT_ASSERTION_FAILURE
         if not is_pass_verdict(verdict):
-            delta_audit_status = _chain_corpus_delta_audit_status(payload["summary"])
-            if delta_audit_status != "failed":
-                _record_chain_corpus_delta_audit(
-                    chain_corpus_context, args.output, delta_audit_status
-                )
+            _record_failed_verdict_on_chain_corpus_delta(
+                chain_corpus_context, args.output, payload["summary"]
+            )
             if not args.no_assert_verdict:
                 # ``verdict_status`` is "error" for an ERROR or INCONCLUSIVE
                 # verdict and for one with infrastructure error points.

@@ -4310,6 +4310,41 @@ SWEEP_FINDING_VERDICT_CAUSES = frozenset({
 })
 
 
+def is_new_state_bound_cause(cause: Any) -> bool:
+    """Whether a verdict cause is the main sweep's search stopping at ``max_new_states``."""
+    return (
+        isinstance(cause, Mapping)
+        and cause.get("id") == "coverage_incomplete"
+        and cause.get("kind") == "stopped"
+        and cause.get("stopped_reason") == "max_new_states"
+        and "campaign" not in cause
+    )
+
+
+def classify_failed_verdict_causes(causes: Any) -> Optional[str]:
+    """Say what a non-PASS verdict rests on, for chain-corpus publication.
+
+    ``"findings"``: every cause is a sweep finding.  ``"search_bound"``: one
+    cause is the state search stopping at its configured ``max_new_states``
+    bound and every other cause is a sweep finding.  ``None``: any other
+    cause, a cause that is not recognized, or a missing or empty list.
+    """
+    if not isinstance(causes, list) or not causes:
+        return None
+    bounds = 0
+    for cause in causes:
+        if is_new_state_bound_cause(cause):
+            bounds += 1
+        elif (
+            not isinstance(cause, Mapping)
+            or cause.get("id") not in SWEEP_FINDING_VERDICT_CAUSES
+        ):
+            return None
+    if bounds == 0:
+        return "findings"
+    return "search_bound" if bounds == 1 else None
+
+
 def _verdict_cause(cause_id: str, reason: Any, **details: Any) -> Dict[str, Any]:
     """Return one ``summary.verdict_causes`` entry.
 
@@ -4390,6 +4425,161 @@ class _VerdictState:
             self.causes.append(cause)
         else:
             self.replace("INCONCLUSIVE", reason, cause)
+
+
+# ``campaign_integrity`` counts that are zero in a campaign whose every
+# requested result came back usable.
+RUNTIME_INTEGRITY_COUNT_FIELDS = (
+    "incomplete",
+    "missing_results",
+    "extra_results",
+    "protocol_errors",
+    "runner_errors",
+    "malformed_results",
+    "malformed_controls",
+    "infrastructure_errors",
+    "control_infrastructure_errors",
+    "timeouts",
+    "control_timeouts",
+    "skipped_results",
+    "control_skipped",
+    "not_injected",
+    "faulted_controls",
+)
+
+
+def _required_object(parent: Mapping[str, Any], key: str, path: str) -> Mapping[str, Any]:
+    value = parent.get(key)
+    if not isinstance(value, dict):
+        raise ValueError("{}.{} must be an object".format(path, key))
+    return value
+
+
+def _required_int(
+    parent: Mapping[str, Any], key: str, path: str, *, minimum: int = 0
+) -> int:
+    value = parent.get(key)
+    if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
+        raise ValueError(
+            "{}.{} must be an integer >= {}".format(path, key, minimum)
+        )
+    return value
+
+
+def _require_zero(parent: Mapping[str, Any], key: str, path: str) -> None:
+    value = _required_int(parent, key, path)
+    if value != 0:
+        raise ValueError("{}.{} must be zero, got {}".format(path, key, value))
+
+
+def require_clean_bounded_state_search_evidence(runtime: Any) -> None:
+    """Raise ``ValueError`` unless a sweep is incomplete only by its new-state bound.
+
+    *runtime* is a report's ``summary.runtime_sweep``.  The state search must
+    have stopped at ``max_new_states`` and nowhere else, every requested point
+    must have been injected and judged, every skipped point must be one the
+    bound excluded, the live cross-checks that ran must have passed, and the
+    clean control must have booted with its expectations met.  The audit
+    records a bounded search on a shard's chain-corpus delta only for such a
+    sweep, and ``action_helpers.require_bounded_state_search_report`` applies
+    the same conditions before its own.
+    """
+    if not isinstance(runtime, dict):
+        raise ValueError("summary.runtime_sweep must be an object")
+    if runtime.get("campaign_complete") is not False:
+        raise ValueError("runtime_sweep.campaign_complete must be false")
+    total_fault_points = _required_int(
+        runtime, "total_fault_points", "runtime_sweep", minimum=1
+    )
+
+    integrity = _required_object(runtime, "campaign_integrity", "runtime_sweep")
+    if integrity.get("complete") is not False:
+        raise ValueError("campaign_integrity.complete must be false")
+    if integrity.get("planner_count_supplied") is not True:
+        raise ValueError("campaign_integrity.planner_count_supplied must be true")
+    if integrity.get("intentional_control_only") is not False:
+        raise ValueError("campaign_integrity.intentional_control_only must be false")
+    requested = _required_int(integrity, "requested", "campaign_integrity", minimum=1)
+    returned = _required_int(integrity, "returned", "campaign_integrity", minimum=1)
+    injected = _required_int(integrity, "injected", "campaign_integrity", minimum=1)
+    if requested != returned or returned != injected or injected != total_fault_points:
+        raise ValueError("campaign integrity counts must equal total_fault_points")
+    for field in ("control_points", "expected_control_points"):
+        if _required_int(integrity, field, "campaign_integrity") != 1:
+            raise ValueError("campaign_integrity.{} must equal one".format(field))
+    for field in RUNTIME_INTEGRITY_COUNT_FIELDS + ("intentionally_skipped",):
+        _require_zero(integrity, field, "campaign_integrity")
+
+    for field in (
+        "infrastructure_error_points", "timeout_points", "protocol_error_points",
+        "runner_error_points", "malformed_result_points", "malformed_control_points",
+        "missing_result_points", "extra_result_points", "incomplete_fault_points",
+        "skipped_fault_points", "control_infrastructure_error_points",
+        "control_timeout_points", "control_skipped_points", "faulted_control_points",
+        "intentionally_skipped_fault_points", "discarded_no_fault_fired",
+    ):
+        _require_zero(runtime, field, "runtime_sweep")
+
+    search = _required_object(runtime, "recovery_state_search", "runtime_sweep")
+    if search.get("complete") is not False:
+        raise ValueError("recovery_state_search.complete must be false")
+    if search.get("stopped_reason") != "max_new_states":
+        raise ValueError("recovery_state_search must stop at max_new_states")
+    _required_int(
+        search, "states_excluded_by_max_new_states", "recovery_state_search", minimum=1
+    )
+    for field in (
+        "states_excluded_by_wall_time", "states_excluded_by_coverage_plateau",
+        "unexpanded_states_at_wall_time", "unexpanded_states_at_coverage_plateau",
+        "first_cuts_out_of_range", "first_cut_programs_out_of_range",
+        "first_cut_erases_out_of_range",
+    ):
+        _require_zero(search, field, "recovery_state_search")
+    if "cross_checks_skipped_by_budget" in search:
+        _require_zero(search, "cross_checks_skipped_by_budget", "recovery_state_search")
+    cross_checks = _required_int(search, "cross_checks_run", "recovery_state_search")
+    if _required_int(search, "cross_checks_passed", "recovery_state_search") != cross_checks:
+        raise ValueError("all recovery state-search cross-checks must pass")
+
+    point_counts = _required_object(runtime, "point_counts", "runtime_sweep")
+    kinds = _required_object(point_counts, "kinds", "point_counts")
+    bounded_skipped = 0
+    for name, raw_counts in kinds.items():
+        if not isinstance(name, str) or not isinstance(raw_counts, dict):
+            raise ValueError("point_counts.kinds entries must be objects")
+        path = "point_counts.kinds." + name
+        for field in ("infrastructure_error", "timeout", "missing"):
+            _require_zero(raw_counts, field, path)
+        skipped = _required_int(raw_counts, "skipped", path)
+        reasons = _required_object(raw_counts, "skip_reasons", path)
+        if skipped:
+            if set(reasons) != {"max_new_states"}:
+                raise ValueError("{} must skip only max_new_states".format(path))
+            if _required_int(reasons, "max_new_states", path + ".skip_reasons") != skipped:
+                raise ValueError("{} max_new_states count must match skipped".format(path))
+        elif reasons:
+            raise ValueError("{} has skip reasons without skipped points".format(path))
+        bounded_skipped += skipped
+    totals = _required_object(point_counts, "totals", "point_counts")
+    if _required_int(totals, "skipped", "point_counts.totals") != bounded_skipped:
+        raise ValueError("point_counts skipped totals do not match")
+    for field in ("infrastructure_error", "timeout", "missing"):
+        _require_zero(totals, field, "point_counts.totals")
+    control = _required_object(kinds, "control", "point_counts.kinds")
+    for field in ("requested", "run", "evaluated"):
+        if _required_int(control, field, "point_counts.kinds.control") != 1:
+            raise ValueError("clean control {} must equal one".format(field))
+    for field in ("issues", "infrastructure_error", "timeout", "missing", "skipped"):
+        _require_zero(control, field, "point_counts.kinds.control")
+
+    control_result = _required_object(runtime, "control", "runtime_sweep")
+    for field in ("boot_outcome", "effective_outcome"):
+        if control_result.get(field) != "success":
+            raise ValueError("runtime_sweep.control.{} must be success".format(field))
+    _require_zero(control_result, "issue_count", "runtime_sweep.control")
+    control_signals = _required_object(control_result, "signals", "runtime_sweep.control")
+    if control_signals.get("expectations_met") is not True:
+        raise ValueError("runtime_sweep.control.signals.expectations_met must be true")
 
 
 def _coverage_gate_reason(sweep_summary: Dict[str, Any]) -> Optional[str]:
@@ -5033,12 +5223,18 @@ def _base_verdict(
     partial_staging_summary: Optional[Dict[str, Any]] = None,
     *,
     auxiliary_findings: int = 0,
+    _past_new_state_bound: bool = False,
 ) -> "_VerdictState":
     """Derive the verdict of the sweep campaigns, with the cause that decided it.
 
     *auxiliary_findings* is the number of findings from auxiliary campaigns
     (state fuzzing, fuzz-crash regressions).  It only answers the expectation
     that issues are found; see :func:`assemble_audit_verdict`.
+
+    A state search that stopped at its configured ``max_new_states`` bound
+    decides the verdict, and only exploration is truncated by it.  The cause
+    the gathered evidence raises on its own is therefore listed after the
+    bound; *_past_new_state_bound* is the internal pass that finds it.
     """
     control_summary = sweep_summary.get("control") or {}
     expected_control_outcome = str(
@@ -5122,6 +5318,9 @@ def _base_verdict(
         sweep_summary,
         allow_control_only=allow_control_only_issues,
     )
+    stopped_at_new_state_bound = is_new_state_bound_cause(campaign_integrity_cause)
+    if _past_new_state_bound and stopped_at_new_state_bound:
+        campaign_integrity_cause = None
     multi_fault_integrity_cause = (
         _campaign_integrity_gate(multi_fault_summary)
         if multi_fault_summary is not None
@@ -5225,9 +5424,21 @@ def _base_verdict(
             "FAIL", reason, _verdict_cause("expected_points_mismatch", reason)
         )
     if campaign_integrity_cause:
-        return _finish(
+        state = _finish(
             "FAIL", campaign_integrity_cause["reason"], campaign_integrity_cause
         )
+        if stopped_at_new_state_bound:
+            state.causes.extend(
+                _base_verdict(
+                    sweep_summary,
+                    profile_expect,
+                    multi_fault_summary=multi_fault_summary,
+                    partial_staging_summary=partial_staging_summary,
+                    auxiliary_findings=auxiliary_findings,
+                    _past_new_state_bound=True,
+                ).causes
+            )
+        return state
     if multi_fault_integrity_cause:
         return _finish(
             "FAIL",

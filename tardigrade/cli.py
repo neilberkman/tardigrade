@@ -1045,6 +1045,11 @@ def build_arg_parser(runner: str | None = None) -> argparse.ArgumentParser:
         help="Publish despite profile replay completeness policy failures.",
     )
     corpus_merge.add_argument(
+        "--allow-bounded-search",
+        action="store_true",
+        help="Publish the discoveries of shards whose state search stopped at its configured max_new_states bound (failed_search_bound deltas).",
+    )
+    corpus_merge.add_argument(
         "--summary",
         dest="summary",
         type=Path,
@@ -1100,6 +1105,11 @@ def build_arg_parser(runner: str | None = None) -> argparse.ArgumentParser:
         "--ignore-replay-policy",
         action="store_true",
         help="Publish despite profile replay completeness policy failures.",
+    )
+    corpus_publish_shard.add_argument(
+        "--allow-bounded-search",
+        action="store_true",
+        help="Publish the discoveries of shards whose state search stopped at its configured max_new_states bound (failed_search_bound deltas).",
     )
     corpus_publish_shard.add_argument(
         "--summary",
@@ -1865,7 +1875,9 @@ def main(argv=None):
                             deltas,
                             skipped_siblings,
                         ) = gather_compatible_sibling_deltas(
-                            delta_paths[0], deltas[0]
+                            delta_paths[0],
+                            deltas[0],
+                            allow_bounded_search=args.allow_bounded_search,
                         )
                     working_corpus, working_snapshot = load_corpus_snapshot(working_path)
                     if output_path.is_file():
@@ -1917,6 +1929,7 @@ def main(argv=None):
                             expected_shard_count=expected_shard_count,
                             delta_paths=delta_paths,
                             working_path=working_path,
+                            allow_bounded_search=args.allow_bounded_search,
                         )
                         annotate_publish_output_summary(
                             summary,
@@ -1954,6 +1967,7 @@ def main(argv=None):
                         expected_replay_shard=expected_replay_shard,
                         delta_paths=delta_paths,
                         working_path=working_path,
+                        allow_bounded_search=args.allow_bounded_search,
                     )
                     annotate_publish_output_summary(
                         summary,
@@ -2117,6 +2131,7 @@ def main(argv=None):
                             else None
                         ),
                         "delta_paths": args.deltas,
+                        "allow_bounded_search": args.allow_bounded_search,
                     }
                     working_snapshot = None
                     if args.working:

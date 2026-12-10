@@ -272,6 +272,7 @@ CANONICAL_OPTION_ROLES: Dict[str, str] = {
     "--state-dir": "output_path",
     "--summary": "output_path",
     # Flags (nargs == 0)
+    "--allow-bounded-search": "flag",
     "--allow-deferred-corpus-replay": "flag",
     "--allow-empty-corpus": "flag",
     "--allow-mcuboot-state-evaluator": "flag",

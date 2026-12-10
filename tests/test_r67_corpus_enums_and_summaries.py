@@ -101,6 +101,7 @@ def test_item309_chain_corpus_doc_lists_every_constant_value() -> None:
         ("UPDATE_SUMMARY_COUNTERS", chain_corpus.UPDATE_SUMMARY_COUNTERS),
         ("DEFERRED_REPLAY_REASONS", chain_corpus.DEFERRED_REPLAY_REASONS),
         ("SKIPPED_SIBLING_REASONS", chain_corpus.SKIPPED_SIBLING_REASONS),
+        ("DELTA_AUDIT_STATUSES", chain_corpus.DELTA_AUDIT_STATUSES),
         ("RETIREMENT_REASONS", chain_corpus.RETIREMENT_REASONS),
         ("CORPUS_REFUSAL_RULES", chain_corpus.CORPUS_REFUSAL_RULES),
         ("CORPUS_REPLAY_ROW_KEYS", chain_corpus.CORPUS_REPLAY_ROW_KEYS),
