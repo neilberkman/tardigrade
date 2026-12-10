@@ -3,9 +3,9 @@ name: esp_idf_ota_upgrade_copy_guard
 skip_self_test: true
 description: >
   ESP-IDF OTA baseline profile tuned for no_crc differential checks.
-  Uses copy-on-boot update trigger plus exec-only image-hash validation:
-  if boot stays on staging due copy verification fallback, hash mismatch in exec
-  is tolerated; if boot chooses exec, copied image hash must match staging.
+  The clean copy-on-boot run must install staging in exec. After a fault,
+  firmware may boot the verified copy from exec or fall back to staging.
+  The booted slot must contain the staging image in both cases.
 
 platform: platforms/cortex_m4_flash_fast.repl
 flash_backend: faultFlash
@@ -35,10 +35,14 @@ pre_boot_state:
   - { address: 0x000F901C, u32: 0x55F63774 }
   - { address: 0x000FC040, u32: 0x55445021 }
 success_criteria:
-  vtor_in_slot: any
+  vtor_in_slot: exec
   image_hash: true
-  image_hash_slot: exec
+  image_hash_slot: any
   expected_image: staging
+success_criteria_overrides:
+  power_loss: { vtor_in_slot: any }
+  interrupted_erase: { vtor_in_slot: any }
+  bit_corruption: { vtor_in_slot: any }
 fault_sweep:
   mode: runtime
   evaluation_mode: execute

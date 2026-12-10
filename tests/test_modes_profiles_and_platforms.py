@@ -28,11 +28,21 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import audit_bootloader
+from audit_report import compute_verdict, summarize_runtime_sweep
+from boot_outcomes import PREVIOUS_IMAGE_EXPLANATION
 from check_examples_to_study import parse_examples_to_study
+from fault_classification import (
+    classify_instruction_skip_severity,
+    classify_issue_category,
+    result_issue_reasons,
+)
 from fault_plan import CalibrationInputs, build_fault_plan
+from fault_types import FAULT_TYPE_NAME_TO_CODE
 from peripheral_sources import platform_description_files, strip_repl_comments
 from profile_loader import ProfileError, load_profile
 from renode_runner import CalibrationResult
+from sweep import CleanControlFailedError, _validate_runtime_control_result
+from test_post_reset_success_window import _build_integrated_harness, _load_runtime_functions
 from trace_utils import flash_base_for_profile
 from writeback_reconstruction import write_trace_csv_header
 
@@ -398,3 +408,366 @@ def test_nxboot_phase2_profile_plans_two_cuts_for_executed_recovery() -> None:
     assert profile.expect.should_find_issues is False
     plan = build_fault_plan(profile, CalibrationInputs(max_writes=30), quick=True)
     assert "p2:0:0:w:w" in plan.fault_types_list
+
+
+@pytest.fixture
+def copy_guard_boot():
+    profile = load_profile(
+        ROOT / "profiles/esp_idf_ota_upgrade_copy_guard.yaml", repo_root=ROOT,
+    )
+    criteria = profile._success_criteria_runtime_dict(
+        ROOT, profile.success_criteria, profile.images,
+    )
+    slots = profile.memory.slots
+    pad = bytes([profile.image_pad_byte(ROOT)])
+    images = {
+        name: Path(profile.resolve_path(ROOT, path)).read_bytes().ljust(slots[name].size, pad)
+        for name, path in profile.images.items()
+    }
+    corrupted = bytearray(images["staging"])
+    corrupted[0x100] ^= 0xFF
+    images["corrupted_staging"] = bytes(corrupted)
+    flash = {slot.base: images[name] for name, slot in slots.items()}
+    runtime, *_ = _build_integrated_harness(
+        memory_specs=[], mem_values={}, image_hash_ref={}, step_fn=lambda *_: None,
+    )
+    runtime.update(
+        success_vtor_slot=criteria["vtor_in_slot"],
+        success_pc_slot=criteria["pc_in_slot"],
+        success_image_hash=criteria["image_hash"],
+        success_image_hash_slot=criteria["image_hash_slot"],
+        success_terminal_after_reset=False,
+        expected_image_name=criteria["expected_image"],
+        expected_exec_sha256=criteria["expected_exec_sha256"],
+        image_exec_sha256=criteria["image_exec_sha256"],
+        image_staging_sha256=criteria["image_staging_sha256"],
+        previous_image_sha256=criteria["previous_image_sha256"],
+        PREVIOUS_IMAGE_EXPLANATION=PREVIOUS_IMAGE_EXPLANATION,
+        allowed_image_hashes=criteria["allowed_image_hashes"],
+        slot_ranges={name: (slot.base, slot.base + slot.size) for name, slot in slots.items()},
+        image_hash_extents=profile.image_hash_extents(ROOT),
+        read_flash_bytes=lambda address, size: flash[address][:size],
+        approved_image_running_config=None,
+        success_allow_fault_after_success=False,
+        _success_criteria_overrides=profile.success_criteria_overrides,
+        _FAULT_CODE_TO_NAME={code: name for name, code in FAULT_TYPE_NAME_TO_CODE.items()},
+        merge_verification_probe_signals=lambda _signals: None,
+        run_followup_boot_cycles=lambda *args, **kwargs: (None, None, 0),
+        set_multiboot_cycles_run=lambda _signals, _cycles: None,
+        collect_semantic_state=lambda _context: None,
+        _apply_rc_injection_result_contract=lambda *args: None,
+        writeback_active=lambda: False,
+        durability_model="direct",
+    )
+    runtime = _load_runtime_functions(
+        "get_effective_criteria", "_build_fault_result", "evaluate_boot_outcome",
+        "classify_fault_result",
+        "compute_slot_hash", "resolve_slot_hash_extent", "slot_hash_extent_evidence",
+        "_match_configured_image_hash", extra_namespace=runtime,
+    )
+
+    def point(slot, fault_type, image):
+        vtor = slots[slot].base
+        flash[vtor] = images[image]
+        runtime.pop("last_slot_hash_evidence", None)
+        injected = fault_type != "control"
+        effective = runtime["get_effective_criteria"](fault_type) if injected else None
+        outcome, boot_slot, signals = runtime["evaluate_boot_outcome"](
+            vtor, slots["staging"].base + 0x54,
+            fault_injected=injected, effective_criteria=effective,
+        )
+        row = runtime["_build_fault_result"](
+            0 if injected else -1, fault_type, injected, slots["exec"].base, 0, signals,
+            boot_outcome=outcome, boot_slot=boot_slot, eff_criteria=effective,
+        )
+        row["is_control"] = not injected
+        return row
+
+    return profile, runtime, point
+
+
+def _summarize_single_point(profile, control, row):
+    summary = summarize_runtime_sweep(
+        [dict(control), dict(row)],
+        total_writes=1,
+        profile=profile,
+        expected_fault_points=1,
+    )
+    return summary, compute_verdict(summary, profile.expect)
+
+
+@pytest.mark.parametrize("fault_type", ["w", "e", "b"])
+@pytest.mark.parametrize("slot", ["exec", "staging"])
+def test_esp_idf_copy_guard_verifies_the_booted_image(copy_guard_boot, fault_type, slot):
+    profile, runtime, point = copy_guard_boot
+    assert profile.expect.should_find_issues is False
+    control = point("exec", "control", "staging")
+
+    accepted = point(slot, fault_type, "staging")
+    assert runtime["last_slot_hash_evidence"]["slot"] == slot
+    assert accepted["signals"]["image_hash_actual"] == runtime["image_staging_sha256"]
+    assert accepted["signals"]["image_hash_match"] == "staging_image"
+    assert result_issue_reasons(accepted, "success") == []
+    summary, verdict = _summarize_single_point(profile, control, accepted)
+    assert summary["issue_points"] == 0
+    assert verdict == "PASS"
+
+    rejected_old = point(slot, fault_type, "exec")
+    assert runtime["last_slot_hash_evidence"]["slot"] == slot
+    assert rejected_old["signals"]["image_hash_actual"] == runtime["image_exec_sha256"]
+    assert "content_criteria" in result_issue_reasons(rejected_old, "success")
+    summary, verdict = _summarize_single_point(profile, control, rejected_old)
+    assert summary["issue_points"] == 1
+    assert verdict.startswith("FAIL")
+
+    rejected_corrupt = point(slot, fault_type, "corrupted_staging")
+    assert runtime["last_slot_hash_evidence"]["slot"] == slot
+    assert rejected_corrupt["signals"]["image_hash_match"] == "unknown"
+    assert rejected_corrupt["fault_class"] == "silent_corruption"
+    assert "content_criteria" in result_issue_reasons(rejected_corrupt, "success")
+    summary, verdict = _summarize_single_point(profile, control, rejected_corrupt)
+    assert summary["issue_points"] == 1
+    assert verdict.startswith("FAIL")
+
+
+def test_esp_idf_copy_guard_clean_control_requires_the_installed_image(copy_guard_boot):
+    profile, _, point = copy_guard_boot
+    clean = point("exec", "control", "staging")
+    assert clean["boot_outcome"] == "success"
+    _validate_runtime_control_result(profile, clean)
+
+    stale = point("exec", "control", "exec")
+    assert stale["boot_outcome"] == "wrong_image"
+    with pytest.raises(CleanControlFailedError):
+        _validate_runtime_control_result(profile, stale)
+
+    fallback = point("staging", "control", "staging")
+    assert fallback["boot_outcome"] == "wrong_image"
+    assert fallback["signals"]["vtor_ok"] is False
+    with pytest.raises(CleanControlFailedError):
+        _validate_runtime_control_result(profile, fallback)
+
+
+@pytest.mark.parametrize("vtor_slot", ["any", "staging"])
+@pytest.mark.parametrize("fault_type", ["w", "e", "b"])
+def test_off_slot_boot_keeps_the_named_hash_slot_mismatch(copy_guard_boot, vtor_slot, fault_type):
+    profile, runtime, point = copy_guard_boot
+    control = point("exec", "control", "staging")
+    runtime.update(
+        success_vtor_slot=vtor_slot, success_image_hash_slot="exec",
+        _success_criteria_overrides={},
+    )
+    row = point("staging", fault_type, "staging")
+    assert row["boot_outcome"] == "success"
+    assert row["signals"]["vtor_ok"] is True
+    assert row["signals"]["image_hash_match"] == "skipped"
+    assert "last_slot_hash_evidence" not in runtime
+    assert result_issue_reasons(row, "success") == ["boot_outcome"]
+    assert classify_issue_category(row) == "boot_mismatch"
+    summary, verdict = _summarize_single_point(profile, control, row)
+    assert summary["issue_points"] == 1
+    assert verdict == "FAIL — found 1 issue points (1 boot mismatches, 0 semantic, 0 invariant)"
+
+
+def test_off_slot_boot_cannot_pass_with_an_unchecked_allowlist(copy_guard_boot):
+    profile, runtime, point = copy_guard_boot
+    control = point("exec", "control", "staging")
+    runtime.update(
+        success_vtor_slot="any", success_image_hash_slot="exec",
+        expected_exec_sha256="", expected_image_name="",
+        allowed_image_hashes=[{"name": "exec", "sha256": runtime["image_exec_sha256"]}],
+        _success_criteria_overrides={},
+    )
+    row = point("staging", "i", "staging")
+    assert row["signals"]["vtor_ok"] is True
+    assert row["signals"]["image_hash_match"] == "skipped"
+    assert "last_slot_hash_evidence" not in runtime
+    assert classify_instruction_skip_severity(row)["severity"] == "security_bypass"
+    assert result_issue_reasons(row, "success") == ["boot_outcome"]
+    summary, verdict = _summarize_single_point(profile, control, row)
+    assert summary["issue_points"] == 1
+    assert verdict.startswith("FAIL")
+
+    # With image_hash_slot: any, an allowed image in the booted staging slot is
+    # hashed and passes, while an unapproved or corrupted digest fails.
+    runtime.update(
+        success_image_hash_slot="any",
+        allowed_image_hashes=[{"name": "staging", "sha256": runtime["image_staging_sha256"]}],
+    )
+    allowed_row = point("staging", "i", "staging")
+    assert runtime["last_slot_hash_evidence"]["slot"] == "staging"
+    assert allowed_row["signals"]["image_hash_match"] == "staging_image"
+    assert result_issue_reasons(allowed_row, "success") == []
+
+    corrupt_row = point("staging", "i", "corrupted_staging")
+    assert runtime["last_slot_hash_evidence"]["slot"] == "staging"
+    assert corrupt_row["signals"]["image_hash_match"] == "unknown"
+    assert classify_instruction_skip_severity(corrupt_row)["severity"] == "security_bypass"
+    assert "content_criteria" in result_issue_reasons(corrupt_row, "success")
+
+
+def test_esp_idf_no_crc_copy_guard_keeps_both_reported_findings():
+    # Rows copied from the esp_idf_fault_no_crc_copy_guard quick report (control,
+    # b:0 staging fallback with skipped exec hash, and b:1026 corrupted exec boot).
+    profile = load_profile(
+        ROOT / "profiles/esp_idf_fault_no_crc_copy_guard.yaml", repo_root=ROOT,
+    )
+    criteria = {
+        "allow_fault_after_success": False,
+        "allowed_images": [],
+        "approved_image_running": None,
+        "expected_image": "staging",
+        "image_hash": True,
+        "image_hash_slot": "exec",
+        "vtor_slot": "any",
+    }
+    control = {
+        "fault_at": -1,
+        "fault_requested": -1,
+        "fault_type": "control",
+        "fault_injected": False,
+        "is_control": True,
+        "status": "not_cut",
+        "boot_slot": "exec",
+        "boot_outcome": "success",
+        "effective_outcome": "success",
+        "fault_class": "recoverable",
+        "fault_address": "0x00080054",
+        "operation_kind": "control",
+        "actual_writes": 2057,
+        "reset_kind": "power_on",
+        "boot_reset_kinds": ["power_on"],
+        "signals": {
+            "vtor": "0x0000C000",
+            "vtor_final": "0x0000C000",
+            "vtor_sticky": True,
+            "vtor_aligned": True,
+            "vtor_ok": True,
+            "pc": "0x00080054",
+            "pc_sticky": True,
+            "pc_sticky_value": "0x00080054",
+            "pc_sticky_slot": "staging",
+            "pc_ok": True,
+            "execution_observed": True,
+            "liveness_established": True,
+            "content_criteria_ok": True,
+            "content_mismatch": False,
+            "expectations_met": True,
+            "marker_ok": True,
+            "marker_actual": "0x00000000",
+            "image_hash_slot": "exec",
+            "image_hash_match": "staging_image",
+            "image_hash_actual": "86e5d66c3731c115eef49b1463f8b1d108cbc75aa3040ef059a3d949810c6b80",
+            "image_hash_extent": 471040,
+            "image_hash_extent_source": "last_erase_sector",
+            "matched_image": "staging",
+            "reset_vector_offset_ok": True,
+            "trace_replay_mode": "execute",
+        },
+    }
+    rows = [
+        {
+            "fault_at": 0,
+            "fault_requested": 0,
+            "fault_type": "b",
+            "fault_requested_type": "b",
+            "fault_injected": True,
+            "is_control": False,
+            "status": "cut_and_judged",
+            "boot_slot": "staging",
+            "boot_outcome": "success",
+            "effective_outcome": "success",
+            "fault_class": "recoverable",
+            "closest_declared_image": "staging",
+            "differing_bytes": 8169,
+            "fault_address": "0x0000C000",
+            "fault_pc": "0x0000028C",
+            "fault_region": "data",
+            "operation_kind": "program",
+            "actual_writes": 0,
+            "reset_kind": "power_on",
+            "boot_reset_kinds": ["power_on"],
+            "effective_success_criteria": criteria,
+            "signals": {
+                "vtor": "0x00080000",
+                "vtor_final": "0x00080000",
+                "vtor_sticky": True,
+                "vtor_aligned": True,
+                "vtor_ok": True,
+                "pc": "0x00080054",
+                "pc_sticky": True,
+                "pc_sticky_value": "0x00080054",
+                "pc_sticky_slot": "staging",
+                "pc_ok": True,
+                "execution_observed": True,
+                "liveness_established": True,
+                "content_criteria_ok": True,
+                "content_mismatch": False,
+                "expectations_met": True,
+                "marker_ok": True,
+                "marker_actual": "0x00000000",
+                "image_hash_slot": "exec",
+                "image_hash_match": "skipped",
+                "reset_vector_offset_ok": True,
+                "trace_replay_mode": "execute",
+            },
+        },
+        {
+            "fault_at": 1026,
+            "fault_requested": 1026,
+            "fault_type": "b",
+            "fault_requested_type": "b",
+            "fault_injected": True,
+            "is_control": False,
+            "status": "cut_and_judged",
+            "boot_slot": "exec",
+            "boot_outcome": "wrong_image",
+            "effective_outcome": "wrong_image",
+            "fault_class": "silent_corruption",
+            "closest_declared_image": "staging",
+            "differing_bytes": 4076,
+            "fault_address": "0x0000D008",
+            "fault_pc": "0x0000028C",
+            "fault_region": "data",
+            "operation_kind": "program",
+            "actual_writes": 1026,
+            "reset_kind": "power_on",
+            "boot_reset_kinds": ["power_on"],
+            "effective_success_criteria": criteria,
+            "signals": {
+                "vtor": "0x0000C000",
+                "vtor_final": "0x0000C000",
+                "vtor_sticky": True,
+                "vtor_aligned": True,
+                "vtor_ok": True,
+                "pc": "0x00080054",
+                "pc_sticky": True,
+                "pc_sticky_value": "0x00080054",
+                "pc_sticky_slot": "staging",
+                "pc_ok": True,
+                "execution_observed": True,
+                "liveness_established": True,
+                "content_criteria_ok": False,
+                "content_mismatch": True,
+                "expectations_met": False,
+                "marker_ok": False,
+                "marker_actual": "0x00000000",
+                "image_hash_slot": "exec",
+                "image_hash_match": "unknown",
+                "image_hash_actual": "dc702afd45ee8ea01d82282d60d2d8736cd648363db604435a58527dc1a42746",
+                "image_hash_extent": 471040,
+                "image_hash_extent_source": "last_erase_sector",
+                "previous_image_evidence": "different",
+                "reset_vector_offset_ok": True,
+                "trace_replay_mode": "execute",
+            },
+        },
+    ]
+    assert [classify_issue_category(row) for row in rows] == ["boot_mismatch", "boot_mismatch"]
+    assert result_issue_reasons(rows[0], "success") == ["boot_outcome"]
+    assert result_issue_reasons(rows[1], "success") == ["boot_outcome", "content_criteria"]
+    summary = summarize_runtime_sweep(
+        [control, *rows], total_writes=2052, profile=profile, expected_fault_points=2,
+    )
+    assert summary["issue_points"] == 2
+    assert compute_verdict(summary, profile.expect) == "PASS — found 2 issue points (expected)"

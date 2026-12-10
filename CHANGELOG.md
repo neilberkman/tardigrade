@@ -1432,6 +1432,9 @@ or a `Changelog: none` line in the PR description or commit message).
   three-slot tracked platform so cuts exercise the firmware's recovery
   partition. The erase profile prioritizes the staging header stores in the
   firmware's word-by-word erase of the consumed update.
+- The ESP-IDF copy-guard profile accepts a fallback to staging after a failed
+  copy check when the booted slot matches the staging image digest. The clean
+  control still requires the staging image in exec.
 - A `SIGINT` or `SIGTERM` that arrives right after a Renode child is launched
   stops that child before the interrupt propagates. `run_renode_subprocess`
   (`scripts/renode_runner.py`) registered the child and took its first
