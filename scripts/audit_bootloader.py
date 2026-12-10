@@ -3864,24 +3864,116 @@ def _write_owned_chain_corpus_delta(
         context["delta_phase"] = next_phase
 
 
+def _is_findings_only_verdict_failure(payload, sweep_summary, verdict):
+    """Return True when a shard failed strictly on findings (not infra, control, or policy)."""
+    if is_pass_verdict(verdict):
+        return False
+    verdict_text = str(verdict or "").strip()
+    verdict_upper = verdict_text.upper()
+    if not verdict_upper.startswith("FAIL"):
+        return False
+    summary = payload.get("summary") if isinstance(payload, dict) else {}
+    if isinstance(summary, dict) and summary.get("verdict_status") == "error":
+        return False
+    if isinstance(summary, dict):
+        corpus_block = summary.get("chain_corpus")
+        if isinstance(corpus_block, dict) and (
+            corpus_block.get("policy_failure") or corpus_block.get("refused")
+        ):
+            return False
+    if isinstance(sweep_summary, dict):
+        if int(sweep_summary.get("infrastructure_error_points", 0) or 0) > 0:
+            return False
+        if int(sweep_summary.get("timeout_points", 0) or 0) > 0:
+            return False
+        integrity = sweep_summary.get("campaign_integrity")
+        if isinstance(integrity, dict) and integrity.get("complete") is False:
+            return False
+        search = sweep_summary.get("recovery_state_search")
+        if isinstance(search, dict):
+            stopped = str(search.get("stopped_reason") or "")
+            if stopped in (
+                "determinism_preflight",
+                "first_cut_selection_error",
+                "point_budget_exceeded",
+                "recovery_state_cross_check_mismatch",
+                "recovery_state_read_set_mismatch",
+                "recovery_state_determinism_preflight",
+                "recovery_coverage_parity",
+                "recovery_state_cross_check_cut_not_reached",
+            ):
+                return False
+    non_finding_markers = (
+        "CAMPAIGN INCOMPLETE",
+        "CAMPAIGN RESULT COVERAGE IS INCOMPLETE",
+        "CAMPAIGN EXECUTED NO FAULT POINTS",
+        "COMPLETE STATE-SEARCH POLICY",
+        "CHAIN CORPUS ",
+        "EXPECTED POINTS",
+        "EXPECT.POINTS",
+        "CLEAN CONTROL",
+        "CONTROL BOOT",
+        "SNAPSHOT_COLD_BOOT_MISMATCH",
+        "CROSS_CHECK",
+        "DETERMINISM_PREFLIGHT",
+        "COVERAGE_PARITY",
+        "READ_SET_MISMATCH",
+    )
+    if any(marker in verdict_upper for marker in non_finding_markers):
+        return False
+    if isinstance(sweep_summary, dict):
+        if (
+            int(sweep_summary.get("issue_points", 0) or 0) > 0
+            or int(sweep_summary.get("unclassified_findings", 0) or 0) > 0
+            or int(sweep_summary.get("failed_points", 0) or 0) > 0
+            or int(sweep_summary.get("hard_fault_points", 0) or 0) > 0
+            or int(sweep_summary.get("bus_fault_points", 0) or 0) > 0
+            or int(sweep_summary.get("no_boot_points", 0) or 0) > 0
+            or int(sweep_summary.get("wrong_slot_points", 0) or 0) > 0
+            or int(sweep_summary.get("security_bypass_points", 0) or 0) > 0
+            or int(sweep_summary.get("invariant_violation_points", 0) or 0) > 0
+        ):
+            return True
+    rows = payload.get("runtime_sweep_results") if isinstance(payload, dict) else None
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict) or row.get("is_control"):
+                continue
+            if int(row.get("issue_count", 0) or 0) > 0:
+                return True
+            if str(row.get("effective_outcome") or row.get("boot_outcome") or "") not in (
+                "",
+                "success",
+                "skipped",
+            ):
+                return True
+    return False
+
+
 def _record_chain_corpus_delta_audit(context, report_path, status):
     """Record a durable audit result on a shard delta."""
     if context is None or context.get("delta_path") is None:
         return
-    if status not in ("failed", "passed"):
+    if status not in ("failed", "failed_findings", "passed"):
         raise ValueError("invalid chain corpus shard audit status {!r}".format(status))
     delta = copy.deepcopy(context.get("delta"))
     if not isinstance(delta, dict):
         raise ValueError("chain corpus shard delta was not completed")
     report_bytes = Path(report_path).read_bytes()
-    if status == "passed":
+    if status in ("passed", "failed_findings"):
         try:
             report = json.loads(report_bytes)
         except (TypeError, ValueError) as exc:
             raise ValueError("chain corpus shard audit report is not valid JSON") from exc
-        if not isinstance(report, dict) or not is_pass_verdict(report.get("verdict")):
+        if not isinstance(report, dict):
+            raise ValueError("chain corpus shard audit report must be a JSON object")
+        if status == "passed" and not is_pass_verdict(report.get("verdict")):
             raise ValueError(
                 "chain corpus shard audit report does not contain a passing verdict"
+            )
+        if status == "failed_findings" and is_pass_verdict(report.get("verdict")):
+            raise ValueError(
+                "chain corpus shard audit report with failed_findings must not contain a passing verdict"
             )
     report_sha256 = hashlib.sha256(report_bytes).hexdigest()
     provenance = copy.deepcopy(delta.get("provenance") or {})
@@ -3890,7 +3982,7 @@ def _record_chain_corpus_delta_audit(context, report_path, status):
         "report_sha256": report_sha256,
     }
     delta["provenance"] = provenance
-    if status == "passed":
+    if status in ("passed", "failed_findings"):
         provenance["audit"]["delta_sha256"] = delta_payload_sha256(delta)
     expected_phases = (
         ("completed_pending",)
@@ -7009,6 +7101,10 @@ def _main_single(
         if _assert_expected_points_failed(args, [sweep_summary]):
             return EXIT_ASSERTION_FAILURE
         if not is_pass_verdict(verdict):
+            if _is_findings_only_verdict_failure(payload, sweep_summary, verdict):
+                _record_chain_corpus_delta_audit(
+                    chain_corpus_context, args.output, "failed_findings"
+                )
             if not args.no_assert_verdict:
                 verdict_upper = verdict.strip().upper()
                 if (

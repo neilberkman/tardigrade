@@ -364,7 +364,7 @@ latest firmware's positions.
 
 ## Shards and merge
 
-Every shard reads the same base corpus and writes `<corpus>.shard-N.delta.yaml`. At audit start the file is atomically replaced with a pending marker, so a failed or interrupted rerun cannot leave an older publishable delta behind. Later transitions compare and replace the exact prior marker owned by that run, so an older overlapping audit cannot revive evidence after a newer run claims the shard. The audit binds the completed delta to the effective campaign and firmware identities, then marks it passed only after the JSON report is durable and every enabled audit assertion passes. `corpus.replay_shard` chooses the shard that performs live corpus replay, reports its classifications, and enforces the corpus failure policies. It defaults to `0`; an integer must be within `0..shard_count-1`. Shards that do not replay identify the selected index in `summary.chain_corpus.replay_shard`. Each shard explores its assigned states with an independent search budget and frontier, and a replaying shard puts both its replay evidence and exploration discoveries in its single delta.
+Every shard reads the same base corpus and writes `<corpus>.shard-N.delta.yaml`. At audit start the file is atomically replaced with a pending marker, so a failed or interrupted rerun cannot leave an older publishable delta behind. Later transitions compare and replace the exact prior marker owned by that run, so an older overlapping audit cannot revive evidence after a newer run claims the shard. The audit binds the completed delta to the effective campaign and firmware identities, then marks it `passed` after the JSON report is durable and every enabled audit assertion passes — or `failed_findings` (signed with `delta_sha256`) when the shard failed strictly on findings rather than control, infrastructure, timeout, expected-points, or corpus/search policy errors. `failed_findings` deltas can publish their exploration discoveries (such as new `failure` chains) without applying their replay updates, while plain `failed` deltas remain refused. `corpus.replay_shard` chooses the shard that performs live corpus replay, reports its classifications, and enforces the corpus failure policies. It defaults to `0`; an integer must be within `0..shard_count-1`. Shards that do not replay identify the selected index in `summary.chain_corpus.replay_shard`. Each shard explores its assigned states with an independent search budget and frontier, and a replaying shard puts both its replay evidence and exploration discoveries in its single delta.
 
 Set `replay_shard: all` when every independently scheduled shard must check the corpus. Each shard then enforces the failure policy on its own result. When those reports are merged, `merge-state-search` includes one copy of each entry's classification and refuses the merge if the replaying shards disagree about any entry.
 
@@ -412,7 +412,7 @@ JSON: `output_before` (active IDs already in `--output` / `corpus.output_path`
 before this publication, or `[]` when the output does not exist yet) and
 `new_in_output` (`discoveries` minus `output_before`). Passing `--siblings`
 with one delta discovers every `<corpus>.shard-N.delta.yaml` beside it whose
-audit passed, whose filename index matches `provenance.shard_index`, and whose
+audit is `passed` or `failed_findings` (discoveries-only), whose filename index matches `provenance.shard_index`, and whose
 firmware identity, campaign identity, shard count, and canonical base match the
 given delta, then publishes the gathered set together. Each gathered sibling is
 recorded under top-level `siblings` with its `path`, `shard_index`,
@@ -461,8 +461,10 @@ identity: `base_profile`, `corpus.path`, `corpus.output_path`, `shard_count`,
 different output directories remain compatible for `--siblings` publication.
 
 `corpus merge` requires completed audit provenance in every mode. Pending,
-failed, malformed, tampered, and legacy deltas are refused before any output
-corpus is replaced.
+infrastructure/policy-`failed`, malformed, tampered, and legacy deltas are refused before any output
+corpus is replaced; `failed_findings` deltas (shards that failed strictly on
+findings) contribute exploration discoveries only (their replay updates are not
+applied).
 All supplied deltas must identify the same firmware and effective campaign,
 use unique in-range shard indexes, agree on the shard count, and match the
 configured count and replay-shard assignment. A structured `--summary` is
