@@ -1536,6 +1536,23 @@ or a `Changelog: none` line in the PR description or commit message).
   atomically renamed over the cache file (logged as `cache=replaced`), and a
   cached assembly is now written and fsynced under a temporary name before it
   becomes visible under the cache name.
+- `interrupted_erase` trace replay (`run_trace_replay_fault` in
+  `scripts/run_runtime_fault_sweep.py`) now rebuilds an erase cut only when the
+  calibration write trace holds every write that completed before the erase
+  (`writes_at_this_point`). When calibration exported an erase trace without
+  such a write trace (a coarse pass ending on `success_terminal`,
+  `success_terminal_after_reset`, `stimulus_complete`, or
+  `no_boot_settled_writes` with no fine trace pass), the cut was rebuilt as the
+  initial image plus erases, without the writes before it. It now runs live
+  and records `signals.trace_replay_fallback` (`reason:
+  write_trace_does_not_cover_erase_cut`, `writes_before_erase`,
+  `writes_in_trace`). `_build_trace_replay_erase_snapshot` and the computed
+  `multi_sector_atomicity` cross-check state refuse an uncovered cut with
+  `EraseCutWriteTraceError`; a sampled `multi_sector_atomicity` cut then runs
+  live without the comparison instead of reporting a false mismatch.
+  `docs/writing-profiles.md` and `docs/mcuboot-fault-type-coverage.md` now say
+  that `interrupted_erase` points are replayed and only
+  `multi_sector_atomicity` keeps the live verdict path.
 - `interrupted_erase` trace replay and the computed `multi_sector_atomicity`
   cross-check state (`_build_trace_replay_erase_snapshot` and
   `_computed_erase_cross_check_state` in `scripts/run_runtime_fault_sweep.py`)

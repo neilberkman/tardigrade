@@ -52,7 +52,7 @@ def _load_runtime_symbols(names: set[str], extra_globals: Dict[str, Any]) -> Dic
         node
         for node in tree.body
         if (
-            (isinstance(node, ast.FunctionDef) and node.name in names)
+            (isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names)
             or (
                 isinstance(node, ast.Assign)
                 and any(isinstance(t, ast.Name) and t.id in names for t in node.targets)
@@ -195,6 +195,8 @@ def test_build_trace_replay_erase_snapshot_matches_recovery_state_oracle(
             "_recovery_model_backend_kind",
             "_recovery_model_program_unit",
             "_recovery_model_erase_torn_word",
+            "EraseCutWriteTraceError",
+            "_erase_cut_write_trace_shortfall",
             "_build_trace_replay_erase_snapshot",
         },
         env,
@@ -321,6 +323,8 @@ def test_erase_only_trace_and_native_fallback() -> None:
             "_recovery_model_backend_kind",
             "_recovery_model_program_unit",
             "_recovery_model_erase_torn_word",
+            "EraseCutWriteTraceError",
+            "_erase_cut_write_trace_shortfall",
             "_build_trace_replay_erase_snapshot",
             "run_trace_replay_fault_native",
         },
@@ -398,6 +402,8 @@ def _erase_cut_states(
             "_recovery_model_backend_kind",
             "_recovery_model_program_unit",
             "_recovery_model_erase_torn_word",
+            "EraseCutWriteTraceError",
+            "_erase_cut_write_trace_shortfall",
             "_build_trace_replay_erase_snapshot",
             "_computed_erase_cross_check_state",
         },
@@ -572,6 +578,304 @@ def test_recovery_model_helpers_describe_the_backend_once_for_every_caller() -> 
         assert "_recovery_model_backend_kind" in called[function_name], function_name
         assert "_recovery_model_program_unit" in called[function_name], function_name
     assert "_recovery_model_program_unit" in called["_state_search_boot_state"]
+
+
+# Clean run used by the write-trace coverage tests: erase page 0, program four
+# words into it, erase page 1, program four words into it.
+_COVERAGE_PAGE = 32
+_COVERAGE_INITIAL = bytes([0xAA] * 64)
+_COVERAGE_WRITES = [(i + 1, 4 * i, 0x11111111 * (i + 1), 4) for i in range(4)] + [
+    (i + 5, 32 + 4 * i, 0x01010101 * (i + 5), 4) for i in range(4)
+]
+# (erase_index, flash_offset, writes_at_this_point, erase_size, pc) as the
+# calibration export hands rows to _write_calibration_erase_trace_artifacts.
+_COVERAGE_ERASE_ROWS = [(1, 0, 0, _COVERAGE_PAGE, 0), (2, 32, 4, _COVERAGE_PAGE, 0)]
+_COVERAGE_ERASES = [(off, wap, size) for _idx, off, wap, size, _pc in _COVERAGE_ERASE_ROWS]
+
+
+def _coverage_builder(write_trace: List[tuple]) -> Dict[str, Any]:
+    storage = bytearray(_COVERAGE_INITIAL)
+
+    class NRF52NVMC:
+        ProgramUnitSize = 4
+
+    env = {
+        "backend": {"kind": "fast", "data": NRF52NVMC(), "bus_base": 0},
+        "trace_data_loaded": list(write_trace),
+        "erase_trace_loaded": list(_COVERAGE_ERASES),
+        "torn_word": "fixed",
+        "torn_word_seed": 0,
+        "torn_word_explicit": False,
+        "mram_torn_word": "half",
+        "mram_torn_word_seed": 0,
+        "PersistentState": PersistentState,
+        "apply_interrupted_operation": apply_interrupted_operation,
+        "fmt_u32": lambda v: "0x{:08X}".format(int(v) & 0xFFFFFFFF),
+        "to_py_bytes": lambda b: bytes(b),
+        "to_clr_bytes": lambda b: bytes(b),
+        "_program_bytes_hex": lambda b: bytes(b).hex(),
+        "_validated_writeback_trace": lambda evs: list(evs),
+        "_replay_storage_read_bytes": lambda off, sz: bytes(storage[off : off + sz]),
+        "_replay_storage_write_bytes": lambda off, data: storage.__setitem__(
+            slice(off, off + len(data)), data
+        ),
+        "_snapshot_mram_uncorrectable_offsets": lambda: [],
+    }
+    return _load_runtime_symbols(
+        {
+            "_trace_replay_erase_region",
+            "_trace_replay_write_value",
+            "_deferred_mram_erase_replay_fault_evidence",
+            "_recovery_model_backend_kind",
+            "_recovery_model_program_unit",
+            "_recovery_model_erase_torn_word",
+            "EraseCutWriteTraceError",
+            "_erase_cut_write_trace_shortfall",
+            "_build_trace_replay_erase_snapshot",
+        },
+        env,
+    )
+
+
+def test_erase_cut_is_rebuilt_only_when_the_write_trace_covers_the_writes_before_it() -> None:
+    page0_programmed = b"".join(
+        int(value).to_bytes(4, "little") for _i, _off, value, _w in _COVERAGE_WRITES[:4]
+    ) + b"\xFF" * 16
+
+    # Full write trace: the cut at erase 1 follows four completed writes.
+    ns = _coverage_builder(_COVERAGE_WRITES)
+    out = ns["_build_trace_replay_erase_snapshot"](1, "e", 0, 64, _COVERAGE_PAGE, 0xFF)
+    assert out[2] is True and out[8] == 4
+    assert bytes(out[1]) == page0_programmed + b"\xFF" * 16 + b"\xAA" * 16
+
+    # No write trace, a truncated one, and one with a gap: the builder refuses
+    # to rebuild erase 1 instead of returning the image without those writes.
+    for write_trace, held in (
+        ([], 0),
+        (_COVERAGE_WRITES[:3], 3),
+        (_COVERAGE_WRITES[:2] + _COVERAGE_WRITES[3:], 2),
+    ):
+        ns = _coverage_builder(write_trace)
+        with pytest.raises(ValueError) as raised:
+            ns["_build_trace_replay_erase_snapshot"](1, "e", 0, 64, _COVERAGE_PAGE, 0xFF)
+        assert isinstance(raised.value, ns["EraseCutWriteTraceError"])
+        assert raised.value.shortfall == (4, held)
+        assert raised.value.erase_index == 1
+        # An erase index past the trace replays every erase and needs the same writes.
+        with pytest.raises(ns["EraseCutWriteTraceError"]):
+            ns["_build_trace_replay_erase_snapshot"](2, "e", 0, 64, _COVERAGE_PAGE, 0xFF)
+        # Erase 0 happens before any write, so an empty write trace covers it.
+        out = ns["_build_trace_replay_erase_snapshot"](0, "e", 0, 64, _COVERAGE_PAGE, 0xFF)
+        assert out[2] is True and out[8] == 0
+        assert bytes(out[1]) == b"\xFF" * 16 + b"\xAA" * 48
+
+
+class _ReplayStarted(Exception):
+    """Raised by the harness when run_trace_replay_fault begins rebuilding a cut."""
+
+
+def _trace_replay_fault_namespace(tmp_path: Path, write_trace: List[tuple]) -> tuple:
+    """run_trace_replay_fault over trace files written by the calibration exporters."""
+    from writeback_reconstruction import (
+        erase_trace_csv_header,
+        validate_erase_trace_data,
+        validate_write_trace_width,
+        write_trace_csv_header,
+    )
+
+    writer = _load_runtime_symbols(
+        {"_write_calibration_erase_trace_artifacts"},
+        {
+            "erase_trace_csv_header": erase_trace_csv_header,
+            "fmt_u32": lambda v: "0x{:08X}".format(int(v) & 0xFFFFFFFF),
+            "struct": struct,
+            "os": os,
+        },
+    )
+    erase_csv = tmp_path / "result_erase_trace.csv"
+    writer["_write_calibration_erase_trace_artifacts"](
+        str(erase_csv), list(_COVERAGE_ERASE_ROWS), False
+    )
+    trace_csv = tmp_path / "result_trace.csv"
+    if write_trace:
+        # Same rows the calibration export writes for a width-bearing trace.
+        with open(trace_csv, "w") as handle:
+            handle.write(write_trace_csv_header(has_width=True, has_pc=False) + "\n")
+            for write_idx, flash_off, value, width in write_trace:
+                handle.write("{},{},{},{}\n".format(write_idx, flash_off, value, width))
+
+    class NRF52NVMC:
+        ProgramUnitSize = 4
+        FlashSize = 64
+        PageSize = _COVERAGE_PAGE
+
+    live_calls: List[tuple] = []
+
+    def run_execute_fault(fault_at, fault_type="w", **kwargs):
+        live_calls.append((fault_at, fault_type, dict(kwargs)))
+        return {
+            "fault_at": fault_at,
+            "fault_type": fault_type,
+            "signals": {"trace_replay_mode": "execute"},
+        }
+
+    def reload_images_cached():
+        raise _ReplayStarted()
+
+    env = {
+        "backend": {"kind": "fast", "data": NRF52NVMC(), "bus_base": 0},
+        "trace_data_loaded": None,
+        "erase_trace_loaded": None,
+        "_validated_trace_data_loaded": None,
+        "_writeback_snapshot_reconstruction_status": None,
+        "trace_file_path": str(trace_csv),
+        "trace_file_bin_path": "",
+        "program_trace_file_path": "",
+        "erase_trace_file_path": str(erase_csv),
+        "torn_word_explicit": False,
+        "_TRACE_REPLAY_SUPPORTED_FAULT_TYPES": frozenset(("w", "e")),
+        "_TRACE_REPLAY_WRITE_FAULT_TYPES": frozenset(("b", "s", "r", "d", "l")),
+        "_base_fault_type_code": lambda ft: str(ft).split(":", 1)[0],
+        "writeback_active": lambda: False,
+        "validate_write_trace_width": validate_write_trace_width,
+        "validate_erase_trace_data": validate_erase_trace_data,
+        "log": lambda _msg: None,
+        "run_execute_fault": run_execute_fault,
+        "reload_images_cached": reload_images_cached,
+        "monitor": type("Monitor", (), {"Machine": {"sysbus.cpu": object()}})(),
+        "_time": __import__("time"),
+    }
+    ns = _load_runtime_symbols(
+        {
+            "EraseCutWriteTraceError",
+            "_erase_cut_write_trace_shortfall",
+            "_note_erase_cut_ran_live",
+            "_writeback_legacy_trace_width",
+            "_writeback_flash_size",
+            "_validated_writeback_trace",
+            "_validated_erase_trace",
+            "load_trace_data",
+            "load_erase_trace_data",
+            "run_trace_replay_fault_native",
+            "run_trace_replay_fault",
+        },
+        env,
+    )
+    return ns, live_calls
+
+
+def test_erase_cut_runs_live_when_calibration_exported_no_covering_write_trace(
+    tmp_path: Path,
+) -> None:
+    # Erase trace only, as a calibration that ended after its coarse pass leaves it.
+    ns, live_calls = _trace_replay_fault_namespace(tmp_path, [])
+    row = ns["run_trace_replay_fault"](1, fault_type="e")
+    assert live_calls == [(1, "e", {})]
+    assert row["signals"]["trace_replay_mode"] == "execute"
+    assert row["signals"]["trace_replay_fallback"] == {
+        "reason": "write_trace_does_not_cover_erase_cut",
+        "writes_before_erase": 4,
+        "writes_in_trace": 0,
+    }
+    assert ns["erase_trace_loaded"] == _COVERAGE_ERASES
+
+    # Erase 0 precedes every write: the erase trace alone still rebuilds it.
+    with pytest.raises(_ReplayStarted):
+        ns["run_trace_replay_fault"](0, fault_type="e")
+    assert len(live_calls) == 1
+
+
+def test_erase_cut_is_replayed_when_the_write_trace_covers_it(tmp_path: Path) -> None:
+    ns, live_calls = _trace_replay_fault_namespace(tmp_path, _COVERAGE_WRITES)
+    with pytest.raises(_ReplayStarted):
+        ns["run_trace_replay_fault"](1, fault_type="e")
+    assert live_calls == []
+
+    # A write trace that stops before the erase does not cover it.
+    truncated_dir = tmp_path / "truncated"
+    truncated_dir.mkdir()
+    ns, live_calls = _trace_replay_fault_namespace(truncated_dir, _COVERAGE_WRITES[:3])
+    row = ns["run_trace_replay_fault"](1, fault_type="e")
+    assert live_calls == [(1, "e", {})]
+    assert row["signals"]["trace_replay_fallback"]["writes_in_trace"] == 3
+
+
+def test_computed_erase_cross_check_runs_the_cut_live_without_a_covering_write_trace() -> None:
+    live_calls: List[tuple] = []
+
+    def run_execute_fault(fault_at, fault_type="w", **kwargs):
+        live_calls.append((fault_at, fault_type, dict(kwargs)))
+        return {
+            "fault_at": fault_at,
+            "fault_type": fault_type,
+            "signals": {"trace_replay_mode": "execute"},
+        }
+
+    def namespace(writes: List[tuple]) -> Dict[str, Any]:
+        class NRF52NVMC:
+            ProgramUnitSize = 4
+
+        return _load_runtime_symbols(
+            {
+                "_recovery_model_backend_kind",
+                "_recovery_model_program_unit",
+                "_recovery_model_erase_torn_word",
+                "EraseCutWriteTraceError",
+                "_erase_cut_write_trace_shortfall",
+                "_note_erase_cut_ran_live",
+                "_computed_erase_cross_check_state",
+                "_replay_cross_check_failure_result",
+                "_run_execute_erase_with_replay_cross_check",
+            },
+            {
+                "backend": {"kind": "fast", "data": NRF52NVMC(), "bus_base": 0},
+                "torn_word": "fixed",
+                "torn_word_seed": 0,
+                "torn_word_explicit": False,
+                "mram_torn_word": "half",
+                "mram_torn_word_seed": 0,
+                "tracking_start_address_config": 0,
+                "_hash_bypass_active": False,
+                "PersistentState": PersistentState,
+                "apply_interrupted_operation": apply_interrupted_operation,
+                "apply_completed_operation": apply_completed_operation,
+                "merge_operation_traces": merge_operation_traces,
+                "to_py_bytes": lambda b: bytes(b),
+                "_replay_cross_check_expected_traces": lambda: (
+                    list(writes),
+                    list(_COVERAGE_ERASES),
+                ),
+                "reload_images_cached": lambda: None,
+                "_clear_mram_uncorrectable_words": lambda: None,
+                "_replay_storage_geometry": lambda: (0, 64, _COVERAGE_PAGE, 0xFF),
+                "_replay_storage_read_bytes": lambda off, sz: _COVERAGE_INITIAL[off : off + sz],
+                "log": lambda _msg: None,
+                "run_execute_fault": run_execute_fault,
+            },
+        )
+
+    # Covered: the live run receives the computed state to compare against.
+    ns = namespace(_COVERAGE_WRITES)
+    ns["_run_execute_erase_with_replay_cross_check"](1, "a")
+    assert len(live_calls) == 1
+    assert live_calls[0][2]["replay_cross_check_mode"] == "computed_erase"
+    expected = live_calls[0][2]["replay_cross_check_expected"]
+    page0 = bytes(expected.region("nvm").materialize())[:16]
+    assert page0 == b"".join(
+        int(value).to_bytes(4, "little") for _i, _off, value, _w in _COVERAGE_WRITES[:4]
+    )
+
+    # Not covered: no state is computed and the cut runs live on its own.
+    del live_calls[:]
+    ns = namespace([])
+    row = ns["_run_execute_erase_with_replay_cross_check"](1, "a")
+    assert live_calls == [(1, "a", {})]
+    with pytest.raises(ns["EraseCutWriteTraceError"]):
+        ns["_computed_erase_cross_check_state"](1, "a")
+    assert row["signals"]["trace_replay_fallback"]["reason"] == (
+        "write_trace_does_not_cover_erase_cut"
+    )
+    assert "trace_replay_cross_check" not in row
 
 
 # ---------------------------------------------------------------------------

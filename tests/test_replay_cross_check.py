@@ -41,7 +41,7 @@ def _runtime_functions(*names):
     functions = [
         node
         for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name in names
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names
     ]
     assert {node.name for node in functions} == set(names)
     namespace = {}
@@ -310,6 +310,8 @@ def test_flash_list_erase_cross_check_computes_the_selected_partial_bits_state(t
         "_recovery_model_backend_kind",
         "_recovery_model_program_unit",
         "_recovery_model_erase_torn_word",
+        "EraseCutWriteTraceError",
+        "_erase_cut_write_trace_shortfall",
         "_computed_erase_cross_check_state",
     )
     namespace.update(

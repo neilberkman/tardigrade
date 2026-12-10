@@ -1845,10 +1845,31 @@ values represented by the shared recovery-state model. It runs for native and
 Python write replay, all configured flash and MRAM torn-word outcomes, and the
 Python reconstruction used by `durability_model: writeback`. A flash outcome
 list uses the same per-cut draw and `torn_word_seed` for the replayed and live
-program or erase. Interrupted-erase points retain their live execute-mode
-verdict path; sampled erase points additionally compute the calibration-derived
-cut state with that selected outcome and compare it with the same live
-pre-recovery snapshot.
+program or erase.
+
+`interrupted_erase` points are rebuilt from the calibration write and erase
+traces like program cuts, and a sampled one is compared with a live cut that
+stops before recovery. An erase cut is rebuilt only when the write trace holds
+every write that completed before the erase (`writes_at_this_point` in the
+erase trace, counted from write 1 without a gap). Calibration can export an
+erase trace without such a write trace, for example when its coarse pass ends
+on `success_terminal`, `success_terminal_after_reset`, `stimulus_complete`, or
+`no_boot_settled_writes` and no fine trace pass follows. Such an erase cut runs
+live instead, and its row records `signals.trace_replay_mode: execute` and
+`signals.trace_replay_fallback` with `reason:
+write_trace_does_not_cover_erase_cut`, `writes_before_erase`, and
+`writes_in_trace`. An erase that precedes every write is still rebuilt from the
+erase trace alone.
+
+`multi_sector_atomicity` points keep their live execute-mode verdict path. A
+sampled one additionally computes the calibration-derived cut state with the
+selected outcome and compares it with the same live pre-recovery snapshot; when
+the write trace does not cover the erase, the point runs live without the
+comparison and records the same `signals.trace_replay_fallback`. When the
+campaign replayed or cross-checked any other cut, a selected cut that ran live
+without a comparison is listed under `missing_cuts` in
+`summary.runtime_sweep.trace_replay_cross_check`, like any other selected cut
+that recorded no cross-check.
 
 The live check also records the actual write and erase prefix. If it differs
 from calibration before the cut, the error says that pre-cut execution
