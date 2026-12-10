@@ -2616,8 +2616,11 @@ Every subsequent judged boot is a repeat: changed paths must equal `after`,
 and unchanged paths must equal their common reference value. A `must_change`
 path that did not change in the clean control is an invariant evaluation
 error, as are missing phase records, probe states, or paths. Violations report
-the path plus its `before`, `after`, and actual values. Profiles that do not
-configure this invariant retain their existing behavior.
+the path plus its `before`, `after`, and actual values. A profile that lists
+`reference_state_atomicity` under `invariants` must also have an
+`invariant_config.reference_state_atomicity` mapping: the profile loader
+rejects the listing without one. An empty mapping (`{}`) judges every probed
+leaf with the default rules above.
 
 `finding_code` replaces the default `REFERENCE_STATE_ATOMICITY_VIOLATION`
 code used by known-finding classification. Under `repeat`, `exact` keeps the

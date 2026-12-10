@@ -18925,6 +18925,14 @@ def _load_profile_after_header(
             "invariant_config.transaction_state_isolation is missing"
         )
     if (
+        "reference_state_atomicity" in invariants
+        and "reference_state_atomicity" not in invariant_config
+    ):
+        raise ProfileError(
+            "invariants includes reference_state_atomicity but "
+            "invariant_config.reference_state_atomicity is missing"
+        )
+    if (
         "persistent_state_fail_closed" in invariants
         and "persistent_state_fail_closed" not in invariant_config
     ):
