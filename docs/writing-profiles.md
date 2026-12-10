@@ -3379,7 +3379,10 @@ about a third of the slowest rate measured inside Renode, so a 1 GB checkpoint
 has the floor plus 500 seconds to load and a hang during the load is still
 cut off.
 The search saves an initial checkpoint and `results/first.partial.json`
-before qualification. It saves again after the first completed visit that
+before qualification. A resumed search whose report name gives it the same
+checkpoint path as the checkpoint it was restored from keeps that checkpoint
+loadable until its own first save is complete, so a run killed during that
+save can be resumed again. It saves again after the first completed visit that
 has a boot result, and from then on between visits once the previous save is
 at least 30 seconds old. Every save is timed, including the time to
 assemble the checkpoint. The next save waits at least 19 times the duration

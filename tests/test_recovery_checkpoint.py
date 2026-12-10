@@ -417,3 +417,133 @@ def test_incremental_checkpoint_writer_appends_deltas_and_matches_monolithic_res
     for r in compacted_rows:
         r["recovery_state_search"].pop("resume_origin")
     assert compacted_rows == expected
+
+
+class _KilledDuringSave(BaseException):
+    """Stands for the process dying while a checkpoint record is being written."""
+
+
+def _journaled_first_leg(ckpt_path):
+    """Run a search that stops early and leaves a journal-format checkpoint."""
+    from recovery_checkpoint import IncrementalCheckpointWriter
+
+    writer = IncrementalCheckpointWriter(ckpt_path)
+    first = model(limit=6, seconds=100)
+
+    def save_progress(elapsed_s):
+        cp = first.checkpoint(
+            INPUTS, elapsed_s, compact_traces=True, snapshot_writer=writer.snapshot_writer
+        )
+        if cp is not None:
+            writer.write_delta(cp)
+
+    prior, summary = first.run(save_progress)
+    assert summary["complete"] is False
+    writer.write_delta(
+        first.checkpoint(INPUTS, compact_traces=True, snapshot_writer=writer.snapshot_writer)
+    )
+    return writer, prior
+
+
+def test_resumed_search_killed_during_its_first_save_leaves_previous_checkpoint_loadable(tmp_path):
+    import recovery_checkpoint
+    from recovery_checkpoint import (
+        IncrementalCheckpointWriter,
+        compact_checkpoint_file,
+        load_checkpoint_file,
+    )
+
+    ckpt_path = tmp_path / "report.checkpoint.json"
+    first_writer, prior = _journaled_first_leg(ckpt_path)
+    before = load_checkpoint_file(ckpt_path)
+    assert len(before["results"]) == len(prior)
+    stub_before = ckpt_path.read_bytes()
+
+    # The resumed search checkpoints to the path it was restored from and
+    # saves at once. Its record is cut off partway: the value that cannot be
+    # written comes after the rows and traces in the record.
+    def killed(_value):
+        raise _KilledDuringSave()
+
+    resumed = model(limit=100)
+    resumed.restore(load_checkpoint_file(ckpt_path), INPUTS)
+    second_writer = IncrementalCheckpointWriter(ckpt_path, default=killed)
+    cp = resumed.checkpoint(
+        INPUTS, 0.0, compact_traces=True, snapshot_writer=second_writer.snapshot_writer
+    )
+    cp["process_killed_here"] = object()
+    with pytest.raises(_KilledDuringSave):
+        second_writer.write_delta(cp)
+
+    assert ckpt_path.read_bytes() == stub_before
+    assert load_checkpoint_file(ckpt_path) == before
+    # The partial record went to a journal of its own.
+    assert second_writer.journal_path != first_writer.journal_path
+    assert Path(second_writer.journal_path).stat().st_size > 0
+
+    # The next resume starts from the same checkpoint, and its first complete
+    # save switches the stub and removes both earlier journals.
+    third = model(limit=100)
+    third.restore(load_checkpoint_file(ckpt_path), INPUTS)
+    third_writer = IncrementalCheckpointWriter(ckpt_path)
+    stub = third_writer.write_delta(
+        third.checkpoint(INPUTS, 0.0, compact_traces=True, snapshot_writer=third_writer.snapshot_writer)
+    )
+    assert stub["journal"] == Path(third_writer.journal_path).name
+    assert recovery_checkpoint.checkpoint_journal_files(ckpt_path) == [third_writer.journal_path]
+    after = load_checkpoint_file(ckpt_path)
+    assert [row["recovery_state_search"]["state_identity"] for row in after["results"]] == [
+        row["recovery_state_search"]["state_identity"] for row in before["results"]
+    ]
+    assert after["recovery_traces"] == before["recovery_traces"]
+
+    rows, summary = third.run()
+    expected_rows, expected_summary = model(limit=106, seconds=200).run()
+    assert summary == expected_summary
+    for row in rows:
+        row["recovery_state_search"].pop("resume_origin")
+    assert rows == expected_rows
+
+    assert compact_checkpoint_file(ckpt_path) is True
+    assert recovery_checkpoint.checkpoint_journal_files(ckpt_path) == []
+
+
+def test_journal_helpers_cover_numbered_journals_of_one_checkpoint_only(tmp_path):
+    from recovery_checkpoint import (
+        IncrementalCheckpointWriter,
+        checkpoint_journal_files,
+        checkpoint_journal_path,
+        checkpoint_total_size_bytes,
+        cleanup_checkpoint_journal,
+        load_checkpoint_file,
+    )
+
+    ckpt_path = tmp_path / "report.checkpoint.json"
+    first_writer, prior = _journaled_first_leg(ckpt_path)
+    assert first_writer.journal_path == checkpoint_journal_path(ckpt_path)
+    restored = load_checkpoint_file(ckpt_path)
+
+    # A second writer on the same path takes a numbered journal name.
+    resumed = model(limit=100)
+    resumed.restore(restored, INPUTS)
+    second_writer = IncrementalCheckpointWriter(ckpt_path)
+    second_writer.write_delta(
+        resumed.checkpoint(INPUTS, 0.0, compact_traces=True, snapshot_writer=second_writer.snapshot_writer)
+    )
+    journal = Path(second_writer.journal_path)
+    assert journal.name == "report.checkpoint.json.journal.1.jsonl"
+    assert checkpoint_journal_files(ckpt_path) == [str(journal)]
+    assert checkpoint_total_size_bytes(ckpt_path) == (
+        ckpt_path.stat().st_size + journal.stat().st_size
+    )
+    assert len(load_checkpoint_file(ckpt_path)["results"]) == len(prior)
+
+    # Files of another checkpoint and files that only look similar stay.
+    other_journal = tmp_path / "other.checkpoint.json.journal.jsonl"
+    lookalike = tmp_path / "report.checkpoint.json.journal.notes.jsonl"
+    other_journal.write_text("{}\n", encoding="utf-8")
+    lookalike.write_text("{}\n", encoding="utf-8")
+    cleanup_checkpoint_journal(ckpt_path)
+    assert not journal.exists()
+    assert other_journal.is_file() and lookalike.is_file()
+    assert checkpoint_total_size_bytes(ckpt_path) == ckpt_path.stat().st_size
