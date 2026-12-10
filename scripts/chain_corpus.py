@@ -2183,6 +2183,15 @@ def _filename_shard_index(path: Path | str | None) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _delta_is_discoveries_only(delta: Mapping[str, Any]) -> bool:
+    """Return True when a shard delta failed strictly on findings (discoveries only)."""
+    prov = delta.get("provenance")
+    if not isinstance(prov, Mapping):
+        return False
+    audit = prov.get("audit")
+    return isinstance(audit, Mapping) and audit.get("status") == "failed_findings"
+
+
 def _delta_provenance_refusals(
     deltas: Sequence[Mapping[str, Any]],
     *,
@@ -2235,7 +2244,7 @@ def _delta_provenance_refusals(
 
         audit = provenance.get("audit")
         status = audit.get("status") if isinstance(audit, Mapping) else None
-        if status != "passed":
+        if status not in ("passed", "failed_findings"):
             rule = "audit_failed" if status == "failed" else "audit_incomplete"
             refusals.append({
                 "rule": rule,
@@ -2405,6 +2414,8 @@ def _selected_replay_records(
     grouped: Dict[str, List[Mapping[str, Any]]] = {}
     cut_counts: Dict[str, int] = {}
     for delta in deltas:
+        if _delta_is_discoveries_only(delta):
+            continue
         base = normalize_corpus(dict(delta.get("base") or {}))
         cut_counts.update(_entry_cut_counts(base.get("entries") or ()))
         for record in delta.get("replay_records") or ():
@@ -2466,7 +2477,10 @@ def _merge_deltas_with_records(
             raise ChainCorpusError("chain corpus delta {} has a different base".format(index))
         if str(delta.get("expected_outcome") or "success") != expected:
             raise ChainCorpusError("chain corpus deltas disagree on expected outcome")
+        discoveries_only = _delta_is_discoveries_only(delta)
         for row in delta.get("rows") or ():
+            if discoveries_only and row.get("corpus_replay_step"):
+                continue
             search = row.get("recovery_state_search") or {}
             identity = str(
                 search.get("state_identity") or canonical(search.get("chain") or {})
@@ -2868,6 +2882,7 @@ def publish_deltas(
     incomplete_replay_entry_ids = sorted({
         entry_id_value
         for delta in deltas
+        if not _delta_is_discoveries_only(delta)
         for record in (delta.get("replay_records") or ())
         if isinstance(record, Mapping)
         if record.get("status") == "replayed"
@@ -2894,6 +2909,8 @@ def publish_deltas(
         })
     final_replay_rows: Dict[str, List[Dict[str, str]]] = {}
     for delta in deltas:
+        if _delta_is_discoveries_only(delta):
+            continue
         expected = str(delta.get("expected_outcome") or "success")
         for row in delta.get("rows") or ():
             if not isinstance(row, Mapping) or row.get("corpus_replay_step") is not True:
@@ -2987,7 +3004,15 @@ def publish_deltas(
         for entry in base["entries"]
         if entry["id"] not in listed_entry_ids
     )
-    if unlisted_entry_ids:
+    discoveries_only_suppressed_replay = (
+        not selected_replay_records
+        and any(
+            _delta_is_discoveries_only(delta)
+            and bool(delta.get("replay_records"))
+            for delta in deltas
+        )
+    )
+    if unlisted_entry_ids and not discoveries_only_suppressed_replay:
         raise CorpusPublishRefused({
             "status": "refused",
             "added": [],
@@ -3559,7 +3584,7 @@ def gather_compatible_sibling_deltas(
 
         audit = sib_prov.get("audit")
         audit_status = audit.get("status") if isinstance(audit, Mapping) else None
-        if audit_status != "passed":
+        if audit_status not in ("passed", "failed_findings"):
             skipped.append({"path": str(candidate), "reason": "audit_not_passed"})
             continue
         report_sha256 = audit.get("report_sha256")
