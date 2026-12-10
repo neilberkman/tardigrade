@@ -1813,12 +1813,21 @@ MRAM bytes and uncorrectable-word marks at the tracking boundary. Replay starts
 from that authenticated base instead of the initial image, so programs made
 before the boundary remain present. A missing, truncated, or backend-incomplete
 base is refused rather than falling back to an inexact reconstruction.
-For every cut whose zero-based fault index is divisible by
-`trace_replay_cross_check_every`, the sweep also runs the live fault-injection
-path to the cut and stops before recovery. The index-based selection is stable
-across batching, worker counts, and heuristic point ordering; index `0` is
-checked whenever the setting is nonzero. The check adds no fault points to the
-plan.
+Among the planned cuts of each kind, for every cut whose zero-based fault index
+is divisible by `trace_replay_cross_check_every` (index `0` when planned), the
+sweep also runs the live fault-injection path to the cut and stops before
+recovery. If no planned cut after index `0` qualifies, the last planned cut with
+index `> 0` is checked as well (`interval_with_later_cut_fallback`) so live
+cross-checks still validate reconstruction after completed operations. The
+index-based selection is stable across batching, worker counts, and heuristic
+point ordering, and the check adds no fault points to the plan.
+
+Setting `first`, `last`, or `every_sampled` in the `trace_replay_cross_check`
+mapping switches selection to **position mode** (`first` and `last` are
+booleans selecting or excluding the first/last planned cut of each kind, and
+`every_sampled` selects every Nth planned cut by position). In position mode,
+the `trace_replay_cross_check_every` interval rule is not applied unless
+`every` is also explicitly set inside the `trace_replay_cross_check` mapping.
 
 The comparison covers every byte in the backend region restored for the
 recovery boot, all MRAM uncorrectable-word marks, and any named persistent
@@ -7321,10 +7330,10 @@ Renode emulation clock settings.
 
 | Key | Type | Default | Condition | Description |
 | --- | --- | --- | --- | --- |
-| `first` | int (>= 0) | `0` | always | Always live cross-check the first N trace-replayed points. |
-| `last` | int (>= 0) | `0` | always | Always live cross-check the last N trace-replayed points. |
-| `every_sampled` | int (>= 0) | `0` | always | Live cross-check every Nth sampled point. |
-| `every` | int (>= 0) | `100` | always | Live cross-check every Nth point overall. |
+| `first` | bool | none | always | Include (`true`) or exclude (`false`) the first planned cut of each kind; setting this switches to position mode. |
+| `last` | bool | none | always | Include (`true`) or exclude (`false`) the last planned cut of each kind; setting this switches to position mode. |
+| `every_sampled` | int (>= 0) | none | always | Live cross-check every Nth planned cut by position within each kind; setting this switches to position mode. |
+| `every` | int (>= 0) | none (`trace_replay_cross_check_every`, default `100`, in interval mode) | always | Live cross-check planned cuts whose zero-based fault index is divisible by `every`. In position mode, the interval rule applies only when `every` is also explicitly set in this mapping. |
 
 ### `fault_sweep.fault_handler_early_stop` (mapping form)
 

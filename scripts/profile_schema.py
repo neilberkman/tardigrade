@@ -999,10 +999,10 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
         path="fault_sweep.trace_replay_cross_check",
         title="`fault_sweep.trace_replay_cross_check` (mapping form)",
         fields=(
-            _f("first", "int (>= 0)", "`0`", "always", "Always live cross-check the first N trace-replayed points."),
-            _f("last", "int (>= 0)", "`0`", "always", "Always live cross-check the last N trace-replayed points."),
-            _f("every_sampled", "int (>= 0)", "`0`", "always", "Live cross-check every Nth sampled point."),
-            _f("every", "int (>= 0)", "`100`", "always", "Live cross-check every Nth point overall."),
+            _f("first", "bool", "none", "always", "Include (`true`) or exclude (`false`) the first planned cut of each kind; setting this switches to position mode."),
+            _f("last", "bool", "none", "always", "Include (`true`) or exclude (`false`) the last planned cut of each kind; setting this switches to position mode."),
+            _f("every_sampled", "int (>= 0)", "none", "always", "Live cross-check every Nth planned cut by position within each kind; setting this switches to position mode."),
+            _f("every", "int (>= 0)", "none (`trace_replay_cross_check_every`, default `100`, in interval mode)", "always", "Live cross-check planned cuts whose zero-based fault index is divisible by `every`. In position mode, the interval rule applies only when `every` is also explicitly set in this mapping."),
         ),
     ),
     SectionSpec(

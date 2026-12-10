@@ -1301,6 +1301,24 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Aligned `summarize_recovery_coverage` (`scripts/recovery_coverage.py`) with
+  `state_search` plateau tracking by seeding `new_units` and
+  `consecutive_boots_without_new_coverage` with the control boot's coverage
+  when a state-search summary is present, and documented the baseline in
+  `docs/writing-profiles.md`.
+- Corrected `state_search` profile reference rows (`address_ranges`,
+  `plan_only` preflight default, `read_set_reuse.verify_every` / `max_entries`,
+  `snapshot_start.verify_every`, `phase2_fault.chains` length `2..8`, and
+  `cross_check_every` global boot ordinal) and accepted 2-cut `pc:` chains in
+  `scripts/run_runtime_fault_sweep.py` to match `scripts/profile_loader.py`.
+- Reported shared-core overlap (`shared_core_count`, `shard_exclusive_count`,
+  `sharding_scope: "tier3_only_shared_core"`) for sharded heuristic sweeps,
+  printed stderr notes when traceless implicit heuristic or
+  `quick_use_heuristic` falls back, applied `--quick` three-point reduction
+  when `quick_use_heuristic` lacks an address-bearing trace, and updated
+  `docs/writing-profiles.md` for `max_heuristic_points` /
+  `preserve_critical_tiers`, `max_distinct_states` phase caps, and
+  `trace_replay_cross_check` position mode and boolean `first`/`last` types.
 - Capped chain-corpus replay windows now rotate least-recently-replayed entries
   first across runs (`replay_generation` / `last_replayed_generation`), warn on
   stderr when `entries_deferred > 0`, and fail `--require-complete-state-search`
