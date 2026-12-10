@@ -1485,6 +1485,10 @@ or a `Changelog: none` line in the PR description or commit message).
   in quick and full runs.
 - The free-running counter example injects its two cuts live. Its companion
   plan still demonstrates the computed search for the same completion write.
+- The interrupted reset-vector and volatile-marker examples request the
+  fixture's single write cut explicitly and preserve the pre-program reset
+  vector on interruption. The marker-only variant stops at the terminal
+  handler so its marker check has a completed observation.
 - The corpus merge of the scheduled `.github/workflows/zephyr-fcb-head-hunt.yml`
   is no longer refused. Its shards stop at `state_search.max_new_states` by
   design, so every shard delta was `failed` and `tardigrade corpus merge`

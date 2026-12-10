@@ -23,6 +23,9 @@ fault_sweep:
   mode: runtime
   evaluation_mode: execute
   fault_types: [power_loss]
+  # Cut the reset-vector program inside the NVMC write-enable window.
+  points: ['w[0]']
+  torn_word: untouched
   max_writes: auto
   max_writes_cap: 4
   sweep_strategy: exhaustive

@@ -22,6 +22,8 @@ fault_sweep:
   mode: runtime
   evaluation_mode: execute
   fault_types: [power_loss]
+  points: ['w[0]']
+  torn_word: untouched
   max_writes: auto
   max_writes_cap: 4
   sweep_strategy: exhaustive
@@ -29,3 +31,4 @@ fault_sweep:
   progress_stall_timeout_s: 0.1
 expect:
   should_find_issues: true
+  required_issue_reasons: [content_criteria]
