@@ -530,6 +530,36 @@ def require_conclusive_runtime_report(report_path: Path) -> None:
             )
 
 
+def require_no_skipped_tests(junit_path: Path) -> int:
+    """Accept a JUnit XML file only when it has test cases and none was skipped.
+
+    A CI job that installs what a gated test needs uses this to turn a skip
+    back into a failure. Returns the number of test cases checked.
+    """
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.parse(str(junit_path)).getroot()
+    except ET.ParseError as exc:
+        raise ValueError("{} is not valid JUnit XML: {}".format(junit_path, exc))
+    cases = list(root.iter("testcase"))
+    if not cases:
+        raise ValueError("{} contains no test cases".format(junit_path))
+    skipped = []
+    for case in cases:
+        marker = case.find("skipped")
+        if marker is None:
+            continue
+        name = "{}::{}".format(case.get("classname", ""), case.get("name", ""))
+        reason = (marker.get("message") or "").strip()
+        skipped.append("{} ({})".format(name, reason) if reason else name)
+    if skipped:
+        raise ValueError(
+            "{} test case(s) were skipped: {}".format(len(skipped), "; ".join(skipped))
+        )
+    return len(cases)
+
+
 def _required_object(parent: Mapping[str, Any], key: str, path: str) -> Mapping[str, Any]:
     value = parent.get(key)
     if not isinstance(value, dict):
@@ -938,6 +968,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     bounded.add_argument("--allow-empty-corpus", action="store_true")
     bounded.add_argument("--allow-deferred-corpus-replay", action="store_true")
+
+    no_skips = subparsers.add_parser("require-no-skipped-tests", allow_abbrev=False)
+    no_skips.add_argument("--junit", required=True)
     return parser
 
 
@@ -1005,6 +1038,9 @@ def main() -> int:
                 allow_empty_corpus=bool(args.allow_empty_corpus),
                 allow_deferred_corpus_replay=bool(args.allow_deferred_corpus_replay),
             )
+        elif args.command == "require-no-skipped-tests":
+            checked = require_no_skipped_tests(Path(args.junit))
+            print("{} test case(s) ran, none skipped".format(checked))
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print("ERROR: {}".format(exc), file=os.sys.stderr)
         return 2

@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -30,6 +31,7 @@ from action_helpers import (  # noqa: E402
     publish_report,
     require_bounded_state_search_report,
     require_conclusive_runtime_report,
+    require_no_skipped_tests,
     resolve_workspace_path,
     select_github_release_asset,
     validate_git_ref,
@@ -1141,6 +1143,83 @@ class TestActionSourceBoundaries(unittest.TestCase):
                     self.assertEqual(specifiers[0].operator, "==")
                     self.assertNotIn("*", specifiers[0].version)
                     self.assertIsNone(requirement.url)
+
+
+class RequireNoSkippedTestsTests(unittest.TestCase):
+    def _junit_from_pytest(self, root: Path, body: str) -> Path:
+        """Run pytest on a small module and return the JUnit file it wrote."""
+        (root / "test_sample.py").write_text(body, encoding="utf-8")
+        junit = root / "junit.xml"
+        subprocess.run(
+            [
+                sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                "--junitxml={}".format(junit), "test_sample.py",
+            ],
+            cwd=str(root),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        self.assertTrue(junit.is_file())
+        return junit
+
+    def _run_command(self, junit: Path) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [
+                sys.executable, str(SCRIPTS_DIR / "action_helpers.py"),
+                "require-no-skipped-tests", "--junit", str(junit),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+
+    def test_accepts_a_run_where_every_case_ran(self):
+        with tempfile.TemporaryDirectory() as td:
+            junit = self._junit_from_pytest(
+                Path(td), "def test_a():\n    pass\n\ndef test_b():\n    pass\n"
+            )
+            self.assertEqual(require_no_skipped_tests(junit), 2)
+            done = self._run_command(junit)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("2 test case(s) ran, none skipped", done.stdout)
+
+    def test_refuses_a_skipped_case_and_names_it_with_its_reason(self):
+        body = (
+            "import pytest\n\n"
+            "def test_ran():\n    pass\n\n"
+            "@pytest.mark.skipif(True, reason='emulator is not installed')\n"
+            "def test_gated():\n    pass\n\n"
+            "def test_skips_inside():\n    pytest.skip('toolchain is not installed')\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            junit = self._junit_from_pytest(Path(td), body)
+            with self.assertRaises(ValueError) as refused:
+                require_no_skipped_tests(junit)
+            message = str(refused.exception)
+            self.assertIn("2 test case(s) were skipped", message)
+            self.assertIn("test_sample::test_gated (emulator is not installed)", message)
+            self.assertIn("test_sample::test_skips_inside (toolchain is not installed)", message)
+            self.assertNotIn("test_ran", message)
+            done = self._run_command(junit)
+            self.assertEqual(done.returncode, 2)
+            self.assertIn("ERROR: 2 test case(s) were skipped", done.stderr)
+
+    def test_refuses_a_run_that_collected_nothing(self):
+        with tempfile.TemporaryDirectory() as td:
+            junit = self._junit_from_pytest(Path(td), "VALUE = 1\n")
+            with self.assertRaisesRegex(ValueError, "contains no test cases"):
+                require_no_skipped_tests(junit)
+
+    def test_refuses_a_file_that_is_not_junit_xml(self):
+        with tempfile.TemporaryDirectory() as td:
+            junit = Path(td) / "junit.xml"
+            junit.write_text("<testsuites><testsuite>", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "is not valid JUnit XML"):
+                require_no_skipped_tests(junit)
+            self.assertEqual(self._run_command(junit).returncode, 2)
+            self.assertEqual(self._run_command(Path(td) / "missing.xml").returncode, 2)
 
 
 if __name__ == "__main__":

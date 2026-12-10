@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import sys
 
 import pytest
@@ -199,6 +200,43 @@ def test_ci_workflow_sharded_jobs_cover_all_suites_with_unique_artifacts() -> No
         "tests/run_debug_reset_entry.py",
     ):
         assert required in e2e_text
+    # The pytest job installs no emulator, so these cases skip there. This job
+    # installs one, runs them, and turns any skip into a failure.
+    for live_case in (
+        "tests/test_r68_interrupted_erase_trace_replay.py",
+        "tests/test_r71_wide_unit_erase_trace_replay.py",
+        "tests/test_r68_immediate_advance_and_early_stop.py",
+        "tests/test_r68_shared_peripheral_cache_and_multi_profile.py",
+        "tests/test_peripheral_compile_cache.py::test_renode_live_selective_compile_and_cache_hit_parity",
+        "tests/test_peripheral_compile_cache.py::test_renode_live_extra_peripheral_edit_invalidates_and_recompiles",
+        "tests/test_memory_telemetry.py::test_live_renode_two_worker_search_records_memory_fields",
+        "tests/test_mram_digest_padding.py::test_renode_e2e_short_mram_self_update_clean_control",
+        "tests/test_mram_digest_padding.py::test_renode_e2e_runtime_erase_fill_mismatch_stops_with_error",
+        "tests/test_legacy_mram_deferred.py::test_live_sweep_calibrates_and_dispatches_on_legacy_mram",
+        "tests/test_slot_image_loading.py::test_undeclared_staging_reads_as_erased",
+        "tests/test_replay_update_trigger.py::test_export_replays_stm32f4_point_the_sweep_injected",
+    ):
+        assert live_case in e2e_text
+        path, _, name = live_case.partition("::")
+        assert (ROOT / path).is_file()
+        if name:
+            assert "def {}(".format(name) in (ROOT / path).read_text(encoding="utf-8")
+    legacy_source = re.search(
+        r'LEGACY_SOURCE = "([0-9a-f]{40}):',
+        (ROOT / "tests/fixtures/legacy_mram_deferred/prepare.py").read_text(
+            encoding="utf-8"
+        ),
+    )
+    assert legacy_source is not None
+    assert (
+        "git fetch --no-tags --depth=1 origin {}".format(legacy_source.group(1))
+        in e2e_text
+    )
+    assert "--junitxml=results/live-renode-pytest.xml" in e2e_text
+    assert (
+        "action_helpers.py require-no-skipped-tests" in e2e_text
+        and "--junit results/live-renode-pytest.xml" in e2e_text
+    )
     e2e_artifact_steps = [
         step
         for step in e2e_job["steps"]
