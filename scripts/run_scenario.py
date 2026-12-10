@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -26,6 +27,7 @@ except ImportError as exc:  # pragma: no cover - runtime dependency check
 from report_formats import add_report_options, child_report_args, collect_child_reports, validate_report_paths
 from profile_loader import load_profile_raw
 from point_counts import render_point_counts_text
+from process_cleanup import PGID_REGISTRY_ENV, terminate_registered_process_groups
 from verdicts import is_pass_verdict
 
 
@@ -71,6 +73,7 @@ def _terminate_child_process_group(proc: subprocess.Popen[str]) -> None:
 
 
 def _run_command_streamed(cmd: List[str], cwd: Path) -> Tuple[int, str, str]:
+    lines: List[str] = []
     proc = subprocess.Popen(
         cmd,
         cwd=str(cwd),
@@ -80,9 +83,8 @@ def _run_command_streamed(cmd: List[str], cwd: Path) -> Tuple[int, str, str]:
         bufsize=1,
         start_new_session=True,
     )
-    lines: List[str] = []
-    assert proc.stdout is not None
     try:
+        assert proc.stdout is not None
         for line in proc.stdout:
             lines.append(line)
             print(line, end="", flush=True)
@@ -95,6 +97,12 @@ def _run_command_streamed(cmd: List[str], cwd: Path) -> Tuple[int, str, str]:
             pass
         _terminate_child_process_group(proc)
         raise
+    finally:
+        # An audit step runs Renode in sessions of their own and records their
+        # process groups in the registry named by TARDIGRADE_PGID_REGISTRY_DIR.
+        # A step that was killed, or that was interrupted and then killed for
+        # taking too long to exit, may not have stopped them all.
+        terminate_registered_process_groups(grace_s=2.0)
     combined = "".join(lines)
     return return_code, combined, ""
 
@@ -661,6 +669,7 @@ def main() -> int:
     received_signal: List[int] = []
     prev_sigterm = None
     installed_sigterm = False
+    owned_pgid_registry_dir: Optional[str] = None
 
     def _handle_sigterm(signum: int, _frame: Any) -> None:
         received_signal.append(signum)
@@ -672,6 +681,12 @@ def main() -> int:
             installed_sigterm = True
         except (ValueError, OSError):
             installed_sigterm = False
+
+        # Audit steps inherit the registry; a caller's registry is kept so
+        # that the caller can still stop what this run leaves behind.
+        if not os.environ.get(PGID_REGISTRY_ENV, "").strip():
+            owned_pgid_registry_dir = tempfile.mkdtemp(prefix="tardigrade_pgids_")
+            os.environ[PGID_REGISTRY_ENV] = owned_pgid_registry_dir
 
         with tempfile.TemporaryDirectory(prefix="tardigrade_scenario_") as td:
             tempdir = Path(td)
@@ -730,6 +745,9 @@ def main() -> int:
         sig = received_signal[0] if received_signal else signal.SIGINT
         return 128 + int(sig)
     finally:
+        if owned_pgid_registry_dir is not None:
+            os.environ.pop(PGID_REGISTRY_ENV, None)
+            shutil.rmtree(owned_pgid_registry_dir, ignore_errors=True)
         if installed_sigterm:
             try:
                 signal.signal(signal.SIGTERM, prev_sigterm)

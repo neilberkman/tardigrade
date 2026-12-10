@@ -46,6 +46,7 @@
     "tests/test_check_mcuboot_images.py": 8.97,
     "tests/test_check_mcuboot_swap_tables.py": 1.38,
     "tests/test_check_repro_bundle.py": 3.02,
+    "tests/test_child_process_group_cleanup.py": 13.14,
     "tests/test_clause_evidence.py": 0.26,
     "tests/test_clause_mapping.py": 0.1,
     "tests/test_cli_ergonomics.py": 0.1,
