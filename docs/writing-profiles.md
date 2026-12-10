@@ -5555,6 +5555,14 @@ automatically. `finding_class` remains available only to the legacy loose
 `finding_codes` matcher; it is not an observed finding code for an exact-code
 matcher.
 
+Every class needs at least one matcher that selects states. The loader refuses
+an empty `fault_class`, `boot_outcomes` or `cut_index_ranges` (an empty list,
+an empty mapping or `null`) and names the class and the key, because an empty
+matcher would otherwise accept every failing state. An empty `none_*` list
+excludes nothing and does not count as a matcher, so a class with nothing else
+is refused. An `exactly_*: []` list is a matcher: it requires that dimension to
+be empty.
+
 The legacy `cut_index_ranges` matcher tests the first cut, with inclusive
 `program` or `erase` ranges. `cut_chain` is the positional form for recovery
 searches. Its `length` is one positive integer or a list of accepted lengths.

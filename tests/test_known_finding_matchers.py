@@ -2137,3 +2137,128 @@ def test_validator_dismissed_row_with_finding_evidence_is_not_unclassified(
         compute_verdict(sweep, profile.expect), sweep["unclassified_findings"]
     )
     assert verdict.startswith("PASS")
+
+
+@pytest.mark.parametrize(
+    ("matcher", "empty_key"),
+    [
+        ({"fault_classes": []}, "fault_classes"),
+        ({"fault_classes": None}, "fault_classes"),
+        ({"fault_class": []}, "fault_class"),
+        ({"boot_outcomes": {}}, "boot_outcomes"),
+        ({"boot_outcomes": []}, "boot_outcomes"),
+        ({"cycle_outcomes": {}}, "cycle_outcomes"),
+        ({"cut_index_ranges": {}}, "cut_index_ranges"),
+        ({"cut_index_ranges": None}, "cut_index_ranges"),
+        ({"cut_ranges": {}}, "cut_ranges"),
+        ({"none_failed_checks": []}, "none_failed_checks"),
+        ({"none_finding_codes": []}, "none_finding_codes"),
+        ({"none_failed_memory_checks": []}, "none_failed_memory_checks"),
+        ({"failed_memory_checks": {"none": []}}, "none_failed_memory_checks"),
+        ({"failed_checks": {"none": []}}, "none_failed_checks"),
+        ({"finding_codes": {"none": []}}, "none_finding_codes"),
+    ],
+)
+def test_class_whose_only_matcher_is_empty_is_refused(
+    matcher: dict, empty_key: str
+) -> None:
+    with pytest.raises(ProfileError) as excinfo:
+        _parse_known_findings({"catch_all": matcher})
+    message = str(excinfo.value)
+    assert "'catch_all'" in message
+    assert empty_key in message
+
+
+@pytest.mark.parametrize(
+    "matcher",
+    [
+        {"fault_classes": []},
+        {"boot_outcomes": {}},
+        {"cut_index_ranges": {}},
+    ],
+)
+def test_empty_positive_matcher_is_refused_beside_other_matchers(
+    matcher: dict,
+) -> None:
+    with pytest.raises(ProfileError, match="'record_loss' has an empty matcher"):
+        _parse_known_findings(
+            {"record_loss": {"finding_codes": ["RECORD_LOSS"], **matcher}}
+        )
+
+
+def test_empty_exclusion_list_is_ignored_beside_a_real_matcher() -> None:
+    parsed = _parse_known_findings(
+        {
+            "record_loss": {
+                "finding_codes": ["RECORD_LOSS"],
+                "none_failed_checks": [],
+            }
+        }
+    )[0]
+    row = {
+        "point_id": "w[1]",
+        "state_identity": "state-1",
+        "finding_codes": ["RECORD_LOSS"],
+    }
+    other = {
+        "point_id": "w[2]",
+        "state_identity": "state-2",
+        "finding_codes": ["HEADER_LOSS"],
+    }
+    summary = summarize_known_findings(
+        [row, other],
+        [_failure("w[1]", "state-1"), _failure("w[2]", "state-2")],
+        [parsed],
+    )
+    assert summary["counts"] == {"record_loss": 1}
+    assert summary["unclassified"] == 1
+
+
+def test_exact_empty_list_and_nonempty_exclusion_remain_matchers() -> None:
+    exact = _parse_known_findings({"no_checks": {"exactly_failed_checks": []}})[0]
+    assert exact["exactly_failed_checks"] == []
+    excluded = _parse_known_findings(
+        {"not_header": {"none_finding_codes": ["HEADER_LOSS"]}}
+    )[0]
+    assert excluded["none_finding_codes"] == ["HEADER_LOSS"]
+
+
+def test_profile_with_empty_only_known_finding_matcher_does_not_load(
+    tmp_path: Path,
+) -> None:
+    """The loader refuses the class instead of letting it claim every failing state."""
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "name": "empty_matcher",
+                "platform": "platforms/cortex_m0_mram_tracked.repl",
+                "flash_backend": "mramTracker",
+                "bootloader": {
+                    "elf": "examples/phase2_mram_parity/firmware.elf",
+                    "entry": 0x10000000,
+                },
+                "memory": {
+                    "sram": {"start": 0x20000000, "end": 0x20002000},
+                    "write_granularity": 8,
+                    "page_size": 0x1000,
+                    "slots": {
+                        "exec": {"base": 0x10100000, "size": 0x2000},
+                        "staging": {"base": 0x10102000, "size": 0x2000},
+                    },
+                },
+                "images": {"exec": "examples/phase2_mram_parity/slot.bin"},
+                "success_criteria": {"vtor_in_slot": "exec"},
+                "known_findings": {"anything": {"fault_classes": []}},
+                "expect": {"should_find_issues": True},
+                "skip_self_test": True,
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ProfileError) as excinfo:
+        load_profile(profile_path, repo_root=ROOT)
+    assert "'anything'" in str(excinfo.value)
+    assert "fault_classes" in str(excinfo.value)
