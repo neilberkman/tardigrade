@@ -982,7 +982,7 @@ def _resolve_base_profile(
             "path": _format_resolved_base_path(base_path, _repo_root),
             "sha256": hashlib.sha256(base_bytes).hexdigest(),
         })
-    base_data = yaml.safe_load(base_bytes.decode("utf-8"))
+    base_data = _load_yaml_document(base_bytes.decode("utf-8"), base_path)
 
     if not isinstance(base_data, dict):
         raise ProfileError(
@@ -7473,6 +7473,31 @@ class ProfileConfig:
 # ---------------------------------------------------------------------------
 # Parsing helpers
 # ---------------------------------------------------------------------------
+
+def _load_yaml_document(source: Any, path: Path) -> Any:
+    """Parse one YAML document from a profile file.
+
+    A syntax error is a ProfileError on one line that names the file and the
+    one-based line and column PyYAML reported.
+    """
+    try:
+        return yaml.safe_load(source)
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
+        detail = " ".join(
+            str(part)
+            for part in (getattr(exc, "context", None), getattr(exc, "problem", None))
+            if part
+        ) or str(exc)
+        detail = " ".join(detail.split())
+        if mark is not None:
+            message = "{}: YAML syntax error at line {}, column {}: {}".format(
+                path, mark.line + 1, mark.column + 1, detail
+            )
+        else:
+            message = "{}: YAML syntax error: {}".format(path, detail)
+        raise ProfileError(message) from exc
+
 
 def _parse_int(value: Any, field_name: str) -> int:
     """Parse an integer from YAML (handles hex strings like 0x10000000)."""
@@ -18210,7 +18235,7 @@ def _load_profile(
         raise FileNotFoundError("Profile not found: {}".format(path))
 
     with open(path, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f)
+        data = _load_yaml_document(f, path)
 
     if not isinstance(data, dict):
         raise ProfileError("Profile must be a YAML mapping, got {}".format(type(data).__name__))
@@ -19382,7 +19407,7 @@ def resolve_base_profiles(
         raise ProfileError("PyYAML is required.")
     profile_path = Path(path)
     with open(profile_path, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f)
+        data = _load_yaml_document(f, profile_path)
     resolved_bases: List[Dict[str, str]] = []
     if isinstance(data, dict):
         _resolve_base_profile(
@@ -19404,7 +19429,7 @@ def load_profile_raw(path: str | Path) -> Dict[str, Any]:
         raise ProfileError("PyYAML is required.")
     path = Path(path)
     with open(path, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f)
+        data = _load_yaml_document(f, path)
     if isinstance(data, dict):
         data = _resolve_base_profile(data, path)
     return data
