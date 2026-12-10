@@ -32,6 +32,7 @@ from fault_types import (  # noqa: E402
     multi_fault_stage_code,
 )
 from profile_loader import load_profile  # noqa: E402
+from recovery_state import completed_writes_before_cut  # noqa: E402
 from renode_runner import _fault_type_semantically_matches  # noqa: E402
 from sweep import run_multi_fault_phase  # noqa: E402
 
@@ -112,6 +113,7 @@ class _FakeRuntime:
             "_time": time,
             "_hash_bypass_active": False,
             "max_writes_cap": 10_000,
+            "completed_writes_before_cut": completed_writes_before_cut,
             "phase2_time_slice": "0.1",
             "phase2_wall_timeout_s": 5,
             "log": lambda msg: None,
@@ -241,6 +243,23 @@ def test_each_supported_stage_runs_as_its_own_type(code: str, position: int) -> 
     assert stage["fault_code"] == code
     assert stage["outcome"] == "injected"
     assert result["per_fault_states"][1 - position]["fault_type"] == "power_loss"
+
+
+def test_write_stage_past_max_writes_cap_is_armed_at_its_own_index() -> None:
+    runtime = _FakeRuntime()
+    runtime.ns["max_writes_cap"] = 256
+
+    result = runtime.run(encode_multi_fault_sequence([12366, 19684], ["w", "w"]))
+
+    assert result["fault_injected"] is True
+    assert runtime.arms() == [
+        ("write", 40 + 12366 + 1, 0),
+        ("write", 40 + 19684 + 1, 0),
+    ]
+    assert [stage["fault_at"] for stage in result["per_fault_states"]] == [
+        12366,
+        19684,
+    ]
 
 
 def test_rc_injection_stage_enables_return_hook_only_for_that_stage() -> None:
