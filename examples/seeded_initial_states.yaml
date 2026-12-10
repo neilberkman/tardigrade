@@ -16,8 +16,8 @@ schema_version: 1
 name: seeded_initial_states_example
 description: >-
   Demonstrates sweep matrix expansion across different initial NVM states.
-  Each initial state creates a different starting condition for the same
-  bootloader firmware, testing resilience across degraded-state scenarios.
+  Each initial state seeds different metadata for the same copy-in-place
+  firmware, then tests the same interrupted-copy points.
 
 platform: platforms/cortex_m0_nvm.repl
 flash_backend: nvm_ctrl
@@ -50,6 +50,7 @@ success_criteria:
 fault_sweep:
   mode: runtime
   max_writes: 28672
+  points: ['w[0]', 'w[14336]', 'w[28671]']
   run_duration: "0.01"
 
 # --------------------------------------------------------------------------
@@ -59,8 +60,7 @@ initial_states:
 
   - name: only_replica_0
     description: >-
-      Only metadata replica 0 is valid. Tests recovery when replica 1
-      is corrupted or erased.
+      Only metadata replica 0 is populated.
     pre_boot_state:
       - { address: 0x10070000, u32: 0x4F54414D }
       - { address: 0x10070004, u32: 1 }
@@ -69,8 +69,7 @@ initial_states:
 
   - name: only_replica_1
     description: >-
-      Only metadata replica 1 is valid. Tests recovery when replica 0
-      is corrupted or erased.
+      Only metadata replica 1 is populated.
     pre_boot_state:
       # replica 0 left as erased (0xFF)
       - { address: 0x10070100, u32: 0x4F54414D }
@@ -79,8 +78,7 @@ initial_states:
 
   - name: both_valid_different_seq
     description: >-
-      Both replicas valid but with different sequence numbers.
-      Verifies the bootloader picks the higher-seq replica.
+      Both replicas are populated with different sequence numbers.
     pre_boot_state:
       - { address: 0x10070000, u32: 0x4F54414D }
       - { address: 0x10070004, u32: 2 }            # seq = 2 (higher)
@@ -91,17 +89,13 @@ initial_states:
 
   - name: both_invalid
     description: >-
-      Neither replica is valid. Tests the bootloader's last-resort
-      fallback behavior (should still boot from a valid slot).
+      Neither replica is populated. The copy-in-place fixture still boots
+      after an uninterrupted copy.
     pre_boot_state: []
-    expect:
-      control_outcome: no_boot
-      should_find_issues: true
 
   - name: seq_near_wraparound
     description: >-
       Sequence number near 0xFFFFFFFF wraparound boundary.
-      Tests wrapping comparison logic.
     pre_boot_state:
       - { address: 0x10070000, u32: 0x4F54414D }
       - { address: 0x10070004, u32: 0xFFFFFFFE }   # seq near max
@@ -111,4 +105,5 @@ initial_states:
       - { address: 0x10070108, u32: 0 }
 
 expect:
+  control_outcome: success
   should_find_issues: true

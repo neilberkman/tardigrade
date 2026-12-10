@@ -15,13 +15,32 @@ import sys
 
 sys.path.insert(0, str(SCRIPTS))
 
+from fault_plan import CalibrationInputs, build_fault_plan  # noqa: E402
 from profile_loader import (  # noqa: E402
     InitialStateConfig,
     PreBootWrite,
     ProfileError,
     UpdateTrigger,
+    expand_initial_states,
     load_profile,
 )
+
+
+def test_seeded_example_expects_the_same_control_with_erased_metadata() -> None:
+    profile = load_profile(ROOT / "examples/seeded_initial_states.yaml", strict=True)
+    states = expand_initial_states(profile)
+
+    assert len(states) == 5
+    assert all(state.expect.control_outcome == "success" for state in states)
+    assert any(state.pre_boot_state == [] for state in states)
+
+
+def test_seeded_example_bounds_each_child_to_the_same_points_with_or_without_quick() -> None:
+    profile = load_profile(ROOT / "examples/seeded_initial_states.yaml", strict=True)
+    for child in expand_initial_states(profile):
+        calibration = CalibrationInputs(max_writes=child.fault_sweep.max_writes)
+        assert build_fault_plan(child, calibration).fault_points == [0, 14336, 28671]
+        assert build_fault_plan(child, calibration, quick=True).fault_points == [0, 14336, 28671]
 
 
 class InitialStatesSchemaTest(unittest.TestCase):
