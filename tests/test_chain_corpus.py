@@ -4057,39 +4057,39 @@ def test_corpus_merge_profile_can_stage_output_without_touching_working(tmp_path
     assert json.loads(summary.read_text())["status"] == "published"
 
 
-def test_corpus_merge_writes_summary_before_replacing_corpus(
-    tmp_path, monkeypatch
+def test_corpus_merge_failed_corpus_replace_writes_refused_summary(
+    tmp_path, capsys
 ):
     from tardigrade import cli
-    import chain_corpus
 
-    working = tmp_path / "working.yaml"
+    # A file of this name can exist, but the corpus writer stages a longer
+    # temporary name beside it that exceeds the file name limit, so replacing
+    # the working corpus fails with OSError.
+    working = tmp_path / ("c" * 240 + ".yaml")
     summary = tmp_path / "summary.json"
     delta = tmp_path / "chains.yaml.shard-1.delta.yaml"
-    write_corpus_atomic(working, empty_corpus())
+    working.write_text(corpus_text(empty_corpus()), encoding="utf-8")
+    discovered = row(key_chain(function="new_chain", indices=(7,)))
     write_delta_atomic(delta, make_delta(
-        empty_corpus(), [], [], provenance=_shard_delta_provenance(1)
+        empty_corpus(), [discovered], [], provenance=_shard_delta_provenance(1)
     ))
     profile = _corpus_merge_profile(tmp_path / "campaign.yaml", working)
     original = working.read_bytes()
 
-    def fail_write(_path, _corpus, _snapshot):
-        raise OSError("injected corpus replace failure")
-
-    monkeypatch.setattr(
-        chain_corpus, "write_corpus_atomic_if_unchanged", fail_write
-    )
-    with pytest.raises(SystemExit, match="2"):
-        cli.main([
-            "corpus", "merge", str(delta), "--profile", str(profile),
-            "--summary", str(summary),
-        ])
+    assert cli.main([
+        "corpus", "merge", str(delta), "--profile", str(profile),
+        "--summary", str(summary),
+    ]) == 1
 
     assert working.read_bytes() == original
-    assert json.loads(summary.read_text())["status"] == "published"
+    report = json.loads(summary.read_text())
+    assert report["status"] == "refused"
+    assert [item["rule"] for item in report["refused"]] == ["write_failed"]
+    assert report["added"] == []
+    assert capsys.readouterr().err.startswith("refused write_failed: ")
 
 
-def test_corpus_merge_summary_failure_leaves_corpus_unchanged(tmp_path):
+def test_corpus_merge_summary_write_failure_exits_2(tmp_path):
     from tardigrade import cli
 
     working = tmp_path / "working.yaml"
@@ -4101,14 +4101,13 @@ def test_corpus_merge_summary_failure_leaves_corpus_unchanged(tmp_path):
         empty_corpus(), [], [], provenance=_shard_delta_provenance(1)
     ))
     profile = _corpus_merge_profile(tmp_path / "campaign.yaml", working)
-    original = working.read_bytes()
 
     with pytest.raises(SystemExit, match="2"):
         cli.main([
             "corpus", "merge", str(delta), "--profile", str(profile),
             "--summary", str(summary_dir),
         ])
-    assert working.read_bytes() == original
+    assert list(summary_dir.iterdir()) == []
 
 
 def test_corpus_merge_profile_places_new_relative_corpus_in_campaign_checkout(

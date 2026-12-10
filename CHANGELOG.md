@@ -580,6 +580,13 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- `tardigrade corpus merge` (`tardigrade/cli.py`) now replaces the output
+  corpus before it writes `--summary`, matching `corpus publish-shard`. A
+  failed output write used to leave a `status: "published"` summary that
+  listed added chains beside no output corpus, and exited `2`; it now writes a
+  `status: "refused"` summary with rule `write_failed`, prints the refusal,
+  and exits `1`. A `--summary` write that fails still exits `2`, now after the
+  corpus has been replaced.
 - Authenticated-equivalence campaigns (`scripts/authenticated_equivalence.py`)
   now fail closed when a v2 rejected mutant reports a different
   `security_state` than base without explicit

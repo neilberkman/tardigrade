@@ -22,6 +22,7 @@ if str(REPO_ROOT) not in sys.path:
 import audit_bootloader
 from chain_corpus import (
     CorpusPublishRefused,
+    corpus_text,
     delta_payload_sha256,
     empty_corpus,
     entry_id,
@@ -641,6 +642,64 @@ def test_publish_shard_failed_output_write_leaves_refused_summary(tmp_path: Path
     assert summary_data["status"] == "refused"
     assert summary_data["status"] != "published"
     assert summary_data["refused"][0]["rule"] == "write_failed"
+
+
+@pytest.mark.parametrize(
+    ("command", "form"),
+    [
+        ("merge", "output_only"),
+        ("merge", "working_and_output"),
+        ("merge", "in_place"),
+        ("publish-shard", "working_and_output"),
+        ("publish-shard", "in_place"),
+    ],
+)
+def test_corpus_commands_write_refused_summary_when_output_write_fails(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str, form: str
+) -> None:
+    # The corpus writer stages a temporary file beside its target, named after
+    # it. A file of this name can exist, but the longer temporary name exceeds
+    # the file name limit, so replacing the target fails with OSError.
+    unwritable_name = "c" * 240 + ".yaml"
+    base = empty_corpus()
+    delta_path = tmp_path / "chains.yaml.shard-0.delta.yaml"
+    write_delta_atomic(
+        delta_path,
+        _signed_provenance(
+            make_delta(base, [_discovery_row([_key("new_fn", 3)])], [], "success"),
+            shard_index=0,
+        ),
+    )
+    working = tmp_path / (
+        unwritable_name if form == "in_place" else "working.yaml"
+    )
+    working.write_text(corpus_text(base), encoding="utf-8")
+    working_before = working.read_bytes()
+    output = working if form == "in_place" else tmp_path / unwritable_name
+    arguments = []
+    if form != "output_only":
+        arguments += ["--working", str(working)]
+    if form != "in_place":
+        arguments += ["--output", str(output)]
+    summary_path = tmp_path / "summary.json"
+
+    rc = cli.main([
+        "corpus", command, str(delta_path), *arguments,
+        "--summary", str(summary_path),
+    ])
+
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("refused write_failed: ")
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert summary["status"] == "refused"
+    assert [item["rule"] for item in summary["refused"]] == ["write_failed"]
+    assert summary["added"] == []
+    assert summary["discoveries"] == []
+    assert working.read_bytes() == working_before
+    if form != "in_place":
+        assert not output.exists()
 
 
 def test_publish_shard_concurrent_working_change_writes_refused_summary(

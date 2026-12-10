@@ -2156,20 +2156,39 @@ def main(argv=None):
                         summary = build_merge_publication_summary(
                             base_for_summary, merged, raw_merge_summary
                         )
+                    # Replace the output before writing --summary, as
+                    # publish-shard does, so a failed write never leaves a
+                    # status=published summary behind.
+                    try:
+                        if (
+                            args.working
+                            and args.output.resolve() == args.working.resolve()
+                        ):
+                            write_corpus_atomic_if_unchanged(
+                                args.output, merged, working_snapshot
+                            )
+                        else:
+                            write_corpus_atomic(args.output, merged)
+                        args.output.with_name(
+                            args.output.stem + ".rejected.yaml"
+                        ).unlink(missing_ok=True)
+                    except OSError as exc:
+                        report = {
+                            "status": "refused",
+                            "added": [],
+                            "discoveries": [],
+                            "rekeyed": [],
+                            "retired": [],
+                            "retired_ids": [],
+                            "kept": [],
+                            "refused": [{"rule": "write_failed", "reason": str(exc)}],
+                        }
+                        if args.summary:
+                            _write_json_atomic(args.summary, report)
+                        _print_corpus_refusal(report)
+                        return 1
                     if args.summary:
                         _write_json_atomic(args.summary, summary)
-                    if (
-                        args.working
-                        and args.output.resolve() == args.working.resolve()
-                    ):
-                        write_corpus_atomic_if_unchanged(
-                            args.output, merged, working_snapshot
-                        )
-                    else:
-                        write_corpus_atomic(args.output, merged)
-                    args.output.with_name(
-                        args.output.stem + ".rejected.yaml"
-                    ).unlink(missing_ok=True)
                 except (CorpusPublishRefused, CorpusSizeLimitError) as exc:
                     if args.summary:
                         _write_json_atomic(args.summary, exc.report)
