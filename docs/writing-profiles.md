@@ -4208,6 +4208,9 @@ When `recovery_coverage` is enabled on a `state_search` campaign:
     `max_boots_without_new_coverage`) stops the search early, `coverage_guided`
     visits the exact same set of unique persistent states as `breadth_first`.
 - **Coverage plateau stop (`max_boots_without_new_coverage`)**:
+  - `_seen_coverage` is seeded with the clean control boot's executed probe PCs
+    (when recorded), so a recovery boot that runs only control-path blocks has
+    `new_units == 0` and increments `consecutive_boots_without_new_coverage`.
   - After each recovery boot, if `new_units` (executed probe PCs not yet in
     `_seen_coverage`) is non-empty, `consecutive_boots_without_new_coverage`
     resets to `0` and `boots_reaching_new_coverage` increments by `1`; otherwise
@@ -4534,8 +4537,10 @@ Top-level `recovery_coverage` fields:
   `cut_execution_count`, and `first_reached_by`.
 - `coverage_by_boot[]`: one entry per cut boot in visit order (`boot_index`
   starting at `1`, `label`, `kind` (`"state"` or `"point"`), `fault_at`,
-  `fault_type`, `operation_kind`, `boot_executed_units`, `new_units` relative to
-  prior cut boots, `cumulative_units`, `cumulative_functions`,
+  `fault_type`, `operation_kind`, `boot_executed_units`, `new_units` (relative
+  to the clean control boot plus prior cut boots when `state_search` ran,
+  matching the plateau counter's baseline; relative to prior cut boots on
+  ordinary sweeps), `cumulative_units`, `cumulative_functions`,
   `cumulative_lines` when line info is available,
   `consecutive_boots_without_new_coverage`, `state_identity` / `generation` /
   `chain` on state-search runs, and `recording_overhead_s`).
