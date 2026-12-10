@@ -460,8 +460,28 @@ class SelfTestProfileDiscoveryTests(unittest.TestCase):
         )
         self.assertEqual(raw.get("success_criteria", {}).get("marker_address"), 0x0000C014)
         self.assertEqual(raw.get("success_criteria", {}).get("marker_value"), 0x00000101)
-        self.assertTrue(raw.get("expect", {}).get("should_find_issues"))
+        self.assertFalse(raw.get("expect", {}).get("should_find_issues"))
         self.assertNotIn("page_size", raw.get("memory", {}))
+
+    def test_mcuboot_head_move_nrf52_single_cut_profiles_expect_no_issues(self):
+        for name in (
+            "mcuboot_head_move_nrf52_revert.yaml",
+            "mcuboot_head_move_nrf52_revert_nohashbypass.yaml",
+            "mcuboot_head_move_nrf52_upgrade.yaml",
+        ):
+            with self.subTest(profile=name):
+                profile = load_profile(ROOT / "profiles" / name, strict=True)
+                self.assertFalse(profile.expect.should_find_issues)
+                self.assertFalse(expectation_requires_findings(profile.expect))
+                self.assertTrue(
+                    str(profile.bootloader_elf).endswith("oss_mcuboot_head_move_nrf52.elf")
+                )
+
+        writeback = load_profile(
+            ROOT / "profiles" / "mcuboot_head_move_nrf52_writeback.yaml", strict=True
+        )
+        self.assertTrue(writeback.expect.should_find_issues)
+        self.assertTrue(expectation_requires_findings(writeback.expect))
 
     def test_extended_nrf52_move_profile_stays_discovery_driven(self):
         raw = yaml.safe_load(

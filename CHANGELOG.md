@@ -1459,6 +1459,17 @@ or a `Changelog: none` line in the PR description or commit message).
   cannot be launched is still recorded as an error. The same refusal after an
   interrupted `git bisect run` no longer replaces the interrupt, so the
   session still exits `130`.
+- `profiles/mcuboot_head_move_nrf52_revert.yaml`,
+  `profiles/mcuboot_head_move_nrf52_revert_nohashbypass.yaml`, and
+  `profiles/mcuboot_head_move_nrf52_upgrade.yaml` now set
+  `expect.should_find_issues: false`. All three single-cut power-loss profiles
+  audit upstream MCUboot HEAD (`oss_mcuboot_head_move_nrf52.elf`, commit
+  `f84b9d3fd019`), which recovers cleanly from single-cut power loss; their
+  `should_find_issues: true` flags were leftover flips from earlier expectation
+  changes that were not reverted alongside the rest of the MCUboot HEAD
+  profiles. `profiles/mcuboot_head_move_nrf52_writeback.yaml`, which inherits
+  `mcuboot_head_move_nrf52_upgrade.yaml`, keeps its explicit
+  `should_find_issues: true` override.
 - `profiles/mcuboot_scratch_fixed.yaml` and
   `profiles/mcuboot_scratch_fixed_discovery.yaml` now set
   `expect.should_find_issues: false`. Both profiles audit the post-fix MCUboot
