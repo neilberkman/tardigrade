@@ -7577,7 +7577,7 @@ Renode emulation clock settings.
 
 | Key | Type | Default | Condition | Description |
 | --- | --- | --- | --- | --- |
-| `semantic_state_stage` | string | none | with `state_probe` | Semantic state stage evaluated by invariants (e.g. `after_cut`, `after_repeat`). |
+| `semantic_state_stage` | string | `final` | with `state_probe` | Semantic state invariants evaluate: `final` (the state after recovery) or `fault_snapshot` (the state probed at the fault, before recovery). |
 | `stimulus_completion` | mapping | `{}` | with `stimulus_completion` invariant | Stimulus completion gate configuration. |
 | `success_implies_effect` | list<mapping> | required when `success_implies_effect` listed | always | Contracts linking function return values to persistent effects. |
 | `state_relations` | list<mapping> | required when `state_relations` listed | always | Relational predicates across semantic state paths. |
