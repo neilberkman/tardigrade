@@ -1,6 +1,6 @@
 schema_version: 1
 name: heuristic_traceless_controller
-description: Synthetic controller-only backend used to prove fail-fast planning.
+description: Bounded exhaustive sweep on a controller-only backend without an address trace.
 platform: platforms/cortex_m0_traceless.repl
 bootloader:
   elf: examples/heuristic_mram_trace/firmware.elf
@@ -26,8 +26,8 @@ fault_sweep:
   fault_types: [power_loss]
   max_writes: auto
   max_writes_cap: 128
-  sweep_strategy: heuristic
-  max_heuristic_points: 8
+  sweep_strategy: exhaustive
   run_duration: "0.1"
 expect:
-  should_find_issues: true
+  control_outcome: hard_fault
+  should_find_issues: false

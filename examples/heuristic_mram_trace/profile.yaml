@@ -28,9 +28,11 @@ fault_sweep:
   max_writes: auto
   max_writes_cap: 128
   sweep_strategy: heuristic
+  quick_use_heuristic: true
   max_heuristic_points: 8
   heuristic:
     preserve_critical_tiers: false
   run_duration: "0.1"
 expect:
+  control_outcome: hard_fault
   should_find_issues: false

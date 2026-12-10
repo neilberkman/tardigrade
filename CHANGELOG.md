@@ -1476,6 +1476,10 @@ or a `Changelog: none` line in the PR description or commit message).
   build (`oss_mcuboot_scratch_fixed.elf`, commit `f76fba706a66`) after the
   backward scratch-erase fix, but inherited `should_find_issues: true` from
   their pre-fix counterparts and failed whenever zero issues were reported.
+- The direct and controller-only MRAM trace examples declare their synthetic
+  handoff's `hard_fault` control outcome. The direct example uses heuristic
+  tiers in quick runs, and the controller-only example selects points by
+  write count without requiring a CLI range or an address trace.
 - The corpus merge of the scheduled `.github/workflows/zephyr-fcb-head-hunt.yml`
   is no longer refused. Its shards stop at `state_search.max_new_states` by
   design, so every shard delta was `failed` and `tardigrade corpus merge`

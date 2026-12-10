@@ -19,8 +19,26 @@ from profile_loader import ProfileError, load_profile
 FIXTURE = ROOT / "examples" / "heuristic_mram_trace"
 
 
+@pytest.mark.parametrize("filename", ["profile.yaml", "profile_traceless.yaml"])
+def test_shipped_mram_trace_control_expects_synthetic_handoff_fault(filename: str) -> None:
+    profile = load_profile(FIXTURE / filename, strict=True)
+
+    assert profile.expect.control_outcome == "hard_fault"
+
+
+def test_shipped_traceless_example_plans_without_cli_bounds() -> None:
+    profile = load_profile(FIXTURE / "profile_traceless.yaml", strict=True)
+    calibration = CalibrationInputs(max_writes=64, backend_name="nvm_ctrl")
+
+    assert build_fault_plan(profile, calibration, quick=True).fault_points == [0, 32, 63]
+    plan = build_fault_plan(profile, calibration)
+    assert plan.fault_points == list(range(64))
+    assert plan.heuristic_summary is None
+
+
 def test_traceless_heuristic_fails_before_exhaustive_planning() -> None:
     profile = load_profile(FIXTURE / "profile_traceless.yaml")
+    profile.fault_sweep.sweep_strategy = "heuristic"
 
     with pytest.raises(ProfileError) as exc_info:
         build_fault_plan(
@@ -36,6 +54,7 @@ def test_traceless_heuristic_fails_before_exhaustive_planning() -> None:
 
 def test_fault_step_is_the_bounded_traceless_alternative() -> None:
     profile = load_profile(FIXTURE / "profile_traceless.yaml")
+    profile.fault_sweep.sweep_strategy = "heuristic"
 
     plan = build_fault_plan(
         profile,
@@ -66,6 +85,7 @@ def test_direct_mram_trace_plans_and_reports_tiers(tmp_path: Path) -> None:
             trace_file=str(trace),
             backend_name="mram",
         ),
+        quick=True,
     )
 
     assert 0 < len(plan.fault_points) < 32
