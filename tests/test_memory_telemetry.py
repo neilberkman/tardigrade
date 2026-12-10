@@ -338,10 +338,15 @@ def test_tree_rss_and_cgroup_memory_peak_readers(tmp_path: Path, monkeypatch) ->
 
 
 def test_run_renode_subprocess_samples_peak_rss_into_active_tracker(tmp_path: Path) -> None:
+    # The child holds a buffer larger than any pipe and writes it to stdout.
+    # The write completes only once the host reads the pipe, and the host
+    # reads it after the sampler has taken its first sample, so the child is
+    # alive for that sample however long the sample takes.
+    held_bytes = 4 * 1024 * 1024
     cmd = [
         sys.executable,
         "-c",
-        "import time; b = bytearray(4 * 1024 * 1024); b[0] = 1; time.sleep(0.12)",
+        "import sys; b = bytearray(b'x') * {}; sys.stdout.buffer.write(b)".format(held_bytes),
     ]
     tracker = memory_telemetry.RunMemoryTracker(default_worker_id="0")
     with tracker.track():
@@ -349,9 +354,10 @@ def test_run_renode_subprocess_samples_peak_rss_into_active_tracker(tmp_path: Pa
             cmd,
             cwd=str(tmp_path),
             env=os.environ.copy(),
-            timeout_s=10.0,
+            timeout_s=120.0,
         )
     assert proc.returncode == 0
+    assert len(proc.stdout) == held_bytes
     assert getattr(proc, "peak_rss_bytes", 0) > 0
     snap = tracker.snapshot(include_cgroup=False)
     assert snap["run_peak_rss_bytes"] > 0
