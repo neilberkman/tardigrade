@@ -966,7 +966,7 @@ A point passes `approved_image_running` only when all three parts hold:
 2. **Executable extent (`extent`)**: The CPU's program counter lies inside the matched image's executable code range `[slot_base + code_offset, slot_base + code_offset + code_size)`, computed from the image binary:
    - For MCUboot images (`IMAGE_MAGIC = 0x96F3B83D` with a valid TLV block), `code_offset` is `ih_hdr_size` and `code_size` is `ih_img_size`, excluding both the leading MCUboot header `[0, ih_hdr_size)` and the trailing protected/unprotected TLV region and erased or stale slot tail.
    - For raw non-MCUboot binaries, `code_offset` is `0` and `code_size` is the artifact file size, excluding any unprogrammed tail of a larger slot.
-3. **Post-handoff dwell (`dwell`)**: After first meeting both `digest` and `extent`, the CPU continues executing inside `[slot_base + code_offset, slot_base + code_offset + code_size)` for `dwell_s` of emulated time (default `0.25` seconds) with no in-run reset, CPU lock-up, Cortex-M fault exception (`IPSR` 3–6, `CFSR`, `HFSR`, or `HardFault`/`BusFault` vector entry), PC excursion outside the executable extent, or slot digest change.
+3. **Post-handoff dwell (`dwell`)**: After first meeting both `digest` and `extent`, the CPU continues executing inside `[slot_base + code_offset, slot_base + code_offset + code_size)` for `dwell_s` of emulated time (default `0.25` seconds) with no in-run reset, CPU lock-up, Cortex-M fault exception (`IPSR` 2–6: NMI, HardFault, MemManage, BusFault, UsageFault; `CFSR`, `HFSR`, or `HardFault`/`BusFault` vector entry), PC excursion outside the executable extent, or slot digest change.
 
 The default `dwell_s: 0.25` (250 ms = five default 50 ms Phase 2 slices) is derived from in-tree firmware and runner timings: it is 50× the legacy 5 ms `vtor_in_slot` post-capture settle window, 2.5× the 100 ms `no_boot_min_emulated_s` threshold, and longer than both the 37 ms post-reset startup delay (`1,850,000` loops at 100 MIPS) and the 165 ms delayed-fault/reset window (`8,250,000` loops) in `examples/runtime_self_update_delayed/app.c` and `examples/deliberate_crash_report/app.c`.
 
@@ -1085,7 +1085,8 @@ liveness).
 
 ### Deliberate fault after success
 
-By default, an active Cortex-M fault exception (`IPSR` 3–6) or a CPU stopped at
+By default, an active Cortex-M fault exception (`IPSR` 2–6: NMI, HardFault,
+MemManage, BusFault, UsageFault) or a CPU stopped at
 a distinct `HardFault`/`BusFault` vector entry (one that does not share the
 `Reset` vector entry) classifies the boot as `hard_fault` on every cycle, even
 if the profile's success checks had already held before the fault. Idling in a
@@ -1111,14 +1112,14 @@ success_criteria:
 
 `allow_fault_after_success: true` requires `evaluation_mode: execute` and at
 least one observable `success_criteria` check. When opted in, Tardigrade
-suppresses the `IPSR` 3–6, `HardFault`/`BusFault` vector-entry, and active
+suppresses the `IPSR` 2–6, `HardFault`/`BusFault` vector-entry, and active
 fault-handler `CFSR`/`HFSR` escalation only when **all** of the following hold:
 
 - Every configured success check held outside a fault exception before the
   active fault began (and no configured criterion was skipped on a follow-up
   cycle).
 - All configured success checks still hold at run end.
-- The CPU remains in the post-success fault exception (`IPSR` 3–6) if `CFSR` or
+- The CPU remains in the post-success fault exception (`IPSR` 2–6) if `CFSR` or
   `HFSR` is nonzero (a fault that returned to thread mode leaving sticky
   `CFSR`/`HFSR` set on ARMv7-M/v8-M still classifies as `hard_fault`).
 - The active fault was not triggered by an `uncorrectable` MRAM read (uncorrectable
@@ -2031,7 +2032,7 @@ fault_sweep:
 
 By default, an unresolved follow-up cycle timeout after a passing cycle 0 fails closed: the row is marked unverified (`verified: false`, `status: "infrastructure_failure"`, `error_kind: "followup_timeout"`), counted as a timeout point in `campaign_integrity`, and fails the verdict (preserving any concrete cycle-0 failure). Set `fault_sweep.allow_followup_timeout: true` (or `expect.allow_followup_timeout: true`) only when follow-up cycle timeouts are deliberately tolerated; tolerated occurrences are listed under `summary.tolerated_followup_timeouts`.
 
-With `stimulus_early_stop: off` (the default), a recovery boot stops at its first success signal even when stimulus frames are still queued, so queued frames may never be delivered. Enabling `stimulus_early_stop: immediate` (or `true`) defers early success termination (`pc_captured`, `vtor_captured`, `success_terminal`, `approved_image_running`) across slices while `stimulus` still has undelivered frames or unmatched `response_predicate` entries for the current boot (stopping deferral immediately if the CPU enters a Cortex-M fault exception `IPSR` 3–6 or lockup), and halts the CPU mid-slice once a response-matched final stimulus completes and all configured `success_criteria` (including `memory_checks` and markers) hold (cancelling the halt automatically if the callback dynamically queues another frame; fire-and-forget frames without a `response_predicate` do not halt mid-slice on delivery). Use `stimulus_early_stop: slice` (or `{mode: slice, settle_s: 0.05, response_timeout_s: 0.5}`) to defer termination while stimulus is pending and stop cleanly at the next slice boundary (optionally after `settle_s` emulated seconds) without halting mid-slice — including during clean `update_sequence` setup and follow-up cycles run under calibration — allowing profiles driven by host stimulus to use short `phase2_time_slice` windows instead of burning a worst-case slice on every passing recovery and follow-up boot. Optional `response_timeout_s` (also configurable per frame on `stimulus.queue_frame()` / `stimulus.queue_exchange()`, defaulting when omitted to half the boot's slice budget on multi-slice boots or the full slice on single-slice boots, measured from each frame's delivery) expires overdue unanswered responses—and any frames still pending on the final slice—by recording a structured `status: "response_timeout"` event, cancelling dependent `handoff: "response"` frames queued behind the overdue item, and releasing the live boot for normal classification and invariant evaluation (including `stimulus_completion`, rather than turning a boot whose success checks already held into `timeout`). Standalone reproducer bundles exported via `tardigrade export-repro` mirror the same `stimulus_early_stop` and `response_timeout_s` semantics. `phase2_wall_timeout_s` bounds the wall-clock time for each regular execute/replay recovery boot and defaults to 30 seconds. It is checked after a `RunFor` slice returns, so firmware state produced by that slice is evaluated first even when the phase budget passed while Renode was running. The outer Renode/Robot timeout remains the hard cap for the run. Specialized Phase 2 fault-injection paths may use their own larger budget. See [Performance and speed tuning](performance-tuning.md) for a diagnostic guide to choosing timing and early-stop settings.
+With `stimulus_early_stop: off` (the default), a recovery boot stops at its first success signal even when stimulus frames are still queued, so queued frames may never be delivered. Enabling `stimulus_early_stop: immediate` (or `true`) defers early success termination (`pc_captured`, `vtor_captured`, `success_terminal`, `approved_image_running`) across slices while `stimulus` still has undelivered frames or unmatched `response_predicate` entries for the current boot (stopping deferral immediately if the CPU enters a Cortex-M fault exception `IPSR` 2–6 or lockup), and halts the CPU mid-slice once a response-matched final stimulus completes and all configured `success_criteria` (including `memory_checks` and markers) hold (cancelling the halt automatically if the callback dynamically queues another frame; fire-and-forget frames without a `response_predicate` do not halt mid-slice on delivery). Use `stimulus_early_stop: slice` (or `{mode: slice, settle_s: 0.05, response_timeout_s: 0.5}`) to defer termination while stimulus is pending and stop cleanly at the next slice boundary (optionally after `settle_s` emulated seconds) without halting mid-slice — including during clean `update_sequence` setup and follow-up cycles run under calibration — allowing profiles driven by host stimulus to use short `phase2_time_slice` windows instead of burning a worst-case slice on every passing recovery and follow-up boot. Optional `response_timeout_s` (also configurable per frame on `stimulus.queue_frame()` / `stimulus.queue_exchange()`, defaulting when omitted to half the boot's slice budget on multi-slice boots or the full slice on single-slice boots, measured from each frame's delivery) expires overdue unanswered responses—and any frames still pending on the final slice—by recording a structured `status: "response_timeout"` event, cancelling dependent `handoff: "response"` frames queued behind the overdue item, and releasing the live boot for normal classification and invariant evaluation (including `stimulus_completion`, rather than turning a boot whose success checks already held into `timeout`). Standalone reproducer bundles exported via `tardigrade export-repro` mirror the same `stimulus_early_stop` and `response_timeout_s` semantics. `phase2_wall_timeout_s` bounds the wall-clock time for each regular execute/replay recovery boot and defaults to 30 seconds. It is checked after a `RunFor` slice returns, so firmware state produced by that slice is evaluated first even when the phase budget passed while Renode was running. The outer Renode/Robot timeout remains the hard cap for the run. Specialized Phase 2 fault-injection paths may use their own larger budget. See [Performance and speed tuning](performance-tuning.md) for a diagnostic guide to choosing timing and early-stop settings.
 
 `runfor_watchdog_timeout_s` is an independent wall-clock guard for an individual `RunFor` call that does not return. It defaults to 300 seconds, ten times the ordinary Phase 2 wall limit. Loaded-host measurements included returning slices of 35.5 seconds and 70–86 seconds, so the default leaves more than three times the measured maximum while still bounding a genuine Renode hang. Set it above the longest plausible slice for the profile and host; changing a phase wall limit does not change this guard. Before every `RunFor`, the runner also rejects an instruction fetch from the dynamically compiled `NVMemory` storage peripheral because Renode 1.17.1 raises a fetch fault and locks up before running the instruction. Unmapped addresses, architectural lockup addresses, and other non-memory peripherals remain firmware observations for the existing outcome evaluator. An `NVMemory` instruction fetch, a `RunFor` exception, or a watchdog expiration produces a per-point `infra_error` with the PC and diagnostic instead of leaving the batch to its outer timeout.
 
@@ -3874,13 +3875,14 @@ virtual time at every operation, starting state, tracking base and boot
 outcome all have to match. The live boot installs the same hooks as the
 computed boot, so the two paths cannot differ because of the recorder.
 
-- With a configured mechanism, a `recording_on_vs_off` or `computed_vs_live`
-  difference ends the run with one infrastructure row whose `error_kind` is
-  `recovery_coverage_parity` and whose `error` names the mechanism. No search
-  state is booted.
-- With `auto`, the same difference moves on to the next mechanism. If none
-  passes, the run ends with the same error for the last one tried.
-- A `computed_vs_repeat` difference is a `recovery_state_determinism_preflight`
+- With a configured mechanism, a `recording_on_vs_off` difference ends the run
+  with one infrastructure row whose `error_kind` is `recovery_coverage_parity`
+  and whose `error` names the mechanism. No search state is booted.
+- With `auto`, a `recording_on_vs_off` difference moves on to the next
+  mechanism. If none passes, the run ends with the same error for the last one
+  tried.
+- A `computed_vs_live` (once `recording_on_vs_off` passes) or
+  `computed_vs_repeat` difference is a `recovery_state_determinism_preflight`
   error and is never attributed to the recorder.
 
 The report records the choice under `recovery_coverage.mechanism_selection`
@@ -6815,7 +6817,7 @@ Renode emulation clock settings.
 | `max_reset_vector_offset` | int | none | always | Maximum allowed offset of the reset vector from slot base. |
 | `memory_checks` | list<mapping> | `[]` | always | Post-boot word/halfword/byte memory comparison assertions. |
 | `terminal_after_reset` | bool | `false` | `evaluation_mode: execute` | Require execution to reach a terminal state after reset. |
-| `allow_fault_after_success` | bool | `false` | `evaluation_mode: execute` | Suppress deliberate post-success fault handlers (`IPSR` 3-6, fault-vector entry, and active-handler `CFSR`/`HFSR`) when all success criteria held before the fault and still hold at run end. |
+| `allow_fault_after_success` | bool | `false` | `evaluation_mode: execute` | Suppress deliberate post-success fault handlers (`IPSR` 2-6: NMI, HardFault, MemManage, BusFault, UsageFault; fault-vector entry; and active-handler `CFSR`/`HFSR`) when all success criteria held before the fault and still hold at run end. |
 | `approved_image_running` | mapping | none | `evaluation_mode: execute` | Verify an approved image continues executing across a post-boot dwell window. |
 
 ### `success_criteria.approved_image_running`
@@ -7628,7 +7630,7 @@ Renode emulation clock settings.
 | `require_completion` | bool | `false` | `stimulus` / `fault_sweep.stimulus` only | Require scripted stimulus exchanges to complete before boot finishes. |
 | `require_on_control` | bool | `true` when completion required | always | Enforce stimulus completion on control boots. |
 | `require_on_clean_phases` | bool | `true` when completion required | always | Enforce stimulus completion on clean `update_sequence` phases. |
-| `require_on_faulted` | bool | `false` | always | Enforce stimulus completion on faulted runs. |
+| `require_on_faulted` | bool | `true` | always | Enforce stimulus completion on faulted runs. |
 | `require_stimulus_present` | bool \| mapping | `false` | always | Require stimulus metadata to be present on evaluated runs. |
 | `require_exchanges` | list<string> | `[]` | always | Specific exchange labels that must complete. |
 | `scopes` | list<string> | none | always | Boot scopes to evaluate (`control`, `clean_phases`, `faulted`). |

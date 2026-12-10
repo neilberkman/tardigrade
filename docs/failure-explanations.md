@@ -80,7 +80,7 @@ Either `null` or an object naming the passing cut used as the comparison baselin
 | `last_function` | Observed execution only (present when `last_observed` is non-null): location object for the last observed function. |
 | `stop_reason` | Observed execution only: stop reason reported by the recovery run (for example `"fault_handler"`, `"success"`, `"budget_exhausted"`). |
 | `matched_image` | Observed execution only (optional): name of the declared image matching the booted slot, or `"unknown"`. |
-| `exception` | Observed execution only (present when stopped in a fault handler): `"HardFault"`, `"MemManage"`, `"BusFault"`, or `"UsageFault"`. |
+| `exception` | Observed execution only (present when stopped in a fault handler): `"NMI"`, `"HardFault"`, `"MemManage"`, `"BusFault"`, or `"UsageFault"`. |
 | `exception_entry` | Observed execution only (optional): location object for the faulting instruction / exception entry. |
 | `hang_loop` | Observed execution only (optional): location object when the recovery boot stalled in a tight loop. |
 | `copy_completed` | State mode (`execution_evidence: "simulated_copy"`) only: boolean indicating whether the simulated copy finished. |

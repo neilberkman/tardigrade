@@ -16,6 +16,18 @@ DEVICE_BOOT_OUTCOMES = frozenset(
 RUNNER_STATUS_OUTCOMES = frozenset({"infra_error", "skipped", "timeout"})
 SUPPORTED_BOOT_OUTCOMES = DEVICE_BOOT_OUTCOMES | RUNNER_STATUS_OUTCOMES
 
+# Cortex-M exception numbers (IPSR) treated as fault exceptions across the
+# runtime sweep, standalone reproducer export, and failure explanations.
+# Includes exception 2 (NMI) because ECC-double-bit flash controllers raise NMI.
+FAULT_EXCEPTION_NUMBERS = (2, 3, 4, 5, 6)
+FAULT_EXCEPTION_NAMES = {
+    2: "NMI",
+    3: "HardFault",
+    4: "MemManage",
+    5: "BusFault",
+    6: "UsageFault",
+}
+
 PREVIOUS_IMAGE_EXPLANATION = (
     "The previous image booted intact. Include it in the profile's allowed images "
     "(success_criteria.allowed_images) to accept it."

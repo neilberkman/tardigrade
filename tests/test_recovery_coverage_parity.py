@@ -484,7 +484,7 @@ def test_default_reports_an_error_when_no_mechanism_keeps_parity() -> None:
         "auto",
         {
             "oneshot_address_hooks": "recording_on_vs_off",
-            "block_begin_hook": "computed_vs_live",
+            "block_begin_hook": "recording_on_vs_off",
             "execution_tracing": "recording_on_vs_off",
         },
     )
@@ -496,6 +496,19 @@ def test_default_reports_an_error_when_no_mechanism_keeps_parity() -> None:
     assert selection["selected"] is None
     assert failure.result()["error_kind"] == "recovery_coverage_parity"
     assert "execution_tracing" in failure.result()["error"]
+
+
+def test_computed_vs_live_mismatch_is_not_blamed_on_the_recorder() -> None:
+    namespace = _qualification_namespace(
+        "auto", {"block_begin_hook": "computed_vs_live"}
+    )
+    _observations, selection, failure = namespace["_state_search_qualified_preflight"](
+        [("state", ("cut",))], 0x1000, 0xFF, 10.0, None, None
+    )
+
+    assert namespace["booted"] == ["block_begin_hook"]
+    assert selection["selected"] is None
+    assert failure.result()["error_kind"] == "recovery_state_determinism_preflight"
 
 
 def test_a_repeat_boot_mismatch_is_not_blamed_on_the_recorder() -> None:

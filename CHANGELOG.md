@@ -1301,6 +1301,26 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Preserved real program/erase fault type names (`bit_corruption`,
+  `silent_write_failure`, `write_rejection`, `multi_sector_atomicity`, etc.) in
+  `failure_explanation.cuts` and passing-sibling grouping
+  (`scripts/recovery_explanation.py`, `scripts/fault_types.py`), and documented
+  unexplained fault/check cases and `recovery.outcome` semantics in
+  `docs/failure-explanations.md`.
+- Hashed all local `scripts/*.py` modules transitively imported by
+  `scripts/run_runtime_fault_sweep.py` into the calibration cache key
+  (`scripts/audit_bootloader.py`) so helper-only upgrades invalidate cached
+  calibration traces cleanly.
+- Unified Cortex-M fault exception numbers (`FAULT_EXCEPTION_NUMBERS = (2, 3, 4, 5, 6)`,
+  including NMI) across `scripts/boot_outcomes.py`,
+  `scripts/run_runtime_fault_sweep.py`, `scripts/export_repro.py`,
+  `scripts/recovery_explanation.py`, and docs; fixed the `require_on_faulted`
+  default (`true`) in `scripts/profile_schema.py` (`docs/writing-profiles.md`);
+  classified `computed_vs_live` preflight mismatches (after `recording_on_vs_off`
+  passes) as `recovery_state_determinism_preflight`; read `execution.workers` /
+  `execution.worker_sizing.effective_workers` in `scripts/performance_budget.py`
+  for parallel ordinary sweeps; and documented `replay_positions` opt-in in
+  `docs/chain-corpus.md`.
 - Aligned `summarize_recovery_coverage` (`scripts/recovery_coverage.py`) with
   `state_search` plateau tracking by seeding `new_units` and
   `consecutive_boots_without_new_coverage` with the control boot's coverage

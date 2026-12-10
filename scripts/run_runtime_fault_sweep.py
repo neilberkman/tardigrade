@@ -34,7 +34,7 @@ from boundary_snapshot import (
 from boundary_reserved import BOUNDARY_RESERVED_VARIABLES
 from boot_outcomes import boot_outcome_after_stop, count_followup_boot_cycles
 from flash_wear import FAILURE_MODELS, RATED_ENDURANCE, wear_counts, wear_failure
-from boot_outcomes import PREVIOUS_IMAGE_EXPLANATION
+from boot_outcomes import FAULT_EXCEPTION_NUMBERS, PREVIOUS_IMAGE_EXPLANATION
 from writeback_reconstruction import (
     AmbiguousWriteEvent,
     ERASE_TRACE_CSV_HEADERS,
@@ -5508,7 +5508,7 @@ def _provable_terminal_self_branch(cpu_ref, pc_value):
         ipsr = 0
     symbol = _elf_symbol_context(pc_address)
     symbol_name = symbol.get('name') if symbol is not None else None
-    if ipsr in (2, 3, 4, 5, 6):
+    if ipsr in globals().get('FAULT_EXCEPTION_NUMBERS', (2, 3, 4, 5, 6)):
         terminal_rule = 'fault_handler_self_branch'
     elif symbol_name in _TERMINAL_HALT_SYMBOLS:
         terminal_rule = 'known_halt_self_branch'
@@ -14880,7 +14880,7 @@ def collect_recovery_execution_evidence(
         active_exception = 0
         ipsr_known = False
     evidence['ipsr_readable'] = bool(ipsr_known)
-    fault_exception_active = active_exception in (2, 3, 4, 5, 6)
+    fault_exception_active = active_exception in globals().get('FAULT_EXCEPTION_NUMBERS', (2, 3, 4, 5, 6))
     evidence['fault_exception_active'] = fault_exception_active
 
     _resolve_model_fn = globals().get('_resolve_cpu_model')
@@ -17862,7 +17862,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         if _has_fault_status_regs:
             if as_int(bus.ReadDoubleWord(0xE000ED28)) == 0:
                 return False
-            if ipsr_now in (3, 4, 5, 6) and _allow_post_fault:
+            if ipsr_now in globals().get('FAULT_EXCEPTION_NUMBERS', (2, 3, 4, 5, 6)) and _allow_post_fault:
                 _ft_now = _build_fault_timing_snapshot(current_ipsr_now=ipsr_now)
                 if (
                     _ft_now.get('checks_held_before_fault') is True
@@ -17878,7 +17878,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             pass
         if (_read_cpu_pc_fast(cpu_ref) & ~1) == 0xEFFFFFFE:
             return True
-        if ipsr_now in (3, 4, 5, 6):
+        if ipsr_now in globals().get('FAULT_EXCEPTION_NUMBERS', (2, 3, 4, 5, 6)):
             if _allow_post_fault:
                 _ft_now = _build_fault_timing_snapshot(current_ipsr_now=ipsr_now)
                 if (
@@ -18009,7 +18009,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 return True
         except Exception:
             pass
-        return _read_cpu_ipsr(cpu_ref) in (3, 4, 5, 6)
+        return _read_cpu_ipsr(cpu_ref) in globals().get('FAULT_EXCEPTION_NUMBERS', (2, 3, 4, 5, 6))
 
     def _stimulus_deadline_clock_s(cur_emulated_s):
         if (
@@ -18278,7 +18278,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             locked_here = bool(getattr(c_ref, 'IsLockedUp', False))
         except Exception:
             locked_here = False
-        if require_fault_ipsr and ipsr_here not in (2, 3, 4, 5, 6) and not locked_here:
+        if require_fault_ipsr and ipsr_here not in globals().get('FAULT_EXCEPTION_NUMBERS', (2, 3, 4, 5, 6)) and not locked_here:
             return
         _allow_post_fault = bool(
             (effective_criteria or {}).get(
@@ -18526,10 +18526,11 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                     except Exception:
                         pass
                     return
-        if pending not in (3, 4, 5, 6):
+        _fault_excs = globals().get('FAULT_EXCEPTION_NUMBERS', (2, 3, 4, 5, 6))
+        if pending not in _fault_excs:
             return
         current_ipsr = _read_cpu_ipsr(cpu_ref)
-        if current_ipsr in (3, 4, 5, 6):
+        if current_ipsr in _fault_excs:
             _allow_pf_df = bool(
                 (effective_criteria or {}).get(
                     'allow_fault_after_success',
@@ -18694,7 +18695,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             now_s = round(sample_emulated_s, 6)
         now_insns = timing_counters['instructions_executed']
         uncorr_now = _current_uncorrectable_read_count()
-        if ipsr_now in (3, 4, 5, 6):
+        if ipsr_now in globals().get('FAULT_EXCEPTION_NUMBERS', (2, 3, 4, 5, 6)):
             if fault_timing_state['fault_first_active'] is None:
                 uncorr_triggered = bool(
                     uncorr_now > fault_timing_state['seen_uncorrectable_reads']
@@ -18742,7 +18743,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         )
         checks_rec = fault_timing_state['checks_first_held']
         fault_rec = fault_timing_state['fault_first_active']
-        fault_active_now = ipsr_val in (3, 4, 5, 6)
+        fault_active_now = ipsr_val in globals().get('FAULT_EXCEPTION_NUMBERS', (2, 3, 4, 5, 6))
         uncorr_triggered = bool(
             fault_timing_state['uncorrectable_read_triggered_fault']
         )
@@ -18753,7 +18754,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             uncorr_triggered = True
         elif checks_rec is None:
             checks_held_before_fault = False
-        elif checks_rec.get('ipsr', 0) in (3, 4, 5, 6):
+        elif checks_rec.get('ipsr', 0) in globals().get('FAULT_EXCEPTION_NUMBERS', (2, 3, 4, 5, 6)):
             checks_held_before_fault = False
         elif fault_rec is None:
             uncorr_now = _current_uncorrectable_read_count()
@@ -19624,7 +19625,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                                     or (_bf_vec_start and (_bf_vec_start & 1) == 1 and _pc_norm_app == (_bf_vec_start & ~1))
                                 )
                                 _fault_start = bool(
-                                    _ipsr_start in (3, 4, 5, 6)
+                                    _ipsr_start in globals().get('FAULT_EXCEPTION_NUMBERS', (2, 3, 4, 5, 6))
                                     or _cfsr_start != 0
                                     or _hfsr_start != 0
                                     or _at_fault_vec_start
@@ -19704,7 +19705,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                     )
                     _fault_rec_now = fault_timing_state.get('fault_first_active')
                     _fault_during_slice = bool(
-                        _ipsr_now_app in (3, 4, 5, 6)
+                        _ipsr_now_app in globals().get('FAULT_EXCEPTION_NUMBERS', (2, 3, 4, 5, 6))
                         or _cfsr_now_app != 0
                         or _hfsr_now_app != 0
                         or _at_fault_vec_now
@@ -22014,7 +22015,7 @@ def run_instruction_skip_fault(skip_addr, skip_count=None, patch_model='nop'):
             pass
         try:
             _skip_ipsr = as_int(getattr(cpu_ref, 'XProgramStatusRegister', 0)) & 0x1FF
-            if _skip_ipsr in (3, 4, 5, 6):
+            if _skip_ipsr in globals().get('FAULT_EXCEPTION_NUMBERS', (2, 3, 4, 5, 6)):
                 hardfault_entered = True
         except Exception:
             pass
@@ -33760,9 +33761,7 @@ def _state_search_preflight_failure(
 ):
     if comparison.get('classification') == 'identical traces':
         return None
-    if coverage_parity_required and name in (
-        'recording_on_vs_off', 'computed_vs_live'
-    ):
+    if coverage_parity_required and name == 'recording_on_vs_off':
         mechanism = str(
             coverage_cfg.get('selected_mechanism')
             or coverage_cfg.get('mechanism')

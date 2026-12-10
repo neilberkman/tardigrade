@@ -585,9 +585,11 @@ key prefix, the configured prefix under `recorded_keys`, and the accumulated
 resolution evidence observed so far. The final row carries the full configured
 key list. These recorded keys are copied before the corpus update, so a
 same-run resolution cannot replace the evidence used for classification.
-Known-finding matching therefore treats every prefix as replay evidence rather
-than allowing the positional fallback reserved for exploration, and accepts a
-stable ID only when that evidence is exact. The `corpus_replay.final` marker is
+By default, known-finding matching therefore treats every prefix as replay
+evidence rather than allowing the positional fallback reserved for exploration,
+and accepts a stable ID only when that evidence is exact; a known-finding entry
+can explicitly opt replay rows into positional matching with `replay_positions`
+(see [Known findings](writing-profiles.md#known-findings)). The `corpus_replay.final` marker is
 `false` on those intermediate boots and `true` on the completed replay row.
 Corpus grading and full-entry debug selection use only the final row; prefix
 rows remain independent finding evidence and cannot replace or shadow the

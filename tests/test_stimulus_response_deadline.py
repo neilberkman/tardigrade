@@ -97,7 +97,7 @@ def _make_live_env(
         return False
 
     def _reset_gated_obs(cpu_ref, _reset_obs, **_kwargs):
-        if int(getattr(cpu_ref, "XProgramStatusRegister", 0)) in (3, 4, 5, 6):
+        if int(getattr(cpu_ref, "XProgramStatusRegister", 0)) in (2, 3, 4, 5, 6):
             return {"boot_outcome": "hard_fault", "boot_slot": None, "signals": {}}
         if bus.ReadDoubleWord(0x20001000) >= 10:
             return {"boot_outcome": "success", "boot_slot": "exec", "signals": {"memory_checks_ok": True}}

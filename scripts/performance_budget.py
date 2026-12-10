@@ -475,12 +475,25 @@ def _campaign_wall_time_breakdown(
     )
     session_startup_s = round(cal_emu_start_s + row_emu_start_s, 6)
 
-    workers_raw = search.get("workers")
-    workers = (
-        int(workers_raw)
-        if isinstance(workers_raw, int) and not isinstance(workers_raw, bool) and workers_raw >= 1
-        else 1
+    execution = (
+        report.get("execution")
+        if isinstance(report.get("execution"), Mapping)
+        else {}
     )
+    worker_sizing = (
+        execution.get("worker_sizing")
+        if isinstance(execution.get("worker_sizing"), Mapping)
+        else {}
+    )
+    worker_candidates = [1]
+    for raw_w in (
+        search.get("workers"),
+        execution.get("workers"),
+        worker_sizing.get("effective_workers"),
+    ):
+        if isinstance(raw_w, int) and not isinstance(raw_w, bool) and raw_w >= 1:
+            worker_candidates.append(int(raw_w))
+    workers = max(worker_candidates)
     shards_raw = search.get("shard_count")
     shards = (
         int(shards_raw)

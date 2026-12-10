@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import zlib
 
-from boot_outcomes import PREVIOUS_IMAGE_EXPLANATION
+from boot_outcomes import FAULT_EXCEPTION_NAMES, PREVIOUS_IMAGE_EXPLANATION
 from fault_classification import (
     _effective_boot_result, _effective_boot_signals, result_issue_reasons, result_is_timeout,
     result_recovered_after_failure,
@@ -246,9 +246,8 @@ def _endpoint(row, expected, source):
     if slot and signals.get("execution_observed"):
         endpoint["matched_image"] = signals.get("matched_image")
     active = execution.get("ipsr")
-    exceptions = {3: "HardFault", 4: "MemManage", 5: "BusFault", 6: "UsageFault"}
-    if active in exceptions:
-        endpoint["exception"] = exceptions[active]
+    if active in FAULT_EXCEPTION_NAMES:
+        endpoint["exception"] = FAULT_EXCEPTION_NAMES[active]
         fault = (execution.get("fault_timing") or {}).get("fault_first_active") or {}
         if fault.get("exception") == active and fault.get("source") == "interrupt_begin":
             endpoint["exception_entry"] = source.resolve_pc(fault.get("pc"))
