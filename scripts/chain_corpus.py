@@ -1025,7 +1025,7 @@ def replay_classification(
     if ever_passed or prior_outcome == "pass":
         return "fails_again_after_passing"
     if prior_signature:
-        compared_current = current_signature
+        compared_current = [current_signature]
         prior_version = previous.get("signature_version")
         is_legacy_signature = (
             prior_version is None
@@ -1047,6 +1047,13 @@ def replay_classification(
             adjusted = dict(current_signature)
             if "affected_paths" not in prior_signature:
                 adjusted.pop("affected_paths", None)
+            compared_current = []
+            if prior_version is None:
+                # Row-level finding_codes entered the stored signature before
+                # signature_version was recorded, so an unversioned signature
+                # may have been stored with or without them. Either form of
+                # the current signature identifies the same failure.
+                compared_current.append(dict(adjusted))
             if current_row is not None:
                 legacy_sig = result_signature(
                     current_row, expected_outcome, signature_version=1
@@ -1057,8 +1064,12 @@ def replay_classification(
                     adjusted.pop("finding_codes", None)
             elif "finding_codes" not in prior_signature:
                 adjusted.pop("finding_codes", None)
-            compared_current = adjusted
-        if canonical(prior_signature) != canonical(compared_current):
+            compared_current.append(adjusted)
+        prior_canonical = canonical(prior_signature)
+        if all(
+            prior_canonical != canonical(candidate)
+            for candidate in compared_current
+        ):
             return "fails_differently"
     return "fails_the_same_way"
 

@@ -1324,6 +1324,16 @@ or a `Changelog: none` line in the PR description or commit message).
   profiles were refused with `slot ... lies outside every memory region` since
   the check was added. Slots beyond every registered peripheral are still
   refused.
+- Classified a chain-corpus replay as `fails_the_same_way` when an entry
+  without `signature_version` stores row-level `finding_codes` in its signature
+  and the failure is unchanged (`replay_classification` in
+  `scripts/chain_corpus.py`). The comparison stripped row-level codes from the
+  current signature for every unversioned entry, so entries recorded after
+  those codes joined the signature and before `signature_version` existed
+  replayed as `fails_differently`, failed `error_on_different_failure`, and
+  never gained a version. An unversioned stored signature now matches the
+  current one with or without row-level codes, and the entry is rewritten with
+  the current `signature_version`.
 - Took the chain-corpus and shard-delta write lock (`_target_lock` in
   `scripts/chain_corpus.py`) as an exclusive `flock` on the directory that
   holds the file instead of on a file under the per-user temp lock directory,

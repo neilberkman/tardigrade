@@ -190,7 +190,10 @@ current derivation); when replaying an older unversioned entry, signature
 comparison restricts the current signature to the components computed by the
 legacy derivation (leaving out `affected_paths` and row-level `finding_codes`
 when absent from the stored signature) and writes the refreshed signature and
-`signature_version` for subsequent full comparisons. `summary.chain_corpus` also
+`signature_version` for subsequent full comparisons. An unversioned entry may
+have been stored with or without row-level `finding_codes`, so it is the same
+failure when its stored signature equals the current one in either form.
+`summary.chain_corpus` also
 exposes canonical `entries_approximate` and `entries_not_found` counts
 (enforced under `--require-complete-state-search`, alongside
 `entries_deferred == 0` unless `--allow-deferred-corpus-replay` is passed). Replay classification is:

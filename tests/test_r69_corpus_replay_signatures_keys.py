@@ -308,6 +308,68 @@ def test_item471_legacy_unversioned_signature_compat_and_version_upgrade() -> No
     assert replay_classification(legacy_with_other_code, "fail", sig) == "fails_differently"
 
 
+def test_unversioned_signature_recorded_with_row_level_codes_replays_as_same_failure() -> None:
+    trace = _same_target_trace(["stable"])
+    key = trace[0]
+    eid = entry_id([key])
+    replay_row = _replay_row([key], outcome="hard_fault", entry=eid)
+    replay_row["corpus_replay_step"] = True
+    replay_row["fault_class"] = "unrecoverable"
+    replay_row["finding_codes"] = ["torn_word_read"]
+
+    # Record the failure as a discovery, then drop signature_version: entries
+    # written after row-level finding_codes joined the signature and before
+    # signature_version existed hold this signature with no version.
+    discovery_row = copy.deepcopy(replay_row)
+    del discovery_row["corpus_replay_step"]
+    del discovery_row["corpus_replay"]
+    recorded, _ = update_corpus(empty_corpus(), [discovery_row], [])
+    (entry,) = recorded["entries"]
+    assert entry["id"] == eid
+    assert entry["signature"]["finding_codes"] == ["torn_word_read"]
+    assert entry.pop("signature_version") == chain_corpus.SIGNATURE_VERSION
+    base = dict(empty_corpus(), entries=[entry])
+    record = {
+        "entry_id": eid,
+        "status": "replayed",
+        "previous_outcome": "fail",
+        "resolved_keys": [key],
+        "resolutions": [{"status": "exact", "observed_key": key}],
+    }
+    policy = {"error_on_different_failure": True}
+
+    # Unsharded update: the same failure, and the entry gains the version.
+    updated, summary = update_corpus(base, [replay_row], [record])
+    assert summary["classifications"] == {"fails_the_same_way": 1}
+    assert corpus_policy_failure(
+        summary, policy, [record], entries=base["entries"]
+    ) is None
+    (stored,) = updated["entries"]
+    assert stored["signature"] == entry["signature"]
+    assert stored["signature_version"] == chain_corpus.SIGNATURE_VERSION
+
+    # Shard delta publication applies the same comparison.
+    delta = chain_corpus.make_delta(base, [replay_row], [record])
+    published, publication = chain_corpus.publish_deltas(
+        base, [delta], policy=policy
+    )
+    assert publication["status"] == "published"
+    assert published["entries"] == updated["entries"]
+
+    # A changed or missing row-level code is still a different failure.
+    for codes in (["ecc_uncorrectable"], None):
+        changed_row = copy.deepcopy(replay_row)
+        if codes is None:
+            del changed_row["finding_codes"]
+        else:
+            changed_row["finding_codes"] = codes
+        _, changed_summary = update_corpus(base, [changed_row], [record])
+        assert changed_summary["classifications"] == {"fails_differently": 1}
+        assert corpus_policy_failure(
+            changed_summary, policy, [record], entries=base["entries"]
+        ) == "fails differently"
+
+
 # ---------------------------------------------------------------------------
 # Item 470: First-cut key selection failure before corpus replay
 # ---------------------------------------------------------------------------
