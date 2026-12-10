@@ -29751,7 +29751,9 @@ def _build_trace_replay_power_loss_snapshot(
                 _trace_replay_write_value(
                     flash_bytes, int(flash_off), int(torn_value), int(width)
                 )
-                if _live_uncorr:
+                # An untouched cut does not rewrite the unit: a mark it
+                # already carried stays, as in the MRAM peripheral models.
+                if _live_uncorr and mram_torn_word != 'untouched':
                     _w_start = int(flash_off)
                     _w_end = _w_start + int(width)
                     _live_uncorr = set(

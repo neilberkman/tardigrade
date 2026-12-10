@@ -203,7 +203,7 @@ def test_mram_corrupted_mode_matches_deterministically_and_changes_data():
     [
         ("half", bytes(range(8)) + b"\xEE" * 8, False),
         ("half_retain", bytes(range(8)) + bytes(range(0xA8, 0xB0)), False),
-        ("untouched", bytes(range(0xA0, 0xB0)), False),
+        ("untouched", bytes(range(0xA0, 0xB0)), True),
         ("erased", b"\xEE" * 16, False),
         ("programmed", bytes(range(16)), False),
         ("uncorrectable", bytes(range(0xA0, 0xB0)), True),
@@ -236,6 +236,114 @@ def test_mram_power_loss_modes_apply_to_one_16_byte_program(
     else:
         assert raw(result) == expected
     assert (("nvm", 0) in result.uncorrectable_words) is marked
+
+
+# Uncorrectable marks after a power-loss program cut of one MRAM unit, as
+# CustomMemoryFaultTracker, MappedMRAMTracker and NVMemory leave them: only an
+# untouched cut keeps a mark the unit already carried, only an uncorrectable
+# cut sets one, every other mode rewrites the unit and drops it.
+MRAM_PROGRAM_CUT_MARK_ON_CUT_UNIT = {
+    "half": {"marked_before": False, "clean_before": False},
+    "half_retain": {"marked_before": False, "clean_before": False},
+    "untouched": {"marked_before": True, "clean_before": False},
+    "erased": {"marked_before": False, "clean_before": False},
+    "programmed": {"marked_before": False, "clean_before": False},
+    "uncorrectable": {"marked_before": True, "clean_before": True},
+    "corrupted": {"marked_before": False, "clean_before": False},
+}
+
+
+@pytest.mark.parametrize("mode", sorted(MRAM_PROGRAM_CUT_MARK_ON_CUT_UNIT))
+@pytest.mark.parametrize("marked_before", [True, False])
+def test_mram_program_cut_marks_follow_the_peripheral_models(mode, marked_before):
+    before = bytes(range(0xA0, 0xB8))
+    marks = [16] + ([8] if marked_before else [])
+    state = PersistentState.from_bytes(before, uncorrectable_words=marks)
+    result = apply_interrupted_operation(
+        state,
+        write(offset=8, value=0x0706050403020100, width=8),
+        backend_kind="mram",
+        torn_word_mode=mode,
+        erase_fill=0xEE,
+        corruption_seed=0x1234,
+    )
+
+    expected_on_cut_unit = MRAM_PROGRAM_CUT_MARK_ON_CUT_UNIT[mode][
+        "marked_before" if marked_before else "clean_before"
+    ]
+    assert (("nvm", 8) in result.uncorrectable_words) is expected_on_cut_unit
+    # A mark on another unit is never touched by the cut.
+    assert ("nvm", 16) in result.uncorrectable_words
+    if mode == "untouched":
+        assert raw(result) == before
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_marks"),
+    [
+        # Units 8 and 12 are the first half of the erased span, 16 and 20 the
+        # second half, 28 lies outside it.
+        ("untouched", {8, 20, 28}),
+        ("erased", {28}),
+        ("programmed", {28}),
+        ("corrupted", {28}),
+        ("half", {20, 28}),
+        ("half_retain", {20, 28}),
+        ("uncorrectable", {8, 12, 16, 20, 28}),
+    ],
+)
+def test_mram_erase_cut_marks_follow_the_peripheral_models(mode, expected_marks):
+    state = PersistentState.from_bytes(
+        bytes(range(32)), uncorrectable_words=(8, 20, 28)
+    )
+    result = apply_interrupted_operation(
+        state,
+        erase(offset=8, size=16),
+        fault_type="interrupted_erase",
+        backend_kind="mram",
+        torn_word_mode=mode,
+        erase_fill=0xEE,
+        corruption_seed=0x1234,
+        program_unit=4,
+    )
+
+    assert {offset for _region, offset in result.uncorrectable_words} == expected_marks
+
+
+def test_multi_sector_atomicity_clears_marks_in_the_erased_half_and_neighbor_quarter():
+    state = PersistentState.from_bytes(
+        bytes(range(48)), uncorrectable_words=(8, 20, 24, 28, 40)
+    )
+    result = apply_interrupted_operation(
+        state,
+        erase(offset=8, size=16),
+        fault_type="multi_sector_atomicity",
+        backend_kind="mram",
+        torn_word_mode="uncorrectable",
+        erase_fill=0xEE,
+        program_unit=4,
+    )
+
+    # Half of the span [8, 16) and a quarter of the next span [24, 28) are erased.
+    assert {offset for _region, offset in result.uncorrectable_words} == {20, 28, 40}
+    assert raw(result)[8:16] == b"\xEE" * 8
+    assert raw(result)[24:28] == b"\xEE" * 4
+
+
+def test_flash_untouched_program_cut_clears_the_mark_like_the_flash_model():
+    # STM32L4FlashController clears the double-word's mark on every program
+    # cut except an uncorrectable one.
+    before = bytes(range(0xA0, 0xB0))
+    for mode, marked in (("untouched", False), ("fixed", False), ("uncorrectable", True)):
+        state = PersistentState.from_bytes(before, uncorrectable_words=(8,))
+        result = apply_interrupted_operation(
+            state,
+            write(offset=8, value=0, width=8),
+            backend_kind="fast",
+            torn_word_mode=mode,
+        )
+        assert raw(result) == before
+        assert (("nvm", 8) in result.uncorrectable_words) is marked, mode
 
 
 def test_flash_power_loss_leaves_target_write_untouched():

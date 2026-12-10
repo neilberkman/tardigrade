@@ -81,6 +81,7 @@ def _replay_builder_namespace(
     base_addr: int = 0x10000000,
     torn_mode: str = "half",
     explicit_flash_torn: bool = False,
+    inherited_marks: tuple = (),
 ) -> Dict[str, Any]:
     class FakeBackendData:
         ProgramUnitSize = program_unit
@@ -112,7 +113,7 @@ def _replay_builder_namespace(
         ),
         "_get_calibration_op_pc": lambda _ft, _idx: None,
         "_get_calibration_op_call_context": lambda _ft, _idx: None,
-        "_snapshot_mram_uncorrectable_offsets": lambda: [],
+        "_snapshot_mram_uncorrectable_offsets": lambda: list(inherited_marks),
         "_mram_uncorrectable_target": lambda: None,
         "_require_mram_uncorrectable_support": lambda: None,
         "_require_torn_word_support": lambda: None,
@@ -286,6 +287,80 @@ def test_wide_unit_erase_and_program_replay_matches_reference(
         assert bytes(snap_bytes) == bytes(expected_state.region("nvm").materialize())
         expected_uncorr = sorted(int(off) for _r, off in expected_state.uncorrectable_words)
         assert uncorr_offsets == expected_uncorr
+
+
+# Marks left on the cut unit / erased span by the MRAM peripheral models
+# (CustomMemoryFaultTracker, MappedMRAMTracker, NVMemory), written out from
+# their rules rather than computed by the code under test.
+_MRAM_PROGRAM_CUT_KEEPS_INHERITED_MARK = {
+    "half": False,
+    "half_retain": False,
+    "untouched": True,
+    "erased": False,
+    "programmed": False,
+    "uncorrectable": True,
+    "corrupted": False,
+}
+_MRAM_ERASE_CUT_MARKS_IN_SPAN = {
+    # Inherited marks sit on the first unit (32) and the last unit (56) of the
+    # 32-byte span [32, 64); units are 8 bytes.
+    "half": [56],
+    "half_retain": [56],
+    "untouched": [32, 56],
+    "erased": [],
+    "programmed": [],
+    "uncorrectable": [32, 40, 48, 56],
+    "corrupted": [],
+}
+
+
+@pytest.mark.parametrize("torn_mode", sorted(_MRAM_PROGRAM_CUT_KEEPS_INHERITED_MARK))
+def test_replayed_mram_cuts_handle_inherited_marks_like_the_peripheral_models(
+    torn_mode: str,
+) -> None:
+    flash_size = 96
+    base_addr = 0x10000000
+    initial = bytearray((0x20 + i) & 0xFF for i in range(flash_size))
+    storage = bytearray(initial)
+    write_trace = [
+        (1, 8, _make_wide_value(8, 0x41), 8),
+        (2, 16, _make_wide_value(8, 0x51), 8),
+    ]
+    erase_trace = [(32, 2, 32)]
+    # 8 and 16 are programmed by the trace, 32 and 56 lie in the erased span,
+    # 80 is never touched.
+    inherited = (8, 16, 32, 56, 80)
+    ns = _replay_builder_namespace(
+        storage=storage,
+        write_trace=write_trace,
+        erase_trace=erase_trace,
+        program_unit=8,
+        backend_kind="mram",
+        base_addr=base_addr,
+        torn_mode=torn_mode,
+        inherited_marks=inherited,
+    )
+
+    # Program cut on the second write: the first write completed and cleared
+    # the mark on 8; the erase has not started.
+    out = ns["_build_trace_replay_power_loss_snapshot"](
+        1, "w", base_addr, flash_size, 32, 0x00
+    )
+    assert out[2] is True
+    expected = [32, 56, 80]
+    if _MRAM_PROGRAM_CUT_KEEPS_INHERITED_MARK[torn_mode]:
+        expected = [16] + expected
+    assert out[10] == expected
+    if torn_mode == "untouched":
+        assert bytes(out[1][16:24]) == bytes(initial[16:24])
+
+    # Erase cut: both writes completed and cleared 8 and 16.
+    storage[:] = initial
+    out = ns["_build_trace_replay_erase_snapshot"](
+        0, "e", base_addr, flash_size, 32, 0x00
+    )
+    assert out[2] is True
+    assert out[5] == _MRAM_ERASE_CUT_MARKS_IN_SPAN[torn_mode] + [80]
 
 
 # ---------------------------------------------------------------------------

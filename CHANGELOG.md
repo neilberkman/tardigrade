@@ -1536,6 +1536,14 @@ or a `Changelog: none` line in the PR description or commit message).
   atomically renamed over the cache file (logged as `cache=replaced`), and a
   cached assembly is now written and fsynced under a temporary name before it
   becomes visible under the cache name.
+- An `mram_torn_word: untouched` program cut now keeps an uncorrectable mark the
+  cut unit already carried in MRAM trace replay
+  (`_build_trace_replay_power_loss_snapshot` in
+  `scripts/run_runtime_fault_sweep.py`) and in computed recovery states
+  (`apply_interrupted_operation` in `scripts/recovery_state.py`), matching
+  `CustomMemoryFaultTracker`, `MappedMRAMTracker`, and `NVMemory`. Both
+  previously cleared the mark, so a replayed or computed cut state differed
+  from the live one and the marked word read back without a bus error.
 - `summary.runtime_sweep.trace_replay_cross_check` and
   `report["trace_replay_cross_check"]`
   (`evaluate_replay_cross_check_summary` in `scripts/replay_cross_check.py`)
