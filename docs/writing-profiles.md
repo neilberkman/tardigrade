@@ -1163,6 +1163,8 @@ fault_sweep:
 
 In `evaluation_mode: execute`, `max_writes: auto` runs the firmware once during calibration and counts NVM writes. In `evaluation_mode: state`, `max_writes: auto` derives the write count from slot geometry (`exec.size // write_granularity`) without running the firmware. Set a fixed number if you know it. `max_writes_cap` (default 100000) is a safety limit: writes after `max_writes_cap` are not cut, and when truncation occurs the report names it in `summary.runtime_sweep.writes_cap`, sets `summary.has_warnings: true`, and appends a warning suffix to the verdict.
 
+`max_writes` and `max_writes_cap` bound the write indices the sweep enumerates. A cut that `swap_progress` or `security_state_erase` takes from the clean trace, or that a multi-fault stage names, can lie past both. It interrupts the write its index names all the same: cut `N` lets writes `1..N` of that boot complete and interrupts write `N + 1`, in trace replay and in a live run alike. A cut index past the last write of the boot does not fire.
+
 When `max_step_limit` is omitted, Tardigrade derives it at runtime from
 `run_duration` and the emulated CPU's `PerformanceInMips`, with two-times
 headroom and enough room for the runner's four-second control floor. An
@@ -1871,7 +1873,12 @@ without a comparison is listed under `missing_cuts` in
 `summary.runtime_sweep.trace_replay_cross_check`, like any other selected cut
 that recorded no cross-check.
 
-The live check also records the actual write and erase prefix. If it differs
+The live check also records the actual write and erase prefix. Replay, the
+live cut and this comparison take the writes that precede a cut from one rule
+(`completed_writes_before_cut` in `scripts/recovery_state.py`): a write cut
+`N` follows writes `1..N` and interrupts write `N + 1`, at any index, including
+one past `max_writes` or `max_writes_cap`; an erase cut follows the writes its
+erase recorded in `writes_at_this_point`. If the live prefix differs
 from calibration before the cut, the error says that pre-cut execution
 diverged and names the first differing operation. Otherwise a state mismatch
 names the first differing address or uncorrectable word and gives the replayed

@@ -3,7 +3,10 @@
 
 from pathlib import Path
 import ast
+import base64
 import json
+import os
+import struct
 import sys
 import textwrap
 
@@ -36,7 +39,7 @@ from writeback_reconstruction import reconstruct_committed_snapshot  # noqa: E40
 RUNTIME_PATH = ROOT / "scripts" / "run_runtime_fault_sweep.py"
 
 
-def _runtime_functions(*names):
+def _runtime_functions(*names, namespace=None):
     tree = ast.parse(RUNTIME_PATH.read_text(encoding="utf-8"))
     functions = [
         node
@@ -44,7 +47,7 @@ def _runtime_functions(*names):
         if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names
     ]
     assert {node.name for node in functions} == set(names)
-    namespace = {}
+    namespace = {} if namespace is None else namespace
     exec(
         compile(ast.Module(body=functions, type_ignores=[]), str(RUNTIME_PATH), "exec"),
         namespace,
@@ -620,6 +623,97 @@ def test_runtime_wires_checks_into_native_python_erase_and_writeback_paths():
     assert calls("run_execute_fault", "writeback_strip_uncommitted_from_snapshot")
 
 
+def test_runtime_takes_the_write_prefix_of_every_cut_from_one_rule():
+    tree = ast.parse(RUNTIME_PATH.read_text(encoding="utf-8"))
+    functions = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+    }
+
+    def calls(function_name, called_name):
+        return any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == called_name
+            for node in ast.walk(functions[function_name])
+        )
+
+    # Every builder of a replayed cut state, and the native stop index.
+    for builder in (
+        "_build_trace_replay_power_loss_snapshot",
+        "_build_trace_replay_write_fault_snapshot",
+        "_build_trace_replay_erase_snapshot",
+        "_erase_cut_write_trace_shortfall",
+        "_computed_erase_cross_check_state",
+        "run_trace_replay_fault_native",
+        "run_trace_replay_fault",
+        "writeback_apply_to_trace_snapshot",
+        "_native_writeback_replay",
+    ):
+        assert calls(builder, "completed_writes_before_cut"), builder
+
+    def assigns(statement, name):
+        return [
+            node
+            for node in ast.walk(statement)
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == name
+                for target in node.targets
+            )
+        ]
+
+    # Every live write cut: the armed write is the one after the completed
+    # prefix, and nothing reassigns it on the way to arm_fault.
+    armed = []
+    for function in functions.values():
+        for node in ast.walk(function):
+            for body in (
+                getattr(node, "body", None),
+                getattr(node, "orelse", None),
+                getattr(node, "finalbody", None),
+            ):
+                if not isinstance(body, list):
+                    continue
+                for position, statement in enumerate(body):
+                    call = getattr(statement, "value", None)
+                    if not (
+                        isinstance(statement, ast.Expr)
+                        and isinstance(call, ast.Call)
+                        and isinstance(call.func, ast.Name)
+                        and call.func.id == "arm_fault"
+                    ):
+                        continue
+                    index = call.args[0]
+                    assert isinstance(index, ast.Name), function.name
+                    start = max(
+                        earlier
+                        for earlier in range(position)
+                        if isinstance(body[earlier], ast.Assign)
+                        and assigns(body[earlier], index.id)
+                    )
+                    sources = [
+                        ast.unparse(assign.value)
+                        for statement in body[start:position]
+                        for assign in assigns(statement, index.id)
+                    ]
+                    armed.append((function.name, sources))
+    assert sorted(name for name, _sources in armed) == [
+        "_arm_multi_fault_stage",
+        "_debug_prepare_and_arm_cut",
+        "run_cascading_fault",
+        "run_execute_fault",
+        "run_phase2_fault",
+        "run_phase2_fault",
+        "run_phase2_fault_chain",
+    ]
+    for name, sources in armed:
+        assert len(sources) == 1, (name, sources)
+        assert "completed_writes_before_cut('write', " in sources[0], (name, sources)
+        assert sources[0].endswith(" + 1"), (name, sources)
+
+
 def test_live_cross_check_validates_interrupted_operation_fields_in_untouched_mode():
     """Item 186 AT1, AT2, AT3: live cross-check rejects mismatched or missing interrupted op even when retained bytes match."""
     ns = _runtime_functions("_evaluate_replay_cross_check_live_cut")
@@ -815,6 +909,7 @@ def _execute_fault_cross_check_harness():
             row["fault_class"] = "incomplete"
         return row
 
+    ns.update(_runtime_helper_imports("recovery_state"))
     ns.update(
         {
             "_time": _FakeTime(),
@@ -1652,3 +1747,332 @@ expect:
 
 
 
+# The first operations of a calibration export, in the tuples calibration holds
+# before it writes the trace CSVs: (write_index, flash_offset, value, width,
+# pc) and (erase_index, flash_offset, writes_at_this_point, erase_size, pc).
+_CALIBRATION_WRITES = (
+    (1, 483288, 4294967042, 4, 0x00003F16),
+    (2, 483280, 37200, 4, 0x00003F16),
+    (3, 483312, 4086678135, 4, 0x00003F16),
+    (4, 483316, 2146423392, 4, 0x00003F16),
+    (5, 483320, 256922165, 4, 0x00003F16),
+    (6, 483324, 2155460140, 4, 0x00003F16),
+    (7, 470992, 4294967041, 4, 0x00003F16),
+    (8, 470996, 4294967041, 4, 0x00003F16),
+    (9, 471000, 4294967041, 4, 0x00003F16),
+    (10, 471004, 4294967041, 4, 0x00003F16),
+    (11, 24576, 454742019, 4, 0x00003F16),
+    (12, 24580, 459257602, 4, 0x00003F16),
+    (13, 24584, 673903373, 4, 0x00003F16),
+)
+_CALIBRATION_ERASES = (
+    (1, 479232, 0, 4096, 0x00003F3C),
+    (2, 475136, 0, 4096, 0x00003F3C),
+    (3, 471040, 0, 4096, 0x00003F3C),
+    (4, 466944, 0, 4096, 0x00003F3C),
+    (5, 962560, 6, 4096, 0x00003F3C),
+    (6, 958464, 6, 4096, 0x00003F3C),
+    (7, 954368, 6, 4096, 0x00003F3C),
+    (8, 950272, 6, 4096, 0x00003F3C),
+    (9, 40960, 6, 4096, 0x00003F3C),
+    (10, 36864, 7, 4096, 0x00003F3C),
+    (11, 32768, 8, 4096, 0x00003F3C),
+    (12, 28672, 9, 4096, 0x00003F3C),
+    (13, 24576, 10, 4096, 0x00003F3C),
+)
+_CALIBRATION_FLASH_SIZE = 0x100000
+_CALIBRATION_PAGE_SIZE = 0x1000
+_SWAP_PROGRESS_PROFILE = (
+    ROOT / "profiles" / "mcuboot_head_move_nrf52_upgrade_multifault_selftest.yaml"
+)
+
+
+class _CalibratedBootFlash:
+    """Fast-flash stand-in that runs the calibrated boot up to an armed write.
+
+    It counts, traces and cuts writes the way the fault tracker does: every
+    write advances TotalWordWrites and is traced, an erase records the write
+    count it begins at, and the write whose count equals FaultAtWordWrite is
+    left unprogrammed while the flash is snapshotted and the boot stops.
+    """
+
+    FlashBaseAddress = 0
+    FlashSize = _CALIBRATION_FLASH_SIZE
+    PageSize = _CALIBRATION_PAGE_SIZE
+    EraseFill = 0xFF
+    _DISARMED = 0x7FFFFFFF
+
+    def __init__(self):
+        self._baseline = bytes(range(256)) * (self.FlashSize // 256)
+        self._image = bytearray(self._baseline)
+        self._write_trace = []
+        self._erase_trace = []
+        self.WriteTraceEnabled = False
+        self.EraseTraceEnabled = False
+        self.armed_at = []
+        self.Flash = self
+        self.reset_counters()
+
+    def restore_baseline(self):
+        self._image = bytearray(self._baseline)
+
+    def reset_counters(self):
+        self.TotalWordWrites = 0
+        self.TotalPageErases = 0
+        self.WriteFaultMode = 0
+        self.FaultAtWordWrite = self._DISARMED
+        self.FaultFired = False
+        self.EraseFaultFired = False
+        self.DriverErrorFired = False
+        self.FaultFlashSnapshot = None
+
+    def __setattr__(self, name, value):
+        if name == "FaultAtWordWrite" and value != self._DISARMED:
+            self.armed_at.append(int(value))
+        object.__setattr__(self, name, value)
+
+    def ReadBytes(self, offset, count):
+        return bytes(self._image[offset : offset + count])
+
+    def WriteBytes(self, offset, data):
+        self._image[offset : offset + len(data)] = bytes(data)
+
+    def WriteTraceClear(self):
+        self._write_trace = []
+
+    def EraseTraceClear(self):
+        self._erase_trace = []
+
+    def WriteTraceToString(self):
+        return "".join(
+            "{}:{}:{}:{}:0x{:08X}\n".format(*record) for record in self._write_trace
+        )
+
+    def EraseTraceToString(self):
+        return "".join(
+            "{}:{}:{}:{}:0x{:08X}\n".format(*record) for record in self._erase_trace
+        )
+
+    def _erase(self, offset, size, pc):
+        self.TotalPageErases += 1
+        if self.EraseTraceEnabled:
+            self._erase_trace.append(
+                (self.TotalPageErases, offset, self.TotalWordWrites, size, pc)
+            )
+        self._image[offset : offset + size] = bytes([self.EraseFill]) * size
+
+    def run_calibrated_boot(self):
+        erases = list(_CALIBRATION_ERASES)
+        for _index, offset, value, width, pc in _CALIBRATION_WRITES:
+            while erases and erases[0][2] == self.TotalWordWrites:
+                _erase_index, erase_offset, _writes_at, size, erase_pc = erases.pop(0)
+                self._erase(erase_offset, size, erase_pc)
+            self.TotalWordWrites += 1
+            if self.WriteTraceEnabled:
+                self._write_trace.append(
+                    (self.TotalWordWrites, offset, value, width, pc)
+                )
+            if self.TotalWordWrites == self.FaultAtWordWrite:
+                self.FaultFired = True
+                self.FaultFlashSnapshot = bytes(self._image)
+                return {"reason": "fault_fired"}
+            self._image[offset : offset + width] = value.to_bytes(width, "little")
+        for _erase_index, erase_offset, _writes_at, size, erase_pc in erases:
+            self._erase(erase_offset, size, erase_pc)
+        return {"reason": "vtor_captured"}
+
+
+def _write_calibration_trace_files(directory):
+    """Write the calibration rows to CSV with the statements the export uses."""
+    from writeback_reconstruction import erase_trace_csv_header, write_trace_csv_header
+
+    def fmt_u32(value):
+        return "0x{:08X}".format(int(value) & 0xFFFFFFFF)
+
+    trace_csv = directory / "result_trace.csv"
+    with open(trace_csv, "w") as handle:
+        handle.write(write_trace_csv_header(has_width=True, has_pc=True) + "\n")
+        for write_idx, flash_off, value, width, pc in _CALIBRATION_WRITES:
+            handle.write(
+                "{},{},{},{},{}\n".format(write_idx, flash_off, value, width, fmt_u32(pc))
+            )
+    writer = _runtime_functions("_write_calibration_erase_trace_artifacts")
+    writer.update(
+        {
+            "erase_trace_csv_header": erase_trace_csv_header,
+            "fmt_u32": fmt_u32,
+            "struct": struct,
+            "os": os,
+        }
+    )
+    erase_csv = directory / "result_erase_trace.csv"
+    writer["_write_calibration_erase_trace_artifacts"](
+        str(erase_csv), list(_CALIBRATION_ERASES), True
+    )
+    return trace_csv, erase_csv
+
+
+def _calibrated_boot_harness(tmp_path, max_writes_cap):
+    """The replay builders, live cut and cross-check over a calibrated boot."""
+    harness = _execute_fault_cross_check_harness()
+    ns = harness["ns"]
+    trace_csv, erase_csv = _write_calibration_trace_files(tmp_path)
+    device = _CalibratedBootFlash()
+    ns.update(_runtime_helper_imports("writeback_reconstruction"))
+    _runtime_functions(
+        "get_total_writes",
+        "get_total_erases",
+        "arm_fault",
+        "_enable_replay_cross_check_live_trace",
+        "_finish_replay_cross_check_live_trace",
+        "parse_write_trace_map",
+        "parse_erase_trace_map",
+        "_replay_cross_check_expected_traces",
+        "load_trace_data",
+        "load_erase_trace_data",
+        "_writeback_legacy_trace_width",
+        "_writeback_flash_size",
+        "_validated_writeback_trace",
+        "_validated_erase_trace",
+        "_parse_trace_replay_cross_check_cuts",
+        "_trace_replay_read_value",
+        "_trace_replay_write_value",
+        "_trace_replay_erase_region",
+        "_erase_cut_write_trace_shortfall",
+        "EraseCutWriteTraceError",
+        "_build_trace_replay_power_loss_snapshot",
+        namespace=ns,
+    )
+    ns.update(
+        {
+            "os": os,
+            "json": json,
+            "base64": base64,
+            "backend": {"kind": "fast", "data": device},
+            "max_writes_cap": max_writes_cap,
+            "trace_file_path": str(trace_csv),
+            "erase_trace_file_path": str(erase_csv),
+            "program_trace_file_path": "",
+            "trace_data_loaded": None,
+            "erase_trace_loaded": None,
+            "_validated_trace_data_loaded": None,
+            "torn_word_explicit": False,
+            "to_clr_bytes": bytes,
+            "flash_geometry": lambda: (device.FlashBaseAddress, device.FlashSize),
+            "_replay_storage_geometry": lambda: (
+                device.FlashBaseAddress,
+                device.FlashSize,
+                device.PageSize,
+                device.EraseFill,
+            ),
+            "_require_mram_torn_word_support": lambda: None,
+            "restore_phase1_baseline": device.restore_baseline,
+            "reset_nvmc_for_sweep": device.reset_counters,
+            "run_until_done": lambda *_a, **_kw: device.run_calibrated_boot(),
+            "was_fault_injected": lambda: device.FaultFired,
+        }
+    )
+    ns["trace_data_loaded"] = ns["load_trace_data"](str(trace_csv))
+    ns["erase_trace_loaded"] = ns["load_erase_trace_data"](str(erase_csv))
+    return ns, device, trace_csv, erase_csv
+
+
+def _replay_and_cross_check_write_cut(ns, device, fault_at, fault_type):
+    """Rebuild one write cut from the traces and cross-check it live."""
+    device.restore_baseline()
+    replay_bytes = ns["_build_trace_replay_power_loss_snapshot"](
+        fault_at,
+        fault_type,
+        device.FlashBaseAddress,
+        device.FlashSize,
+        device.PageSize,
+        device.EraseFill,
+    )[1]
+    return ns["_run_replay_cross_check_live_cut"](
+        fault_at, fault_type, bytes(replay_bytes), (), "python"
+    )
+
+
+def test_swap_progress_cut_past_max_writes_cap_is_cut_live_where_it_is_replayed(
+    tmp_path,
+):
+    from fault_plan import CalibrationInputs, build_fault_plan
+
+    # A bounded sweep: max_writes and max_writes_cap cover the first writes,
+    # and swap_progress still plans its boundary from the whole clean trace.
+    max_writes_cap = 4
+    ns, device, trace_csv, erase_csv = _calibrated_boot_harness(
+        tmp_path, max_writes_cap
+    )
+    profile = load_profile(_SWAP_PROGRESS_PROFILE)
+    profile.fault_sweep.max_writes_cap = max_writes_cap
+    plan = build_fault_plan(
+        profile,
+        CalibrationInputs(
+            max_writes=max_writes_cap,
+            total_erases=len(_CALIBRATION_ERASES),
+            trace_file=str(trace_csv),
+            erase_trace_file=str(erase_csv),
+        ),
+        quick=True,
+        repo_root=ROOT,
+    )
+    planned = list(zip(plan.fault_points, plan.fault_types_list))
+    assert planned == [(0, "w"), (2, "w"), (3, "w"), (6, "w:sp")]
+    selection = plan.trace_replay_cross_check_plan
+    assert selection["mode"] == "interval_with_later_cut_fallback"
+    assert selection["program"] == [0, 6]
+    ns["trace_replay_cross_check_every"] = (
+        profile.fault_sweep.trace_replay_cross_check_every
+    )
+    # The selection reaches the runtime as the audit encodes it.
+    ns["trace_replay_cross_check_cuts"] = ns["_parse_trace_replay_cross_check_cuts"](
+        base64.b64encode(
+            json.dumps(
+                {"program": selection["program"], "erase": selection["erase"]},
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).decode("ascii")
+    )
+
+    statuses = {}
+    for fault_at, fault_type in planned:
+        status = _replay_and_cross_check_write_cut(ns, device, fault_at, fault_type)
+        if status is not None:
+            statuses[fault_at] = status
+
+    assert sorted(statuses) == [0, 6]
+    assert statuses[6]["cut"] == {"kind": "write", "index": 6, "fault_type": "w:sp"}
+    # The live cut interrupts the write the replay stops before: write
+    # fault_at + 1, with the fault_at writes before it complete and traced.
+    for fault_at, status in statuses.items():
+        assert status["checked"] is True, status
+        assert status["live_fault_injected"] is True, status
+        assert status.get("first_difference") is None, status
+        assert status["matched"] is True, status
+        assert status["live_trace_writes"] == fault_at + 1
+    assert statuses[6]["live_trace_erases"] == 9
+    assert device.armed_at == [1, 7]
+
+
+def test_every_write_cut_of_a_calibrated_boot_is_cut_live_where_it_is_replayed(
+    tmp_path,
+):
+    ns, device, _trace_csv, _erase_csv = _calibrated_boot_harness(tmp_path, 4)
+    ns["trace_replay_cross_check_every"] = 1
+    ns["trace_replay_cross_check_cuts"] = None
+
+    for fault_at in range(len(_CALIBRATION_WRITES)):
+        status = _replay_and_cross_check_write_cut(ns, device, fault_at, "w")
+        assert status["matched"] is True, status
+        assert status["live_trace_writes"] == fault_at + 1
+    assert device.armed_at == list(range(1, len(_CALIBRATION_WRITES) + 1))
+
+    # A cut index past the last write of the boot does not fire at another write.
+    status = _replay_and_cross_check_write_cut(
+        ns, device, len(_CALIBRATION_WRITES), "w"
+    )
+    assert status["matched"] is False
+    assert status["live_fault_injected"] is False
+    assert status["error_kind"] == "live_cut_not_injected"

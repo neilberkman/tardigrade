@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from fault_plan import CalibrationInputs, build_fault_plan  # noqa: E402
 from profile_loader import load_profile  # noqa: E402
+from recovery_state import completed_writes_before_cut  # noqa: E402
 
 
 def _load_phase2_fault(namespace: dict) -> None:
@@ -226,6 +227,7 @@ class _Phase2Runtime:
             "phase2_time_slice": "0.01",
             "phase2_wall_timeout_s": 1.0,
             "max_writes_cap": 100,
+            "completed_writes_before_cut": completed_writes_before_cut,
             "fault_points": [0, 1],
             "_WRITE_FAULT_MODE": {"w": 0},
             "_hash_bypass_active": False,

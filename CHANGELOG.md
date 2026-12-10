@@ -1483,6 +1483,26 @@ or a `Changelog: none` line in the PR description or commit message).
   `group_size_hint` never reached the corpus and every later run failed the
   same way. The count now leaves such a replay out in the audit report and in
   the `merge-state-search` report. Without the option the count is unchanged.
+- A write cut whose index lies past `fault_sweep.max_writes_cap` is now
+  injected live at the write its index names
+  (`scripts/run_runtime_fault_sweep.py`). Such cuts come from `swap_progress`
+  or `security_state_erase` boundaries in a bounded sweep, from later
+  multi-fault stages, and from phase-2, cascading and debug-session cuts. Live
+  injection armed write `max_writes_cap + 1` instead and kept the requested
+  index on the row, while trace replay rebuilt the state at the requested
+  index. The sampled live cross-check of such a replayed cut therefore failed
+  with `pre_cut_execution_diverged` (`live pre-cut execution diverged from
+  calibration`) and the campaign ended `FAIL — campaign incomplete: 1
+  infrastructure error(s)`, as
+  `profiles/mcuboot_head_move_nrf52_upgrade_multifault_selftest.yaml` did once
+  the default selection added the last planned cut; a cut that ran live only
+  was judged at write `max_writes_cap + 1` under the requested index. Trace
+  replay, live injection and the cross-check now take the writes that precede a
+  cut from one function, `completed_writes_before_cut` in
+  `scripts/recovery_state.py`. A cut index past the last write of the boot does
+  not fire and is reported as before (`fault_index_beyond_total`, or a
+  retargeted or skipped multi-fault stage). Command, I2C and OTP fault indices
+  keep their `max_writes_cap` bound.
 - The pre-Renode slot check (`scripts/platform_repl.py`) no longer refuses a
   profile whose slots sit in a storage model it has no entry for, such as one
   compiled from `extra_peripherals`: any peripheral registered on the system

@@ -38,6 +38,7 @@ from fault_classification import (  # noqa: E402
     result_recovered_after_failure,
 )
 from profile_loader import ExpectConfig, load_profile  # noqa: E402
+from recovery_state import completed_writes_before_cut  # noqa: E402
 
 
 RUNTIME_PATH = SCRIPTS / "run_runtime_fault_sweep.py"
@@ -1028,6 +1029,7 @@ class RecoveryWriteTrackingGateTests(unittest.TestCase):
                 "_I2C_WIRE_CODE_TO_FAULT_TYPE": {},
                 "_OTP_WIRE_CODES": frozenset(),
                 "max_writes_cap": 32,
+                "completed_writes_before_cut": completed_writes_before_cut,
                 "boot_cycles": 2,
                 "phase2_wall_timeout_s": 5.0,
                 "phase2_time_slice": "0.02",

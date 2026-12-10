@@ -24855,10 +24855,11 @@ def run_execute_fault(
         #   'd' write_disturb (4), 'l' wear_leveling_corruption (5),
         #   'g' driver_error (6), 'x' rc_injection (reuses mode 3).
         write_mode = _WRITE_FAULT_MODE.get(fault_base, 0)
+        # Arm the write after the completed ones, whatever the index: trace
+        # replay stops before that same write, and the live cross-check
+        # compares the two.
         base_writes = get_total_writes()
-        arm_at = base_writes + fault_at + 1
-        if arm_at > base_writes + max_writes_cap:
-            arm_at = base_writes + max_writes_cap + 1
+        arm_at = base_writes + completed_writes_before_cut('write', fault_at) + 1
         expected_backend_fault_index = arm_at
         log('fp={} phase1_step write_arm_at={} mode={}'.format(fault_at, arm_at, write_mode))
         arm_fault(arm_at, write_fault_mode=write_mode)
@@ -25606,9 +25607,7 @@ def run_cascading_fault(write_fault_at, erase_fault_at):
     reset_nvmc_for_sweep()
 
     base_writes = get_total_writes()
-    arm_at = base_writes + write_fault_at + 1
-    if arm_at > base_writes + max_writes_cap:
-        arm_at = base_writes + max_writes_cap + 1
+    arm_at = base_writes + completed_writes_before_cut('write', write_fault_at) + 1
     arm_fault(arm_at)
     disarm_erase_fault()
 
@@ -26233,9 +26232,7 @@ def run_phase2_fault_chain(cuts, cross_check_expected=None, diagnostic=None):
             arm_erase_fault(base_ops + cut_at + 1)
             disarm_write_fault()
         else:
-            arm_at = base_ops + cut_at + 1
-            if cut_index == 0 and arm_at > base_ops + max_writes_cap:
-                arm_at = base_ops + max_writes_cap + 1
+            arm_at = base_ops + completed_writes_before_cut('write', cut_at) + 1
             arm_fault(arm_at, write_fault_mode=0)
             disarm_erase_fault()
 
@@ -26601,9 +26598,7 @@ def run_phase2_fault(p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type=
     else:
         write_mode = _WRITE_FAULT_MODE.get(p1_fault_type, 0)
         base_writes = get_total_writes()
-        arm_at = base_writes + p1_fault_at + 1
-        if arm_at > base_writes + max_writes_cap:
-            arm_at = base_writes + max_writes_cap + 1
+        arm_at = base_writes + completed_writes_before_cut('write', p1_fault_at) + 1
         arm_fault(arm_at, write_fault_mode=write_mode)
         disarm_erase_fault()
 
@@ -26888,7 +26883,7 @@ def run_phase2_fault(p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type=
     else:
         write_mode = _WRITE_FAULT_MODE.get(p2_fault_type, 0)
         base_writes = get_total_writes()
-        arm_at = base_writes + p2_fault_at + 1
+        arm_at = base_writes + completed_writes_before_cut('write', p2_fault_at) + 1
         arm_fault(arm_at, write_fault_mode=write_mode)
         disarm_erase_fault()
 
@@ -27406,9 +27401,7 @@ def _arm_multi_fault_stage(code, fault_at):
         disarm_fault()
         return _arm_read_bit_flip(fault_at)['skip_reason']
     base_writes = get_total_writes()
-    arm_at = base_writes + fault_at + 1
-    if arm_at > base_writes + max_writes_cap:
-        arm_at = base_writes + max_writes_cap + 1
+    arm_at = base_writes + completed_writes_before_cut('write', fault_at) + 1
     arm_fault(arm_at, write_fault_mode=_WRITE_FAULT_MODE.get(code, 0))
     disarm_erase_fault()
     return None
@@ -36736,9 +36729,7 @@ def _debug_prepare_and_arm_cut(
     fault_base = _base_fault_type_code(code)
     write_mode = _WRITE_FAULT_MODE.get(fault_base, 0)
     base_writes = get_total_writes()
-    arm_at = base_writes + cut_at + 1
-    if cut_index == 0 and arm_at > base_writes + max_writes_cap:
-        arm_at = base_writes + max_writes_cap + 1
+    arm_at = base_writes + completed_writes_before_cut('write', cut_at) + 1
     arm_fault(arm_at, write_fault_mode=write_mode)
     disarm_erase_fault()
     return arm_meta

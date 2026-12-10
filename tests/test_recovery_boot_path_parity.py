@@ -19,7 +19,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from recovery_explanation import explain_recovery_failures  # noqa: E402
-from recovery_state import PersistentState  # noqa: E402
+from recovery_state import PersistentState, completed_writes_before_cut  # noqa: E402
 
 SWEEP_PATH = SCRIPTS / "run_runtime_fault_sweep.py"
 POWER_RESET_CS_PATH = ROOT / "peripherals" / "PowerResetDomain.cs"
@@ -507,6 +507,7 @@ def test_computed_source_and_live_recovery_boots_share_identical_hook_sequence_a
             "phase2_time_slice": "0.01",
             "phase2_wall_timeout_s": 5.0,
             "max_writes_cap": 100,
+            "completed_writes_before_cut": completed_writes_before_cut,
             "tracking_start_address_config": 0,
             "recovery_tracking_start_address": None,
             "phase2_state_search": {"enabled": True, "max_cuts": 1},
