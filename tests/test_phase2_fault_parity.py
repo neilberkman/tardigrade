@@ -14,7 +14,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "scripts" / "run_runtime_fault_sweep.py"
-PROFILE = ROOT / "profiles" / "nxboot_style_update_phase2fault.yaml"
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from fault_plan import CalibrationInputs, build_fault_plan  # noqa: E402
@@ -1108,8 +1107,20 @@ def test_state_search_refuses_incomplete_mram_program_provenance(
         namespace["_state_search_preflight"]()
 
 
-def test_nxboot_controller_profile_plans_nine_state_mode_two_cut_points() -> None:
-    profile = load_profile(PROFILE)
+def test_controller_state_mode_plans_nine_two_cut_points(tmp_path: Path) -> None:
+    base = ROOT / "profiles" / "naive_bare_copy.yaml"
+    path = tmp_path / "controller_state_phase2.yaml"
+    path.write_text(
+        f"base_profile: {base}\n"
+        "name: controller_state_phase2\n"
+        "fault_sweep:\n"
+        "  phase2_fault:\n"
+        "    enabled: true\n"
+        "    fault_types: [power_loss]\n"
+        "    max_points: 12\n",
+        encoding="utf-8",
+    )
+    profile = load_profile(path, repo_root=ROOT)
     plan = build_fault_plan(
         profile,
         CalibrationInputs(max_writes=profile.fault_sweep.max_writes),

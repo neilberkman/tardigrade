@@ -33,6 +33,8 @@ from fault_plan import CalibrationInputs, build_fault_plan
 from peripheral_sources import platform_description_files, strip_repl_comments
 from profile_loader import ProfileError, load_profile
 from renode_runner import CalibrationResult
+from trace_utils import flash_base_for_profile
+from writeback_reconstruction import write_trace_csv_header
 
 
 # ---------------------------------------------------------------------------
@@ -354,3 +356,45 @@ def test_vector_recovery_examples_request_the_single_live_write_cut(profile_path
         assert plan.fault_types_list == ["w"]
 
     assert profile.fault_sweep.torn_word == "untouched"
+
+
+def test_nxboot_erase_profile_cuts_the_firmware_word_erase(tmp_path: Path) -> None:
+    profile = load_profile(ROOT / "profiles/nxboot_style_update_erase_fault.yaml", repo_root=ROOT)
+    assert profile.fault_sweep.evaluation_mode == "execute"
+    assert profile.flash_backend == "mramTracker"
+    assert set(profile.memory.slots) == {"exec", "staging", "tertiary"}
+    assert profile.fault_sweep.max_writes == "auto"
+    assert profile.fault_sweep.fault_types == ["power_loss"]
+    assert profile.fault_sweep.quick_use_heuristic is True
+    staging = profile.memory.slots["staging"].base
+    assert profile.fault_sweep.heuristic_config.critical_regions == [(staging, staging + 16)]
+    assert profile.expect.should_find_issues is False
+
+    flash_base = flash_base_for_profile(profile, ROOT)
+    rows = [write_trace_csv_header(has_width=True)]
+    header_cuts = set()
+    for name in ("tertiary", "exec", "staging"):
+        base = profile.memory.slots[name].base
+        for offset in range(0, 32, 4):
+            if name == "staging" and offset < 16:
+                header_cuts.add(len(rows) - 1)
+            rows.append(f"{len(rows)},{base + offset - flash_base},0xffffffff,4")
+    trace = tmp_path / "program.csv"
+    trace.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    calibration = CalibrationInputs(max_writes=len(rows) - 1, trace_file=str(trace))
+
+    plan = build_fault_plan(profile, calibration, quick=True)
+    assert header_cuts <= set(plan.fault_points)
+    assert len(plan.fault_points) <= profile.fault_sweep.heuristic_config.target_points
+    assert set(plan.fault_types_list or ["w"]) == {"w"}
+
+
+def test_nxboot_phase2_profile_plans_two_cuts_for_executed_recovery() -> None:
+    profile = load_profile(ROOT / "profiles/nxboot_style_update_phase2fault.yaml", repo_root=ROOT)
+    assert profile.fault_sweep.evaluation_mode == "execute"
+    assert profile.flash_backend == "mramTracker"
+    assert set(profile.memory.slots) == {"exec", "staging", "tertiary"}
+    assert profile.fault_sweep.max_writes == "auto"
+    assert profile.expect.should_find_issues is False
+    plan = build_fault_plan(profile, CalibrationInputs(max_writes=30), quick=True)
+    assert "p2:0:0:w:w" in plan.fault_types_list
