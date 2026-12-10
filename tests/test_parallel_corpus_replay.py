@@ -22,6 +22,7 @@ from chain_corpus import corpus_text, entry_id, update_corpus  # noqa: E402
 from concurrent_state_search import run_concurrent_state_search  # noqa: E402
 from profile_loader import RecoveryStateSearchConfig  # noqa: E402
 from recovery_state import PersistentState, apply_completed_operation  # noqa: E402
+from test_chain_corpus import point_budget_stopped_boot  # noqa: E402
 
 
 FLASH_BASE = 0x10100000
@@ -127,7 +128,9 @@ class _ParallelReplayWorker:
         events: list,
         events_lock: threading.Lock,
         startup_delay_s: float = 0.0,
+        boot_fn=None,
     ) -> None:
+        self._boot_fn = boot_fn or _deterministic_corpus_boot
         self.worker_id = int(worker_id)
         self.worker_dir = td_path / f"w_{worker_id}"
         self.worker_dir.mkdir(exist_ok=True)
@@ -241,7 +244,7 @@ class _ParallelReplayWorker:
                 delay = float(self._delay_fn(self.worker_id, chain_copy, generation, corpus_replay))
                 if delay > 0:
                     time.sleep(delay)
-                res, ops, base = _deterministic_corpus_boot(state, chain_copy, generation)
+                res, ops, base = self._boot_fn(state, chain_copy, generation)
                 end_t = time.monotonic()
                 with self._events_lock:
                     self._events.append({
@@ -296,6 +299,7 @@ def _run_corpus_search(
     replay_max_wall_time_s: float | None = None,
     peer_startup_delay_s: float = 0.0,
     determinism_preflight: int = 1,
+    boot_fn=None,
 ):
     initial = _initial_state()
     cal_ops = _make_calibration_ops()
@@ -349,6 +353,7 @@ def _run_corpus_search(
                 events=events,
                 events_lock=events_lock,
                 startup_delay_s=0.0 if wid == 0 else peer_startup_delay_s,
+                boot_fn=boot_fn,
             )
 
         with mock.patch(
@@ -576,3 +581,101 @@ def test_peer_admitted_mid_replay_joins_parallel_corpus_replay_and_wall_cap_defe
     assert any(
         r["status"] in ("deferred", "budget_exhausted") for r in corp_cap["records"]
     )
+
+
+def _first_cut_zero_boot_stopped_once_by_point_budget():
+    """Boot model whose first boot of the cut at write 0 is stopped by the point budget.
+
+    The stopped boot reports only the first of its two recovery writes. Every
+    later boot, of that cut or any other, runs to its end.
+    """
+    lock = threading.Lock()
+    boots_of_cut_zero = [0]
+
+    def boot(state, chain, generation):
+        result, ops, base = _deterministic_corpus_boot(state, chain, generation)
+        if generation == 1 and int(chain[0]["operation_index"]) == 0:
+            with lock:
+                boots_of_cut_zero[0] += 1
+                stopped = boots_of_cut_zero[0] == 1
+            if stopped:
+                return dict(result, **point_budget_stopped_boot()), ops[:1], base
+        return result, ops, base
+
+    return boot
+
+
+def test_replay_stopped_by_point_budget_is_incomplete_and_its_prefix_boot_is_not_reused() -> None:
+    k0 = _key("cal_write_0", 0, 0)
+    k0_a = _key("rec1_0_a", 128, 0)
+    k0_b = _key("rec1_0_b", 256, 1)
+    k1 = _key("cal_write_1", 16, 1)
+    k1_a = _key("rec1_1_a", 144, 0)
+    entries = [
+        _make_entry([k0, k0_b]),   # first-cut boot stopped before the write of its second cut
+        _make_entry([k0, k0_a]),   # same first cut: boots it again instead of reusing that boot
+        _make_entry([k1, k1_a]),   # independent chain, replayed after the stopped entry
+    ]
+    base_corpus = {"schema_version": 1, "entries": list(entries), "retired": []}
+
+    def _no_delay(_wid, _chain, _gen, _is_replay):
+        return 0.0
+
+    def _snapshot(num_workers):
+        rows, events = _run_corpus_search(
+            num_workers=num_workers,
+            corpus_entries=entries,
+            delay_fn=_no_delay,
+            max_new_states=200,
+            boot_fn=_first_cut_zero_boot_stopped_once_by_point_budget(),
+        )
+        summary = rows[0]["recovery_state_search_summary"]
+        corp = summary["corpus"]
+        updated, update = update_corpus(base_corpus, rows, corp["records"])
+        replay_rows = [
+            (
+                tuple(c["operation_index"] for c in r["recovery_state_search"]["chain"]["cuts"]),
+                r["boot_outcome"],
+                r["corpus_replay"]["entry_id"],
+                r["corpus_replay"]["final"],
+            )
+            for r in rows
+            if r.get("corpus_replay_step")
+        ]
+        return {
+            "complete": summary["complete"],
+            "stopped_reason": summary["stopped_reason"],
+            "records": corp["records"],
+            "counts": (
+                corp["entries_replayed"], corp["entries_not_found"], corp["entries_deferred"],
+            ),
+            "replay_boots": corp["replay_boots"],
+            "prefix_boots_reused": corp["prefix_boots_reused"],
+            "replay_rows": replay_rows,
+            "classifications": update["classifications"],
+            "corpus_yaml": corpus_text(updated),
+        }
+
+    serial = _snapshot(1)
+
+    stopped, sibling, independent = serial["records"]
+    assert (stopped["status"], stopped.get("reason")) == ("budget_exhausted", "point_budget_exceeded")
+    assert stopped["resolved_keys"] == [k0]
+    assert sibling["status"] == independent["status"] == "replayed"
+    assert serial["counts"] == (2, 0, 1)
+    # Write 0 is cut twice: once for the stopped entry and again for its sibling.
+    assert serial["prefix_boots_reused"] == 0
+    assert serial["replay_boots"] == 5
+    assert serial["replay_rows"] == [
+        ((0,), "timeout", entries[0]["id"], False),
+        ((0,), "success", entries[1]["id"], False),
+        ((0, 0), "no_boot", entries[1]["id"], True),
+        ((1,), "no_boot", entries[2]["id"], False),
+        ((1, 0), "no_boot", entries[2]["id"], True),
+    ]
+    assert serial["classifications"]["incomplete_replay"] == 1
+    assert "not_found" not in serial["classifications"]
+    assert (serial["complete"], serial["stopped_reason"]) == (False, "point_budget_exceeded")
+
+    assert _snapshot(2) == serial
+    assert _snapshot(3) == serial

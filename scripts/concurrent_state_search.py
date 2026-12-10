@@ -55,6 +55,7 @@ from recovery_checkpoint import (
     write_checkpoint_json,
 )
 from recovery_search import (
+    POINT_BUDGET_REPLAY_REASON,
     RecoverySearchError,
     RecoveryStateExplorer,
     SearchWallTimeReached,
@@ -795,6 +796,7 @@ class ConcurrentBootCoordinator:
                 "steps": [],
                 "commit_cut": 0,
                 "final_result": None,
+                "replay_wall_time_exhausted": False,
             })
 
         prefix_cache: Dict[Any, Dict[str, Any]] = {}
@@ -956,6 +958,10 @@ class ConcurrentBootCoordinator:
                 wid, result, raw_ops, trace_base = self._completed.pop(dispatch_key)
                 boot_elapsed_s = self._completed_boot_s.pop(dispatch_key, 0.0)
                 normalized_ops = explorer._normalize_trace(raw_ops)
+                # A boot the point budget cut off has a truncated trace: the
+                # entry's next cut is not resolved in it and no other entry
+                # reuses it as its prefix.
+                budget_truncated = explorer._result_timed_out_by_point_budget(result)
                 est["steps"].append({
                     "kind": "booted",
                     **step_info,
@@ -964,12 +970,15 @@ class ConcurrentBootCoordinator:
                     "operations": normalized_ops,
                     "trace_base": trace_base,
                     "boot_elapsed_s": boot_elapsed_s,
+                    "point_budget_exceeded": budget_truncated,
                 })
                 est["operations"] = normalized_ops
                 est["trace_base"] = trace_base
                 est["chain"] = step_info["chain"]
                 est["next_cut"] = step_info["cut_index"] + 1
                 est["pending_step"] = None
+                if budget_truncated and not step_info["is_final_cut"]:
+                    est["next_cut"] = est["expected_cuts"]
                 est["status"] = (
                     "finished"
                     if est["next_cut"] >= est["expected_cuts"]
@@ -978,7 +987,7 @@ class ConcurrentBootCoordinator:
                 pk = step_info["prefix_key"]
                 if prefix_dedup_enabled and pk is not None:
                     prev_cached = prefix_cache.get(pk)
-                    should_cache = (
+                    should_cache = not budget_truncated and (
                         prev_cached is None
                         or (step_info["needs_trace"] and not prev_cached["has_trace"])
                         or (
@@ -1032,6 +1041,13 @@ class ConcurrentBootCoordinator:
                                     if w_est["next_cut"] >= w_est["expected_cuts"]
                                     else "ready_to_resolve"
                                 )
+                            elif budget_truncated and not blocked_by_earlier_claim:
+                                # The boot this entry waited for is not reused.
+                                # It resolves the cut again and boots the
+                                # prefix itself (or waits on an earlier entry
+                                # that now does).
+                                w_est["pending_step"] = None
+                                w_est["status"] = "ready_to_resolve"
                             else:
                                 still_waiting.append(w_est)
                         if still_waiting:
@@ -1095,6 +1111,7 @@ class ConcurrentBootCoordinator:
                                 "speculative_boots_discarded"
                             ] += 1
                             step["discarded"] = True
+                            est["replay_wall_time_exhausted"] = True
                             est["commit_cut"] = len(est["steps"])
                             made_progress = True
                             break
@@ -1103,6 +1120,7 @@ class ConcurrentBootCoordinator:
                         step["chain"],
                         (step["result"], step["operations"], step["trace_base"]),
                         elapsed_s=step["boot_elapsed_s"],
+                        has_deeper_cut=not step["is_final_cut"],
                     )
                     self._per_worker[step["worker_id"]]["boots_committed"] += 1
                     prefix_resolutions = copy.deepcopy(record["resolutions"])
@@ -1125,6 +1143,12 @@ class ConcurrentBootCoordinator:
                     est["final_result"] = committed_result
                     est["commit_cut"] += 1
                     made_progress = True
+                    if step["point_budget_exceeded"] and not step["is_final_cut"]:
+                        # The entry has no complete replay in this run.
+                        record["status"] = "budget_exhausted"
+                        record["reason"] = POINT_BUDGET_REPLAY_REASON
+                        explorer.summary["corpus"]["entries_deferred"] += 1
+                        break
 
                 entry_done = (
                     record["status"] in ("not_found", "budget_exhausted")
@@ -1162,7 +1186,7 @@ class ConcurrentBootCoordinator:
                     ):
                         explorer.summary["corpus"]["entries_approximate"] += 1
                 records.append(record)
-                if record["status"] == "budget_exhausted":
+                if est["replay_wall_time_exhausted"]:
                     defer_entries(
                         all_entries[commit_ordinal + 1:], "replay_wall_time_limit"
                     )

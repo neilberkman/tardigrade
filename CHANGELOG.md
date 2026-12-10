@@ -1480,6 +1480,22 @@ or a `Changelog: none` line in the PR description or commit message).
   `scripts/profile_schema.py` (rendered in `docs/writing-profiles.md`): the
   reference listed `after_cut` and `after_repeat` with no default, while the
   loader accepts only `final` and `fault_snapshot` and defaults to `final`.
+- Applied the `--point-budget-s` state-search guards to corpus replay boots
+  (`_commit_corpus_boot` / `_replay_corpus` in `scripts/recovery_search.py`,
+  `run_parallel_corpus_replay` in `scripts/concurrent_state_search.py`,
+  `update_corpus` in `scripts/chain_corpus.py`). A replay boot stopped by the
+  point budget had its truncated recovery trace expanded by exploration and
+  used to resolve the entry's next cut, so the search reported `complete: true`
+  and a multi-cut entry was recorded as `not_found` ("The write this cut
+  landed on no longer happens") and counted toward retirement. The truncated
+  trace is no longer expanded, an entry stopped before its last cut gets a
+  `status: budget_exhausted` record with `reason: point_budget_exceeded`
+  (counted in `entries_deferred`, graded `incomplete_replay`, history
+  unchanged, with its own stderr warning), its stopped boot is not reused as a
+  shared prefix by other entries on one or several workers, and the search
+  reports `stopped_reason: point_budget_exceeded` (also in place of
+  `replay_complete`). `point_budget_exceeded` is now listed in
+  `STOPPED_REASONS` and `docs/chain-corpus.md`.
 - Kept the previous journal-format state-search checkpoint loadable while a
   resumed search writes its first save to the same checkpoint path
   (`IncrementalCheckpointWriter` in `scripts/recovery_checkpoint.py`). Each

@@ -371,7 +371,7 @@ Recovery chain-corpus replay, policy, and update summary.
 | `skipped_reason` | string \\| null | `stable` | no | — | Reason corpus replay was skipped before execution (for example first_cut_selection_error). |
 | `entries_available` | integer | `stable` | no | — | Active corpus and seed entries available to replay. |
 | `entries_replayed` | integer | `stable` | no | — | Active corpus entries replayed in this run. |
-| `entries_deferred` | integer | `stable` | no | — | Active corpus entries deferred by replay limits. |
+| `entries_deferred` | integer | `stable` | no | — | Active corpus entries without a complete replay in this run: deferred by replay limits, or stopped by the point budget before their last cut. |
 | `entries_approximate` | integer | `stable` | no | — | Replayed entries resolved via approximate key matching. |
 | `entries_not_found` | integer | `stable` | no | — | Replayed entries whose keys were not found. |
 | `entries_recorded` | integer | `diagnostic` | no | — | Entries recorded in merged shard corpus output. |

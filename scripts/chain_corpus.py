@@ -87,6 +87,10 @@ DEFERRED_REPLAY_REASONS = (
     "replay_wall_time_limit",
 )
 
+# ``reason`` of a ``budget_exhausted`` replay record whose boot before the
+# entry's last cut was cut off by the per-boot point budget.
+POINT_BUDGET_REPLAY_REASON = "point_budget_exceeded"
+
 SKIPPED_SIBLING_REASONS = (
     "audit_not_passed",
     "firmware_mismatch",
@@ -1453,6 +1457,25 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         }:
             # A replay budget made no complete observation for this entry.
             # Keep its committed identity and all historical fields unchanged.
+            if (
+                record.get("status") == "budget_exhausted"
+                and record.get("reason") == POINT_BUDGET_REPLAY_REASON
+            ):
+                # A replay boot before the last cut was cut off by the point
+                # budget, so the later cuts were never resolved. That is an
+                # incomplete replay, not evidence that a cut is gone.
+                classification = "incomplete_replay"
+                classifications[classification] = classifications.get(
+                    classification, 0
+                ) + 1
+                details.append({
+                    "entry_id": entry_id_value,
+                    "classification": classification,
+                    "previous_outcome": record.get("previous_outcome"),
+                    "current_outcome": "incomplete",
+                    "reason": POINT_BUDGET_REPLAY_REASON,
+                    "resolutions": copy.deepcopy(record.get("resolutions") or []),
+                })
             continue
         resolutions = copy.deepcopy(record.get("resolutions") or [])
         entry = active.get(entry_id_value)
