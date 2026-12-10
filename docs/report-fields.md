@@ -183,6 +183,8 @@ Aggregated fault-sweep counters, integrity checks, control baseline, and diagnos
 | `failure_outcomes` | object | `stable` | no | — | Count of failing points by effective_outcome. |
 | `fault_type_points` | object | `stable` | no | — | Total returned points by fault_type. |
 | `fault_type_issue_points` | object | `stable` | no | — | Issue points by fault_type. |
+| `fault_type_issue_reasons` | object | `diagnostic` | no | — | Issue reason counts by fault_type (the per-type split of issue_reasons). |
+| `fault_type_issue_breakdown` | object | `diagnostic` | no | — | Issue category counts by fault_type (the per-type split of issue_breakdown). |
 | `fault_type_bricks` | object | `diagnostic` | no | — | Brick points by fault_type. |
 | `operation_kind_points` | object | `stable` | no | — | Total returned points by operation_kind. |
 | `operation_kind_issue_points` | object | `stable` | no | — | Issue points by operation_kind. |

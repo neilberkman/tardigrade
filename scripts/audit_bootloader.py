@@ -71,9 +71,12 @@ from audit_report import (
     compute_verdict,
     finalize_runtime_sweep_summary,
     git_metadata,
+    non_ignored_issue_counts,
+    normalize_expect_fault_type,
     ownership_plan_for_report,
     qualify_ownership_verdict,
     report_skip_reasons,
+    required_issue_reasons_missing,
     summarize_runtime_sweep,
 )
 from recovery_checkpoint import (
@@ -788,6 +791,20 @@ def _multi_component_verdict(
     unreliable_points = 0
     control_failures: List[str] = []
     total_planned = 0
+    # expect.ignored_issue_fault_types and expect.required_issue_reasons apply
+    # as in a single-component audit: issue points of an ignored fault type do
+    # not gate the verdict, and required reasons are counted over the rest.
+    ignored_fault_types = (
+        getattr(profile.expect, "ignored_issue_fault_types", None) or ()
+    )
+    ignored_set = {
+        normalize_expect_fault_type(item)
+        for item in ignored_fault_types
+        if str(item or "").strip()
+    }
+    component_ignored_points = 0
+    ignored_by_type: Dict[str, int] = {}
+    counted_reasons: Optional[Dict[str, int]] = {}
     component_profiles = {
         component.name: component.to_profile_config(profile)
         for component in profile.multi_component.components
@@ -830,7 +847,16 @@ def _multi_component_verdict(
                 name
             )
         total_planned += component_planned
-        issue_points += int(summary.get("issue_points", summary.get("bricks", 0)) or 0)
+        counted = non_ignored_issue_counts(summary, ignored_fault_types)
+        issue_points += int(counted["issue_points"])
+        component_ignored_points += int(counted["ignored_issue_points"])
+        for fault_type, count in counted["ignored_by_type"].items():
+            ignored_by_type[fault_type] = ignored_by_type.get(fault_type, 0) + int(count)
+        if counted["issue_reasons"] is None:
+            counted_reasons = None
+        elif counted_reasons is not None:
+            for reason, count in counted["issue_reasons"].items():
+                counted_reasons[reason] = counted_reasons.get(reason, 0) + int(count or 0)
         unreliable_points += sum(
             int(summary.get(key, 0) or 0)
             for key in (
@@ -870,6 +896,23 @@ def _multi_component_verdict(
         )
     else:
         canonical_issue_points = int(canonical_issue_points or 0)
+        if ignored_set:
+            combined_rows = result.get("combined_results")
+            if isinstance(combined_rows, list):
+                # The union count is per combined point; drop the points
+                # whose injected fault type is ignored.
+                ignored_union_points = sum(
+                    1
+                    for row in combined_rows
+                    if isinstance(row, dict)
+                    and row.get("security_issue") is True
+                    and normalize_expect_fault_type(row.get("fault_type")) in ignored_set
+                )
+            else:
+                ignored_union_points = component_ignored_points
+            canonical_issue_points = max(
+                0, canonical_issue_points - ignored_union_points
+            )
     control_security_issue_points = int(
         combined.get("control_security_issue_points", 0) or 0
     )
@@ -891,6 +934,18 @@ def _multi_component_verdict(
         )
     if expectation_requires_findings(profile.expect) and not found_issues:
         return "FAIL — expected to find multi-component issues but found none"
+    if expectation_requires_findings(profile.expect):
+        missing_reasons = required_issue_reasons_missing(
+            getattr(profile.expect, "required_issue_reasons", None), counted_reasons
+        )
+        if len(missing_reasons) == 1:
+            return "FAIL — required issue reason {} not found".format(
+                missing_reasons[0]
+            )
+        if missing_reasons:
+            return "FAIL — required issue reasons not found: {}".format(
+                ", ".join(missing_reasons)
+            )
     if (
         not is_exploratory_expectation(profile.expect)
         and not profile.expect.should_find_issues
@@ -898,6 +953,14 @@ def _multi_component_verdict(
     ):
         return "FAIL — found {} component issues".format(
             canonical_issue_points
+        )
+    if not found_issues and component_ignored_points > 0:
+        return "PASS — 0 non-ignored issue points ({} ignored)".format(
+            ", ".join(
+                "{} {}".format(count, fault_type)
+                for fault_type, count in sorted(ignored_by_type.items())
+            )
+            or component_ignored_points
         )
     return "PASS"
 

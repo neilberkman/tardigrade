@@ -3287,14 +3287,25 @@ def summarize_runtime_sweep(
             fault_type_issue_counts[ft_name] = fault_type_issue_counts.get(ft_name, 0) + 1
             if op_kind is not None:
                 operation_kind_issue_counts[op_kind] = operation_kind_issue_counts.get(op_kind, 0) + 1
+    # Reasons and categories are also kept per fault type, so a verdict that
+    # excludes ``expect.ignored_issue_fault_types`` can count every figure
+    # over the same non-ignored points.
+    fault_type_issue_reason_counts: Dict[str, Dict[str, int]] = {}
+    fault_type_issue_breakdown: Dict[str, Dict[str, int]] = {}
     for r in failures:
         eff_out, _ = _effective_boot_result(r)
         if eff_out != expected_outcome:
             outcome_counts[eff_out] = outcome_counts.get(eff_out, 0) + 1
         fclass = classify_failure_class(r)
         class_counts[fclass] = class_counts.get(fclass, 0) + 1
+        failure_ft_name = _fault_type_label(r.get("fault_type"))
+        type_reasons = fault_type_issue_reason_counts.setdefault(failure_ft_name, {})
         for reason in result_issue_reasons(r, expected_outcome):
             issue_reason_counts[reason] = issue_reason_counts.get(reason, 0) + 1
+            type_reasons[reason] = type_reasons.get(reason, 0) + 1
+        failure_category = classify_issue_category(r, expected_outcome) or "other"
+        type_breakdown = fault_type_issue_breakdown.setdefault(failure_ft_name, {})
+        type_breakdown[failure_category] = type_breakdown.get(failure_category, 0) + 1
         if profile:
             categorized_failures.append(
                 categorize_failure(r, total_writes, profile)
@@ -3414,6 +3425,8 @@ def summarize_runtime_sweep(
         "failure_classes": class_counts,
         "fault_type_points": fault_type_counts,
         "fault_type_issue_points": fault_type_issue_counts,
+        "fault_type_issue_reasons": fault_type_issue_reason_counts,
+        "fault_type_issue_breakdown": fault_type_issue_breakdown,
         "fault_type_bricks": fault_type_brick_counts,
         "operation_kind_points": operation_kind_counts,
         "operation_kind_issue_points": operation_kind_issue_counts,
@@ -4487,8 +4500,18 @@ def git_metadata(repo_root: Path) -> Dict[str, str]:
 
 
 def normalize_expect_fault_type(name: Any) -> str:
-    """Normalize a fault type name for ``expect.ignored_issue_fault_types``."""
+    """Normalize a fault type name for ``expect.ignored_issue_fault_types``.
+
+    A result row carries the wire code of its fault, which for some types has
+    an address or parameter suffix (``i:0x8000`` for an instruction skip).
+    Such a code is matched by the label of its base type.
+    """
     value = _fault_type_label(name).strip().lower()
+    if ":" in value:
+        base = value.split(":", 1)[0]
+        base_label = _fault_type_label(base).strip().lower()
+        if base_label != base:
+            value = base_label
     aliases = {
         "phase2_fault": "phase2",
         "phase2": "phase2",
@@ -4497,57 +4520,161 @@ def normalize_expect_fault_type(name: Any) -> str:
     return aliases.get(value, value)
 
 
-def _ignored_issue_stats(
-    sweep_summary: Dict[str, Any],
-    profile_expect: Any,
-) -> Tuple[int, Dict[str, int]]:
-    """Return ``(ignored_count, ignored_by_type)`` for ``ignored_issue_fault_types``."""
-    raw_ignored = getattr(profile_expect, "ignored_issue_fault_types", None)
-    if not raw_ignored:
-        raw_ignored = sweep_summary.get("ignored_issue_fault_types")
-    ignored_set = {
+def _ignored_fault_type_set(ignored_fault_types: Any) -> set:
+    return {
         normalize_expect_fault_type(ft)
-        for ft in (raw_ignored or ())
+        for ft in (ignored_fault_types or ())
         if str(ft or "").strip()
     }
+
+
+def _expect_ignored_fault_types(
+    sweep_summary: Dict[str, Any], profile_expect: Any
+) -> Any:
+    raw_ignored = (
+        profile_expect.get("ignored_issue_fault_types")
+        if isinstance(profile_expect, dict)
+        else getattr(profile_expect, "ignored_issue_fault_types", None)
+    )
+    if not raw_ignored:
+        raw_ignored = sweep_summary.get("ignored_issue_fault_types")
+    return raw_ignored or ()
+
+
+def non_ignored_issue_counts(
+    sweep_summary: Dict[str, Any],
+    ignored_fault_types: Any,
+) -> Dict[str, Any]:
+    """Return the sweep issue counts left after ``ignored_issue_fault_types``.
+
+    Every figure is taken over the same points: the issue points whose fault
+    type is not ignored.  ``issue_reasons`` and ``issue_breakdown`` are
+    ``None`` when points are ignored and the summary does not carry the
+    per-fault-type maps needed to split them; ``bricks`` likewise.
+    """
+    total_issues = int(
+        sweep_summary.get("issue_points", sweep_summary.get("bricks", 0)) or 0
+    )
+    raw_reasons = sweep_summary.get("issue_reasons")
+    raw_breakdown = sweep_summary.get("issue_breakdown")
+    security_bypass_points = int(sweep_summary.get("security_bypass_points", 0) or 0)
+    dos_crash_points = int(sweep_summary.get("dos_crash_points", 0) or 0)
+    dos_recovery_points = int(sweep_summary.get("dos_recovery_points", 0) or 0)
+    counts: Dict[str, Any] = {
+        "ignored_issue_points": 0,
+        "ignored_by_type": {},
+        "issue_points": total_issues,
+        "bricks": int(sweep_summary.get("bricks", 0) or 0),
+        "issue_reasons": dict(raw_reasons) if isinstance(raw_reasons, dict) else {},
+        "issue_breakdown": (
+            dict(raw_breakdown) if isinstance(raw_breakdown, dict) else None
+        ),
+        "security_bypass_points": security_bypass_points,
+        "dos_crash_points": dos_crash_points,
+        "dos_recovery_points": dos_recovery_points,
+        "instruction_skip_points": int(
+            sweep_summary.get(
+                "instruction_skip_points",
+                security_bypass_points + dos_crash_points + dos_recovery_points,
+            )
+            or 0
+        ),
+    }
+    ignored_set = _ignored_fault_type_set(ignored_fault_types)
     if not ignored_set:
-        return 0, {}
+        return counts
+
     ft_issues = sweep_summary.get("fault_type_issue_points")
-    if isinstance(ft_issues, dict):
-        by_type: Dict[str, int] = {}
+    if not isinstance(ft_issues, dict):
+        # A summary without per-type issue counts records only what it
+        # excluded.
+        stored_by_type = sweep_summary.get("ignored_issue_points_by_type")
+        if isinstance(stored_by_type, dict):
+            by_type = {
+                normalize_expect_fault_type(ft): int(cnt or 0)
+                for ft, cnt in stored_by_type.items()
+                if int(cnt or 0) > 0
+            }
+            ignored_points = sum(by_type.values())
+        else:
+            by_type = {}
+            ignored_points = int(sweep_summary.get("ignored_issue_points", 0) or 0)
+        ignored_labels: List[str] = []
+    else:
+        by_type = {}
+        ignored_labels = []
         for ft, count in ft_issues.items():
             norm = normalize_expect_fault_type(ft)
             cnt = int(count or 0)
-            if norm in ignored_set and cnt > 0:
-                by_type[norm] = by_type.get(norm, 0) + cnt
-        return sum(by_type.values()), by_type
-    stored_by_type = sweep_summary.get("ignored_issue_points_by_type")
-    if isinstance(stored_by_type, dict):
-        by_type = {
-            normalize_expect_fault_type(ft): int(cnt or 0)
-            for ft, cnt in stored_by_type.items()
-            if int(cnt or 0) > 0
-        }
-        return sum(by_type.values()), by_type
-    return int(sweep_summary.get("ignored_issue_points", 0) or 0), {}
+            if norm in ignored_set:
+                ignored_labels.append(ft)
+                if cnt > 0:
+                    by_type[norm] = by_type.get(norm, 0) + cnt
+        ignored_points = sum(by_type.values())
+    counts["ignored_issue_points"] = ignored_points
+    counts["ignored_by_type"] = by_type
+    counts["issue_points"] = max(0, total_issues - ignored_points)
+    if "instruction_skip" in ignored_set:
+        # Bypass and denial-of-service severities are assigned to
+        # instruction-skip points only.
+        for key in (
+            "security_bypass_points",
+            "dos_crash_points",
+            "dos_recovery_points",
+            "instruction_skip_points",
+        ):
+            counts[key] = 0
+    if ignored_points <= 0:
+        return counts
+
+    def _without_ignored(totals: Any, per_type: Any) -> Optional[Dict[str, int]]:
+        if not isinstance(totals, dict) or not isinstance(per_type, dict):
+            return None
+        remaining = {str(key): int(value or 0) for key, value in totals.items()}
+        for label in ignored_labels:
+            for key, value in (per_type.get(label) or {}).items():
+                remaining[str(key)] = max(
+                    0, remaining.get(str(key), 0) - int(value or 0)
+                )
+        return remaining
+
+    counts["issue_reasons"] = _without_ignored(
+        raw_reasons, sweep_summary.get("fault_type_issue_reasons")
+    )
+    counts["issue_breakdown"] = _without_ignored(
+        raw_breakdown, sweep_summary.get("fault_type_issue_breakdown")
+    )
+    ft_bricks = sweep_summary.get("fault_type_bricks")
+    if isinstance(ft_bricks, dict):
+        counts["bricks"] = max(
+            0,
+            counts["bricks"]
+            - sum(int(ft_bricks.get(label, 0) or 0) for label in ignored_labels),
+        )
+    else:
+        counts["bricks"] = None
+    return counts
 
 
-def _required_issue_reasons_missing(
-    sweep_summary: Dict[str, Any],
-    profile_expect: Any,
+def required_issue_reasons_missing(
+    required_issue_reasons: Any,
+    issue_reasons: Optional[Dict[str, int]],
 ) -> List[str]:
-    """Return sorted exact ``issue_reasons`` keys required by ``profile_expect`` but absent."""
-    raw_required = getattr(profile_expect, "required_issue_reasons", None) or ()
+    """Return sorted required ``issue_reasons`` keys absent from *issue_reasons*.
+
+    *issue_reasons* is the count over non-ignored issue points (see
+    :func:`non_ignored_issue_counts`).  ``None`` means the reasons of the
+    non-ignored points are unknown, so no required reason is established.
+    """
     required = {
         str(reason).strip()
-        for reason in raw_required
+        for reason in (required_issue_reasons or ())
         if str(reason or "").strip()
     }
     if not required:
         return []
-    issue_reasons = sweep_summary.get("issue_reasons")
     if not isinstance(issue_reasons, dict):
-        issue_reasons = {}
+        return sorted(required)
     return sorted(
         reason for reason in required if int(issue_reasons.get(reason, 0) or 0) <= 0
     )
@@ -4636,7 +4763,6 @@ def compute_verdict(
     sweep_issues = int(
         sweep_summary.get("issue_points", sweep_summary.get("bricks", 0)) or 0
     )
-    sweep_bricks = int(sweep_summary.get("bricks", 0) or 0)
     mf_issues = (
         int(
             multi_fault_summary.get(
@@ -4657,31 +4783,35 @@ def compute_verdict(
         if partial_staging_summary is not None
         else 0
     )
-    total_issues = sweep_issues + mf_issues + ps_issues
-    total_bricks = sweep_bricks + mf_bricks
-    ignored_issue_points, ignored_by_type = _ignored_issue_stats(
-        sweep_summary, profile_expect
+    # Every count printed in the verdict is taken over the issue points whose
+    # fault type is not in expect.ignored_issue_fault_types.
+    counted = non_ignored_issue_counts(
+        sweep_summary, _expect_ignored_fault_types(sweep_summary, profile_expect)
     )
-    effective_sweep_issues = max(0, sweep_issues - ignored_issue_points)
+    ignored_issue_points = int(counted["ignored_issue_points"])
+    ignored_by_type = counted["ignored_by_type"]
+    effective_sweep_issues = int(counted["issue_points"])
+    counted_sweep_bricks = counted["bricks"]
+    total_bricks = (
+        counted_sweep_bricks + mf_bricks if counted_sweep_bricks is not None else None
+    )
     effective_total_issues = effective_sweep_issues + mf_issues + ps_issues
     found_issues = effective_total_issues > 0
     missing_required_reasons = (
-        _required_issue_reasons_missing(sweep_summary, profile_expect)
+        required_issue_reasons_missing(
+            getattr(profile_expect, "required_issue_reasons", None),
+            counted["issue_reasons"],
+        )
         if expectation_requires_findings(profile_expect) and found_issues
         else []
     )
     control_issue_count = int(
         control_summary.get("issue_count", 0)
     )
-    security_bypass_points = int(sweep_summary.get("security_bypass_points", 0))
-    dos_crash_points = int(sweep_summary.get("dos_crash_points", 0))
-    dos_recovery_points = int(sweep_summary.get("dos_recovery_points", 0))
-    instruction_skip_points = int(
-        sweep_summary.get(
-            "instruction_skip_points",
-            security_bypass_points + dos_crash_points + dos_recovery_points,
-        )
-    )
+    security_bypass_points = int(counted["security_bypass_points"])
+    dos_crash_points = int(counted["dos_crash_points"])
+    dos_recovery_points = int(counted["dos_recovery_points"])
+    instruction_skip_points = int(counted["instruction_skip_points"])
 
     resilient_rollbacks = int(sweep_summary.get("resilient_rollbacks", 0))
     invariant_observations = int(sweep_summary.get("invariant_issue_points", 0))
@@ -4704,7 +4834,7 @@ def compute_verdict(
         isinstance(campaign_integrity, dict)
         and campaign_integrity.get("intentional_control_only")
     )
-    issue_breakdown = sweep_summary.get("issue_breakdown") or {}
+    issue_breakdown = counted["issue_breakdown"] or {}
     previous_image_points = int(issue_breakdown.get("previous_image", 0) or 0)
 
     def _append_warnings(text):
@@ -4847,7 +4977,19 @@ def compute_verdict(
                 ", ".join(parts),
             )
             return _append_warnings(verdict)
-        raw_breakdown = sweep_summary.get("issue_breakdown")
+        raw_breakdown = counted["issue_breakdown"]
+        if ignored_issue_points > 0 and not isinstance(raw_breakdown, dict):
+            # The summary cannot say which categories the ignored points fell
+            # in, so only the total is stated.
+            parts_unsplit = []
+            if mf_issues > 0:
+                parts_unsplit.append("{} multi-fault".format(mf_issues))
+            if ps_issues > 0:
+                parts_unsplit.append("{} partial staging".format(ps_issues))
+            verdict = "FAIL \u2014 found {} issue points".format(effective_total_issues)
+            if parts_unsplit:
+                verdict += " ({})".format(", ".join(parts_unsplit))
+            return _append_warnings(verdict)
         if isinstance(raw_breakdown, dict):
             boot_mismatches = int(raw_breakdown.get("boot_mismatch", 0) or 0)
             recovered_after_failure = int(
@@ -4919,10 +5061,15 @@ def compute_verdict(
         ).format(effective_total_issues, ", ".join(parts_fmt))
     elif found_issues:
         if is_exploratory_expectation(profile_expect):
-            verdict = "PASS \u2014 exploratory: {} issue points ({} bricks)".format(
-                effective_total_issues, total_bricks
-            )
-        elif total_bricks > 0:
+            if total_bricks is None:
+                verdict = "PASS \u2014 exploratory: {} issue points".format(
+                    effective_total_issues
+                )
+            else:
+                verdict = "PASS \u2014 exploratory: {} issue points ({} bricks)".format(
+                    effective_total_issues, total_bricks
+                )
+        elif total_bricks:
             verdict = "PASS \u2014 found {} issue points ({} bricks, expected)".format(
                 effective_total_issues, total_bricks
             )

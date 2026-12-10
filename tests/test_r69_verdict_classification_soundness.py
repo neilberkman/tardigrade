@@ -17,7 +17,11 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
-from audit_report import compute_verdict, summarize_runtime_sweep
+from audit_report import (
+    compute_verdict,
+    normalize_expect_fault_type,
+    summarize_runtime_sweep,
+)
 from fault_classification import (
     classify_failure_class,
     is_resilient_rollback,
@@ -671,6 +675,216 @@ def test_item428_ignored_issue_fault_types_enforced_in_summary_and_verdict(tmp_p
     )
     verdict_mixed = compute_verdict(summary_mixed, profile.expect)
     assert verdict_mixed.startswith("FAIL \u2014 found 1 issue points")
+
+
+_EXPECT_KEYS_PROFILE = """
+    schema_version: 1
+    name: expect_issue_keys
+    description: ignored fault types and required issue reasons
+    platform: platforms/cortex_m4_flash_fast.repl
+    bootloader:
+      elf: examples/vulnerable_ota/firmware.elf
+      entry: 0x10000000
+    memory:
+      sram: {{ start: 0x20000000, end: 0x20020000 }}
+      write_granularity: 4
+      slots:
+        exec: {{ base: 0x10000000, size: 0x1000 }}
+        staging: {{ base: 0x10001000, size: 0x1000 }}
+    images:
+      staging: examples/vulnerable_ota/firmware.bin
+    success_criteria:
+      vtor_in_slot: exec
+    semantic_assertions:
+      faulted:
+        semantic_state.ok: true
+    expect:
+{expect}
+"""
+
+
+def _expect_keys_summary(tmp_path: Path, expect_yaml: str, rows: list) -> tuple:
+    profile = load_profile(
+        _write_profile(
+            tmp_path,
+            _EXPECT_KEYS_PROFILE.format(
+                expect=textwrap.indent(textwrap.dedent(expect_yaml).strip(), " " * 6)
+            ),
+        )
+    )
+    annotate_result_checks(rows, profile)
+    summary = summarize_runtime_sweep(
+        rows,
+        total_writes=len(rows) - 1,
+        expected_fault_points=len(rows) - 1,
+        profile=profile,
+        calibration_coverage={"status": "slot_activity", "reason": "ok"},
+    )
+    return profile, summary
+
+
+def _typed_row(fault_at: int, fault_type: str, **kwargs) -> dict:
+    row = _faulted_row(fault_at, semantic_state={"ok": True}, **kwargs)
+    row["fault_type"] = fault_type
+    return row
+
+
+def test_expect_fault_type_matching_uses_the_label_of_a_suffixed_code() -> None:
+    assert normalize_expect_fault_type("i:0x8000") == "instruction_skip"
+    assert normalize_expect_fault_type("i:0x8000:nop") == "instruction_skip"
+    assert normalize_expect_fault_type("tb:0x10:0x20:3") == "timed_bit_corruption"
+    assert normalize_expect_fault_type("instruction_skip") == "instruction_skip"
+    assert normalize_expect_fault_type("w") == "power_loss"
+    assert normalize_expect_fault_type("w:sp") == "swap_progress"
+    assert normalize_expect_fault_type("m:w") == "metadata_power_loss"
+    assert normalize_expect_fault_type("phase2_fault") == "phase2"
+
+
+def test_ignored_instruction_skip_matches_address_suffixed_rows(tmp_path: Path) -> None:
+    rows = (
+        [_clean_control()]
+        + [_typed_row(i, "i:0x8000", boot_outcome="wrong_image") for i in range(3)]
+        + [_typed_row(i, "w") for i in range(3, 6)]
+    )
+    profile, summary = _expect_keys_summary(
+        tmp_path,
+        """
+        should_find_issues: false
+        ignored_issue_fault_types: [instruction_skip]
+        """,
+        rows,
+    )
+    assert summary["issue_points"] == 3
+    assert summary["security_bypass_points"] == 3
+    assert summary["ignored_issue_points"] == 3
+    assert summary["ignored_issue_points_by_type"] == {"instruction_skip": 3}
+    assert compute_verdict(summary, profile.expect) == (
+        "PASS \u2014 0 non-ignored issue points (3 instruction_skip ignored)"
+    )
+
+
+def test_ignored_instruction_skip_bypasses_do_not_shape_a_failing_verdict(
+    tmp_path: Path,
+) -> None:
+    rows = (
+        [_clean_control()]
+        + [_typed_row(i, "i:0x8000", boot_outcome="wrong_image") for i in range(3)]
+        + [_typed_row(i, "w", boot_outcome="no_boot") for i in range(3, 5)]
+        + [_typed_row(5, "w")]
+    )
+    profile, summary = _expect_keys_summary(
+        tmp_path,
+        """
+        should_find_issues: false
+        ignored_issue_fault_types: [instruction_skip]
+        """,
+        rows,
+    )
+    assert summary["issue_points"] == 5
+    assert compute_verdict(summary, profile.expect) == (
+        "FAIL \u2014 found 2 issue points (2 boot mismatches, 0 semantic, 0 invariant)"
+    )
+
+
+@pytest.mark.parametrize(
+    ("expect_yaml", "verdict"),
+    [
+        (
+            """
+            should_find_issues: false
+            ignored_issue_fault_types: [power_loss]
+            """,
+            "FAIL \u2014 found 3 issue points (2 boot mismatches, 1 semantic, 0 invariant)",
+        ),
+        (
+            """
+            should_find_issues: true
+            ignored_issue_fault_types: [power_loss]
+            """,
+            "PASS \u2014 found 3 issue points (2 bricks, expected)",
+        ),
+        (
+            """
+            mode: exploratory
+            ignored_issue_fault_types: [power_loss]
+            """,
+            "PASS \u2014 exploratory: 3 issue points (2 bricks)",
+        ),
+    ],
+)
+def test_every_count_in_a_verdict_excludes_ignored_points(
+    tmp_path: Path, expect_yaml: str, verdict: str
+) -> None:
+    semantic_only = _typed_row(10, "b")
+    semantic_only["semantic_state"] = {"ok": False}
+    rows = (
+        [_clean_control()]
+        + [_typed_row(i, "w", boot_outcome="no_boot") for i in range(8)]
+        + [_typed_row(i, "b", boot_outcome="no_boot") for i in range(8, 10)]
+        + [semantic_only]
+        + [_typed_row(i, "b") for i in range(11, 14)]
+    )
+    profile, summary = _expect_keys_summary(tmp_path, expect_yaml, rows)
+    assert summary["issue_points"] == 11
+    assert summary["bricks"] == 10
+    assert summary["ignored_issue_points"] == 8
+    assert compute_verdict(summary, profile.expect) == verdict
+    assert summary["fault_type_issue_breakdown"] == {
+        "power_loss": {"boot_mismatch": 8},
+        "bit_corruption": {"boot_mismatch": 2, "semantic": 1},
+    }
+
+
+def test_required_issue_reason_is_not_satisfied_by_ignored_points(tmp_path: Path) -> None:
+    semantic_only = _typed_row(5, "b")
+    semantic_only["semantic_state"] = {"ok": False}
+    rows = (
+        [_clean_control()]
+        + [_typed_row(i, "w", boot_outcome="no_boot") for i in range(3)]
+        + [semantic_only]
+        + [_typed_row(i, "b") for i in range(6, 9)]
+    )
+    expect_yaml = """
+        should_find_issues: true
+        ignored_issue_fault_types: [power_loss]
+        required_issue_reasons: [boot_outcome]
+        """
+    profile, summary = _expect_keys_summary(tmp_path, expect_yaml, rows)
+    assert summary["issue_reasons"] == {"boot_outcome": 3, "semantic_assertion": 1}
+    verdict = compute_verdict(summary, profile.expect)
+    assert verdict == "FAIL \u2014 required issue reason boot_outcome not found"
+    assert summary["fault_type_issue_reasons"] == {
+        "power_loss": {"boot_outcome": 3},
+        "bit_corruption": {"semantic_assertion": 1},
+    }
+
+    # The self-test check enforces the same two keys over the same points.
+    st_passed, st_reason = check_verdict(
+        Path("profiles/synthetic.yaml"),
+        {
+            "expect": {
+                "should_find_issues": True,
+                "control_outcome": "success",
+                "allow_semantic_only_issues": True,
+                "ignored_issue_fault_types": ["power_loss"],
+                "required_issue_reasons": ["boot_outcome"],
+            }
+        },
+        {"verdict": verdict, "summary": {"runtime_sweep": summary}},
+        1,
+    )
+    assert st_passed is False
+    assert st_reason == "Missing expected issue reason(s): boot_outcome"
+
+    # A reason carried by a non-ignored point still satisfies the requirement.
+    satisfied = ExpectConfig(
+        should_find_issues=True,
+        ignored_issue_fault_types=["power_loss"],
+        required_issue_reasons=["semantic_assertion"],
+    )
+    assert compute_verdict(summary, satisfied) == (
+        "PASS \u2014 found 1 issue points (expected)"
+    )
 
 
 # ---------------------------------------------------------------------------

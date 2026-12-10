@@ -28,10 +28,21 @@ from audit_bootloader import (  # noqa: E402
     _validate_profile_asset_containment,
     parse_args,
 )
-from fault_inject import FaultResult  # noqa: E402
-from fault_classification import result_issue_reasons  # noqa: E402
+import yaml  # noqa: E402
+
+from audit_report import summarize_runtime_sweep  # noqa: E402
+from fault_inject import FaultResult, classify_multi_component_outcome  # noqa: E402
+from fault_classification import (  # noqa: E402
+    _effective_boot_result,
+    result_issue_reasons,
+)
 from invariants import run_invariants  # noqa: E402
 from profile_loader import load_profile  # noqa: E402
+from result_checks import annotate_result_checks  # noqa: E402
+from sweep import (  # noqa: E402
+    _multi_component_issue_annotation,
+    _multi_component_security_counts,
+)
 
 
 def test_retained_audit_runs_dir_resolves_relative_results_before_renode(
@@ -233,6 +244,254 @@ def test_multi_component_unexpected_component_is_inconclusive() -> None:
     verdict = _multi_component_verdict(result, _profile())
     assert verdict.startswith("INCONCLUSIVE")
     assert "unexpected extra" in verdict
+
+
+def _load_multi_component_profile(tmp_path: Path, expect: dict):
+    data = yaml.safe_load(
+        (ROOT / "profiles/examples/multi_component_app_radio.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    data["expect"] = expect
+    path = tmp_path / "multi_component.yaml"
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return load_profile(path, repo_root=ROOT)
+
+
+def _component_rows(outcomes_by_fault_type: list) -> list:
+    rows = [
+        {
+            "is_control": True,
+            "fault_at": -1,
+            "fault_type": "control",
+            "fault_injected": False,
+            "boot_outcome": "success",
+            "boot_slot": "exec",
+        }
+    ]
+    for index, (fault_type, outcome, extra) in enumerate(outcomes_by_fault_type):
+        row = {
+            "is_control": False,
+            "fault_at": index,
+            "fault_requested": index,
+            "fault_type": fault_type,
+            "fault_injected": True,
+            "boot_outcome": outcome,
+            "boot_slot": "exec" if outcome == "success" else None,
+        }
+        row.update(extra)
+        rows.append(row)
+    return rows
+
+
+def _multi_component_result(profile, rows_by_component: dict) -> dict:
+    """Combine component rows with the calls ``run_multi_component_sweep`` makes.
+
+    Component summaries come from ``summarize_runtime_sweep``; each combined
+    record and the union counts come from the sweep's own annotation helpers.
+    """
+    component_profiles = {
+        component.name: component.to_profile_config(profile)
+        for component in profile.multi_component.components
+    }
+    per_component = {}
+    for name, rows in rows_by_component.items():
+        annotate_result_checks(rows, component_profiles[name], repo_root=ROOT)
+        faulted = [row for row in rows if not row.get("is_control")]
+        per_component[name] = {
+            "fault_points_tested": len(faulted),
+            "results": rows,
+            "summary": summarize_runtime_sweep(
+                rows,
+                total_writes=len(faulted),
+                profile=component_profiles[name],
+                expected_fault_points=len(faulted),
+                calibration_coverage={"status": "slot_activity", "reason": "ok"},
+            ),
+        }
+    observed_controls = {}
+    for name, data in per_component.items():
+        control = next(row for row in data["results"] if row.get("is_control"))
+        outcome, slot = _effective_boot_result(control)
+        observed_controls[name] = {
+            **_multi_component_issue_annotation(
+                control,
+                expected_outcome=component_profiles[name].expect.control_outcome,
+                combined_outcome="success",
+                combined_expected_outcome="success",
+                relation_violations=[],
+                require_fault=False,
+            ),
+            "boot_outcome": outcome,
+            "boot_slot": slot,
+            "faulted": False,
+            "observed_control": True,
+        }
+    control_record = {
+        "fault_injected": False,
+        "component_reliable": True,
+        "reliable": True,
+        "component_issue": False,
+        "security_issue": False,
+        "issue_sources": [],
+    }
+    combined_results = []
+    for name, data in per_component.items():
+        for row in data["results"]:
+            if row.get("is_control") or row.get("fault_injected") is not True:
+                continue
+            outcome, slot = _effective_boot_result(row)
+            per_component_outcomes = {
+                other: dict(control) for other, control in observed_controls.items()
+            }
+            per_component_outcomes[name] = {
+                "boot_outcome": outcome,
+                "boot_slot": slot,
+                "fault_at": row.get("fault_at"),
+                "faulted": True,
+                "observed_control": False,
+            }
+            record = {
+                "faulted_component": name,
+                "fault_at": row.get("fault_at"),
+                "fault_type": row.get("fault_type"),
+                "combined_outcome": classify_multi_component_outcome(
+                    per_component_outcomes
+                ),
+                "per_component": per_component_outcomes,
+                "is_control": False,
+            }
+            record.update(
+                _multi_component_issue_annotation(
+                    row,
+                    expected_outcome=component_profiles[name].expect.control_outcome,
+                    combined_outcome=record["combined_outcome"],
+                    relation_violations=[],
+                    require_fault=True,
+                )
+            )
+            combined_results.append(record)
+    return {
+        "multi_component": True,
+        "per_component": per_component,
+        "combined_results": combined_results,
+        "control_combined_result": control_record,
+        "combined_summary": {
+            "total_fault_points": len(combined_results),
+            **_multi_component_security_counts(combined_results, control_record),
+        },
+    }
+
+
+_INVARIANT_FINDING = {
+    "invariant_violations": [
+        {"name": "records_survive", "description": "record lost", "details": {}}
+    ]
+}
+
+
+def test_multi_component_verdict_enforces_required_issue_reasons(tmp_path: Path) -> None:
+    profile = _load_multi_component_profile(
+        tmp_path,
+        {"should_find_issues": True, "required_issue_reasons": ["boot_outcome"]},
+    )
+    result = _multi_component_result(
+        profile,
+        {
+            "app_mcu": _component_rows(
+                [
+                    ("w", "success", dict(_INVARIANT_FINDING)),
+                    ("w", "success", dict(_INVARIANT_FINDING)),
+                    ("w", "success", {}),
+                ]
+            ),
+            "radio_coprocessor": _component_rows([("w", "success", {})]),
+        },
+    )
+    assert result["combined_summary"]["security_issue_points"] == 2
+    assert result["per_component"]["app_mcu"]["summary"]["issue_reasons"] == {
+        "invariant": 2
+    }
+    assert _multi_component_verdict(result, profile) == (
+        "FAIL \u2014 required issue reason boot_outcome not found"
+    )
+
+    satisfied = _load_multi_component_profile(
+        tmp_path,
+        {"should_find_issues": True, "required_issue_reasons": ["invariant"]},
+    )
+    assert _multi_component_verdict(result, satisfied) == "PASS"
+
+
+def test_multi_component_verdict_excludes_ignored_fault_types(tmp_path: Path) -> None:
+    expect = {
+        "should_find_issues": False,
+        "ignored_issue_fault_types": ["power_loss"],
+    }
+    profile = _load_multi_component_profile(tmp_path, expect)
+    ignored_only = _multi_component_result(
+        profile,
+        {
+            "app_mcu": _component_rows(
+                [("w", "no_boot", {}), ("w", "no_boot", {}), ("w", "success", {})]
+            ),
+            "radio_coprocessor": _component_rows([("w", "success", {})]),
+        },
+    )
+    assert ignored_only["combined_summary"]["security_issue_points"] == 2
+    assert _multi_component_verdict(ignored_only, profile) == (
+        "PASS \u2014 0 non-ignored issue points (2 power_loss ignored)"
+    )
+
+    mixed = _multi_component_result(
+        profile,
+        {
+            "app_mcu": _component_rows(
+                [("w", "no_boot", {}), ("w", "no_boot", {}), ("w", "success", {})]
+            ),
+            "radio_coprocessor": _component_rows(
+                [("b", "no_boot", {}), ("b", "success", {})]
+            ),
+        },
+    )
+    assert mixed["combined_summary"]["security_issue_points"] == 3
+    assert _multi_component_verdict(mixed, profile) == (
+        "FAIL \u2014 found 1 component issues"
+    )
+
+    # An ignored type cannot satisfy an expectation or a required reason.
+    expecting = _load_multi_component_profile(
+        tmp_path,
+        {
+            "should_find_issues": True,
+            "ignored_issue_fault_types": ["power_loss"],
+        },
+    )
+    assert _multi_component_verdict(ignored_only, expecting) == (
+        "FAIL \u2014 expected to find multi-component issues but found none"
+    )
+    requiring = _load_multi_component_profile(
+        tmp_path,
+        {
+            "should_find_issues": True,
+            "ignored_issue_fault_types": ["bit_corruption"],
+            "required_issue_reasons": ["boot_outcome"],
+        },
+    )
+    semantic_only = _multi_component_result(
+        requiring,
+        {
+            "app_mcu": _component_rows(
+                [("w", "success", dict(_INVARIANT_FINDING)), ("w", "success", {})]
+            ),
+            "radio_coprocessor": _component_rows(
+                [("b", "no_boot", {}), ("b", "success", {})]
+            ),
+        },
+    )
+    assert _multi_component_verdict(semantic_only, requiring) == (
+        "FAIL \u2014 required issue reason boot_outcome not found"
+    )
 
 
 def test_state_fuzz_findings_affect_clean_profile_verdict() -> None:

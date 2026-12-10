@@ -408,6 +408,30 @@
             "minimum": 0
           }
         },
+        "fault_type_issue_reasons": {
+          "type": "object",
+          "description": "Issue reason counts by fault_type (the per-type split of issue_reasons).",
+          "x-stability": "diagnostic",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "fault_type_issue_breakdown": {
+          "type": "object",
+          "description": "Issue category counts by fault_type (the per-type split of issue_breakdown).",
+          "x-stability": "diagnostic",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
         "fault_type_bricks": {
           "type": "object",
           "description": "Brick points by fault_type.",
