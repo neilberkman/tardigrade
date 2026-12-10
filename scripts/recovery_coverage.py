@@ -1532,6 +1532,11 @@ def summarize_recovery_coverage(results, scope, state_search_summary=None):
 
     cut_boot_records = []
     all_cut_pcs = set()
+    # When a recovery state search ran, align the new-coverage and plateau
+    # baseline with RecoveryStateExplorer (seeded from the clean control boot).
+    seen_for_new = (
+        set(control_pcs) if isinstance(state_search_summary, dict) else set()
+    )
     first_reached_by_pc = {}
     cut_count_by_pc = {}
     consecutive_no_new = 0
@@ -1563,7 +1568,8 @@ def summarize_recovery_coverage(results, scope, state_search_summary=None):
 
     for boot_index, result in enumerate(cut_results, start=1):
         boot_pcs = set(extract_result_coverage_pcs(result, scope=scope))
-        new_pcs = boot_pcs - all_cut_pcs
+        new_pcs = boot_pcs - seen_for_new
+        seen_for_new.update(boot_pcs)
         if new_pcs:
             consecutive_no_new = 0
             boots_with_new += 1
