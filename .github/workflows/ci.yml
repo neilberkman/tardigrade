@@ -606,26 +606,31 @@ jobs:
             --renode-test "${RUNNER_TEMP}/renode/renode-test" \
             --output-dir results/debug_reset_entry
 
-      - name: Verify interrupted_erase trace replay parity and speedup on Renode 1.17.1
+      - name: Run the live Renode pytest cases and refuse skipped ones
         if: matrix.shard == 'debug-reset-entry'
         run: |
           set -euxo pipefail
+          mkdir -p results
+          # tests/fixtures/legacy_mram_deferred/prepare.py reads the legacy
+          # memory model from this commit, which a shallow checkout lacks.
+          git fetch --no-tags --depth=1 origin f97e7873a9293ed373358f6069446c41dd16fa08
           RENODE_TEST="${RUNNER_TEMP}/renode/renode-test" \
-            python3 -m pytest -q tests/test_r68_interrupted_erase_trace_replay.py tests/test_r71_wide_unit_erase_trace_replay.py
-
-      - name: Verify immediate time advance and early-stop host-clock wait accounting on Renode 1.17.1
-        if: matrix.shard == 'debug-reset-entry'
-        run: |
-          set -euxo pipefail
-          RENODE_TEST="${RUNNER_TEMP}/renode/renode-test" \
-            python3 -m pytest -q tests/test_r68_immediate_advance_and_early_stop.py
-
-      - name: Verify shared peripheral cache and multi-profile session reuse E2E
-        if: matrix.shard == 'debug-reset-entry'
-        run: |
-          set -euxo pipefail
-          RENODE_TEST="${RUNNER_TEMP}/renode/renode-test" \
-            python3 -m pytest -v -s tests/test_r68_shared_peripheral_cache_and_multi_profile.py
+            python3 -m pytest -v -s -rs \
+              --junitxml=results/live-renode-pytest.xml \
+              tests/test_r68_interrupted_erase_trace_replay.py \
+              tests/test_r71_wide_unit_erase_trace_replay.py \
+              tests/test_r68_immediate_advance_and_early_stop.py \
+              tests/test_r68_shared_peripheral_cache_and_multi_profile.py \
+              tests/test_peripheral_compile_cache.py::test_renode_live_selective_compile_and_cache_hit_parity \
+              tests/test_peripheral_compile_cache.py::test_renode_live_extra_peripheral_edit_invalidates_and_recompiles \
+              tests/test_memory_telemetry.py::test_live_renode_two_worker_search_records_memory_fields \
+              tests/test_mram_digest_padding.py::test_renode_e2e_short_mram_self_update_clean_control \
+              tests/test_mram_digest_padding.py::test_renode_e2e_runtime_erase_fill_mismatch_stops_with_error \
+              tests/test_legacy_mram_deferred.py::test_live_sweep_calibrates_and_dispatches_on_legacy_mram \
+              tests/test_slot_image_loading.py::test_undeclared_staging_reads_as_erased \
+              tests/test_replay_update_trigger.py::test_export_replays_stm32f4_point_the_sweep_injected
+          python3 scripts/action_helpers.py require-no-skipped-tests \
+            --junit results/live-renode-pytest.xml
 
       - name: Upload runtime self-update evidence
         if: always()
