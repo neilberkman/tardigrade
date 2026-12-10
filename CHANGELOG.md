@@ -1366,6 +1366,18 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- `tardigrade corpus merge` and `corpus publish-shard` (`publish_deltas` in
+  `scripts/chain_corpus.py`) now check what a `failed_findings` shard replayed
+  although its replay updates are not applied. With `replay_shard: all`, a
+  `failed_findings` shard whose completed replay of an entry failed was dropped
+  from the comparison, so the entry was published as passing with a longer
+  `pass_streak` on the word of the other shard; the pair is now refused
+  `conflicting_final_replay_rows`, as it is when both shards passed. The
+  replay policy saw none of that shard's records, so with `error_on_not_found`
+  or `error_on_deferred` a `failed_findings` replay shard was refused
+  `missing_replay_record` for entries its delta lists; the listing check and
+  the policy now read the same records, the delta publishes when they satisfy
+  the policy, and a refusal names the record that does not.
 - `--require-complete-state-search` no longer fails a chain-corpus replay whose
   only difference is `group_size` when the profile sets
   `corpus.accept_group_size_change: true` (`count_approximate_records` in

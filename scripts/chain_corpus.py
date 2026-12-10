@@ -2579,12 +2579,20 @@ def delta_provenance_refusals(
 
 def _selected_replay_records(
     deltas: Sequence[Mapping[str, Any]],
+    *,
+    include_discoveries_only: bool = False,
 ) -> List[Mapping[str, Any]]:
-    """Choose one deterministic replay result for each corpus entry."""
+    """Choose one deterministic replay result for each corpus entry.
+
+    By default the records come from the deltas whose replay updates are
+    applied.  With *include_discoveries_only*, the records of discoveries-only
+    deltas are selected as well: they are what those shards observed, and the
+    checks on what was replayed read them although the corpus update does not.
+    """
     grouped: Dict[str, List[Mapping[str, Any]]] = {}
     cut_counts: Dict[str, int] = {}
     for delta in deltas:
-        if _delta_is_discoveries_only(delta):
+        if not include_discoveries_only and _delta_is_discoveries_only(delta):
             continue
         base = normalize_corpus(dict(delta.get("base") or {}))
         cut_counts.update(_entry_cut_counts(base.get("entries") or ()))
@@ -3072,7 +3080,14 @@ def publish_deltas(
             "refused": refusals,
         })
 
+    # Replay updates are applied from the deltas that are not
+    # discoveries-only.  What every shard replayed, including a
+    # discoveries-only one, is still evidence: it takes part in the conflict
+    # check, the replay listing and the replay policy.
     selected_replay_records = _selected_replay_records(deltas)
+    recorded_replay_records = _selected_replay_records(
+        deltas, include_discoveries_only=True
+    )
     base_cut_counts = _entry_cut_counts(base.get("entries") or ())
     incomplete_replay_entry_ids = sorted({
         entry_id_value
@@ -3103,9 +3118,9 @@ def publish_deltas(
             }],
         })
     final_replay_rows: Dict[str, List[Dict[str, str]]] = {}
+    applied_final_replay_keys: Dict[str, set[str]] = {}
     for delta in deltas:
-        if _delta_is_discoveries_only(delta):
-            continue
+        applied = not _delta_is_discoveries_only(delta)
         expected = str(delta.get("expected_outcome") or "success")
         for row in delta.get("rows") or ():
             if not isinstance(row, Mapping) or row.get("corpus_replay_step") is not True:
@@ -3113,15 +3128,17 @@ def publish_deltas(
             replay = row.get("corpus_replay")
             if not isinstance(replay, Mapping) or replay.get("final") is not True:
                 continue
-            final_replay_rows.setdefault(
-                str(replay.get("entry_id") or ""), []
-            ).append({
-                "keys": canonical(_keys_from_row(row)),
+            entry_id_value = str(replay.get("entry_id") or "")
+            keys = canonical(_keys_from_row(row))
+            final_replay_rows.setdefault(entry_id_value, []).append({
+                "keys": keys,
                 "result": canonical({
                     "outcome": result_outcome(row, expected),
                     "signature": result_signature(row, expected),
                 }),
             })
+            if applied:
+                applied_final_replay_keys.setdefault(entry_id_value, set()).add(keys)
     conflicting_final_entry_ids = sorted(
         entry_id_value
         for entry_id_value, evidence in final_replay_rows.items()
@@ -3150,9 +3167,8 @@ def publish_deltas(
             )
         ]
         if expected_keys is not None
-        and canonical(expected_keys) not in {
-            item["keys"] for item in final_replay_rows.get(entry_id_value, ())
-        }
+        and canonical(expected_keys)
+        not in applied_final_replay_keys.get(entry_id_value, ())
     )
     if orphan_replay_entry_ids:
         raise CorpusPublishRefused({
@@ -3170,13 +3186,13 @@ def publish_deltas(
         })
     listed_entry_ids = {
         str(record.get("entry_id") or "")
-        for record in selected_replay_records
+        for record in recorded_replay_records
     }
     invalid_deferred_records = [
         {
             "entry_id": str(record.get("entry_id") or ""),
         }
-        for record in selected_replay_records
+        for record in recorded_replay_records
         if record.get("status") == "deferred"
         and record.get("reason") not in {
             "replay_entry_limit", "replay_wall_time_limit"
@@ -3199,15 +3215,7 @@ def publish_deltas(
         for entry in base["entries"]
         if entry["id"] not in listed_entry_ids
     )
-    discoveries_only_suppressed_replay = (
-        not selected_replay_records
-        and any(
-            _delta_is_discoveries_only(delta)
-            and bool(delta.get("replay_records"))
-            for delta in deltas
-        )
-    )
-    if unlisted_entry_ids and not discoveries_only_suppressed_replay:
+    if unlisted_entry_ids:
         raise CorpusPublishRefused({
             "status": "refused",
             "added": [],
@@ -3223,7 +3231,7 @@ def publish_deltas(
     if not allow_incomplete_replay:
         plan_trace_ids = sorted({
             str(record.get("entry_id") or "")
-            for record in selected_replay_records
+            for record in recorded_replay_records
             if record.get("status") == "plan_requires_recovery_trace"
             and record.get("entry_id")
         })
@@ -3246,7 +3254,7 @@ def publish_deltas(
             })
         unknown_status_ids = sorted({
             str(record.get("entry_id") or "")
-            for record in selected_replay_records
+            for record in recorded_replay_records
             if record.get("status") not in {
                 "replayed", "not_found", "deferred", "budget_exhausted",
                 "plan_requires_recovery_trace",
@@ -3285,7 +3293,7 @@ def publish_deltas(
     refusals.extend(corpus_policy_refusals(
         merge_summary,
         effective_policy,
-        selected_replay_records,
+        recorded_replay_records,
         entries=base.get("entries") or (),
     ))
     before = guard["before"]

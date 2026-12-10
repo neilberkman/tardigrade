@@ -398,7 +398,7 @@ _MODEL_CALIBRATION_WRITES = ((0, 1), (0, 2))
 # The state the model device reaches two recovery cuts after its first cut.
 _MODEL_DEEP_STATE = 20
 # The state left by a cut at the first calibration write, which
-# _model_corpus_entry() records.
+# _model_corpus_entry(0) records.
 _MODEL_ENTRY_STATE = 1
 
 
@@ -414,9 +414,9 @@ def _model_trace(values):
     )
 
 
-def _model_corpus_entry(*, group_size_hint=None):
-    """A passing corpus entry for the cut at the model's first calibration write."""
-    key = dict(_model_trace(_MODEL_CALIBRATION_WRITES)[0]["corpus_key"])
+def _model_corpus_entry(cut=0, *, group_size_hint=None):
+    """A passing corpus entry for the cut at one of the model's calibration writes."""
+    key = dict(_model_trace(_MODEL_CALIBRATION_WRITES)[cut]["corpus_key"])
     if group_size_hint is not None:
         key["group_size_hint"] = group_size_hint
     return {
@@ -813,3 +813,139 @@ def test_merged_shard_reports_pass_an_accepted_group_size_refresh(
     ]
     published = {item["id"]: item for item in load_corpus(output_path)["entries"]}
     assert published[entry["id"]]["keys"][0]["group_size_hint"] == 2
+
+
+def _publish(tmp_path, command, delta_paths, profile_path, *options):
+    """Run a corpus publication command and return its exit status and summary."""
+    from tardigrade import cli
+
+    summary_path = tmp_path / "publish.json"
+    status = cli.main([
+        "corpus", command,
+        *(str(path) for path in delta_paths),
+        "--profile", str(profile_path),
+        "--summary", str(summary_path),
+        *options,
+    ])
+    return status, _read_json(summary_path)
+
+
+def test_merge_refuses_a_findings_shard_whose_replay_contradicts_a_passing_shard(
+    tmp_path, monkeypatch
+):
+    entry = _model_corpus_entry()
+    output_path, profile_for = _model_campaign(
+        tmp_path, entries=[entry], corpus={"replay_shard": "all"}
+    )
+    # Every shard replays the entry.  It passes on shard 0 and fails on
+    # shard 1, whose audit fails on that finding.
+    assert _run_model_audit(
+        tmp_path, monkeypatch, profile_for(0), tmp_path / "shard-0.json"
+    ) == 0
+    assert _run_model_audit(
+        tmp_path,
+        monkeypatch,
+        profile_for(1),
+        tmp_path / "shard-1.json",
+        failing_states={_MODEL_ENTRY_STATE},
+    ) == audit_bootloader.EXIT_ASSERTION_FAILURE
+
+    delta_paths = [_shard_delta_path(output_path, index) for index in range(2)]
+    statuses = [
+        load_delta(path)["provenance"]["audit"]["status"] for path in delta_paths
+    ]
+    assert statuses == ["passed", "failed_findings"]
+    replay_outcomes = [
+        [
+            row["boot_outcome"]
+            for row in load_delta(path)["rows"]
+            if row.get("corpus_replay_step")
+            and row["corpus_replay"]["entry_id"] == entry["id"]
+        ]
+        for path in delta_paths
+    ]
+    assert replay_outcomes == [["success"], ["no_boot"]]
+
+    status, summary = _publish(tmp_path, "merge", delta_paths, profile_for(0))
+
+    assert status == 1
+    assert summary["status"] == "refused"
+    assert [(item["rule"], item["entry_ids"]) for item in summary["refused"]] == [
+        ("conflicting_final_replay_rows", [entry["id"]])
+    ]
+    assert not output_path.exists()
+
+
+@pytest.mark.parametrize("policy", ["error_on_not_found", "error_on_deferred"])
+def test_findings_replay_shard_publishes_when_its_records_satisfy_the_replay_policy(
+    tmp_path, monkeypatch, policy
+):
+    entry = _model_corpus_entry()
+    output_path, profile_for = _model_campaign(
+        tmp_path, entries=[entry], corpus={policy: True}
+    )
+    profile_path = profile_for(0)
+    assert _run_model_audit(
+        tmp_path,
+        monkeypatch,
+        profile_path,
+        tmp_path / "shard-0.json",
+        failing_states={_MODEL_DEEP_STATE},
+    ) == audit_bootloader.EXIT_ASSERTION_FAILURE
+    delta_path = _shard_delta_path(output_path, 0)
+    delta = load_delta(delta_path)
+    assert delta["provenance"]["audit"]["status"] == "failed_findings"
+    assert [
+        (record["entry_id"], record["status"]) for record in delta["replay_records"]
+    ] == [(entry["id"], "replayed")]
+
+    status, summary = _publish(tmp_path, "publish-shard", [delta_path], profile_path)
+
+    assert status == 0
+    assert summary["status"] == "published"
+    assert summary["refused"] == []
+    published = {item["id"]: item for item in load_corpus(output_path)["entries"]}
+    failures = [
+        item for item in published.values() if "failure" in item["purposes"]
+    ]
+    assert len(failures) == 1
+    assert failures[0]["id"] in summary["discoveries"]
+    # The shard's replay update is not applied.
+    assert published[entry["id"]]["pass_streak"] == 1
+
+
+def test_findings_replay_shard_refusal_names_the_record_that_breaks_the_policy(
+    tmp_path, monkeypatch
+):
+    entries = [_model_corpus_entry(0), _model_corpus_entry(1)]
+    output_path, profile_for = _model_campaign(
+        tmp_path, entries=entries, corpus={"replay_max_entries": 1}
+    )
+    assert _run_model_audit(
+        tmp_path,
+        monkeypatch,
+        profile_for(0),
+        tmp_path / "shard-0.json",
+        failing_states={_MODEL_DEEP_STATE},
+    ) == audit_bootloader.EXIT_ASSERTION_FAILURE
+    delta_path = _shard_delta_path(output_path, 0)
+    delta = load_delta(delta_path)
+    assert delta["provenance"]["audit"]["status"] == "failed_findings"
+    deferred = [
+        record["entry_id"]
+        for record in delta["replay_records"]
+        if record["status"] == "deferred"
+    ]
+    assert len(deferred) == 1 and len(delta["replay_records"]) == 2
+
+    # Publication applies a policy the audit did not: every entry replayed.
+    strict_profile = profile_for(
+        0, corpus={"replay_max_entries": 1, "error_on_deferred": True}
+    )
+    status, summary = _publish(tmp_path, "publish-shard", [delta_path], strict_profile)
+
+    assert status == 1
+    assert [(item["rule"], item["entry_ids"]) for item in summary["refused"]] == [
+        ("error_on_deferred", deferred)
+    ]
+    assert not output_path.exists()
