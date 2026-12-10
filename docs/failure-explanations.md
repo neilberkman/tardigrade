@@ -1,8 +1,8 @@
 # Failure explanations
 
-After classification, each failing runtime point gets a `failure_explanation`
-in the JSON report. JUnit, SARIF, the HTML grid and an exported reproducer's
-README repeat its `message`. An explanation names the cut, the persistent
+After classification, each explained failing runtime point (see **Which points
+are explained** below) gets a `failure_explanation` in the JSON report. JUnit,
+SARIF, the HTML grid and an exported reproducer's README repeat its `message`. An explanation names the cut, the persistent
 bytes that separate the failing state from a comparison state when evidence is
 available, and where the recovery boot ended. See
 [Debug sessions](installed-command.md#open-a-failing-point-in-gdb) for replay.
@@ -14,6 +14,8 @@ available, and where the recovery boot ended. See
 | The boot fails: `no_boot`, `hard_fault`, `bus_fault`, `wrong_pc`, `misaligned_vtor`, `wrong_image`, `previous_image`, `memory_checks_unmet`, or a first boot that fails and a later boot that recovers | yes |
 | The boot is not one of the above and the point has an `invariant`, `semantic_assertion` or `metadata_delta` finding. State relations are invariants. | yes |
 | No finding, control run, skipped point, infrastructure error, timeout | no |
+| Fault types whose operation kind is neither program nor erase (such as `instruction_skip`, `reset_at_time`, `read_bit_flip`, `timed_bit_corruption`, `nvs_corruption`, or I2C bus faults) | no |
+| Boots that reach the expected outcome and fail only a criterion outside `invariant`, `semantic_assertion`, and `metadata_delta` (such as content, anti-rollback, configuration, success-address, confirm-cycle, or stimulus checks) | no |
 
 The second row is a boot that reaches the expected image and then fails the
 profile's checks, for example a record the interrupted operation never touched
@@ -49,7 +51,7 @@ Each element of `cuts[]` describes one injected cut in order:
 | --- | --- |
 | `operation` | `"write"` or `"erase"` (note: the row's `operation_kind` uses `"program"` / `"erase"` / `"control"` / `"other"`). |
 | `operation_index` | Zero-based write or erase index within the traced phase. |
-| `fault_type` | Descriptive name such as `"power_loss"` or `"interrupted_erase"` (note: the row's `fault_type` uses wire codes such as `"w"`, `"e"`, `"rs"`). |
+| `fault_type` | Descriptive name matching the point's fault type (such as `"power_loss"`, `"interrupted_erase"`, `"bit_corruption"`, `"silent_write_failure"`, `"write_rejection"`, or `"multi_sector_atomicity"`; the row's `fault_type` uses wire codes such as `"w"`, `"e"`, `"b"`, `"rs"`). |
 | `address` | Optional hex string for the faulted persistent address. |
 | `pc` | Optional hex string for the CPU program counter that issued the faulted operation. |
 | `call_chain` | Optional list of resolved frame objects (writing function first, then callers). Each frame object has `pc`, `resolution` (`"dwarf"`, `"symbol_table"`, or `"address_only"`), `driver` (boolean indicating whether it matched `bootloader.driver_functions`), and optional `function`, `file`, and `line`. |
@@ -62,7 +64,7 @@ Either `null` or an object naming the passing cut used as the comparison baselin
 | Key | Content |
 | --- | --- |
 | `operation_index` | Zero-based index of the passing sibling's final cut. |
-| `fault_type` | Descriptive fault type name (for example `"power_loss"` or `"interrupted_erase"`). |
+| `fault_type` | Descriptive fault type name matching the failing point's fault type (for example `"power_loss"`, `"interrupted_erase"`, or `"bit_corruption"`). |
 | `state_identity` | State-search rows only: hex identity digest of the passing sibling state. |
 | `parent_operation_index` | Multi-cut non-state-search fallback only: index of the earlier shared cut. |
 
@@ -70,7 +72,7 @@ Either `null` or an object naming the passing cut used as the comparison baselin
 
 | Key | Content |
 | --- | --- |
-| `outcome` | Effective recovery outcome string (for example `"hard_fault"`, `"no_boot"`, `"success"`). |
+| `outcome` | Recovery outcome string of the boot being explained (for a point that fails initially and recovers on a later boot, this is the failing first boot's outcome; otherwise the effective recovery outcome — for example `"hard_fault"`, `"no_boot"`, `"success"`). |
 | `boot_slot` | Name of the booted slot, or `null` when no slot booted. |
 | `execution_evidence` | `"observed"` (execute mode with captured CPU state), `"simulated_copy"` (state mode), or `"unavailable"`. |
 | `previous_image_evidence` | Optional string (`"matched"`, `"different"`, or `"unavailable"`) when previous-image comparison ran. |

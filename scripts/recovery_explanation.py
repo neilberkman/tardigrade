@@ -16,6 +16,7 @@ from fault_classification import (
     _effective_boot_result, _effective_boot_signals, result_issue_reasons, result_is_timeout,
     result_recovered_after_failure,
 )
+from fault_types import _fault_type_label, operation_kind_for_fault_type
 from recovery_search import (
     DEFAULT_STATE_COMPARISON_MAX_PREVIEW_BYTES,
     DEFAULT_STATE_COMPARISON_MAX_RANGES,
@@ -36,31 +37,54 @@ from trace_utils import (
 )
 
 
+def _cut_operation_name(fault_type):
+    return "erase" if operation_kind_for_fault_type(fault_type) == "erase" else "write"
+
+
+def _normalized_cut_fault_type(raw_ft, op_kind=""):
+    text = str(raw_ft or "").strip()
+    if text:
+        label = _fault_type_label(text)
+        if operation_kind_for_fault_type(label) in ("program", "erase"):
+            return label
+    norm_op = str(op_kind or "").strip().lower()
+    if norm_op == "erase":
+        return "interrupted_erase"
+    if norm_op in ("program", "write"):
+        return "power_loss"
+    return None
+
+
 def _cut_paths(row):
-    """Canonical and equivalent power-cut paths within this runtime campaign."""
+    """Canonical and equivalent operation-cut paths within this runtime campaign."""
     cuts = point_cuts(row)
     if not cuts:
-        raw_ft = row.get("fault_type")
+        raw_ft = row.get("fault_requested_type") or row.get("fault_type")
         op_kind = str(row.get("operation_kind") or "").strip().lower()
-        kind = {
-            "w": "power_loss",
-            "power_loss": "power_loss",
-            "e": "interrupted_erase",
-            "a": "interrupted_erase",
-            "interrupted_erase": "interrupted_erase",
-        }.get(raw_ft)
-        if not kind and op_kind in ("erase", "program", "write"):
-            kind = "interrupted_erase" if op_kind == "erase" else "power_loss"
+        kind = _normalized_cut_fault_type(raw_ft, op_kind)
         if not kind:
             return
         cuts = [(row.get("fault_requested", row.get("fault_at")), kind)]
     paths = [cuts]
     search = row.get("recovery_state_search") or {}
     for alias in search.get("equivalent_chains", []):
-        paths.append([(c["operation_index"], c["fault_type"]) for c in alias["cuts"]])
+        paths.append(
+            [
+                (
+                    c["operation_index"],
+                    _normalized_cut_fault_type(c.get("fault_type"))
+                    or c.get("fault_type"),
+                )
+                for c in alias["cuts"]
+            ]
+        )
     for path in paths:
-        if all(isinstance(i, int) and i >= 0 and t in ("power_loss", "interrupted_erase")
-               for i, t in path):
+        if all(
+            isinstance(i, int)
+            and i >= 0
+            and operation_kind_for_fault_type(t) in ("program", "erase")
+            for i, t in path
+        ):
             yield tuple((i, t) for i, t in path)
 
 
@@ -372,12 +396,13 @@ def _resolve_cuts(row, source, calibration_ops=(), flash_base=0, driver_function
 
     p2 = row.get("phase2_fault")
     if isinstance(p2, dict):
-        p1_kind = "erase" if str(p2.get("p1_fault_type")) in ("e", "a", "interrupted_erase") else "write"
+        p1_ft = _normalized_cut_fault_type(p2.get("p1_fault_type")) or "power_loss"
+        p1_kind = _cut_operation_name(p1_ft)
         p1_idx = int(p2.get("p1_fault_at", row.get("fault_at", 0)))
         p1_entry = {
             "operation": p1_kind,
             "operation_index": p1_idx,
-            "fault_type": "interrupted_erase" if p1_kind == "erase" else "power_loss",
+            "fault_type": p1_ft,
         }
         if p2.get("p1_fault_address"):
             p1_entry["address"] = str(p2["p1_fault_address"])
@@ -394,12 +419,13 @@ def _resolve_cuts(row, source, calibration_ops=(), flash_base=0, driver_function
         _attach_call_chain(p1_entry, p1_pc, p1_ctx, source, driver_functions=driver_functions)
         cuts_out.append(p1_entry)
 
-        p2_kind = "erase" if str(p2.get("p2_fault_type")) in ("e", "a", "interrupted_erase") else "write"
+        p2_ft = _normalized_cut_fault_type(p2.get("p2_fault_type")) or "power_loss"
+        p2_kind = _cut_operation_name(p2_ft)
         p2_idx = int(p2.get("p2_fault_at", 0))
         p2_entry = {
             "operation": p2_kind,
             "operation_index": p2_idx,
-            "fault_type": "interrupted_erase" if p2_kind == "erase" else "power_loss",
+            "fault_type": p2_ft,
         }
         if p2.get("p2_fault_address"):
             p2_entry["address"] = str(p2["p2_fault_address"])
@@ -418,12 +444,18 @@ def _resolve_cuts(row, source, calibration_ops=(), flash_base=0, driver_function
     pchain = row.get("phase2_fault_chain")
     if isinstance(pchain, dict) and pchain.get("cuts"):
         for idx, cut_rec in enumerate(pchain["cuts"]):
-            op_kind = str(cut_rec.get("operation") or ("erase" if cut_rec.get("fault_type") == "e" else "write"))
+            ft = (
+                _normalized_cut_fault_type(
+                    cut_rec.get("fault_type"), cut_rec.get("operation") or ""
+                )
+                or "power_loss"
+            )
+            op_kind = str(cut_rec.get("operation") or _cut_operation_name(ft))
             op_index = int(cut_rec.get("fault_at", 0))
             entry = {
                 "operation": op_kind,
                 "operation_index": op_index,
-                "fault_type": "interrupted_erase" if op_kind == "erase" else "power_loss",
+                "fault_type": ft,
             }
             if cut_rec.get("fault_address"):
                 entry["address"] = str(cut_rec["fault_address"])
@@ -450,7 +482,7 @@ def _resolve_cuts(row, source, calibration_ops=(), flash_base=0, driver_function
     if not paths:
         return cuts_out
     for idx, (op_index, fault_type) in enumerate(paths[0]):
-        op_kind = "erase" if fault_type == "interrupted_erase" else "write"
+        op_kind = _cut_operation_name(fault_type)
         entry = {
             "operation": op_kind,
             "operation_index": int(op_index),
@@ -525,11 +557,11 @@ def _attribute_comparison_ranges(
     fail_last = row_paths[0][-1] if row_paths else None
     pass_last = other_paths[0][-1] if other_paths else None
     fail_cut = (
-        ("erase" if fail_last[1] == "interrupted_erase" else "write", int(fail_last[0]))
+        (_cut_operation_name(fail_last[1]), int(fail_last[0]))
         if fail_last else None
     )
     pass_cut = (
-        ("erase" if pass_last[1] == "interrupted_erase" else "write", int(pass_last[0]))
+        (_cut_operation_name(pass_last[1]), int(pass_last[0]))
         if pass_last else None
     )
 
@@ -548,13 +580,13 @@ def _attribute_comparison_ranges(
                 )
         if (calibration_index or calibration_ops) and any("operation" not in span for span in ranges):
             p1_fail = (
-                "erase" if str(p2.get("p1_fault_type")) in ("e", "a", "interrupted_erase") else "write",
+                _cut_operation_name(p2.get("p1_fault_type")),
                 int(p2.get("p1_fault_at", 0)),
             )
             other_p2 = (other.get("phase2_fault") or {}) if other is not None else {}
             p1_pass = (
                 (
-                    "erase" if str(other_p2.get("p1_fault_type")) in ("e", "a", "interrupted_erase") else "write",
+                    _cut_operation_name(other_p2.get("p1_fault_type")),
                     int(other_p2["p1_fault_at"]),
                 )
                 if "p1_fault_at" in other_p2 else None
