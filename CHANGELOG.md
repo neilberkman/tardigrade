@@ -1383,6 +1383,40 @@ or a `Changelog: none` line in the PR description or commit message).
   `write_corpus_atomic_if_unchanged` is exclusive between processes that run
   with different `TMPDIR` values or as different users. The lock still adds no
   file to the corpus directory.
+- The profile loader (`scripts/profile_loader.py`, `scripts/partial_staging.py`)
+  now raises `ProfileError` naming the key for wrong-typed or out-of-range
+  values it previously accepted: booleans, floats, non-finite numbers, lists,
+  and out-of-range values for
+  `fault_sweep.confirm_cycle.post_confirm_assertions[].address` and `.expected`
+  (a 32-bit value or a non-empty list of them), which the runtime consumed with
+  `int(...)` during the run; values outside `0..0xFFFFFFFF` for
+  `bootloader.entry`, `success_criteria.marker_value`, `memory.sram.start`,
+  `memory.slots.<name>.base`, `pre_boot_state[].address` and `.u32`,
+  `success_criteria.memory_checks[].address`,
+  `success_criteria.config_checks[].address`, and `nvs_region.address`
+  (`memory.sram.end` is exclusive and may be `0x100000000`); a boolean
+  `state_search.corpus.replay_max_wall_time_s`; `update_trigger` trailer fields
+  outside their width (`image_ok`, `copy_done`, `swap_info` in `0..255`,
+  `image_num` in `0..15`, `swap_size`, `unprotected_tlv_sizes`, and `hdr_len`
+  in `0..0xFFFFFFFF`), now typed even when `pre_boot_state` replaces the
+  trigger's writes; non-string region, known-finding, probe, and label names
+  (`memory.*_regions[].name`, `memory.persistent_ranges[].name`,
+  `metadata_fault_regions[].name`, `known_findings[].name`,
+  `fault_sweep.verification_probes[].symbol` and `.label`,
+  `fault_sweep.verification_bypass_probe.probe_functions[].symbol` and
+  `.layer`, `post_confirm_assertions[].label`, `state_probe.format`,
+  `initial_states[].description`, and a component `flash_backend`); a list,
+  mapping, or boolean `fault_sweep.confirm_cycle.confirm_function`;
+  non-path `extra_peripherals` entries at the top level and in
+  `multi_component.components[]`; a non-list `fault_sweep.partial_staging.offsets`
+  under any `truncation_points` strategy; and a non-mapping
+  `invariant_config.zephyr_fcb_durability`. A `known_findings` mapping entry
+  whose inner `name` differs from its key is refused instead of having the
+  inner name replaced. An `initial_states[].description` or
+  `state_probe.format` key left empty keeps its default instead of becoming
+  the string `None`. The profile key reference now gives
+  `update_trigger.unprotected_tlv_sizes` as a 32-bit integer and documents the
+  list form of `post_confirm_assertions[].expected`.
 - A YAML syntax error in a profile or in one of its `base_profile` files is
   now a `ProfileError` from `scripts/profile_loader.py` (`load_profile`,
   `load_profile_raw`, and `resolve_base_profiles`) that names the file, line,

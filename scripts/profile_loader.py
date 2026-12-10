@@ -1613,16 +1613,9 @@ class ChainCorpusConfig:
             )
         self.replay_max_entries = replay_max_entries
         if replay_max_wall_time_s is not None:
-            try:
-                replay_max_wall_time_s = float(replay_max_wall_time_s)
-            except (TypeError, ValueError) as exc:
-                raise ProfileError(
-                    "state_search.corpus.replay_max_wall_time_s must be a positive number"
-                ) from exc
-            if not math.isfinite(replay_max_wall_time_s) or replay_max_wall_time_s <= 0:
-                raise ProfileError(
-                    "state_search.corpus.replay_max_wall_time_s must be a positive number"
-                )
+            replay_max_wall_time_s = _parse_positive_float(
+                replay_max_wall_time_s, "state_search.corpus.replay_max_wall_time_s"
+            )
         self.replay_max_wall_time_s = replay_max_wall_time_s
         if type(retain_not_found_runs) is not int or not 0 <= retain_not_found_runs <= 1000000:
             raise ProfileError(
@@ -7515,14 +7508,33 @@ def _parse_int(value: Any, field_name: str) -> int:
     raise ProfileError("{}: expected integer, got {!r}".format(field_name, value))
 
 
-def _parse_seed(value: Any, field_name: str) -> int:
-    """Parse an unsigned 32-bit integer seed (0..0xFFFFFFFF)."""
+def _parse_uint32(value: Any, field_name: str) -> int:
+    """Parse an unsigned 32-bit integer (0..0xFFFFFFFF), such as an address or a word."""
     parsed = _parse_int(value, field_name)
     if parsed < 0 or parsed > 0xFFFFFFFF:
         raise ProfileError(
             "{} must be between 0 and 0xFFFFFFFF, got {}".format(field_name, parsed)
         )
     return parsed
+
+
+def _parse_seed(value: Any, field_name: str) -> int:
+    """Parse an unsigned 32-bit integer seed (0..0xFFFFFFFF)."""
+    return _parse_uint32(value, field_name)
+
+
+def _parse_path_list(raw: Any, field_name: str) -> List[str]:
+    """Parse a list of non-empty path strings; one string stands for a one-item list."""
+    if isinstance(raw, str):
+        return [_parse_non_empty_str(raw, field_name)]
+    if not isinstance(raw, list):
+        raise ProfileError(
+            "{}: expected list of paths, got {!r}".format(field_name, raw)
+        )
+    return [
+        _parse_non_empty_str(item, "{}[{}]".format(field_name, index))
+        for index, item in enumerate(raw)
+    ]
 
 
 def _parse_probability(value: Any, field_name: str) -> float:
@@ -7696,7 +7708,7 @@ def _parse_images(raw: Any, field: str, slots: Dict[str, SlotConfig]) -> Dict[st
 def _parse_slots(raw: Dict[str, Any]) -> Dict[str, SlotConfig]:
     slots: Dict[str, SlotConfig] = {}
     for name, slot_data in raw.items():
-        base = _parse_int(_require(slot_data, "base", "slots.{}".format(name)), "slots.{}.base".format(name))
+        base = _parse_uint32(_require(slot_data, "base", "slots.{}".format(name)), "slots.{}.base".format(name))
         size = _parse_int(_require(slot_data, "size", "slots.{}".format(name)), "slots.{}.size".format(name))
         compiled_offset = None
         if slot_data.get("compiled_offset") is not None:
@@ -7756,8 +7768,8 @@ def _parse_memory_regions(
             raise ProfileError("{}: missing sector_size".format(path))
         name = entry.get("name")
         if name is not None:
-            name = str(name).strip()
-            if not name or name in names:
+            name = _parse_non_empty_str(name, "{}.name".format(path))
+            if name in names:
                 raise ProfileError("{}: name must be non-empty and unique".format(path))
             names.add(name)
         parent = entry.get("parent")
@@ -7835,8 +7847,8 @@ def _parse_persistent_ranges(raw: Optional[Any]) -> List[MemoryRegionConfig]:
             )
         name = entry.get("name")
         if name is not None:
-            name = str(name).strip()
-            if not name or name in names:
+            name = _parse_non_empty_str(name, "{}.name".format(path))
+            if name in names:
                 raise ProfileError(
                     "{}: name must be non-empty and unique".format(path)
                 )
@@ -7941,8 +7953,14 @@ def _validate_flash_wear_campaign(profile: ProfileConfig) -> None:
 
 def _parse_memory(raw: Dict[str, Any]) -> MemoryConfig:
     sram = _require(raw, "sram", "memory")
-    sram_start = _parse_int(_require(sram, "start", "memory.sram"), "memory.sram.start")
+    sram_start = _parse_uint32(_require(sram, "start", "memory.sram"), "memory.sram.start")
     sram_end = _parse_int(_require(sram, "end", "memory.sram"), "memory.sram.end")
+    if sram_end < 0 or sram_end > 0x100000000:
+        # The end is exclusive, so a range that reaches the top of the 32-bit
+        # address space ends at 0x100000000.
+        raise ProfileError(
+            "memory.sram.end must be between 0 and 0x100000000, got {}".format(sram_end)
+        )
     write_granularity = _parse_int(raw.get("write_granularity", 8), "memory.write_granularity")
     if write_granularity <= 0:
         raise ProfileError("memory.write_granularity must be > 0")
@@ -8198,7 +8216,7 @@ def _parse_success_criteria(raw: Optional[Dict[str, Any]]) -> SuccessCriteria:
         ),
         pc_in_slot=pc_in_slot,
         marker_address=marker_address,
-        marker_value=_parse_int(raw["marker_value"], "success_criteria.marker_value") if "marker_value" in raw else None,
+        marker_value=_parse_uint32(raw["marker_value"], "success_criteria.marker_value") if "marker_value" in raw else None,
         image_hash=image_hash,
         expected_image=expected_image,
         allowed_images=allowed_images,
@@ -8430,7 +8448,7 @@ def _parse_memory_checks(raw: Optional[list]) -> List[MemoryCheck]:
             raise ProfileError("memory_checks[{}]: missing 'address'".format(i))
         symbol = _parse_check_symbol(entry, context)
         address = (
-            _parse_int(entry["address"], "memory_checks[{}].address".format(i))
+            _parse_uint32(entry["address"], "memory_checks[{}].address".format(i))
             if has_address
             else None
         )
@@ -11269,6 +11287,14 @@ def _parse_confirm_cycle(raw: Optional[Dict[str, Any]]) -> "ConfirmCycleConfig":
     enabled = _parse_bool(raw.get("enabled", False), "fault_sweep.confirm_cycle.enabled")
     confirm_function = raw.get("confirm_function")
     if confirm_function is not None:
+        # A symbol name, or an address written as a string or a YAML integer.
+        if isinstance(confirm_function, bool) or not isinstance(
+            confirm_function, (str, int)
+        ):
+            raise ProfileError(
+                "fault_sweep.confirm_cycle.confirm_function: expected non-empty "
+                "symbol name or address, got {!r}".format(confirm_function)
+            )
         confirm_function = str(confirm_function).strip()
         if not confirm_function:
             raise ProfileError(
@@ -11302,6 +11328,23 @@ def _parse_confirm_cycle(raw: Optional[Dict[str, Any]]) -> "ConfirmCycleConfig":
                     "fault_sweep.confirm_cycle.post_confirm_assertions[{}]: "
                     "missing 'expected'".format(idx)
                 )
+            actx = "fault_sweep.confirm_cycle.post_confirm_assertions[{}]".format(idx)
+            # The runtime reads one 32-bit word at the address and compares it
+            # with the expected word, or with each word of an expected list.
+            _parse_uint32(assertion["address"], actx + ".address")
+            expected_raw = assertion["expected"]
+            if isinstance(expected_raw, list):
+                if not expected_raw:
+                    raise ProfileError(
+                        "{}.expected: expected a 32-bit value or a non-empty "
+                        "list of them".format(actx)
+                    )
+                for eidx, item in enumerate(expected_raw):
+                    _parse_uint32(item, "{}.expected[{}]".format(actx, eidx))
+            else:
+                _parse_uint32(expected_raw, actx + ".expected")
+            if assertion.get("label") is not None:
+                _parse_non_empty_str(assertion["label"], actx + ".label")
     expected_ratchet_version = None
     if "expected_ratchet_version" in raw:
         expected_ratchet_version = _parse_int(
@@ -12100,14 +12143,20 @@ def _parse_verification_probes(raw: Optional[Any]) -> List[VerificationProbeConf
         ctx = "fault_sweep.verification_probes[{}]".format(i)
         if not isinstance(entry, dict):
             raise ProfileError("{}: expected mapping".format(ctx))
-        symbol = str(_require(entry, "symbol", ctx)).strip()
+        symbol = _parse_non_empty_str(
+            _require(entry, "symbol", ctx), "{}.symbol".format(ctx)
+        )
         reg_name, reg_index = _parse_probe_register(
             entry.get("return_register", "r0"), ctx
         )
         success_value = _parse_int(
             entry.get("success_value", 0), "{}.success_value".format(ctx)
         )
-        label = str(entry.get("label", symbol)).strip()
+        label = (
+            _parse_non_empty_str(entry["label"], "{}.label".format(ctx))
+            if entry.get("label") is not None
+            else symbol
+        )
         if label in seen_labels:
             raise ProfileError(
                 "{}.label: duplicate verification probe label {!r}".format(ctx, label)
@@ -12146,6 +12195,12 @@ def _parse_verification_bypass_probe(raw: Optional[Any]) -> List[VerificationPro
         ctx = "fault_sweep.verification_bypass_probe.probe_functions[{}]".format(i)
         if not isinstance(entry, dict):
             raise ProfileError("{}: expected mapping".format(ctx))
+        _parse_non_empty_str(_require(entry, "symbol", ctx), "{}.symbol".format(ctx))
+        for label_key in ("label", "layer"):
+            if entry.get(label_key) is not None:
+                _parse_non_empty_str(
+                    entry[label_key], "{}.{}".format(ctx, label_key)
+                )
         normalized.append(
             {
                 "symbol": _require(entry, "symbol", ctx),
@@ -12379,7 +12434,7 @@ def _parse_config_checks(raw: Optional[List[Any]]) -> List[ConfigCheck]:
             raise ProfileError("{}: use either address or symbol, not both".format(ctx))
         symbol = _parse_check_symbol(entry, ctx)
         address = (
-            _parse_int(_require(entry, "address", ctx), "{}.address".format(ctx))
+            _parse_uint32(_require(entry, "address", ctx), "{}.address".format(ctx))
             if not has_symbol
             else None
         )
@@ -12533,7 +12588,7 @@ def _parse_nvs_region(raw: Optional[Dict[str, Any]]) -> Optional[NvsRegionConfig
         return None
     if not isinstance(raw, dict):
         raise ProfileError("nvs_region: expected mapping")
-    address = _parse_int(
+    address = _parse_uint32(
         _require(raw, "address", "nvs_region"), "nvs_region.address"
     )
     size = _parse_int(
@@ -13207,9 +13262,11 @@ def _parse_state_probe(raw: Optional[Any]) -> Optional[StateProbeConfig]:
     contract_version = int(raw.get("contract_version", 1))
     if contract_version < 1:
         raise ProfileError("state_probe.contract_version: expected integer >= 1")
-    format_name = str(raw.get("format", "tardigrade.semantic-state/v1")).strip()
-    if not format_name:
-        raise ProfileError("state_probe.format: expected non-empty string")
+    format_name = (
+        _parse_non_empty_str(raw["format"], "state_probe.format")
+        if raw.get("format") is not None
+        else "tardigrade.semantic-state/v1"
+    )
     return StateProbeConfig(
         script=script,
         format=format_name,
@@ -13786,6 +13843,13 @@ def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
                 raise ProfileError(
                     "known_findings.{}: expected mapping".format(name)
                 )
+            if "name" in value and value["name"] != name:
+                # The mapping key is the class name; a different inner name
+                # would be replaced by it without notice.
+                raise ProfileError(
+                    "known_findings.{}.name: expected the mapping key {!r}, "
+                    "got {!r}".format(name, name, value["name"])
+                )
             entries.append(dict(value, name=name))
     elif isinstance(raw, list):
         entries = raw
@@ -13822,9 +13886,13 @@ def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
         unknown = sorted(set(entry) - allowed)
         if unknown:
             raise ProfileError(context + ": unknown field(s): " + ", ".join(unknown))
-        name = str(entry.get("name") or "").strip()
-        if not name:
-            raise ProfileError(context + ".name: expected non-empty string")
+        if not isinstance(entry.get("name"), str) or not entry["name"].strip():
+            raise ProfileError(
+                context + ".name: expected non-empty string, got {!r}".format(
+                    entry.get("name")
+                )
+            )
+        name = entry["name"].strip()
         if name in names:
             raise ProfileError("known_findings: duplicate name {!r}".format(name))
         names.add(name)
@@ -14414,6 +14482,19 @@ def _parse_expect(raw: Optional[Dict[str, Any]]) -> ExpectConfig:
     return ExpectConfig(**parsed)
 
 
+# Inclusive bounds of the integer trailer fields of an update_trigger mapping:
+# single trailer bytes, the 4-bit image index, and 32-bit trailer words.
+_UPDATE_TRIGGER_INT_FIELDS = {
+    "image_ok": (0, 0xFF),
+    "copy_done": (0, 0xFF),
+    "swap_info": (0, 0xFF),
+    "image_num": (0, 0xF),
+    "swap_size": (0, 0xFFFFFFFF),
+    "unprotected_tlv_sizes": (0, 0xFFFFFFFF),
+    "hdr_len": (0, 0xFFFFFFFF),
+}
+
+
 def _parse_update_trigger_config(raw: Optional[Any]) -> Tuple[Optional[UpdateTrigger], bool]:
     if raw is None:
         return None, False
@@ -14436,6 +14517,25 @@ def _parse_update_trigger_config(raw: Optional[Any]) -> Tuple[Optional[UpdateTri
     for k, v in raw.items():
         if k not in ("type", "slot"):
             fields[k] = v
+    # The trailer fields are typed here, at load, because the trigger is only
+    # expanded into writes when the profile has no pre_boot_state of its own.
+    for key, (low, high) in _UPDATE_TRIGGER_INT_FIELDS.items():
+        if fields.get(key) is None:
+            continue
+        parsed = _parse_int(fields[key], "update_trigger.{}".format(key))
+        if parsed < low or parsed > high:
+            raise ProfileError(
+                "update_trigger.{} must be between 0 and 0x{:X}, got {}".format(
+                    key, high, parsed
+                )
+            )
+    version = fields.get("version")
+    if version is not None and (
+        isinstance(version, bool) or not isinstance(version, (str, int, float))
+    ):
+        raise ProfileError(
+            "update_trigger.version: expected a version tag, got {!r}".format(version)
+        )
     return UpdateTrigger(type=trigger_type, slot=slot, fields=fields), False
 
 
@@ -15056,8 +15156,8 @@ def _parse_pre_boot_state(raw: Optional[list]) -> List[PreBootWrite]:
         return []
     writes: List[PreBootWrite] = []
     for i, entry in enumerate(raw):
-        addr = _parse_int(_require(entry, "address", "pre_boot_state[{}]".format(i)), "pre_boot_state[{}].address".format(i))
-        val = _parse_int(_require(entry, "u32", "pre_boot_state[{}]".format(i)), "pre_boot_state[{}].u32".format(i))
+        addr = _parse_uint32(_require(entry, "address", "pre_boot_state[{}]".format(i)), "pre_boot_state[{}].address".format(i))
+        val = _parse_uint32(_require(entry, "u32", "pre_boot_state[{}]".format(i)), "pre_boot_state[{}].u32".format(i))
         writes.append(PreBootWrite(address=addr, u32=val))
     return writes
 
@@ -15250,7 +15350,15 @@ def _parse_initial_states(raw: Optional[List[Any]]) -> List[InitialStateConfig]:
         if name in seen_names:
             raise ProfileError("initial_states: duplicate name '{}'".format(name))
         seen_names.add(name)
-        description = str(entry.get("description", ""))
+        description = entry.get("description")
+        if description is None:
+            description = ""
+        if not isinstance(description, str):
+            raise ProfileError(
+                "initial_states[{}].description: expected string, got {!r}".format(
+                    idx, description
+                )
+            )
         pre_boot = _parse_pre_boot_state(entry.get("pre_boot_state"))
         setup_script = entry.get("setup_script")
         if setup_script is not None:
@@ -15338,7 +15446,7 @@ def _parse_component(
     bootloader_elf = _image_path(
         _require(bootloader, "elf", "{}.bootloader".format(ctx)), "{}.bootloader.elf".format(ctx)
     )
-    bootloader_entry = _parse_int(
+    bootloader_entry = _parse_uint32(
         _require(bootloader, "entry", "{}.bootloader".format(ctx)),
         "{}.bootloader.entry".format(ctx),
     )
@@ -15363,10 +15471,9 @@ def _parse_component(
     extra_peripherals_raw = raw.get("extra_peripherals")
     extra_peripherals: Optional[List[str]] = None
     if extra_peripherals_raw is not None:
-        if isinstance(extra_peripherals_raw, list):
-            extra_peripherals = [str(p) for p in extra_peripherals_raw]
-        else:
-            extra_peripherals = [str(extra_peripherals_raw)]
+        extra_peripherals = _parse_path_list(
+            extra_peripherals_raw, "{}.extra_peripherals".format(ctx)
+        )
 
     success_criteria = _parse_success_criteria(raw.get("success_criteria"))
     _validate_success_image_names(success_criteria, images, ctx + ".success_criteria")
@@ -15403,7 +15510,11 @@ def _parse_component(
         )
 
     flash_backend_raw = raw.get("flash_backend")
-    flash_backend: Optional[str] = str(flash_backend_raw) if flash_backend_raw is not None else None
+    flash_backend: Optional[str] = (
+        _parse_non_empty_str(flash_backend_raw, "{}.flash_backend".format(ctx))
+        if flash_backend_raw is not None
+        else None
+    )
 
     return ComponentConfig(
         name=name,
@@ -15656,6 +15767,16 @@ def _parse_invariant_config(raw: Optional[Any]) -> Dict[str, Any]:
         _validate_atomic_state_groups_config(parsed["atomic_state_groups"])
     if "monotonic_state_fields" in parsed and parsed["monotonic_state_fields"] is not None:
         _validate_monotonic_state_fields_config(parsed["monotonic_state_fields"])
+    if (
+        "zephyr_fcb_durability" in parsed
+        and parsed["zephyr_fcb_durability"] is not None
+        and not isinstance(parsed["zephyr_fcb_durability"], dict)
+    ):
+        raise ProfileError(
+            "invariant_config.zephyr_fcb_durability: expected mapping, got {!r}".format(
+                parsed["zephyr_fcb_durability"]
+            )
+        )
     if "stimulus_completion" in parsed and parsed["stimulus_completion"] is not None:
         parsed["stimulus_completion"] = _parse_stimulus_config(
             parsed["stimulus_completion"],
@@ -17046,7 +17167,12 @@ def _parse_metadata_fault_regions(raw, slots=None, persistent_ranges=None):
                 "metadata_fault_regions[{}]: expected mapping".format(idx)
             )
         has_range_ref = "range" in entry and entry["range"] is not None
-        raw_name = str(entry.get("name", "")).strip()
+        if entry.get("name") is not None and not isinstance(entry["name"], str):
+            raise ProfileError(
+                "metadata_fault_regions[{}].name: expected non-empty string, "
+                "got {!r}".format(idx, entry["name"])
+            )
+        raw_name = str(entry.get("name") or "").strip()
         if not raw_name and has_range_ref and isinstance(entry.get("range"), str):
             raw_name = entry["range"].strip()
         name = raw_name
@@ -18435,7 +18561,7 @@ def _load_profile_after_header(
 
     bootloader = _require(data, "bootloader")
     bootloader_elf = _image_path(_require(bootloader, "elf", "bootloader"), "bootloader.elf")
-    bootloader_entry = _parse_int(
+    bootloader_entry = _parse_uint32(
         _require(bootloader, "entry", "bootloader"), "bootloader.entry"
     )
     bootloader_algorithm = _parse_bootloader_algorithm(
@@ -18589,10 +18715,7 @@ def _load_profile_after_header(
     extra_peripherals_raw = data.get("extra_peripherals")
     extra_peripherals: Optional[List[str]] = None
     if extra_peripherals_raw is not None:
-        if isinstance(extra_peripherals_raw, list):
-            extra_peripherals = [str(p) for p in extra_peripherals_raw]
-        else:
-            extra_peripherals = [str(extra_peripherals_raw)]
+        extra_peripherals = _parse_path_list(extra_peripherals_raw, "extra_peripherals")
     if "state_probe_script" in data:
         raise ProfileError(
             "state_probe_script is no longer supported; use state_probe.script"

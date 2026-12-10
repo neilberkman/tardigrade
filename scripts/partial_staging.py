@@ -742,14 +742,18 @@ def parse_partial_staging_config(
     truncation_points = truncation_points_raw
 
     explicit_offsets = None
-    if truncation_points == "explicit":
+    if truncation_points == "explicit" or "offsets" in raw:
+        # Offsets are typed whenever they are present; only the explicit
+        # strategy uses them.
         offsets_raw = raw.get("offsets", [])
         if not isinstance(offsets_raw, list):
             raise ValueError("partial_staging.offsets: expected list of integers")
-        explicit_offsets = [
+        parsed_offsets = [
             _parse_ps_int(o, "partial_staging.offsets[{}]".format(idx))
             for idx, o in enumerate(offsets_raw)
         ]
+        if truncation_points == "explicit":
+            explicit_offsets = parsed_offsets
 
     if "max_points" in raw:
         max_points = (

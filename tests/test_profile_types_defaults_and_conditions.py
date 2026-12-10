@@ -853,3 +853,225 @@ def test_phase2_and_metadata_fault_platform_compatibility_and_accurate_erase_rea
         strict=True,
     )
     assert loaded.fault_sweep.hook_fault.fault_types == ["command_drop"]
+
+
+# ---------------------------------------------------------------------------
+# Wrong-typed and out-of-range values in nested sections of tracked profiles
+# ---------------------------------------------------------------------------
+
+_NAN = float("nan")
+_INF = float("inf")
+_NOT_A_STRING = [5, ["a"], True, {"a": 1}]
+_NOT_AN_INT = [True, 1.5, _NAN, _INF, [1]]
+
+# (tracked profile, section path, key, wrong values).  A section path uses
+# "[]" for the first item of a list and "<name>" for the first mapping value.
+_TRACKED_PROFILE_FIELD_CASES = [
+    ("examples/mram_ecc_record_recovery/profile_handled.yaml", "bootloader", "entry", [-1, 2**32]),
+    ("examples/mram_ecc_record_recovery/profile_handled.yaml", "success_criteria", "marker_value", [-1, 2**32]),
+    ("examples/bootloader_self_update/profile.yaml", "memory.sram", "start", [-1, 2**32]),
+    ("examples/bootloader_self_update/profile.yaml", "memory.sram", "end", [-1, 2**32 + 1]),
+    ("examples/bootloader_self_update/profile.yaml", "memory.slots.<name>", "base", [2**32]),
+    (
+        "profiles/mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_candidates.yaml",
+        "memory.erase_regions[]", "name", _NOT_A_STRING,
+    ),
+    ("profiles/mcuboot_head_scratch_stm32f4_fast_upgrade.yaml", "memory.postmortem_partitions[]", "name", _NOT_A_STRING),
+    ("examples/deliberate_crash_report/profile.yaml", "memory.volatile_regions[]", "name", _NOT_A_STRING),
+    ("examples/reset_cause/nrf52840.yaml", "memory.retained_regions[]", "name", _NOT_A_STRING),
+    ("examples/deliberate_crash_report/profile.yaml", "pre_boot_state[]", "address", [-1, 2**32]),
+    ("examples/deliberate_crash_report/profile.yaml", "pre_boot_state[]", "u32", [-1, 2**32]),
+    ("examples/marginal_verify/stm32l4.yaml", "update_trigger", "image_ok", [-1, 256] + _NOT_AN_INT),
+    ("examples/marginal_verify/stm32l4.yaml", "update_trigger", "copy_done", [-1, 256]),
+    ("examples/marginal_verify/stm32l4.yaml", "update_trigger", "swap_info", [-1, 256]),
+    ("examples/marginal_verify/stm32l4.yaml", "update_trigger", "image_num", [-1, 16] + _NOT_AN_INT),
+    ("examples/marginal_verify/stm32l4.yaml", "update_trigger", "swap_size", [-1, 2**32]),
+    ("examples/marginal_verify/stm32l4.yaml", "update_trigger", "unprotected_tlv_sizes", [-1, {"exec": 1}]),
+    ("examples/marginal_verify/stm32l4.yaml", "update_trigger", "hdr_len", [-1] + _NOT_AN_INT),
+    ("examples/marginal_verify/stm32l4.yaml", "update_trigger", "version", [["a"], True, {"a": 1}]),
+    ("examples/log_kv_recovery/profile.yaml", "state_probe", "format", _NOT_A_STRING),
+    ("examples/deliberate_crash_report/profile.yaml", "success_criteria.memory_checks[]", "address", [-1, 2**32]),
+    ("examples/nvs_config_migration/profile.yaml", "success_criteria.config_checks[]", "address", [-1, 2**32]),
+    (
+        "profiles/mcuboot_head_move_nrf52_revert_best_first.yaml",
+        "fault_sweep.phase2_fault.state_search.corpus", "replay_max_wall_time_s", [True, _NAN, _INF, 0, -1.0],
+    ),
+    ("profiles/esp_idf_ota_upgrade_confirm_cycle.yaml", "fault_sweep.confirm_cycle", "confirm_function", [["a"], True, {"a": 1}]),
+    (
+        "profiles/esp_idf_ota_upgrade_confirm_cycle.yaml",
+        "fault_sweep.confirm_cycle.post_confirm_assertions[]", "address", [-1, 2**32] + _NOT_AN_INT,
+    ),
+    (
+        "profiles/esp_idf_ota_upgrade_confirm_cycle.yaml",
+        "fault_sweep.confirm_cycle.post_confirm_assertions[]", "expected",
+        [True, 1.5, _NAN, _INF, -1, 2**32, [], [True], [1, -1], {"a": 1}],
+    ),
+    (
+        "profiles/esp_idf_ota_upgrade_confirm_cycle.yaml",
+        "fault_sweep.confirm_cycle.post_confirm_assertions[]", "label", _NOT_A_STRING,
+    ),
+    (
+        "profiles/mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_candidates.yaml",
+        "fault_sweep.verification_probes[]", "symbol", _NOT_A_STRING,
+    ),
+    (
+        "profiles/mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_candidates.yaml",
+        "fault_sweep.verification_probes[]", "label", _NOT_A_STRING,
+    ),
+    (
+        "profiles/mcuboot_head_move_nrf52_verify_instruction_skip_probe.yaml",
+        "fault_sweep.verification_bypass_probe.probe_functions[]", "symbol", _NOT_A_STRING,
+    ),
+    (
+        "profiles/mcuboot_head_move_nrf52_verify_instruction_skip_probe.yaml",
+        "fault_sweep.verification_bypass_probe.probe_functions[]", "layer", _NOT_A_STRING,
+    ),
+    ("profiles/mcuboot_partial_staging.yaml", "fault_sweep.partial_staging", "offsets", ["x", 3, {"a": 1}, [True]]),
+    ("examples/nvs_config_migration/profile.yaml", "nvs_region", "address", [-1, 2**32]),
+    ("profiles/esp_idf_fault_crc_covers_state.yaml", "metadata_fault_regions[]", "name", _NOT_A_STRING),
+    ("examples/seeded_initial_states.yaml", "initial_states[]", "description", _NOT_A_STRING),
+    ("profiles/examples/multi_component_app_radio.yaml", "multi_component.components[]", "flash_backend", _NOT_A_STRING),
+    ("profiles/examples/multi_component_app_radio.yaml", "multi_component.components[]", "extra_peripherals", [3, {"a": 1}, [3]]),
+    ("examples/log_kv_recovery/profile.yaml", "invariant_config", "zephyr_fcb_durability", ["x", [1], 3]),
+    (
+        "profiles/zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml",
+        "known_findings.<name>", "name", _NOT_A_STRING,
+    ),
+]
+
+
+def _first_section_node(config: dict, section_path: str) -> dict:
+    node = config
+    for part in section_path.split("."):
+        if part == "<name>":
+            node = next(value for value in node.values() if isinstance(value, dict))
+        elif part.endswith("[]"):
+            node = node[part[:-2]][0]
+        else:
+            node = node[part]
+        assert isinstance(node, dict), (section_path, part)
+    return node
+
+
+def _load_tracked_profile_with(tmp_path: Path, tracked: str, section_path: str, key: str, value):
+    from profile_loader import load_profile_raw
+
+    raw = load_profile_raw(ROOT / tracked)
+    _first_section_node(raw, section_path)[key] = value
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return load_profile(profile_path, repo_root=ROOT)
+
+
+@pytest.mark.parametrize(
+    "tracked,section_path,key,wrong_values",
+    _TRACKED_PROFILE_FIELD_CASES,
+    ids=["{}.{}".format(case[1], case[2]) for case in _TRACKED_PROFILE_FIELD_CASES],
+)
+def test_wrong_typed_or_out_of_range_nested_values_raise_profile_error_naming_the_key(
+    tmp_path: Path, tracked: str, section_path: str, key: str, wrong_values: list
+) -> None:
+    from profile_loader import load_profile_raw
+
+    # The tracked profile itself loads, so each refusal below is caused by the one value.
+    untouched = load_profile_raw(ROOT / tracked)
+    profile_path = tmp_path / "untouched.yaml"
+    profile_path.write_text(yaml.safe_dump(untouched, sort_keys=False), encoding="utf-8")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        load_profile(profile_path, repo_root=ROOT)
+
+    for wrong in wrong_values:
+        with pytest.raises(ProfileError) as exc_info:
+            _load_tracked_profile_with(tmp_path, tracked, section_path, key, wrong)
+        assert key in str(exc_info.value), (wrong, str(exc_info.value))
+
+
+def test_values_at_the_edge_of_each_typed_range_still_load(tmp_path: Path) -> None:
+    confirm = "profiles/esp_idf_ota_upgrade_confirm_cycle.yaml"
+    assertions = "fault_sweep.confirm_cycle.post_confirm_assertions[]"
+    # A list of accepted words, numeric strings, and the top of the 32-bit range.
+    loaded = _load_tracked_profile_with(tmp_path, confirm, assertions, "expected", [0, "0x2", 0xFFFFFFFF])
+    assert loaded.fault_sweep.confirm_cycle.post_confirm_assertions[0]["expected"] == [0, "0x2", 0xFFFFFFFF]
+    loaded = _load_tracked_profile_with(tmp_path, confirm, assertions, "address", 0xFFFFFFFF)
+    assert loaded.fault_sweep.confirm_cycle.post_confirm_assertions[0]["address"] == 0xFFFFFFFF
+    # An address may be written as a YAML integer as well as a string.
+    loaded = _load_tracked_profile_with(tmp_path, confirm, "fault_sweep.confirm_cycle", "confirm_function", 0x1000)
+    assert loaded.fault_sweep.confirm_cycle.confirm_function == "4096"
+
+    trigger = "examples/marginal_verify/stm32l4.yaml"
+    for key, value in (("image_ok", 0xFF), ("copy_done", 0), ("image_num", 0xF), ("swap_size", 0xFFFFFFFF)):
+        loaded = _load_tracked_profile_with(tmp_path, trigger, "update_trigger", key, value)
+        assert loaded.update_trigger.fields[key] == value
+
+    # memory.sram.end is exclusive, so it may sit one past the last 32-bit address.
+    loaded = _load_overlay(
+        tmp_path,
+        {
+            "bootloader": {"entry": 0xFFFFFFFF},
+            "memory": {"sram": {"start": 0xFFFF0000, "end": 0x100000000}},
+            "extra_peripherals": "peripherals/FaultTracker.cs",
+        },
+    )
+    assert loaded.bootloader_entry == 0xFFFFFFFF
+    assert loaded.memory.sram_end == 0x100000000
+    assert loaded.extra_peripherals == ["peripherals/FaultTracker.cs"]
+
+
+def test_keys_left_empty_keep_their_defaults() -> None:
+    from profile_loader import _parse_confirm_cycle, _parse_initial_states, _parse_state_probe
+
+    # A key with no value loads as None; it is not turned into the string "None".
+    assert _parse_initial_states([{"name": "seeded", "description": None}])[0].description == ""
+    assert _parse_state_probe({"script": "probe.py", "format": None}).format == (
+        "tardigrade.semantic-state/v1"
+    )
+    cycle = _parse_confirm_cycle(
+        {
+            "enabled": True,
+            "confirm_function": "confirm_image",
+            "post_confirm_assertions": [{"address": "0x10", "expected": 1, "label": None}],
+        }
+    )
+    assert cycle.post_confirm_assertions[0]["label"] is None
+
+
+@pytest.mark.parametrize("wrong", [3, {"a": 1}, [3], [""], True])
+def test_top_level_extra_peripherals_must_be_paths(tmp_path: Path, wrong) -> None:
+    with pytest.raises(ProfileError, match="extra_peripherals"):
+        _load_overlay(tmp_path, {"extra_peripherals": wrong})
+
+
+def test_update_trigger_fields_are_typed_when_pre_boot_state_replaces_the_trigger_writes(
+    tmp_path: Path,
+) -> None:
+    overlay = {
+        "pre_boot_state": [{"address": 0x0002BFF0, "u32": 0x12345678}],
+        "update_trigger": {"type": "mcuboot_trailer_magic", "slot": "staging", "image_ok": 256},
+    }
+    with pytest.raises(ProfileError, match="update_trigger.image_ok"):
+        _load_overlay(tmp_path, overlay)
+
+
+def test_known_finding_names_are_strings_in_both_forms() -> None:
+    from profile_loader import _parse_known_findings
+
+    for wrong in _NOT_A_STRING:
+        with pytest.raises(ProfileError, match=r"known_findings\[0\]\.name"):
+            _parse_known_findings([{"name": wrong, "finding_codes": ["code"]}])
+    with pytest.raises(ProfileError, match="known_findings.lost_record.name"):
+        _parse_known_findings({"lost_record": {"name": "other", "finding_codes": ["code"]}})
+
+    parsed = _parse_known_findings({"lost_record": {"name": "lost_record", "finding_codes": ["code"]}})
+    assert [entry["name"] for entry in parsed] == ["lost_record"]
+
+
+def test_persistent_range_names_are_strings() -> None:
+    from profile_loader import _parse_persistent_ranges
+
+    for wrong in _NOT_A_STRING:
+        with pytest.raises(ProfileError, match=r"memory.persistent_ranges\[0\]\.name"):
+            _parse_persistent_ranges([{"base": 0x1000, "size": 0x100, "name": wrong}])
+    assert _parse_persistent_ranges([{"base": 0x1000, "size": 0x100, "name": "log"}])[0].name == "log"

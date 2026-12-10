@@ -6769,7 +6769,7 @@ Renode emulation clock settings.
 | `type` | string | required | always | Trigger generator type (e.g. `mcuboot_trailer`, `mcuboot_revert`, `none`). |
 | `slot` | string | `staging` | always | Target slot name where the trigger trailer is written. |
 | `max_align` | int | `8` | always | MCUboot flash alignment (`1`, `2`, `4`, `8`, `16`, or `32`). |
-| `unprotected_tlv_sizes` | mapping | none | always | Optional per-slot unprotected TLV sizes. |
+| `unprotected_tlv_sizes` | int (uint32) | none | MCUboot trailers | Unprotected TLV sizes word written ahead of `swap_info` in the trailer. |
 | `image_ok` | int (0..255) | none | MCUboot trailers | Explicit `image_ok` trailer byte value (e.g. `0x01` confirmed, `0xFF` unconfirmed). |
 | `copy_done` | int (0..255) | none | MCUboot trailers | Explicit `copy_done` trailer byte value. |
 | `swap_info` | int (0..255) | none | MCUboot trailers | Explicit `swap_info` trailer byte value. |
@@ -7087,7 +7087,7 @@ Renode emulation clock settings.
 | Key | Type | Default | Condition | Description |
 | --- | --- | --- | --- | --- |
 | `address` | int (address) | required | always | Address read after confirmation. |
-| `expected` | int | required | always | Expected 32-bit value. |
+| `expected` | int (uint32) \| list<int> | required | always | Expected 32-bit value, or a non-empty list of accepted 32-bit values. |
 | `label` | string | none | always | Human-readable assertion label. |
 
 ### `fault_sweep.multi_fault`
