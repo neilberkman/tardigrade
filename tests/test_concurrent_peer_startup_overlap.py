@@ -7,7 +7,6 @@ import base64
 import json
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 from unittest import mock
@@ -91,8 +90,16 @@ def _deterministic_boot(state: PersistentState, chain, generation: int, *, read_
     return res, ops, state
 
 
-class _AsyncTimingWorker:
-    """Stub worker supporting non-blocking poll_ready() with configurable startup delay."""
+class _PolledWorker:
+    """Stub worker that advances on the host's polls, never on elapsed time.
+
+    Worker 0 is ready at once. A peer reports ready on the first ``poll_ready``
+    after worker 0 has handed ``ready_after_boots`` boot results to the host,
+    and never when that is ``None``. A boot result is handed over on the
+    ``boot_polls``-th ``poll_boot`` after its ``submit_boot``. Each step is
+    appended to ``events``, which all workers of one search share; the host
+    drives every worker from one thread, so the list is the order of events.
+    """
 
     def __init__(
         self,
@@ -103,10 +110,11 @@ class _AsyncTimingWorker:
         cal_json: Path,
         initial_identity: str,
         cal_ops: list,
-        startup_delay_s: float = 0.0,
-        boot_delay_s: float = 0.02,
+        events: list,
+        delivered_by_worker: dict,
+        ready_after_boots: int | None = 0,
+        boot_polls: int = 1,
         read_set_mode: bool = True,
-        on_boot_done=None,
     ) -> None:
         self.worker_id = int(worker_id)
         self.worker_dir = td_path / f"w_{worker_id}"
@@ -117,13 +125,12 @@ class _AsyncTimingWorker:
         self._cal_json = cal_json
         self._initial_identity = initial_identity
         self._cal_ops = cal_ops
-        self._startup_delay_s = float(startup_delay_s)
-        self._boot_delay_s = float(boot_delay_s)
+        self._events = events
+        self._delivered_by_worker = delivered_by_worker
+        self._ready_after_boots = ready_after_boots
+        self._boot_polls = max(1, int(boot_polls))
         self._read_set_mode = bool(read_set_mode)
-        self._on_boot_done = on_boot_done
 
-        self.launch_t: float = 0.0
-        self.ready_t: float = 0.0
         self.startup_s: float = 0.0
         self.ready_info = None
         self.flash_base = 0x10100000
@@ -135,9 +142,8 @@ class _AsyncTimingWorker:
         self.terminated: bool = False
 
         self._seq = 0
-        self._pending_lock = threading.Lock()
         self._pending_result = None
-        self._pending_error = None
+        self._pending_polls_left = 0
         self._pending_cc_result = None
         self._busy = False
 
@@ -175,24 +181,31 @@ class _AsyncTimingWorker:
             "renode_version": "1.17.1",
             "image_loads": [],
             "resolved_volatile_regions": None,
-            "startup_s": self._startup_delay_s,
+            "startup_s": 0.0,
             "recovery_coverage_enabled": False,
             "phase2_wall_timeout_s": 60.0,
         }
 
     def start(self) -> None:
-        self.launch_t = time.monotonic()
+        self._events.append(("launch", self.worker_id))
+
+    def _startup_finished(self) -> bool:
+        if self.worker_id == 0:
+            return True
+        if self._ready_after_boots is None:
+            return False
+        return self._delivered_by_worker.get(0, 0) >= self._ready_after_boots
 
     def poll_ready(self, *, deadline=None, timeout_s=None):
         if self.ready_info is not None:
             return self.ready_info
-        now = time.monotonic()
-        if now - self.launch_t >= self._startup_delay_s:
-            self.ready_t = now
-            self.startup_s = max(self._startup_delay_s, now - self.launch_t)
+        if self._startup_finished():
             self.ready_info = self._ready_payload()
+            self._events.append(("ready", self.worker_id))
             return self.ready_info
-        if deadline is not None and now >= deadline:
+        self._events.append(("still_starting", self.worker_id))
+        # Hang guard: the host's own startup deadline, far beyond a healthy run.
+        if deadline is not None and time.monotonic() >= deadline:
             raise WorkerInfrastructureError(
                 f"worker {self.worker_id} startup timeout",
                 worker_id=self.worker_id,
@@ -201,17 +214,17 @@ class _AsyncTimingWorker:
         return None
 
     def wait_ready(self, timeout_s: float = 180.0):
-        deadline = time.monotonic() + float(timeout_s)
-        while True:
-            info = self.poll_ready(deadline=deadline, timeout_s=timeout_s)
-            if info is not None:
-                return info
-            time.sleep(0.005)
+        info = self.poll_ready()
+        assert info is not None, (
+            f"the host blocked on worker {self.worker_id}, which is still starting"
+        )
+        return info
 
     def run_preflight(self, samples, remaining_wall_s, *, on_wait=None):
-        time.sleep(0.02)
+        self._events.append(("preflight_start", self.worker_id))
         if on_wait is not None:
             on_wait()
+        self._events.append(("preflight_done", self.worker_id))
         return {
             "ok": True,
             "preflight": [{"parity": True}],
@@ -233,74 +246,47 @@ class _AsyncTimingWorker:
         seq = self._seq
         self.submitted_boots += 1
         self._busy = True
-
-        def _work():
-            try:
-                if self._boot_delay_s > 0:
-                    time.sleep(self._boot_delay_s)
-                res, ops, base = _deterministic_boot(
-                    state, chain, generation, read_set_mode=self._read_set_mode
-                )
-                now = time.monotonic()
-                with self._pending_lock:
-                    self._pending_result = (
-                        seq,
-                        res,
-                        ops,
-                        base,
-                        max(0.001, self._boot_delay_s),
-                    )
-                if self._on_boot_done is not None:
-                    self._on_boot_done(self.worker_id, now)
-            except BaseException as exc:
-                with self._pending_lock:
-                    self._pending_error = exc
-
-        threading.Thread(target=_work, daemon=True).start()
+        res, ops, base = _deterministic_boot(
+            state, chain, generation, read_set_mode=self._read_set_mode
+        )
+        self._pending_result = (seq, res, ops, base, 0.001)
+        self._pending_polls_left = self._boot_polls
+        self._events.append(("boot_submitted", self.worker_id, self.submitted_boots))
         return seq
 
     def poll_boot(self):
-        with self._pending_lock:
-            if self._pending_error is not None:
-                err = self._pending_error
-                self._pending_error = None
-                self._busy = False
-                raise err
-            payload = self._pending_result
-            if payload is not None:
-                self._pending_result = None
-                self._busy = False
-                self.completed_boots += 1
-                return payload
-        return None
+        if self._pending_result is None:
+            return None
+        self._pending_polls_left -= 1
+        if self._pending_polls_left > 0:
+            return None
+        payload = self._pending_result
+        self._pending_result = None
+        self._busy = False
+        self.completed_boots += 1
+        self._delivered_by_worker[self.worker_id] = self.completed_boots
+        self._events.append(("boot_delivered", self.worker_id, self.completed_boots))
+        return payload
 
     def submit_cross_check(self, *, state, chain, generation, operation, source_for=None) -> int:
         self._seq += 1
         seq = self._seq
         self._busy = True
         self.cross_checks_run += 1
-
-        def _work():
-            time.sleep(0.005)
-            status = {"matched": True, "state_identity": state.identity_hex()}
-            with self._pending_lock:
-                self._pending_cc_result = (seq, status, 0.005)
-
-        threading.Thread(target=_work, daemon=True).start()
+        status = {"matched": True, "state_identity": state.identity_hex()}
+        self._pending_cc_result = (seq, status, 0.005)
         return seq
 
     def poll_cross_check(self):
-        with self._pending_lock:
-            payload = self._pending_cc_result
-            if payload is not None:
-                self._pending_cc_result = None
-                self._busy = False
-                return payload
+        payload = self._pending_cc_result
+        if payload is not None:
+            self._pending_cc_result = None
+            self._busy = False
+            return payload
         return None
 
     def run_cross_check(self, *, state, chain, generation, operation, source_for=None, on_wait=None):
         self.cross_checks_run += 1
-        time.sleep(0.005)
         if on_wait is not None:
             on_wait()
         return {"matched": True, "state_identity": state.identity_hex()}
@@ -316,14 +302,27 @@ class _AsyncTimingWorker:
 def _run_scenario(
     *,
     num_workers: int,
-    peer_startup_delay_s: float,
-    boot_delay_s: float = 0.025,
+    peer_ready_after_boots: int | None = 0,
+    boot_polls: dict[int, int] | None = None,
     peer_identity_override: str | None = None,
     max_new_states: int = 16,
     cal_op_count: int = 10,
     cross_check_every: int = 3,
-    read_set_reuse: bool = True,
+    determinism_preflight: int | None = 1,
+    read_set_reuse: bool | None = True,
+    created: list | None = None,
+    events: list | None = None,
 ):
+    """Run one search over stub workers; return its rows, the workers, and their event log.
+
+    ``peer_ready_after_boots`` is the number of boot results worker 0 hands to
+    the host before a peer reports ready; ``None`` keeps peers starting for the
+    whole search. ``boot_polls`` maps a worker id to the number of host polls
+    one of its boots takes. A caller that expects the search to raise passes
+    its own ``created`` and ``events`` lists to read afterwards.
+    """
+    created = [] if created is None else created
+    events = [] if events is None else events
     initial = _make_initial_state()
     cal_ops = _make_calibration_ops(cal_op_count)
     with tempfile.TemporaryDirectory() as td:
@@ -333,8 +332,7 @@ def _run_scenario(
         cal_json = td_path / "calibration_operations.json"
         cal_json.write_text(json.dumps({"operations": cal_ops}), encoding="utf-8")
 
-        created: list[_AsyncTimingWorker] = []
-        commit_events: list[tuple[int, float]] = []
+        delivered_by_worker: dict[int, int] = {}
 
         def _factory(**kw):
             wid = int(kw["worker_id"])
@@ -343,17 +341,18 @@ def _run_scenario(
                 if (wid > 0 and peer_identity_override is not None)
                 else initial.identity_hex()
             )
-            w = _AsyncTimingWorker(
+            w = _PolledWorker(
                 worker_id=wid,
                 td_path=td_path,
                 init_bin=init_bin,
                 cal_json=cal_json,
                 initial_identity=ident,
                 cal_ops=cal_ops,
-                startup_delay_s=0.0 if wid == 0 else peer_startup_delay_s,
-                boot_delay_s=boot_delay_s,
-                read_set_mode=read_set_reuse,
-                on_boot_done=lambda worker_id, ts: commit_events.append((worker_id, ts)),
+                events=events,
+                delivered_by_worker=delivered_by_worker,
+                ready_after_boots=peer_ready_after_boots,
+                boot_polls=(boot_polls or {}).get(wid, 1),
+                read_set_mode=read_set_reuse is not False,
             )
             created.append(w)
             return w
@@ -365,10 +364,12 @@ def _run_scenario(
             "max_new_states": max_new_states,
             "max_wall_time_s": 60.0,
             "cross_check_every": cross_check_every,
-            "determinism_preflight": 1,
             "workers": num_workers,
-            "read_set_reuse": {"enabled": read_set_reuse},
         }
+        if determinism_preflight is not None:
+            ss_cfg["determinism_preflight"] = determinism_preflight
+        if read_set_reuse is not None:
+            ss_cfg["read_set_reuse"] = {"enabled": read_set_reuse}
         ss_b64 = base64.b64encode(json.dumps(ss_cfg).encode("utf-8")).decode("ascii")
         fake_profile = mock.MagicMock()
         fake_profile.name = "peer_overlap_test"
@@ -376,7 +377,6 @@ def _run_scenario(
             enabled=True, workers=num_workers
         )
 
-        search_started_t = time.monotonic()
         with mock.patch(
             "concurrent_state_search.RenodeStateSearchWorker",
             side_effect=_factory,
@@ -391,28 +391,35 @@ def _run_scenario(
                 renode_remote_server_dir="",
                 num_workers=num_workers,
             )
-        return rows, created, search_started_t, commit_events
+        return rows, created, events
 
 
 def test_peer_startup_overlaps_preflight_and_first_committed_state() -> None:
     """Acceptance test 1: first exploration state commits before peer 1 finishes startup."""
-    rows, workers, control_end_t, commit_events = _run_scenario(
+    # The peer finishes starting only after worker 0 has handed its first boot
+    # result to the host. A host that waited for the peer before the preflight
+    # or before the first state would never get there.
+    rows, workers, events = _run_scenario(
         num_workers=2,
-        peer_startup_delay_s=0.35,
-        boot_delay_s=0.03,
+        peer_ready_after_boots=1,
         max_new_states=18,
     )
     assert len(workers) == 2
-    assert len(commit_events) > 0
     w1 = workers[1]
-    assert w1.ready_t > w1.launch_t
-    peer_startup_s = w1.ready_t - w1.launch_t
-    first_commit_t = commit_events[0][1]
-    time_to_first_state = first_commit_t - control_end_t
+    peer_launched = events.index(("launch", 1))
+    preflight_started = events.index(("preflight_start", 0))
+    preflight_done = events.index(("preflight_done", 0))
+    first_state_done = events.index(("boot_delivered", 0, 1))
+    peer_ready = events.index(("ready", 1))
 
-    assert time_to_first_state < peer_startup_s
-    assert first_commit_t < w1.ready_t
+    # The peer was launched before the preflight, was polled during it while
+    # still starting, and became ready only after the first state.
+    assert peer_launched < preflight_started
+    assert ("still_starting", 1) in events[preflight_started:preflight_done]
+    assert preflight_done < first_state_done < peer_ready
+    assert ("still_starting", 1) in events[preflight_done:first_state_done]
     # Once ready, peer 1 is admitted and contributes boots to the frontier.
+    assert events.index(("boot_submitted", 1, 1)) > peer_ready
     assert w1.completed_boots > 0
     util = rows[0]["recovery_state_search_summary"]["worker_utilization"]
     assert util["workers"] == 2
@@ -421,30 +428,32 @@ def test_peer_startup_overlaps_preflight_and_first_committed_state() -> None:
 
 def test_lazy_peer_admission_matches_serial_and_all_ready_results_exactly() -> None:
     """Acceptance test 2: states, reuse, cross-checks, and published corpus match exactly."""
-    rows_serial, _, _, _ = _run_scenario(
+    rows_serial, _, _ = _run_scenario(
         num_workers=1,
-        peer_startup_delay_s=0.0,
-        boot_delay_s=0.01,
         max_new_states=14,
         cross_check_every=3,
         read_set_reuse=True,
     )
-    rows_eager, _, _, _ = _run_scenario(
+    rows_eager, workers_eager, events_eager = _run_scenario(
         num_workers=2,
-        peer_startup_delay_s=0.0,
-        boot_delay_s=0.01,
+        peer_ready_after_boots=0,
         max_new_states=14,
         cross_check_every=3,
         read_set_reuse=True,
     )
-    rows_overlap, workers_overlap, _, _ = _run_scenario(
+    # The peer joins after two states, and its boots take one host poll where
+    # worker 0's take three, so its results reach the host ahead of worker 0's.
+    rows_overlap, workers_overlap, events_overlap = _run_scenario(
         num_workers=2,
-        peer_startup_delay_s=0.10,
-        boot_delay_s=0.02,
+        peer_ready_after_boots=2,
+        boot_polls={0: 3, 1: 1},
         max_new_states=14,
         cross_check_every=3,
         read_set_reuse=True,
     )
+    assert events_eager.index(("ready", 1)) < events_eager.index(("boot_submitted", 0, 1))
+    assert workers_eager[1].completed_boots > 0
+    assert events_overlap.index(("boot_delivered", 0, 2)) < events_overlap.index(("ready", 1))
     assert workers_overlap[1].completed_boots > 0
 
     def _signature(rows):
@@ -478,85 +487,45 @@ def test_lazy_peer_admission_matches_serial_and_all_ready_results_exactly() -> N
 
 def test_diverging_peer_caught_before_taking_any_state() -> None:
     """Acceptance test 3: peer with diverging initial_state_identity fails before taking any state."""
-    created_holder: list[_AsyncTimingWorker] = []
-    initial = _make_initial_state()
-    cal_ops = _make_calibration_ops(10)
-    with tempfile.TemporaryDirectory() as td:
-        td_path = Path(td)
-        init_bin = td_path / "initial_state.bin"
-        init_bin.write_bytes(bytes(initial.materialize()["nvm"]))
-        cal_json = td_path / "calibration_operations.json"
-        cal_json.write_text(json.dumps({"operations": cal_ops}), encoding="utf-8")
-
-        def _factory(**kw):
-            wid = int(kw["worker_id"])
-            w = _AsyncTimingWorker(
-                worker_id=wid,
-                td_path=td_path,
-                init_bin=init_bin,
-                cal_json=cal_json,
-                initial_identity=initial.identity_hex() if wid == 0 else "f" * 64,
-                cal_ops=cal_ops,
-                startup_delay_s=0.0 if wid == 0 else 0.08,
-                boot_delay_s=0.04,
-            )
-            created_holder.append(w)
-            return w
-
-        ss_cfg = {
-            "enabled": True,
-            "first_cuts": {"mode": "all"},
-            "max_cuts": 2,
-            "max_new_states": 16,
-            "max_wall_time_s": 60.0,
-            "cross_check_every": 0,
-            "workers": 2,
-        }
-        ss_b64 = base64.b64encode(json.dumps(ss_cfg).encode("utf-8")).decode("ascii")
-        fake_profile = mock.MagicMock()
-        fake_profile.name = "diverge_test"
-        fake_profile.fault_sweep.phase2_fault.state_search = RecoveryStateSearchConfig(
-            enabled=True, workers=2
+    workers: list[_PolledWorker] = []
+    events: list[tuple] = []
+    with pytest.raises(WorkerInfrastructureError) as excinfo:
+        _run_scenario(
+            num_workers=2,
+            peer_ready_after_boots=1,
+            peer_identity_override="f" * 64,
+            max_new_states=16,
+            cross_check_every=0,
+            determinism_preflight=None,
+            read_set_reuse=None,
+            created=workers,
+            events=events,
         )
-
-        with mock.patch(
-            "concurrent_state_search.RenodeStateSearchWorker",
-            side_effect=_factory,
-        ):
-            with pytest.raises(WorkerInfrastructureError) as excinfo:
-                run_concurrent_state_search(
-                    repo_root=td_path,
-                    renode_test="renode-test",
-                    robot_suite="tests/ota_fault_point.robot",
-                    profile=fake_profile,
-                    robot_vars=["PHASE2_STATE_SEARCH_B64:" + ss_b64],
-                    work_dir=td_path,
-                    renode_remote_server_dir="",
-                    num_workers=2,
-                )
 
     assert excinfo.value.error_kind == "worker_state_divergence"
     assert excinfo.value.worker_id == 1
-    assert len(created_holder) == 2
-    assert created_holder[1].submitted_boots == 0
-    assert created_holder[0].terminated is True
-    assert created_holder[1].terminated is True
+    assert len(workers) == 2
+    # Worker 0 was exploring when the peer reported its state.
+    assert events.index(("boot_delivered", 0, 1)) < events.index(("ready", 1))
+    assert workers[1].submitted_boots == 0
+    assert workers[0].terminated is True
+    assert workers[1].terminated is True
 
 
 def test_short_search_terminates_unready_peer_without_blocking() -> None:
     """When search finishes before a slow peer starts, teardown terminates it immediately."""
-    t0 = time.monotonic()
-    rows, workers, _, _ = _run_scenario(
+    # The peer never finishes starting. The search returns anyway: neither the
+    # run nor the teardown waits for it.
+    rows, workers, events = _run_scenario(
         num_workers=2,
-        peer_startup_delay_s=30.0,
-        boot_delay_s=0.005,
+        peer_ready_after_boots=None,
         max_new_states=4,
         cal_op_count=4,
         cross_check_every=0,
     )
-    elapsed = time.monotonic() - t0
-    assert elapsed < 5.0
     assert len(workers) == 2
+    assert ("still_starting", 1) in events
+    assert ("ready", 1) not in events
     assert workers[0].shutdown_called is True
     assert workers[1].shutdown_called is False
     assert workers[1].terminated is True
