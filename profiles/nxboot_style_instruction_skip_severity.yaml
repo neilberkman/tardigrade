@@ -2,11 +2,24 @@ base_profile: nxboot_style_instruction_skip.yaml
 name: nxboot_style_instruction_skip_severity
 description: >
   Instruction-skip severity example for an nxboot-style bootloader with no
-  defense-in-depth around image validation. This profile keeps the default
-  security-focused severity model, so only wrong-image outcomes count as
-  findings while crash-only skips are advisory noise.
+  defense-in-depth around image validation. Staging holds nxboot_update.bin
+  (valid primary-slot vector table) with its header CRC corrupted via
+  pre_boot_state, while success_criteria checks the primary image's version
+  marker in exec. This profile keeps the default security-focused severity
+  model, so CRC-bypassing skips that install and boot the corrupted update
+  count as security_bypass findings while crash-only skips are advisory noise.
+pre_boot_state:
+  - { address: 0x10025008, u32: 0xDEADBEEF }
+success_criteria:
+  vtor_in_slot: exec
+  vector_table_offset: 0x200
+  marker_address: 0x1000201C
+  marker_value: 0x00000001
 fault_sweep:
   instruction_skip_config:
+    target_addresses:
+      - { start: 0x100000d8, end: 0x100000e6 }
+    skip_count: 1
     severity_model: security
 skip_self_test: true
 expect:
