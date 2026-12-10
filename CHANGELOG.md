@@ -1435,6 +1435,10 @@ or a `Changelog: none` line in the PR description or commit message).
 - The ESP-IDF copy-guard profile accepts a fallback to staging after a failed
   copy check when the booted slot matches the staging image digest. The clean
   control still requires the staging image in exec.
+- The authorization-review examples use the same clean boot control so the
+  supplied traces determine their authorization verdicts. The fixed trace
+  passes, the vulnerable trace reports a mismatch, and missing trace evidence
+  is incomplete.
 - A `SIGINT` or `SIGTERM` that arrives right after a Renode child is launched
   stops that child before the interrupt propagates. `run_renode_subprocess`
   (`scripts/renode_runner.py`) registered the child and took its first
