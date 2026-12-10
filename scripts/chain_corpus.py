@@ -76,6 +76,7 @@ UPDATE_SUMMARY_COUNTERS = (
     "entries",
     "discoveries",
     "rekeyed",
+    "group_size_refreshed",
     "retired",
     "displaced_by_failure",
     "entries_approximate",
@@ -1301,6 +1302,27 @@ def _completed_replay_keys(
     return resolved_keys
 
 
+def _resolutions_are_group_size_only(resolutions: Sequence[Any]) -> bool:
+    """Return True when every non-exact resolution differs only in ``group_size``."""
+    if not resolutions:
+        return False
+    saw_approximate = False
+    for resolution in resolutions:
+        if not isinstance(resolution, Mapping):
+            return False
+        status = resolution.get("status")
+        if status == "exact":
+            continue
+        if status == "approximate":
+            diffs = {str(item) for item in (resolution.get("differences") or ())}
+            if diffs != {"group_size"}:
+                return False
+            saw_approximate = True
+        else:
+            return False
+    return saw_approximate
+
+
 def _is_group_size_only_resolution(
     resolutions: Sequence[Any],
     committed_keys: Sequence[Mapping[str, Any]],
@@ -1321,6 +1343,16 @@ def _is_group_size_only_resolution(
         elif status == "approximate":
             diffs = {str(item) for item in (resolution.get("differences") or ())}
             if diffs != {"group_size"}:
+                return False
+            old_size = recorded.get("group_size_hint")
+            new_size = observed.get("group_size_hint")
+            if (
+                type(old_size) is not int
+                or old_size < 1
+                or type(new_size) is not int
+                or new_size < 1
+                or old_size == new_size
+            ):
                 return False
             saw_approximate = True
         else:
@@ -1390,6 +1422,7 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
     completed_updates: Dict[str, List[Dict[str, Any]]] = {}
     rekeyed_sources: set[str] = set()
     rekeyed_map: Dict[str, str] = {}
+    group_size_refreshed: Dict[str, List[Dict[str, Any]]] = {}
     retained_replay_row_ids: set[int] = set()
     for record in replay_records:
         entry_id_value = str(record.get("entry_id") or "")
@@ -1482,7 +1515,15 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
             and resolution.get("status") == "exact"
             for resolution in resolutions
         )
-        if exact_replay_keys_only and resolved_keys and not all_exact:
+        group_size_only = (
+            not all_exact
+            and _is_group_size_only_resolution(
+                resolutions,
+                committed_entry.get("keys") or (),
+                observed_resolved_keys,
+            )
+        )
+        if exact_replay_keys_only and resolved_keys and not (all_exact or group_size_only):
             # Replay-only refreshes may record approximate outcomes, but they
             # must never move a committed cut while trying to add stability
             # hints. A later ordinary search can still re-key that evidence.
@@ -1494,44 +1535,28 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
             )
             or committed_entry.get("ever_passed")
         )
-        if target_id != entry_id_value and committed_is_protected and not all_exact:
+        if (
+            target_id != entry_id_value
+            and (committed_is_protected or bool(committed_entry.get("keys")))
+            and not all_exact
+        ):
             # Approximate resolution is evidence for an explicit supersession,
-            # not permission to silently move protected history to new keys.
+            # not permission to silently move committed keys to new identities.
             resolved_keys = None
             target_id = entry_id_value
         retained_original_keys = (
             bool(resolutions)
-            and not all_exact
+            and not (all_exact or group_size_only)
             and target_id == entry_id_value
         )
         if retained_original_keys:
             # Grade the approximate replay against committed history so
             # regression/different-failure policies still fire, while keeping
             # the original entry's keys and committed history unpoisoned.
-            # When every approximate cut differs only in group_size, refresh
-            # group_size_hint on non-replay-only updates so later runs can
-            # resolve exact again.
             entry = copy.deepcopy(committed_entry)
             entry["last_resolution"] = resolutions
             if committed_is_protected:
                 entry[_SIZE_PROTECTED] = True
-            if (
-                not exact_replay_keys_only
-                and _is_group_size_only_resolution(
-                    resolutions,
-                    entry.get("keys") or (),
-                    observed_resolved_keys,
-                )
-            ):
-                refreshed_keys = copy.deepcopy(entry["keys"])
-                for recorded_key, observed_key in zip(
-                    refreshed_keys, observed_resolved_keys or ()
-                ):
-                    if "group_size_hint" in observed_key:
-                        recorded_key["group_size_hint"] = copy.deepcopy(
-                            observed_key["group_size_hint"]
-                        )
-                entry["keys"] = refreshed_keys
             retained_replay_row_ids.add(id(row))
             if stamp_replay_gen > 0:
                 entry["last_replayed_generation"] = stamp_replay_gen
@@ -1606,20 +1631,31 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
                     cut_identity(recorded) == cut_identity(observed)
                     for recorded, observed in zip(entry["keys"], resolved_keys)
                 )
-                and all(
-                    isinstance(resolution, Mapping)
-                    and resolution.get("status") == "exact"
-                    for resolution in resolutions
-                )
+                and (all_exact or group_size_only)
             ):
-                # Exact replay may enrich an older key with non-identity hints
-                # and refresh the group size after nearby operations change.
+                # Exact replay (or a group_size-only replay whose identities
+                # and per-chain occurrences are unchanged) may enrich an older
+                # key with non-identity hints and refresh group_size_hint.
                 enriched_keys = copy.deepcopy(entry["keys"])
-                for recorded, observed in zip(enriched_keys, resolved_keys):
+                cut_changes = []
+                for cut_index, (recorded, observed) in enumerate(
+                    zip(enriched_keys, resolved_keys)
+                ):
+                    old_size = recorded.get("group_size_hint")
                     if "group_size_hint" in observed:
-                        recorded["group_size_hint"] = copy.deepcopy(
-                            observed["group_size_hint"]
-                        )
+                        new_size = copy.deepcopy(observed["group_size_hint"])
+                        if (
+                            group_size_only
+                            and type(old_size) is int
+                            and type(new_size) is int
+                            and old_size != new_size
+                        ):
+                            cut_changes.append({
+                                "cut_index": cut_index,
+                                "old_group_size": old_size,
+                                "new_group_size": new_size,
+                            })
+                        recorded["group_size_hint"] = new_size
                     if (
                         "call_chain_occurrence_hint" not in recorded
                         and "call_chain_occurrence_hint" in observed
@@ -1628,6 +1664,8 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
                             observed["call_chain_occurrence_hint"]
                         )
                 entry["keys"] = enriched_keys
+                if cut_changes:
+                    group_size_refreshed[entry_id_value] = cut_changes
         if stamp_replay_gen > 0:
             entry["last_replayed_generation"] = stamp_replay_gen
         completed_updates.setdefault(target_id, []).append(entry)
@@ -1816,6 +1854,11 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         {"from_entry_id": src, "entry_id": dst}
         for src, dst in sorted(rekeyed_map.items())
         if dst in kept_ids and src != dst
+    ]
+    summary["group_size_refreshed"] = [
+        {"entry_id": chain_id, "cuts": group_size_refreshed[chain_id]}
+        for chain_id in sorted(group_size_refreshed)
+        if chain_id in kept_ids
     ]
     retirement_ids = sorted(newly_retired.keys() - kept_ids)
     if retirement_ids:
@@ -2015,6 +2058,17 @@ def corpus_policy_refusals(
                 "reason": "incomplete replay status: " + ", ".join(unknown_incomplete_ids),
             })
     if policy.get("error_on_approximate"):
+        accept_group_size = bool(policy.get("accept_group_size_change"))
+        entries_by_id = {
+            str(entry["id"]): entry
+            for entry in (entries or ())
+            if isinstance(entry, Mapping) and entry.get("id")
+        }
+        approximate_detail_ids = {
+            str(item["entry_id"])
+            for item in detail_entries
+            if item.get("approximate") is True and item.get("entry_id")
+        }
         expected_counts = dict(entry_cut_counts or {})
         expected_counts.update(_entry_cut_counts(entries))
         approximate_ids = []
@@ -2051,6 +2105,20 @@ def corpus_policy_refusals(
                 or resolution.get("status") != "exact"
                 for resolution in (resolutions or ())
             ):
+                if accept_group_size:
+                    committed = entries_by_id.get(entry_id_value)
+                    if committed is not None:
+                        if _is_group_size_only_resolution(
+                            resolutions or (),
+                            committed.get("keys") or (),
+                            _completed_replay_keys(record, expected),
+                        ):
+                            continue
+                    elif (
+                        entry_id_value not in approximate_detail_ids
+                        and _resolutions_are_group_size_only(resolutions or ())
+                    ):
+                        continue
                 approximate_ids.append(entry_id_value)
         if incomplete:
             refusals.append({
@@ -2609,14 +2677,13 @@ def _corpus_history_guard(
         )
         group_size_only = (
             not all_exact
-            and not exact_replay_keys_only
             and _is_group_size_only_resolution(
                 resolutions, old_entry.get("keys") or (), resolved_keys
             )
         )
         if all_exact or group_size_only:
             exact_key_updates[old_id] = resolved_keys
-        if exact_replay_keys_only and not all_exact:
+        if exact_replay_keys_only and not (all_exact or group_size_only):
             continue
         resolved_id = entry_id(resolved_keys)
         if resolved_id != old_id:
@@ -3165,6 +3232,7 @@ def publish_deltas(
         "added": sorted(set(after) - set(before) - rekeyed_target_ids),
         "discoveries": discoveries,
         "rekeyed": all_rekeyed_pairs,
+        "group_size_refreshed": list(merge_summary.get("group_size_refreshed") or []),
         "retired": retired_objects,
         "retired_ids": retired_ids,
         "superseded": supersessions,
@@ -3229,6 +3297,11 @@ def build_merge_publication_summary(
         "added": added,
         "discoveries": added,
         "rekeyed": rekeyed,
+        "group_size_refreshed": [
+            dict(item)
+            for item in (merge_summary.get("group_size_refreshed") or ())
+            if isinstance(item, Mapping)
+        ],
         "retired": retired_objects,
         "retired_ids": retired_ids,
         "superseded": [],

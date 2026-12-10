@@ -646,7 +646,7 @@ def _chain_corpus_report_summary_schema() -> Dict[str, Any]:
             "records": _prop("array", "Per-entry replay records produced during corpus replay.", stability="stable", items={"type": "object", "additionalProperties": True}),
             "policy": _prop(
                 "object",
-                "Active corpus policy gates (error_on_regression, error_on_different_failure, error_on_not_found, error_on_deferred, error_on_approximate).",
+                "Active corpus policy gates (error_on_regression, error_on_different_failure, error_on_not_found, error_on_deferred, error_on_approximate, accept_group_size_change).",
                 stability="stable",
                 additionalProperties={"type": "boolean"},
             ),
@@ -671,7 +671,7 @@ def _chain_corpus_report_summary_schema() -> Dict[str, Any]:
                 },
             ),
             "rejected_update": _prop("string", "Path to .rejected.yaml snapshot written when an unsharded corpus update was refused.", stability="stable", nullable=True),
-            "summary": _prop("object", "Update counter summary (known_failing, fixed, regressed, new, not_found, classifications, entries, discoveries, rekeyed, retired).", stability="stable", nullable=True, additionalProperties=True),
+            "summary": _prop("object", "Update counter summary (known_failing, fixed, regressed, new, not_found, classifications, entries, discoveries, rekeyed, group_size_refreshed, retired).", stability="stable", nullable=True, additionalProperties=True),
             "candidates_without_keys": _nonneg_int("Discovery candidates lacking stable firmware keys.", stability="diagnostic"),
             "entry_cut_counts": _prop("object", "Map of entry_id to cut count.", stability="diagnostic", additionalProperties={"type": "integer"}),
             "deferred_reason": _enum_prop(chain_corpus.DEFERRED_REPLAY_REASONS, "Reason replay stopped early and deferred remaining entries.", stability="stable", nullable=True),

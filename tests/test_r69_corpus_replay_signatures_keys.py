@@ -140,8 +140,11 @@ def test_item430_group_size_approximate_regression_fires_policy_and_refreshes_hi
     updated, summary = update_corpus(base, [failing_replay], [record])
     assert summary["classifications"] == {"fails_again_after_passing": 1}
     assert summary["regressed"] == 1
-    assert summary["entries"][0]["approximate"] is True
     assert summary["entries"][0]["classification"] == "fails_again_after_passing"
+    assert summary["group_size_refreshed"] == [{
+        "entry_id": eid,
+        "cuts": [{"cut_index": 0, "old_group_size": 2, "new_group_size": 3}],
+    }]
 
     policy_err = corpus_policy_failure(
         summary, {"error_on_regression": True}, [record]
@@ -155,7 +158,33 @@ def test_item430_group_size_approximate_regression_fires_policy_and_refreshes_hi
     # group_size_hint refreshed and permitted by corpus_history_refusals.
     assert updated["entries"][0]["keys"][0]["group_size_hint"] == 3
     assert updated["entries"][0]["ever_passed"] is True
+    assert updated["entries"][0]["last_outcome"] == "fail"
     assert corpus_history_refusals(base, updated, [record]) == []
+
+    # Non-group_size approximate replay (call_chain) still grades against committed
+    # history with approximate=True while leaving committed keys/history untouched.
+    alt_trace = _same_target_trace(["other_caller"] * 2)
+    alt_res = TraceKeys(alt_trace).resolve(recorded_key)
+    assert alt_res["status"] == "approximate"
+    assert alt_res["differences"] == ["call_chain"]
+    alt_fail = _replay_row([alt_trace[0]], outcome="hard_fault", entry=eid)
+    alt_rec = {
+        "entry_id": eid,
+        "status": "replayed",
+        "previous_outcome": "pass",
+        "resolved_keys": [alt_trace[0]],
+        "resolutions": [dict(alt_res, observed_key=alt_trace[0])],
+    }
+    alt_updated, alt_summary = update_corpus(base, [alt_fail], [alt_rec])
+    assert alt_summary["classifications"] == {"fails_again_after_passing": 1}
+    assert alt_summary["regressed"] == 1
+    assert alt_summary["entries"][0]["approximate"] is True
+    assert alt_summary["group_size_refreshed"] == []
+    assert alt_updated["entries"][0]["keys"] == [recorded_key]
+    assert alt_updated["entries"][0]["last_outcome"] == "pass"
+    assert corpus_policy_failure(
+        alt_summary, {"error_on_regression": True}, [alt_rec]
+    ) == "fails again after passing"
 
     # Exact replay remains unchanged.
     exact_trace = _same_target_trace(["stable"] * 3)

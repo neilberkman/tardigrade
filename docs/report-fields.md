@@ -375,12 +375,12 @@ Recovery chain-corpus replay, policy, and update summary.
 | `exploration_boots` | integer | `stable` | no | — | Additional exploration boots performed beyond corpus replay. |
 | `replay_elapsed_s` | number \\| null | `diagnostic` | no | — | Wall-clock seconds spent replaying corpus entries. |
 | `records` | array | `stable` | no | — | Per-entry replay records produced during corpus replay. |
-| `policy` | object | `stable` | no | — | Active corpus policy gates (error_on_regression, error_on_different_failure, error_on_not_found, error_on_deferred, error_on_approximate). |
+| `policy` | object | `stable` | no | — | Active corpus policy gates (error_on_regression, error_on_different_failure, error_on_not_found, error_on_deferred, error_on_approximate, accept_group_size_change). |
 | `policy_failure` | boolean | `stable` | no | — | True when a configured corpus policy gate failed. |
 | `policy_refusals` | array | `stable` | no | — | Structured policy refusal objects. |
 | `refused` | array | `stable` | no | — | List of structured {rule, reason, ...} refusal objects when corpus update or policy failed. |
 | `rejected_update` | string \\| null | `stable` | no | — | Path to .rejected.yaml snapshot written when an unsharded corpus update was refused. |
-| `summary` | object \\| null | `stable` | no | — | Update counter summary (known_failing, fixed, regressed, new, not_found, classifications, entries, discoveries, rekeyed, retired). |
+| `summary` | object \\| null | `stable` | no | — | Update counter summary (known_failing, fixed, regressed, new, not_found, classifications, entries, discoveries, rekeyed, group_size_refreshed, retired). |
 | `candidates_without_keys` | integer | `diagnostic` | no | — | Discovery candidates lacking stable firmware keys. |
 | `entry_cut_counts` | object | `diagnostic` | no | — | Map of entry_id to cut count. |
 | `deferred_reason` | string \\| null | `stable` | no | `replay_entry_limit`, `replay_wall_time_limit`, `null` | Reason replay stopped early and deferred remaining entries. |

@@ -7056,6 +7056,7 @@ Renode emulation clock settings.
 | `error_on_not_found` | bool | `false` | always | Fail if a corpus entry's chain cannot be resolved. |
 | `error_on_deferred` | bool | `false` (`true` under `replay_only`) | always | Fail if replay budget defers active corpus entries. |
 | `error_on_approximate` | bool | `false` | always | Fail if a keyed cut resolves only approximately. |
+| `accept_group_size_change` | bool | `false` | always | Allow `error_on_approximate` to accept replays whose only resolution difference is `group_size` so refreshed `group_size_hint` values can publish. |
 | `seed_chains` | list<string> | `[]` | always | Fixed point-ID chains imported into a new or existing corpus on startup. |
 | `replay_shard` | int (>= 0) \| `all` | `0` | always | Shard index (or `all`) that performs live corpus replay. |
 

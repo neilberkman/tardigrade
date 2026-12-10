@@ -36,6 +36,7 @@ fault_sweep:
         error_on_not_found: false
         error_on_deferred: false
         error_on_approximate: false
+        accept_group_size_change: false
 ```
 
 `path` follows the [profile input path rules](writing-profiles.md#profile-inheritance).
@@ -152,14 +153,22 @@ the opt-in complete-search gate.
 
 An entry receives initial `group_size_hint` and `call_chain_occurrence_hint`
 values when every cut resolves `exact`. These fields do not change its ID or
-its recorded operation-index hints. An approximate replay keeps the committed
-keys and committed outcome history unchanged, grades the replay against that
-committed history with `approximate: true` (so `error_on_regression` and
-`error_on_different_failure` still fire), and reports the resolution for
-review. During ordinary updates (not `replay_only`), an approximate replay
-whose only difference is `group_size` refreshes `group_size_hint` so subsequent
-runs resolve exact again. Replaying an entry that already has both hints does
-not replace its keys.
+its recorded operation-index hints. When every non-exact cut in a replay
+differs only in `group_size` (with identity fields, occurrence, and
+`call_chain_occurrence_hint` all unchanged), the replay is treated as exact for
+outcome and history, writes the observed `group_size_hint` into the entry's
+keys (including under `replay_only: true`), and records the old and new group
+sizes under `summary.group_size_refreshed` so reviewers can audit each refresh
+and subsequent runs resolve `exact` again. `error_on_approximate: true` still
+fails that refreshing run by default; set `corpus.accept_group_size_change:
+true` to allow a deliberate group-size refresh to pass and publish while still
+refusing any other approximate difference. Any approximate replay with a
+difference other than `group_size` (or `group_size` combined with another
+difference) keeps the committed keys and committed outcome history unchanged,
+grades the replay against that committed history with `approximate: true` (so
+`error_on_regression` and `error_on_different_failure` still fire), and reports
+the resolution for review. Replaying an entry that already has both hints with
+an exact resolution does not replace its keys.
 
 Without this refresh, a legacy key keeps the pre-hint resolution behavior and
 can resolve a removed caller's write onto another caller at the same global
@@ -210,8 +219,9 @@ corpus to `<corpus_stem>.rejected.yaml`, and sets
 
 Update-summary counters (`summary.chain_corpus.summary` and `merge_summary`):
 `known_failing`, `fixed`, `regressed`, `new`, `not_found`, `incomplete`,
-`classifications`, `entries`, `discoveries`, `rekeyed`, `retired`,
-`displaced_by_failure`, `entries_approximate`, and `entries_not_found`.
+`classifications`, `entries`, `discoveries`, `rekeyed`, `group_size_refreshed`,
+`retired`, `displaced_by_failure`, `entries_approximate`, and
+`entries_not_found`.
 
 Deferred replay record `reason` values (`DEFERRED_REPLAY_REASONS`):
 `replay_entry_limit`, `replay_wall_time_limit`.
@@ -232,7 +242,7 @@ Per-row `corpus_replay` keys (`CORPUS_REPLAY_ROW_KEYS`): `entry_id`,
 `resolutions`, `recorded_keys` or `recorded_point_ids`, `classification`,
 `current_outcome`, and `key` (when `not_found`).
 
-Set `error_on_regression` to make `fails_again_after_passing` fail the audit. Set `error_on_different_failure` to do the same for `fails_differently`. `error_on_not_found` and `error_on_deferred` require every selected entry to be replayed, while `error_on_approximate` requires a resolution mapping for every recorded cut and requires each mapping to be exact. Missing, non-list, short, long, or non-mapping resolution evidence fails that policy. Policy failures name the affected entry IDs and incomplete resolution counts. A shard that is not responsible for replay (`replayed_here: false`) records the policy but does not enforce it. The summary counts `now_passes` as `fixed` and reports initial outcomes separately in `classifications.first_replay`.
+Set `error_on_regression` to make `fails_again_after_passing` fail the audit. Set `error_on_different_failure` to do the same for `fails_differently`. `error_on_not_found` and `error_on_deferred` require every selected entry to be replayed, while `error_on_approximate` requires a resolution mapping for every recorded cut and requires each mapping to be exact (unless `accept_group_size_change: true` is also set and every non-exact cut differs only in `group_size` with unchanged identity and `call_chain_occurrence_hint`). Missing, non-list, short, long, or non-mapping resolution evidence fails that policy even when `accept_group_size_change: true`. Policy failures name the affected entry IDs and incomplete resolution counts. A shard that is not responsible for replay (`replayed_here: false`) records the policy but does not enforce it. The summary counts `now_passes` as `fixed` and reports initial outcomes separately in `classifications.first_replay`.
 
 New entries include one representative for each distinct failure signature and resulting persistent state, boots that first reached recovery coverage, and the first and last cut in each adjacent band with the same outcome. Entries are deduplicated by contribution.
 
