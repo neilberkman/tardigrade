@@ -821,6 +821,11 @@ def build_arg_parser(runner: str | None = None) -> argparse.ArgumentParser:
         help=SHARED_AUDIT_OPTION_HELP["--allow-empty-corpus"],
     )
     audit.add_argument(
+        "--allow-deferred-corpus-replay",
+        action="store_true",
+        help=SHARED_AUDIT_OPTION_HELP["--allow-deferred-corpus-replay"],
+    )
+    audit.add_argument(
         "--require-expected-points",
         action="store_true",
         help=SHARED_AUDIT_OPTION_HELP["--require-expected-points"],
@@ -959,6 +964,11 @@ def build_arg_parser(runner: str | None = None) -> argparse.ArgumentParser:
         "--allow-empty-corpus",
         action="store_true",
         help="With --rejudge and --require-complete-state-search, allow empty corpus.",
+    )
+    report.add_argument(
+        "--allow-deferred-corpus-replay",
+        action="store_true",
+        help="With --rejudge and --require-complete-state-search, allow deferred corpus replay entries.",
     )
     report.add_argument(
         "--require-expected-points",
@@ -1446,6 +1456,7 @@ def main(argv=None):
             ("--fail-on-unclassified-findings", bool(args.fail_on_unclassified_findings)),
             ("--require-complete-state-search", bool(args.require_complete_state_search)),
             ("--allow-empty-corpus", bool(args.allow_empty_corpus)),
+            ("--allow-deferred-corpus-replay", bool(args.allow_deferred_corpus_replay)),
             ("--require-expected-points", bool(args.require_expected_points)),
         )
         if args.rejudge:
@@ -1491,6 +1502,9 @@ def main(argv=None):
                         args.require_complete_state_search
                     ),
                     allow_empty_corpus=bool(args.allow_empty_corpus),
+                    allow_deferred_corpus_replay=bool(
+                        args.allow_deferred_corpus_replay
+                    ),
                     require_expected_points=bool(args.require_expected_points),
                 )
                 _write_json_atomic(Path(args.output), rejudged)
@@ -2251,6 +2265,8 @@ def main(argv=None):
             unknown.append("--require-complete-state-search")
         if args.allow_empty_corpus:
             unknown.append("--allow-empty-corpus")
+        if args.allow_deferred_corpus_replay:
+            unknown.append("--allow-deferred-corpus-replay")
         if args.require_expected_points:
             unknown.append("--require-expected-points")
         if args.assert_expected_points:

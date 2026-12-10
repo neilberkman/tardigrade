@@ -661,6 +661,7 @@ def rejudge_report(
     fail_on_unclassified_findings: bool = False,
     require_complete_state_search: bool = False,
     allow_empty_corpus: bool = False,
+    allow_deferred_corpus_replay: bool = False,
     require_expected_points: bool = False,
 ) -> Dict[str, Any]:
     """Re-apply profile criteria, invariants, known findings, and policies to a saved report."""
@@ -940,6 +941,7 @@ def rejudge_report(
             verdict,
             sweep_summary,
             allow_empty_corpus=bool(allow_empty_corpus),
+            allow_deferred_corpus_replay=bool(allow_deferred_corpus_replay),
         )
     chain_corpus_block = orig_summary.get("chain_corpus")
     if isinstance(chain_corpus_block, Mapping) and chain_corpus_block.get("policy_failure"):
@@ -988,6 +990,7 @@ def rejudge_report_file(
     fail_on_unclassified_findings: bool = False,
     require_complete_state_search: bool = False,
     allow_empty_corpus: bool = False,
+    allow_deferred_corpus_replay: bool = False,
     require_expected_points: bool = False,
 ) -> Dict[str, Any]:
     """Load a saved audit report JSON and profile YAML and return the rejudged report dict."""
@@ -1037,5 +1040,6 @@ def rejudge_report_file(
         fail_on_unclassified_findings=fail_on_unclassified_findings,
         require_complete_state_search=require_complete_state_search,
         allow_empty_corpus=allow_empty_corpus,
+        allow_deferred_corpus_replay=allow_deferred_corpus_replay,
         require_expected_points=require_expected_points,
     )

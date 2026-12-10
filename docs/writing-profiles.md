@@ -3624,7 +3624,9 @@ rather than merely report the configured stopping bound. The gate requires a
 cut and booted state, every selected first-cut state to be computed, zero
 out-of-range first cuts, all live cross-checks to pass (and at least one live
 cross-check or passing `determinism_preflight` whenever generation-two+ states
-were booted or `cross_check_every: 0`), balanced corpus replay accounting,
+were booted or `cross_check_every: 0`), balanced corpus replay accounting with
+zero `entries_not_found`, `entries_approximate`, and `entries_deferred` (pass
+`--allow-deferred-corpus-replay` to opt out of the zero-deferred check),
 balanced computed, booted, and reused state counts, complete campaign
 integrity, and zero unclassified findings. A configured corpus must contain at
 least one entry; pass `--allow-empty-corpus` for the intentional first run of a
@@ -3632,7 +3634,8 @@ new corpus.
 Classified findings do not fail this gate. Composite-action callers can apply
 the same check to a saved report with
 `scripts/action_helpers.py require-bounded-state-search-report --policy complete`.
-That helper accepts the same `--allow-empty-corpus` exception;
+That helper accepts the same `--allow-empty-corpus` and
+`--allow-deferred-corpus-replay` exceptions;
 `--max-new-states` is not required for that policy. A sharded audit records the
 policy in each shard and reapplies it after offline merging.
 
