@@ -1315,6 +1315,15 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- The pre-Renode slot check (`scripts/platform_repl.py`) no longer refuses a
+  profile whose slots sit in a storage model it has no entry for, such as one
+  compiled from `extra_peripherals`: any peripheral registered on the system
+  bus with a readable extent (a registration range or a `size` property) now
+  counts as backing its range, and a slot at or above a peripheral whose extent
+  cannot be read is accepted unless a sized region lies between them. Such
+  profiles were refused with `slot ... lies outside every memory region` since
+  the check was added. Slots beyond every registered peripheral are still
+  refused.
 - Completed the claimed shard chain-corpus delta with empty rows and replay
   records before returning from `_finish_chain_corpus` in
   `scripts/audit_bootloader.py` when a sharded state search stops on
