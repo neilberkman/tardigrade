@@ -1606,7 +1606,7 @@ return does not violate the contract.
 
 ### Sweep strategy
 
-Default is `heuristic` — classifies writes by address and samples densely near trailer/metadata regions, sparsely over bulk data. Override with `sweep_strategy: exhaustive` for full coverage (slower), or `sweep_strategy: distinct_states` to compute the canonical persistent state left by each candidate first cut from the calibration trace and plan one point per distinct state.
+Default is `heuristic` — classifies writes by address and samples densely near trailer/metadata regions, sparsely over bulk data when the backend supplies an address-bearing calibration write trace. If `sweep_strategy` is omitted and no address-bearing trace is available, Tardigrade prints a note to stderr and falls back to an every-write sweep (explicitly setting `sweep_strategy: heuristic` refuses instead unless bounded by `--quick`, `--fault-start`/`--fault-end`, `--fault-step`, or `--max-cuts`). Override with `sweep_strategy: exhaustive` for full coverage (slower), or `sweep_strategy: distinct_states` to compute the canonical persistent state left by each candidate first cut from the calibration trace and plan one point per distinct state.
 
 ```yaml
 fault_sweep:
@@ -6315,8 +6315,11 @@ campaigns; direct API callers can opt in with `allow_state_evaluator=True`.
 By default, `--quick` selects the first, middle, and last point independently
 for each enabled fault family or selector, so mixed campaigns can run more than
 three points. Set `quick_use_heuristic: true` in `fault_sweep` to use the
-heuristic-selected set for write-indexed faults; the ordinary three-point
-reductions are then not applied to other enabled families either:
+heuristic-selected set for write-indexed faults when an address-bearing write
+trace is available; the ordinary three-point reductions are then not applied to
+other enabled families either. If no address-bearing trace is available,
+Tardigrade prints a note to stderr and applies the ordinary `--quick`
+three-point reduction per family:
 
 ```yaml
 fault_sweep:
@@ -6324,11 +6327,17 @@ fault_sweep:
   max_heuristic_points: 64
 ```
 
-`max_heuristic_points` caps the write-indexed heuristic output (default 2000
-for full sweeps). With `quick_use_heuristic: true`, it controls that portion of
-the quick campaign; other enabled families retain their planned sets. A profile
-can set a smaller value such as 64 for a bounded write-fault sample. Set it to
-`null` to disable the cap entirely.
+`max_heuristic_points` sets the target point budget for the write-indexed
+heuristic output (default 2000 for full sweeps; set to `null` to disable the
+cap entirely). With the default `heuristic.preserve_critical_tiers: true`, only
+tiers 2 and 3 are trimmed to meet the budget — tier-0 writes, tier-1 writes,
+and the first and last write points are always retained even when they exceed
+`max_heuristic_points` (for example, `max_heuristic_points: 64` with 100 tier-1
+writes still plans those 100 tier-1 points). Set
+`heuristic.preserve_critical_tiers: false` when you need a strict upper bound
+that also downsamples tiers 0 and 1. With `quick_use_heuristic: true` and an
+address-bearing trace, it controls that portion of the quick campaign; other
+enabled families retain their planned sets.
 
 ### Heuristic sharding
 
@@ -6341,7 +6350,13 @@ fault_sweep:
     shard_index: 0 # 0, 1, 2, 3 on separate runners
 ```
 
-Each shard gets a disjoint subset of heuristic fault points.
+Heuristic sharding partitions only tier-3 bulk writes disjointly across shards
+(plus any per-shard `random_tail_budget` picks). The shared core (tier-0,
+tier-1, selected tier-2 writes, and the first and last write points) is
+included in every shard, so total shard cost and summed per-shard counts
+include that shared core once per shard. Each sharded run reports
+`shared_core_count`, `shard_exclusive_count`, and
+`sharding_scope: "tier3_only_shared_core"` in the heuristic summary.
 
 ## Profile checklist
 
@@ -6896,9 +6911,9 @@ Renode emulation clock settings.
 | `nvs_corruption` | mapping | disabled | `nvs_corruption` in fault types | NVS corruption modes, bit-flip counts, erase fractions, truncation offsets, and seed. |
 | `fault_distribution` | mapping | `{mode: uniform}` | `bit_corruption` in fault types | Spatial distribution of bit-corruption faults (`uniform` or `clustered`). |
 | `heuristic` | mapping | defaults | `sweep_strategy: heuristic` | Tiered heuristic point-selection parameters and critical regions. |
-| `max_heuristic_points` | int (> 0) \| `null` | `2000` | `sweep_strategy: heuristic` | Maximum points selected by heuristic strategy (`null` disables the cap). |
+| `max_heuristic_points` | int (> 0) \| `null` | `2000` | `sweep_strategy: heuristic` | Target write-indexed heuristic point budget (`null` disables). With `heuristic.preserve_critical_tiers: true` (default), tiers 0/1 and first/last endpoints are never trimmed below this budget. |
 | `max_distinct_states` | int (> 0) | none | `sweep_strategy: distinct_states` | Maximum distinct first-cut states selected by `distinct_states` strategy. |
-| `quick_use_heuristic` | bool | `false` | always | Use heuristic selection when `--quick` is requested. |
+| `quick_use_heuristic` | bool | `false` | always | Use heuristic selection when `--quick` is requested and an address-bearing trace is available (falls back to `--quick` three-point reduction otherwise). |
 | `reset_mode` | string | `warm` | always | Reset mode between fault and recovery (`warm` or `cold`). Both run `machine Reset` and clear `volatile_regions` without recreating peripherals; `cold` also saves and restores NVM around the reset. |
 | `i2c_fault_config` | mapping | none | I2C fault type in fault types | I2C proxy fault peripheral, address, fault types, transaction index, and seed. |
 | `durability_model` | string | `direct` | `writeback` requires `evaluation_mode: execute` | Persistence model: `direct` (write-through) or `writeback` (buffered). |
@@ -7236,9 +7251,9 @@ Renode emulation clock settings.
 | `tier2_step` | int (>= 1) | `4` | `sweep_strategy: heuristic` | Sampling stride for tier-2 structural writes. |
 | `tier3_step` | int (>= 1) | `16` | `sweep_strategy: heuristic` | Sampling stride for tier-3 bulk writes. |
 | `discontinuity_window` | int (>= 0) | `2` | `sweep_strategy: heuristic` | Extra writes sampled on either side of address discontinuities. |
-| `target_points` | int (>= 1) | none | `sweep_strategy: heuristic` | Optional target total heuristic point budget. |
-| `preserve_critical_tiers` | bool | `true` | `sweep_strategy: heuristic` | Always keep tier-0/tier-1 critical writes when downsampling to `target_points`. |
-| `shard_count` | int (>= 1) | `1` | `sweep_strategy: heuristic` | Number of deterministic shards splitting heuristic points. |
+| `target_points` | int (>= 1) | none | `sweep_strategy: heuristic` | Optional target total heuristic point budget; trims tiers 2–3 only unless `preserve_critical_tiers: false`. |
+| `preserve_critical_tiers` | bool | `true` | `sweep_strategy: heuristic` | Keep all tier-0/tier-1 critical writes and first/last endpoints even when they exceed `target_points` / `max_heuristic_points` (set `false` for a strict cap). |
+| `shard_count` | int (>= 1) | `1` | `sweep_strategy: heuristic` | Number of deterministic shards partitioning tier-3 bulk writes (tier-0/1/2 and endpoints are shared by every shard). |
 | `shard_index` | int (`0..shard_count-1`) | `0` | `sweep_strategy: heuristic` | Zero-based shard index for this run. |
 | `random_tail_budget` | int (>= 0) | `0` | `sweep_strategy: heuristic` | Additional pseudo-random tail points sampled from unselected writes. |
 | `critical_regions` | list<mapping> | `[]` | `sweep_strategy: heuristic` | Address ranges `{start, end}` or `{symbol}` promoted to tier-0 exhaustive coverage. |
