@@ -5706,21 +5706,24 @@ def check_stimulus_completion(
         cyc_num = int(cycle.get("cycle", idx))
         outcome = str(cycle.get("boot_outcome") or "").strip().lower()
         cyc_status = cycle.get("stimulus_status")
-        boot_idx_for_cycle = (
+        # A cycle is identified by the physical boot its stimulus status was
+        # recorded for.  A logical cycle number is not a boot index: a
+        # firmware reset inside an earlier cycle advances the boot index
+        # without advancing the cycle.  A cycle that recorded no status (its
+        # boot queued no stimulus) names no boot.
+        boot_idx_for_cycle: Optional[int] = (
             int(cyc_status["boot_index"])
             if isinstance(cyc_status, dict) and cyc_status.get("boot_index") is not None
-            else cyc_num
+            else None
         )
-        if outcome in ("skipped", "unreached"):
+        if outcome in ("skipped", "unreached") or _skip_faulted_outcome(outcome):
+            # The outcome describes one boot, so it exempts that boot only.
+            # Without a recorded boot index it exempts nothing.
             skipped_any_cycle = True
-            skipped_boot_indices.add(boot_idx_for_cycle)
-            cycle_boot_entries.append((boot_idx_for_cycle, False))
-            continue
-        if _skip_faulted_outcome(outcome):
-            skipped_any_cycle = True
-            skipped_boot_indices.add(boot_idx_for_cycle)
-            cycle_boot_entries.append((boot_idx_for_cycle, False))
-            if cyc_status is not None:
+            if boot_idx_for_cycle is not None:
+                skipped_boot_indices.add(boot_idx_for_cycle)
+                cycle_boot_entries.append((boot_idx_for_cycle, False))
+            if cyc_status is not None and outcome not in ("skipped", "unreached"):
                 saw_cycle_status = True
             continue
         cyc_scope = _cycle_stimulus_scope_name(is_control, cyc_num)
@@ -5731,8 +5734,6 @@ def check_stimulus_completion(
             if not cyc_require_present and not cyc_require_exchanges:
                 continue
             checked_any_cycle = True
-            checked_boot_indices.add(boot_idx_for_cycle)
-            cycle_boot_entries.append((boot_idx_for_cycle, True))
             issue = _stimulus_status_is_incomplete(
                 None,
                 require_stimulus_present=True,
@@ -5741,8 +5742,9 @@ def check_stimulus_completion(
         else:
             saw_cycle_status = True
             checked_any_cycle = True
-            checked_boot_indices.add(boot_idx_for_cycle)
-            cycle_boot_entries.append((boot_idx_for_cycle, True))
+            if boot_idx_for_cycle is not None:
+                checked_boot_indices.add(boot_idx_for_cycle)
+                cycle_boot_entries.append((boot_idx_for_cycle, True))
             issue = _stimulus_status_is_incomplete(
                 cyc_status,
                 require_stimulus_present=cyc_require_present,
@@ -5772,16 +5774,22 @@ def check_stimulus_completion(
     # non-skipped per-boot entries inside ``by_boot`` (if present) rather than
     # failing on an aggregate top-level summary containing the skipped boot.
     top_status = row.get("stimulus_status")
-    if skipped_any_cycle:
-        if isinstance(top_status, dict) and isinstance(top_status.get("by_boot"), dict):
-            for raw_b_idx, boot_st in sorted(
-                top_status["by_boot"].items(),
-                key=lambda pair: int(pair[0]) if str(pair[0]).isdigit() else 0,
-            ):
+    by_boot = top_status.get("by_boot") if isinstance(top_status, dict) else None
+    if skipped_any_cycle and (top_status is None or isinstance(by_boot, dict)):
+        if isinstance(by_boot, dict):
+            boot_statuses: List[Tuple[int, Any]] = []
+            for raw_b_idx, boot_st in by_boot.items():
                 try:
-                    b_idx_int = int(raw_b_idx)
+                    boot_statuses.append((int(raw_b_idx), boot_st))
                 except (TypeError, ValueError):
-                    continue
+                    # An entry that names no boot cannot be matched to a
+                    # skipped or checked cycle, so it cannot be judged.
+                    raise ValueError(
+                        "stimulus_status.by_boot key {!r} is not a boot index".format(
+                            raw_b_idx
+                        )
+                    )
+            for b_idx_int, boot_st in sorted(boot_statuses, key=lambda pair: pair[0]):
                 if b_idx_int in skipped_boot_indices or b_idx_int in checked_boot_indices:
                     continue
                 boot_scope = _cycle_stimulus_scope_name(is_control, b_idx_int)
