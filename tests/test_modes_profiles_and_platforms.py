@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import audit_bootloader
 from check_examples_to_study import parse_examples_to_study
+from fault_plan import CalibrationInputs, build_fault_plan
 from peripheral_sources import platform_description_files, strip_repl_comments
 from profile_loader import ProfileError, load_profile
 from renode_runner import CalibrationResult
@@ -333,3 +334,23 @@ def test_every_tracked_profile_loads_without_warnings() -> None:
         assert prof.name
         loaded += 1
     assert loaded >= 250
+
+
+@pytest.mark.parametrize(
+    "profile_path",
+    [
+        "examples/recovery_vector_fault/profile.yaml",
+        "examples/volatile_marker_recovery/profile.yaml",
+        "examples/volatile_marker_recovery/profile_marker_only.yaml",
+    ],
+)
+def test_vector_recovery_examples_request_the_single_live_write_cut(profile_path: str) -> None:
+    profile = load_profile(ROOT / profile_path, strict=True)
+    calibration = CalibrationInputs(max_writes=0, backend_name=profile.flash_backend)
+
+    for quick in (False, True):
+        plan = build_fault_plan(profile, calibration, quick=quick)
+        assert plan.fault_points == [0]
+        assert plan.fault_types_list == ["w"]
+
+    assert profile.fault_sweep.torn_word == "untouched"

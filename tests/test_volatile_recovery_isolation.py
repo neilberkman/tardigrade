@@ -664,7 +664,8 @@ def test_recovery_clear_wiring_and_fixture_contract():
 
     marker_only = load_profile(FIXTURE / "profile_marker_only.yaml", strict=True)
     assert marker_only.fault_sweep.progress_stall_timeout_s == 0
-    assert marker_only.fault_sweep.phase2_wall_timeout_s == 1
+    assert marker_only.fault_sweep.fault_handler_early_stop["symbols"] == ["Brick_Handler"]
+    assert marker_only.expect.required_issue_reasons == ["content_criteria"]
 
 
 def test_prepare_clean_phase1_state_zeroes_declared_and_auto_volatile_regions(

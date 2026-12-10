@@ -661,6 +661,9 @@ This does not apply when the table is in separate boot ROM, and the slow
 updatable table outside the programmed region when the hardware layout permits
 it; otherwise include its writes in the campaign.
 
+The [interrupted reset-vector example](../examples/recovery_vector_fault/README.md)
+declares the fixture's write cut directly in `fault_sweep.points`.
+
 ### Marker address
 
 For bootloaders that don't relocate VTOR, check a specific memory address after boot:
@@ -714,6 +717,10 @@ reported as inconclusive with `error_kind: recovery_marker_preexisting`.
 Markers outside the declared volatile ranges, such as flash metadata fields,
 are not subject to this precondition. Recovery also probes both ends of every
 declared range before clearing so an unmapped or non-writable range fails closed.
+
+The [volatile marker example](../examples/volatile_marker_recovery/README.md)
+requires a missing success marker after the recovery reset. It demonstrates
+both progress-stall detection and a profile that stops at the terminal handler.
 
 ### Power loss in a live reset check
 

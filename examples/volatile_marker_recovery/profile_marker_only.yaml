@@ -1,6 +1,6 @@
 schema_version: 1
 name: volatile_marker_recovery_marker_only
-description: Synthetic stale-SRAM marker regression without stalled-PC evidence.
+description: Synthetic stale-SRAM marker regression with a named recovery stop.
 platform: platforms/cortex_m0_mapped_faultctrl.repl
 bootloader:
   elf: examples/volatile_marker_recovery/firmware.elf
@@ -22,11 +22,16 @@ fault_sweep:
   mode: runtime
   evaluation_mode: execute
   fault_types: [power_loss]
+  points: ['w[0]']
+  torn_word: untouched
   max_writes: auto
   max_writes_cap: 4
   sweep_strategy: exhaustive
   run_duration: "0.1"
   progress_stall_timeout_s: 0
-  phase2_wall_timeout_s: 1
+  fault_handler_early_stop:
+    mode: off
+    symbols: [Brick_Handler]
 expect:
   should_find_issues: true
+  required_issue_reasons: [content_criteria]
