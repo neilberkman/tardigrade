@@ -1622,6 +1622,27 @@ or a `Changelog: none` line in the PR description or commit message).
   then reaches success and enters its deliberate crash handler, classifies as
   `hard_fault` with `earlier_fault_not_suppressed: true` again instead of
   `success` with `post_success_fault_suppressed: true`.
+- `expect.ignored_issue_fault_types` and `expect.required_issue_reasons`
+  (`scripts/audit_report.py`, `scripts/audit_bootloader.py`,
+  `scripts/self_test.py`):
+  - `ignored_issue_fault_types: [instruction_skip]` now matches result rows
+    whose `fault_type` carries an address suffix (`i:0x<addr>`; likewise
+    `timed_bit_corruption` rows), which it never did.
+  - A required issue reason is counted over non-ignored issue points only, in
+    the audit verdict and in `scripts/self_test.py`; an ignored point no
+    longer satisfies it.
+  - Every count in a verdict line is taken over the same non-ignored points.
+    `found 2 issue points (10 boot mismatches, ...)` and
+    `found 2 issue points (10 bricks, expected)` now report `2` in both
+    places, and ignored instruction-skip bypasses no longer turn the line
+    into a security-bypass verdict.
+  - Multi-component audits apply both keys: issue points of an ignored fault
+    type do not fail the verdict (`PASS — 0 non-ignored issue points (...)`),
+    and a missing required reason is `FAIL — required issue reason <name> not
+    found`.
+  `summary.runtime_sweep` gains `fault_type_issue_reasons` and
+  `fault_type_issue_breakdown`, the per-fault-type split of `issue_reasons`
+  and `issue_breakdown` that these counts are derived from.
 - A clean control whose `semantic_assertions.control` path is absent now fails
   the report verdict (`result_issue_reasons` in
   `scripts/fault_classification.py`). The control row already reported

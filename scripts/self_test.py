@@ -28,7 +28,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from report_formats import add_report_options, child_report_args, collect_child_reports, validate_report_paths
 from profile_loader import load_profile_raw
-from audit_report import control_exhibits_finding, normalize_expect_fault_type
+from audit_report import (
+    control_exhibits_finding,
+    non_ignored_issue_counts,
+    normalize_expect_fault_type,
+    required_issue_reasons_missing,
+)
 from fault_types import TRACE_COVERAGE_FAULT_TYPES, _fault_type_label
 from verdicts import expectation_requires_findings, is_exploratory_expectation
 
@@ -656,13 +661,6 @@ def check_verdict(
     sweep = summary.get("runtime_sweep", {})
     brick_rate = float(sweep.get("brick_rate", 0.0))
     bricks = int(sweep.get("bricks", 0))
-    issue_points = int(sweep.get("issue_points", bricks))
-    fault_type_issue_points = (
-        sweep.get("fault_type_issue_points", {})
-        if isinstance(sweep.get("fault_type_issue_points"), dict)
-        else {}
-    )
-    issue_reasons = sweep.get("issue_reasons", {}) if isinstance(sweep.get("issue_reasons"), dict) else {}
     control = sweep.get("control", {}) if isinstance(sweep.get("control"), dict) else {}
     control_outcome = str(
         control.get("effective_outcome")
@@ -723,14 +721,12 @@ def check_verdict(
     if coverage_blocks_clean:
         return False, coverage_reason or "Calibration did not exercise slot data movement"
 
-    ignored_issue_points = 0
-    if ignored_issue_fault_types and fault_type_issue_points:
-        ignored_issue_points = sum(
-            int(count)
-            for fault_type, count in fault_type_issue_points.items()
-            if _normalize_expect_fault_type(fault_type) in ignored_issue_fault_types
-        )
-    effective_issue_points = max(0, issue_points - ignored_issue_points)
+    # Issue points, bricks and issue reasons are all counted over the points
+    # whose fault type is not ignored, as in the audit verdict.
+    counted = non_ignored_issue_counts(sweep, sorted(ignored_issue_fault_types))
+    ignored_issue_points = int(counted["ignored_issue_points"])
+    effective_issue_points = int(counted["issue_points"])
+    counted_bricks = int(counted["bricks"] or 0)
 
     if expectation_requires_findings(expect):
         if effective_issue_points == 0:
@@ -746,12 +742,16 @@ def check_verdict(
                 brick_rate, brick_rate_min
             )
         if required_issue_reasons:
-            missing = sorted(
-                reason for reason in required_issue_reasons if int(issue_reasons.get(reason, 0)) <= 0
+            missing = required_issue_reasons_missing(
+                required_issue_reasons, counted["issue_reasons"]
             )
             if missing:
                 return False, "Missing expected issue reason(s): {}".format(", ".join(missing))
-        if bricks > 0:
+        if counted_bricks > 0:
+            if ignored_issue_points > 0:
+                return accepted(
+                    "Found {} bricks, as expected".format(counted_bricks)
+                )
             return accepted(
                 "Found {} bricks ({:.1%}), as expected".format(bricks, brick_rate)
             )
@@ -762,7 +762,7 @@ def check_verdict(
             )
         return accepted(
             "Found {} semantic/invariant issue points, as expected".format(
-                issue_points
+                effective_issue_points
             )
         )
     elif not is_exploratory_expectation(expect):

@@ -498,6 +498,24 @@ def _runtime_sweep_summary_schema() -> Dict[str, Any]:
             "failure_outcomes": _int_map("Count of failing points by effective_outcome.", stability="stable"),
             "fault_type_points": _int_map("Total returned points by fault_type.", stability="stable"),
             "fault_type_issue_points": _int_map("Issue points by fault_type.", stability="stable"),
+            "fault_type_issue_reasons": _prop(
+                "object",
+                "Issue reason counts by fault_type (the per-type split of issue_reasons).",
+                stability="diagnostic",
+                additionalProperties={
+                    "type": "object",
+                    "additionalProperties": {"type": "integer", "minimum": 0},
+                },
+            ),
+            "fault_type_issue_breakdown": _prop(
+                "object",
+                "Issue category counts by fault_type (the per-type split of issue_breakdown).",
+                stability="diagnostic",
+                additionalProperties={
+                    "type": "object",
+                    "additionalProperties": {"type": "integer", "minimum": 0},
+                },
+            ),
             "fault_type_bricks": _int_map("Brick points by fault_type.", stability="diagnostic"),
             "operation_kind_points": _int_map("Total returned points by operation_kind.", stability="stable"),
             "operation_kind_issue_points": _int_map("Issue points by operation_kind.", stability="stable"),
