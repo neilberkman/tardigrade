@@ -25,8 +25,17 @@ or a `Changelog: none` line in the PR description or commit message).
   `scripts/audit_report.py`). Both commands refuse such a delta with the new
   rule `audit_search_bound` unless `--allow-bounded-search` is passed;
   `publish-shard --siblings` gathers such siblings only with the option. With
-  it the delta publishes as a `failed_findings` delta does: its exploration
-  discoveries, without its replay updates. `DELTA_AUDIT_STATUSES` in
+  it there are two cases. A delta whose only verdict cause is the bound is
+  applied in full, as a `passed` delta is: discoveries and replay updates
+  (outcomes, streaks, not-found accounting, `last_replayed_generation`,
+  `group_size_hint` refreshes), including the final-replay-row conflict check
+  against the other shards. A delta that also has finding causes, or that
+  records no causes, publishes as a `failed_findings` delta does: its
+  exploration discoveries, without its replay updates. The case is read from
+  `provenance.audit.verdict_cause_ids`, the identifiers of the report's
+  `summary.verdict_causes`, which every delta whose status is not `passed`
+  now records; `delta_sha256` covers that list and the status, so editing
+  either is refused `delta_payload_mismatch`. `DELTA_AUDIT_STATUSES` in
   `scripts/chain_corpus.py` lists the statuses.
 - `skip_echo` option on `stimulus.queue_exchange()` with a session default on
   `UartSession` / `stimulus.uart_session(..., skip_echo=True)`
@@ -1418,9 +1427,9 @@ or a `Changelog: none` line in the PR description or commit message).
   design, so every shard delta was `failed` and `tardigrade corpus merge`
   refused all four with `audit_failed` after the bounded-search gate had
   accepted their reports. The shards' deltas are now `failed_search_bound`
-  and the workflow's merge passes `--allow-bounded-search`, which publishes
-  the chains the shards discovered. Their replay updates are not applied, as
-  for any shard whose verdict is not a `PASS`.
+  and the workflow's merge passes `--allow-bounded-search`. The bound is the
+  shards' only verdict cause, so the merge applies their replay results and
+  the chains they discovered, and the capped replay window rotates again.
 - A shard's chain-corpus delta is marked `failed_findings` only when findings
   are all its verdict rests on (`_chain_corpus_delta_audit_status` in
   `scripts/audit_bootloader.py`). The decision matched substrings of the

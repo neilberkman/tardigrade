@@ -311,6 +311,7 @@ def test_shard_delta_lifecycle_invalidates_stale_evidence_and_finishes_after_rep
         assert failed["provenance"]["audit"] == {
             "status": "failed",
             "report_sha256": failed_report_sha256,
+            "verdict_cause_ids": [],
         }
         assert {
             item["rule"]
@@ -402,6 +403,9 @@ _MODEL_ENTRY_STATE = 1
 # The state left by a cut at the second calibration write.  Both shards of a
 # two-shard search boot it, also under _BOUNDED_SEARCH.
 _MODEL_SECOND_CUT_STATE = 2
+# A state one recovery cut after the first, which only shard 0 of two boots,
+# also under _BOUNDED_SEARCH.
+_MODEL_SHARD_0_STATE = 3
 # A state one recovery cut after the first, which only shard 1 of two boots.
 _MODEL_SHARD_1_STATE = 5
 # The state the model device reaches two recovery cuts after its first cut.
@@ -664,10 +668,17 @@ def _run_model_audit(
     return audit_bootloader._main_single()
 
 
-def _model_campaign(tmp_path, *, entries, **profile_options):
-    """Write the base corpus and return a function that writes a shard's profile."""
+def _model_campaign(tmp_path, *, entries=(), base=None, **profile_options):
+    """Write the base corpus and return a function that writes a shard's profile.
+
+    The base corpus holds *entries*, or is *base*, a corpus an earlier
+    campaign published.
+    """
     corpus_path = tmp_path / "chains.yaml"
-    write_corpus_atomic(corpus_path, dict(empty_corpus(), entries=list(entries)))
+    write_corpus_atomic(
+        corpus_path,
+        dict(empty_corpus(), entries=list(entries)) if base is None else base,
+    )
     output_path = tmp_path / "out" / "chains.yaml"
 
     def profile_for(shard_index=None, **overrides):
@@ -970,16 +981,20 @@ def test_findings_replay_shard_refusal_names_the_record_that_breaks_the_policy(
 
 
 @pytest.mark.parametrize(
-    "ending, expected_exit",
+    "ending, expected_exit, cause_ids",
     [
-        ("geometry_preflight_mismatch", audit_bootloader.EXIT_ASSERTION_FAILURE),
-        ("trigger_discovery_failure", audit_bootloader.EXIT_ASSERTION_FAILURE),
-        ("sweep_error", audit_bootloader.EXIT_INFRA_FAILURE),
+        (
+            "geometry_preflight_mismatch",
+            audit_bootloader.EXIT_ASSERTION_FAILURE,
+            ["geometry_preflight"],
+        ),
+        ("trigger_discovery_failure", audit_bootloader.EXIT_ASSERTION_FAILURE, []),
+        ("sweep_error", audit_bootloader.EXIT_INFRA_FAILURE, []),
     ],
     ids=["geometry_preflight_mismatch", "trigger_discovery_failure", "sweep_error"],
 )
 def test_audit_that_ends_before_completing_its_sweep_fails_the_claimed_delta(
-    tmp_path, monkeypatch, ending, expected_exit
+    tmp_path, monkeypatch, ending, expected_exit, cause_ids
 ):
     output_path, profile_for = _model_campaign(
         tmp_path, entries=[_model_corpus_entry()]
@@ -1027,6 +1042,7 @@ def test_audit_that_ends_before_completing_its_sweep_fails_the_claimed_delta(
     assert delta["provenance"]["audit"] == {
         "status": "failed",
         "report_sha256": hashlib.sha256(report_path.read_bytes()).hexdigest(),
+        "verdict_cause_ids": cause_ids,
     }
     assert delta["rows"] == [] and delta["replay_records"] == []
 
@@ -1080,6 +1096,7 @@ def test_shard_that_fails_only_on_findings_publishes_its_discoveries(
     assert findings_delta["provenance"]["audit"] == {
         "status": "failed_findings",
         "report_sha256": hashlib.sha256(report_paths[1].read_bytes()).hexdigest(),
+        "verdict_cause_ids": ["sweep_findings"],
         "delta_sha256": delta_payload_sha256(findings_delta),
     }
 
@@ -1219,6 +1236,7 @@ def test_shard_with_a_cause_other_than_its_findings_is_failed_and_refused(
     assert _delta_audit(output_path, 0) == {
         "status": "failed",
         "report_sha256": hashlib.sha256(report_path.read_bytes()).hexdigest(),
+        "verdict_cause_ids": _cause_ids(report),
     }
 
     status, summary = _publish(
@@ -1257,8 +1275,9 @@ def test_delta_status_is_failed_unless_every_cause_is_a_sweep_finding(
     tmp_path, monkeypatch
 ):
     from audit_bootloader import _chain_corpus_delta_audit_status
-    from audit_report import SWEEP_FINDING_VERDICT_CAUSES, _verdict_cause
+    from audit_report import _verdict_cause
     from report_enums import VERDICT_CAUSES
+    from verdicts import SWEEP_FINDING_VERDICT_CAUSES
 
     output_path, profile_for = _model_campaign(
         tmp_path, entries=[_model_corpus_entry()]
@@ -1347,6 +1366,7 @@ def test_search_stopped_at_its_new_state_bound_publishes_only_when_allowed(
             "report_sha256": hashlib.sha256(
                 (tmp_path / f"shard-{shard_index}.json").read_bytes()
             ).hexdigest(),
+            "verdict_cause_ids": ["coverage_incomplete"],
             "delta_sha256": delta_payload_sha256(delta),
         }
     profile_path = profile_for(0)
@@ -1369,8 +1389,8 @@ def test_search_stopped_at_its_new_state_bound_publishes_only_when_allowed(
     assert summary["status"] == "published"
     published = {item["id"]: item for item in load_corpus(output_path)["entries"]}
     assert summary["discoveries"] and set(summary["discoveries"]) < set(published)
-    # As for a failed_findings shard, the replay update is not applied.
-    assert published[entry["id"]]["pass_streak"] == 1
+    # The bound is the only cause, so the replay update is applied as well.
+    assert published[entry["id"]]["pass_streak"] == 2
     output_path.unlink()
 
     # The replay shard alone, and with its sibling gathered.
@@ -1445,9 +1465,9 @@ def test_bounded_search_with_findings_records_the_bound_and_publishes_them(
         assert report["verdict"].startswith(
             "FAIL \u2014 campaign result coverage is incomplete"
         )
-        assert _delta_audit(output_path, shard_index)["status"] == (
-            "failed_search_bound"
-        )
+        audit = _delta_audit(output_path, shard_index)
+        assert audit["status"] == "failed_search_bound"
+        assert audit["verdict_cause_ids"] == ["coverage_incomplete", *accompanying]
 
     delta_paths = [_shard_delta_path(output_path, index) for index in range(2)]
     status, summary = _publish(
@@ -1510,6 +1530,7 @@ def test_bounded_search_with_another_failing_source_stays_failed(
             "report_sha256": hashlib.sha256(
                 (tmp_path / f"shard-{shard_index}.json").read_bytes()
             ).hexdigest(),
+            "verdict_cause_ids": cause_ids,
         }
     if stderr_note is None:
         assert "Chain corpus shard delta stays failed" not in stderr
@@ -1582,3 +1603,221 @@ def test_bounded_search_status_needs_evidence_that_is_incomplete_only_by_the_bou
         with pytest.raises(ValueError, match=message):
             require_clean_bounded_state_search_evidence(summary["runtime_sweep"])
         assert _chain_corpus_delta_audit_status(summary) == "failed", message
+
+
+def _replayed_entry_ids(delta_path):
+    return [
+        record["entry_id"]
+        for record in load_delta(delta_path)["replay_records"]
+        if record["status"] == "replayed"
+    ]
+
+
+def _publish_bounded_shards(tmp_path, monkeypatch, profile_for, output_path, **audit):
+    """Audit and merge both shards of a bounded search, allowing bounded searches."""
+    reports = _run_bounded_shards(tmp_path, monkeypatch, profile_for, **audit)
+    delta_paths = [_shard_delta_path(output_path, index) for index in range(2)]
+    status, summary = _publish(
+        tmp_path, "merge", delta_paths, profile_for(0), "--allow-bounded-search"
+    )
+    return reports, delta_paths, status, summary
+
+
+def test_bounded_search_alone_applies_its_replay_updates_and_rotates_the_replay_window(
+    tmp_path, monkeypatch
+):
+    campaign = {"search": _BOUNDED_SEARCH, "corpus": {"replay_max_entries": 1}}
+    first_dir = tmp_path / "first"
+    first_dir.mkdir()
+    entries = [_model_corpus_entry(0), _model_corpus_entry(1)]
+    output_path, profile_for = _model_campaign(first_dir, entries=entries, **campaign)
+
+    reports, delta_paths, status, summary = _publish_bounded_shards(
+        first_dir, monkeypatch, profile_for, output_path
+    )
+
+    assert [_cause_ids(report) for report in reports] == [["coverage_incomplete"]] * 2
+    assert [_delta_audit(output_path, index)["status"] for index in range(2)] == [
+        "failed_search_bound",
+        "failed_search_bound",
+    ]
+    replayed = _replayed_entry_ids(delta_paths[0])
+    assert len(replayed) == 1
+    (deferred,) = {entry["id"] for entry in entries} - set(replayed)
+    assert status == 0 and summary["status"] == "published"
+    first_corpus = load_corpus(output_path)
+    published = {item["id"]: item for item in first_corpus["entries"]}
+    assert first_corpus["replay_generation"] == 1
+    assert published[replayed[0]]["last_replayed_generation"] == 1
+    assert published[replayed[0]]["pass_streak"] == 2
+    assert published[replayed[0]]["last_classification"] == "still_passes"
+    assert "last_replayed_generation" not in published[deferred]
+    assert published[deferred]["pass_streak"] == 1
+    assert set(summary["discoveries"]) == set(published) - {
+        entry["id"] for entry in entries
+    }
+
+    # The next run starts from the published corpus and replays another entry.
+    second_dir = tmp_path / "second"
+    second_dir.mkdir()
+    output_path, profile_for = _model_campaign(
+        second_dir, base=first_corpus, **campaign
+    )
+    _reports, delta_paths, status, summary = _publish_bounded_shards(
+        second_dir, monkeypatch, profile_for, output_path
+    )
+
+    next_replayed = _replayed_entry_ids(delta_paths[0])
+    assert len(next_replayed) == 1 and next_replayed != replayed
+    assert status == 0 and summary["status"] == "published"
+    second_corpus = load_corpus(output_path)
+    published = {item["id"]: item for item in second_corpus["entries"]}
+    assert second_corpus["replay_generation"] == 2
+    assert published[next_replayed[0]]["last_replayed_generation"] == 2
+    assert published[replayed[0]]["last_replayed_generation"] == 1
+    assert published[replayed[0]]["pass_streak"] == 2
+
+
+def test_bounded_search_with_a_finding_publishes_the_discovery_and_no_replay_update(
+    tmp_path, monkeypatch
+):
+    entries = [_model_corpus_entry(0), _model_corpus_entry(1)]
+    output_path, profile_for = _model_campaign(
+        tmp_path,
+        entries=entries,
+        search=_BOUNDED_SEARCH,
+        corpus={"replay_max_entries": 1},
+    )
+
+    # Only the replay shard boots the failing state.
+    reports, delta_paths, status, summary = _publish_bounded_shards(
+        tmp_path,
+        monkeypatch,
+        profile_for,
+        output_path,
+        flags=("--fail-on-unclassified-findings",),
+        failing_states={_MODEL_SHARD_0_STATE},
+    )
+
+    assert [_delta_audit(output_path, index)["verdict_cause_ids"] for index in range(2)] == [
+        ["coverage_incomplete", "sweep_findings", "unclassified_findings"],
+        ["coverage_incomplete"],
+    ]
+    assert reports[0]["summary"]["runtime_sweep"]["unclassified_findings"] == 1
+    assert len(_replayed_entry_ids(delta_paths[0])) == 1
+    assert status == 0 and summary["status"] == "published"
+    corpus = load_corpus(output_path)
+    failures = _failure_entries(output_path)
+    assert len(failures) == 1 and failures[0]["id"] in summary["discoveries"]
+    # The replay shard has a finding beside the bound: no replay update.
+    assert "replay_generation" not in corpus
+    for entry in entries:
+        published = next(item for item in corpus["entries"] if item["id"] == entry["id"])
+        assert published["pass_streak"] == 1
+        assert "last_replayed_generation" not in published
+
+
+def test_bounded_shards_whose_replays_contradict_each_other_are_refused(
+    tmp_path, monkeypatch
+):
+    entry = _model_corpus_entry()
+    # An exploratory profile reports a failing replay without failing on it,
+    # so the bound is the only cause on both shards.
+    output_path, profile_for = _model_campaign(
+        tmp_path,
+        entries=[entry],
+        search=_BOUNDED_SEARCH,
+        corpus={"replay_shard": "all"},
+        expect={"mode": "exploratory"},
+    )
+    for shard_index, failing_states in enumerate(((), {_MODEL_ENTRY_STATE})):
+        assert _run_model_audit(
+            tmp_path,
+            monkeypatch,
+            profile_for(shard_index),
+            tmp_path / f"shard-{shard_index}.json",
+            flags=("--no-assert-verdict",),
+            failing_states=failing_states,
+        ) == 0
+        audit = _delta_audit(output_path, shard_index)
+        assert audit["status"] == "failed_search_bound"
+        assert audit["verdict_cause_ids"] == ["coverage_incomplete"]
+
+    delta_paths = [_shard_delta_path(output_path, index) for index in range(2)]
+    status, summary = _publish(
+        tmp_path, "merge", delta_paths, profile_for(0), "--allow-bounded-search"
+    )
+
+    assert status == 1
+    assert [(item["rule"], item["entry_ids"]) for item in summary["refused"]] == [
+        ("conflicting_final_replay_rows", [entry["id"]])
+    ]
+    assert not output_path.exists()
+
+
+@pytest.mark.parametrize("edit", ["findings_removed", "list_removed"])
+def test_editing_the_recorded_causes_of_a_signed_delta_is_refused(
+    tmp_path, monkeypatch, edit
+):
+    output_path, profile_for = _model_campaign(
+        tmp_path,
+        entries=[_model_corpus_entry()],
+        search=_BOUNDED_SEARCH,
+    )
+    _run_bounded_shards(
+        tmp_path, monkeypatch, profile_for, failing_states={_MODEL_SHARD_0_STATE}
+    )
+    delta_path = _shard_delta_path(output_path, 0)
+    delta = load_delta(delta_path)
+    audit = delta["provenance"]["audit"]
+    assert audit["verdict_cause_ids"] == ["coverage_incomplete", "sweep_findings"]
+    assert audit["delta_sha256"] == delta_payload_sha256(delta)
+
+    # Make the delta claim the bound was its audit's only cause.
+    if edit == "findings_removed":
+        audit["verdict_cause_ids"] = ["coverage_incomplete"]
+    else:
+        del audit["verdict_cause_ids"]
+    write_delta_atomic(delta_path, delta)
+
+    status, summary = _publish(
+        tmp_path,
+        "publish-shard",
+        [delta_path],
+        profile_for(0),
+        "--allow-bounded-search",
+    )
+
+    assert status == 1
+    assert [item["rule"] for item in summary["refused"]] == ["delta_payload_mismatch"]
+    assert not output_path.exists()
+
+
+def test_bounded_search_delta_without_recorded_causes_publishes_discoveries_only(
+    tmp_path, monkeypatch
+):
+    entry = _model_corpus_entry()
+    output_path, profile_for = _model_campaign(
+        tmp_path, entries=[entry], search=_BOUNDED_SEARCH
+    )
+    _run_bounded_shards(tmp_path, monkeypatch, profile_for)
+    delta_paths = [_shard_delta_path(output_path, index) for index in range(2)]
+    # A delta signed before causes were recorded has no list, and its digest
+    # does not cover the audit record.
+    for delta_path in delta_paths:
+        delta = load_delta(delta_path)
+        audit = delta["provenance"]["audit"]
+        assert audit.pop("verdict_cause_ids") == ["coverage_incomplete"]
+        audit["delta_sha256"] = delta_payload_sha256(delta)
+        write_delta_atomic(delta_path, delta)
+
+    status, summary = _publish(
+        tmp_path, "merge", delta_paths, profile_for(0), "--allow-bounded-search"
+    )
+
+    assert status == 0 and summary["status"] == "published"
+    corpus = load_corpus(output_path)
+    published = {item["id"]: item for item in corpus["entries"]}
+    assert summary["discoveries"] and set(summary["discoveries"]) < set(published)
+    assert published[entry["id"]]["pass_streak"] == 1
+    assert "replay_generation" not in corpus

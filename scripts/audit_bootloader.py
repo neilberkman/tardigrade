@@ -72,7 +72,6 @@ from audit_report import (
     _apply_unclassified_finding_policy,
     _verdict_cause,
     assemble_audit_verdict,
-    classify_failed_verdict_causes,
     complete_state_search_policy_cause,
     finalize_runtime_sweep_summary,
     git_metadata,
@@ -267,9 +266,12 @@ from report_formats import (
 from report_security_status import attach_security_aggregate
 from verdicts import (
     EXPECTATION_MODES,
+    SEARCH_BOUND_VERDICT_CLASSES,
+    classify_failed_verdict_causes,
     expectation_requires_findings,
     is_exploratory_expectation,
     is_pass_verdict,
+    verdict_cause_ids,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -3993,7 +3995,10 @@ def _chain_corpus_delta_audit_status(summary):
     rests_on = classify_failed_verdict_causes(summary.get("verdict_causes"))
     if rests_on == "findings":
         return "failed_findings"
-    if rests_on == "search_bound" and _bounded_search_evidence_error(summary) is None:
+    if (
+        rests_on in SEARCH_BOUND_VERDICT_CLASSES
+        and _bounded_search_evidence_error(summary) is None
+    ):
         return "failed_search_bound"
     return "failed"
 
@@ -4010,7 +4015,8 @@ def _record_failed_verdict_on_chain_corpus_delta(context, report_path, summary):
     if status != "failed":
         _record_chain_corpus_delta_audit(context, report_path, status)
     elif (
-        classify_failed_verdict_causes(summary.get("verdict_causes")) == "search_bound"
+        classify_failed_verdict_causes(summary.get("verdict_causes"))
+        in SEARCH_BOUND_VERDICT_CLASSES
     ):
         print(
             "Chain corpus shard delta stays failed: the state search stopped at "
@@ -4061,6 +4067,43 @@ def _verdict_reports_incomplete_campaign(causes):
     return False
 
 
+def _chain_corpus_delta_audit_record(report_path, status):
+    """Return the ``provenance.audit`` block of a result, bound to its report.
+
+    Every result but ``passed`` lists the identifiers of the report's
+    ``summary.verdict_causes``, which publication reads to tell a search
+    stopped only by its new-state bound from one that also has findings.
+    """
+    report_bytes = Path(report_path).read_bytes()
+    try:
+        report = json.loads(report_bytes)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("chain corpus shard audit report is not valid JSON") from exc
+    if not isinstance(report, dict):
+        raise ValueError("chain corpus shard audit report must be a JSON object")
+    if status == "passed" and not is_pass_verdict(report.get("verdict")):
+        raise ValueError(
+            "chain corpus shard audit report does not contain a passing verdict"
+        )
+    if status in SIGNED_DELTA_AUDIT_STATUSES and status != "passed" and is_pass_verdict(
+        report.get("verdict")
+    ):
+        raise ValueError(
+            "chain corpus shard audit report with {} must not contain a "
+            "passing verdict".format(status)
+        )
+    record = {
+        "status": status,
+        "report_sha256": hashlib.sha256(report_bytes).hexdigest(),
+    }
+    if status != "passed":
+        summary = report.get("summary")
+        record["verdict_cause_ids"] = verdict_cause_ids(
+            summary.get("verdict_causes") if isinstance(summary, dict) else None
+        )
+    return record
+
+
 def _record_chain_corpus_delta_audit(context, report_path, status):
     """Record a durable audit result on a shard delta."""
     if context is None or context.get("delta_path") is None:
@@ -4070,29 +4113,8 @@ def _record_chain_corpus_delta_audit(context, report_path, status):
     delta = copy.deepcopy(context.get("delta"))
     if not isinstance(delta, dict):
         raise ValueError("chain corpus shard delta was not completed")
-    report_bytes = Path(report_path).read_bytes()
-    if status in SIGNED_DELTA_AUDIT_STATUSES:
-        try:
-            report = json.loads(report_bytes)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("chain corpus shard audit report is not valid JSON") from exc
-        if not isinstance(report, dict):
-            raise ValueError("chain corpus shard audit report must be a JSON object")
-        if status == "passed" and not is_pass_verdict(report.get("verdict")):
-            raise ValueError(
-                "chain corpus shard audit report does not contain a passing verdict"
-            )
-        if status != "passed" and is_pass_verdict(report.get("verdict")):
-            raise ValueError(
-                "chain corpus shard audit report with {} must not contain a "
-                "passing verdict".format(status)
-            )
-    report_sha256 = hashlib.sha256(report_bytes).hexdigest()
     provenance = copy.deepcopy(delta.get("provenance") or {})
-    provenance["audit"] = {
-        "status": status,
-        "report_sha256": report_sha256,
-    }
+    provenance["audit"] = _chain_corpus_delta_audit_record(report_path, status)
     delta["provenance"] = provenance
     if status in SIGNED_DELTA_AUDIT_STATUSES:
         provenance["audit"]["delta_sha256"] = delta_payload_sha256(delta)
@@ -4128,10 +4150,7 @@ def _fail_unfinished_chain_corpus_delta(context, report_path):
         return
     delta = copy.deepcopy(context["delta"])
     provenance = copy.deepcopy(delta.get("provenance") or {})
-    provenance["audit"] = {
-        "status": "failed",
-        "report_sha256": hashlib.sha256(Path(report_path).read_bytes()).hexdigest(),
-    }
+    provenance["audit"] = _chain_corpus_delta_audit_record(report_path, "failed")
     delta["provenance"] = provenance
     _write_owned_chain_corpus_delta(
         context,

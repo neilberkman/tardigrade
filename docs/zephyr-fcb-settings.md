@@ -120,11 +120,12 @@ and the clean control passed, no result or corpus evidence is missing, and
 every finding belongs to a reviewed class. Each shard's chain-corpus delta is
 therefore `failed_search_bound`, the status the audit records for a search
 stopped only by its configured new-state bound, and the guarded chain-corpus
-merge passes `--allow-bounded-search` to accept it. The merge publishes the
-recovery paths the shards discovered as a 90-day artifact; as for any shard
-whose verdict is not a `PASS`, the shards' replay updates are not applied. The
-next successful run restores the newest published corpus before exploring the
-new revision.
+merge passes `--allow-bounded-search` to accept it. The bound is the only
+verdict cause of such a shard, so the merge applies its replay results as well
+as the recovery paths it discovered, and the capped replay window moves on to
+the least recently replayed entries in the next run. The merged corpus is
+published as a 90-day artifact; the next successful run restores the newest
+published corpus before exploring the new revision.
 
 The profile uses exact primary finding-code sets and exact current calibration
 first-cut positions for the two documented failures:

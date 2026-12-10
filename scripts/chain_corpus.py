@@ -19,6 +19,7 @@ from typing import Any, Dict, Iterable, List, Mapping, MutableMapping, Sequence
 import yaml
 
 from chain_keys import canonical, cut_identity, digest, entry_id
+from verdicts import classify_failed_verdict_causes, recorded_verdict_causes
 from fault_classification import (
     result_has_issues,
     result_is_infrastructure_error,
@@ -102,9 +103,6 @@ DELTA_AUDIT_STATUSES = (
 )
 # Results recorded with ``delta_sha256`` over the completed delta.
 SIGNED_DELTA_AUDIT_STATUSES = ("passed", "failed_findings", "failed_search_bound")
-# Results whose delta contributes its exploration discoveries and no replay
-# update: the shard's verdict was not a PASS.
-DISCOVERIES_ONLY_DELTA_AUDIT_STATUSES = ("failed_findings", "failed_search_bound")
 # Published only when the caller allows bounded searches.
 BOUNDED_SEARCH_DELTA_AUDIT_STATUS = "failed_search_bound"
 
@@ -721,12 +719,23 @@ def delta_text(delta: Mapping[str, Any]) -> str:
 
 
 def delta_payload_sha256(delta: Mapping[str, Any]) -> str:
-    """Digest all delta semantics except the completion record itself."""
+    """Digest all delta semantics except the completion record's own digests.
+
+    A completion record that lists its verdict causes decides with them, and
+    with its status, how the delta is published, so both are digested.  A
+    record without the list (every ``passed`` delta, and one written before
+    causes were recorded) is left out as a whole.
+    """
     payload = copy.deepcopy(dict(delta))
     provenance = payload.get("provenance")
     if isinstance(provenance, Mapping):
         provenance = dict(provenance)
-        provenance.pop("audit", None)
+        audit = provenance.pop("audit", None)
+        if isinstance(audit, Mapping) and "verdict_cause_ids" in audit:
+            provenance["audit"] = {
+                "status": audit.get("status"),
+                "verdict_cause_ids": audit.get("verdict_cause_ids"),
+            }
         payload["provenance"] = provenance
     return hashlib.sha256(canonical(_plain(payload)).encode("ascii")).hexdigest()
 
@@ -2374,17 +2383,25 @@ def _filename_shard_index(path: Path | str | None) -> int | None:
 def _delta_is_discoveries_only(delta: Mapping[str, Any]) -> bool:
     """Return True when a shard delta contributes discoveries and no replay update.
 
-    That is a delta whose audit failed strictly on findings, or whose search
-    stopped at its configured new-state bound.
+    That is a delta whose audit failed strictly on findings, and a delta of a
+    search stopped at its configured new-state bound unless the verdict
+    causes it records are that bound alone.  Such a search has the replay
+    evidence of a passing audit and is applied in full; one with findings
+    beside the bound, or with no recorded causes, is not.
     """
     prov = delta.get("provenance")
     if not isinstance(prov, Mapping):
         return False
     audit = prov.get("audit")
-    return (
-        isinstance(audit, Mapping)
-        and audit.get("status") in DISCOVERIES_ONLY_DELTA_AUDIT_STATUSES
-    )
+    if not isinstance(audit, Mapping):
+        return False
+    status = audit.get("status")
+    if status == BOUNDED_SEARCH_DELTA_AUDIT_STATUS:
+        recorded = recorded_verdict_causes(
+            audit.get("verdict_cause_ids"), stopped_at_new_state_bound=True
+        )
+        return classify_failed_verdict_causes(recorded) != "search_bound"
+    return status == "failed_findings"
 
 
 def _delta_provenance_refusals(
@@ -2451,7 +2468,7 @@ def _delta_provenance_refusals(
                 "audit_status": status,
                 "reason": (
                     "shard state search stopped at its configured max_new_states "
-                    "bound; pass --allow-bounded-search to publish its discoveries"
+                    "bound; pass --allow-bounded-search to publish it"
                 ),
             })
         elif status not in SIGNED_DELTA_AUDIT_STATUSES:

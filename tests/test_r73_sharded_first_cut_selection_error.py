@@ -312,6 +312,9 @@ def test_item481_sharded_first_cut_selection_error_reports_cause_and_marks_delta
     assert delta["provenance"]["audit"] == {
         "status": "failed",
         "report_sha256": expected_report_sha,
+        "verdict_cause_ids": [
+            cause["id"] for cause in sharded_report["summary"]["verdict_causes"]
+        ],
     }
     assert delta["provenance"]["firmware_sha256"] != "0" * 64
     assert delta["provenance"]["campaign_sha256"] != "0" * 64

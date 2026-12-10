@@ -36,7 +36,7 @@
     "tests/test_cbmc_to_profile.py": 0.1,
     "tests/test_chain_corpus.py": 1.05,
     "tests/test_chain_corpus_affected_paths.py": 0.1,
-    "tests/test_chain_corpus_audit_provenance.py": 32.42,
+    "tests/test_chain_corpus_audit_provenance.py": 33.88,
     "tests/test_chain_corpus_delta_render_count.py": 0.17,
     "tests/test_chain_corpus_publication_guards.py": 0.1,
     "tests/test_chain_corpus_yaml_accel.py": 0.1,
