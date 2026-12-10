@@ -606,11 +606,15 @@ sign_image() {
 
     local sign_input="${bin}"
     if [[ -n "${payload_size}" ]]; then
-        # Truncate or pad to exact size for different-sized image pair
-        local tmp="/tmp/zephyr_head_${name}_${version}.bin"
-        dd if="${bin}" of="${tmp}" bs=1 count="${payload_size}" 2>/dev/null
+        # Pad to exact size for different-sized image pair; never truncate executable code.
         local actual
-        actual=$(wc -c < "${tmp}" | tr -d ' ')
+        actual=$(wc -c < "${bin}" | tr -d ' ')
+        if (( payload_size < actual )); then
+            echo "ERROR: payload_size (${payload_size}) is smaller than ${bin} (${actual} bytes); refusing to truncate executable image" >&2
+            exit 1
+        fi
+        local tmp="/tmp/zephyr_head_${name}_${version}.bin"
+        cp "${bin}" "${tmp}"
         if (( actual < payload_size )); then
             dd if=/dev/zero bs=1 count=$((payload_size - actual)) >> "${tmp}" 2>/dev/null
         fi
@@ -712,7 +716,7 @@ build_mcuboot "move_small" "nrf52840dk/nrf52840" "${OVERLAY_DIR}/nrf52_small_mov
 
 build_test_app "move_small" "nrf52840dk/nrf52840" "${OVERLAY_DIR}/nrf52_small_move.dts"
 sign_image "move_small" "0x20000" "1.0.0+0" "zephyr_head_move_small_slot0.bin"
-sign_image "move_small" "0x20000" "1.1.0+0" "zephyr_head_move_small_slot1.bin" "16384"
+sign_image "move_small" "0x20000" "1.1.0+0" "zephyr_head_move_small_slot1.bin" "36864"
 
 # --- 6. head_scratch_small: swap-scratch, nrf52840dk, 128KB + 4KB scratch ---
 # Slots: 0x20000 (128KB) each, scratch: 0x1000 (4KB)
@@ -721,7 +725,7 @@ build_mcuboot "scratch_small" "nrf52840dk/nrf52840" "${OVERLAY_DIR}/nrf52_small_
 
 build_test_app "scratch_small" "nrf52840dk/nrf52840" "${OVERLAY_DIR}/nrf52_small_scratch.dts"
 sign_image "scratch_small" "0x20000" "1.0.0+0" "zephyr_head_scratch_small_slot0.bin"
-sign_image "scratch_small" "0x20000" "1.1.0+0" "zephyr_head_scratch_small_slot1.bin" "16384"
+sign_image "scratch_small" "0x20000" "1.1.0+0" "zephyr_head_scratch_small_slot1.bin" "36864"
 
 # --- 7. head_offset_nrf52: swap-offset (NEW algorithm), nrf52840dk, default geometry ---
 # swap-offset is the new default in MCUboot HEAD — prime zero-day target.
@@ -751,7 +755,7 @@ build_mcuboot "offset_small" "nrf52840dk/nrf52840" "${OVERLAY_DIR}/nrf52_small_m
 
 build_test_app "offset_small" "nrf52840dk/nrf52840" "${OVERLAY_DIR}/nrf52_small_move.dts"
 sign_image "offset_small" "0x20000" "1.0.0+0" "zephyr_head_offset_small_slot0.bin"
-sign_image "offset_small" "0x20000" "1.1.0+0" "zephyr_head_offset_small_slot1.bin" "16384"
+sign_image "offset_small" "0x20000" "1.1.0+0" "zephyr_head_offset_small_slot1.bin" "36864"
 
 msg "=== MCUboot HEAD matrix build complete ==="
 msg "MCUboot commit: ${MCUBOOT_HEAD}"

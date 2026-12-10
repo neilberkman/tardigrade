@@ -1439,6 +1439,14 @@ or a `Changelog: none` line in the PR description or commit message).
   supplied traces determine their authorization verdicts. The fixed trace
   passes, the vulnerable trace reports a mismatch, and missing trace evidence
   is incomplete.
+- Rebuilt the three truncated small-slot secondary images
+  (`results/oss_validation/assets/zephyr_head_{move,offset,scratch}_small_slot1.bin`)
+  at 37,200 bytes (`ih_img_size=0x8e00`) with all Cortex-M core exception
+  vectors inside the signed image (`docs/mcuboot-asset-provenance.md`), and
+  updated `scripts/build_mcuboot_head_matrix.sh` to refuse truncating
+  `zephyr.bin` when `payload_size` is smaller than the compiled binary and pad
+  those three secondary images to `36864` bytes instead of truncating them to
+  `16384` bytes.
 - Four nRF52 MCUboot security-counter profiles now match the image version
   headers and downgrade-rejection erase behavior of
   `oss_mcuboot_head_move_nrf52_seccounter.elf`

@@ -1493,6 +1493,106 @@ class SeccounterProfileAssetAlignmentTests(unittest.TestCase):
                         else:
                             self.assertEqual(p2_specs, [], relname)
 
+    def test_small_upgrade_profiles_match_elf_layout_and_valid_slot1_images(self) -> None:
+        import struct
+        import audit_bootloader as ab
+        import check_mcuboot_image_vectors as vec_check
+        import check_mcuboot_images as img_check
+        from trigger_discovery import _resolve_mcuboot_flash_map, validate_compiled_flash_map
+
+        small_profiles = (
+            "mcuboot_head_move_small_upgrade.yaml",
+            "mcuboot_head_offset_small_upgrade.yaml",
+            "mcuboot_head_scratch_small_upgrade.yaml",
+        )
+        for relname in small_profiles:
+            profile_path = ROOT / "profiles" / relname
+            with self.subTest(profile=relname):
+                ab.check_profile(profile_path, repo_root=ROOT)
+                profile = load_profile(profile_path, repo_root=ROOT, strict=True)
+                self.assertIsNone(profile.requires_build)
+
+                # ELF flash map matches declared 128 KiB slots.
+                elf_path = ROOT / profile.bootloader_elf
+                entries, err = _resolve_mcuboot_flash_map(str(elf_path))
+                self.assertIsNone(err, f"{relname}: {err}")
+                by_id = {entry["area_id"]: entry for entry in entries}
+                self.assertEqual(
+                    profile.memory.slots["exec"].base,
+                    profile.bootloader_entry + by_id[1]["off"],
+                )
+                self.assertEqual(profile.memory.slots["exec"].size, by_id[1]["size"])
+                self.assertEqual(
+                    profile.memory.slots["staging"].base,
+                    profile.bootloader_entry + by_id[2]["off"],
+                )
+                self.assertEqual(profile.memory.slots["staging"].size, by_id[2]["size"])
+                geom = validate_compiled_flash_map(profile, ROOT)
+                self.assertEqual(geom["status"], "match", geom)
+
+                # Both tracked images pass header, SHA-256 TLV, RSA signature, and vector checks.
+                exec_path = ROOT / profile.images["exec"]
+                staging_path = ROOT / profile.images["staging"]
+                for role, img_path in (("exec", exec_path), ("staging", staging_path)):
+                    img_res = img_check.check_image(img_path, repo_root=ROOT)
+                    self.assertEqual(img_res.status, "ok", f"{relname} {role}: {img_res.message}")
+                    self.assertTrue(img_res.hash_matches, img_res.message)
+                    self.assertTrue(img_res.signature_verified, img_res.message)
+                prof_vec_res = img_check.check_profile_vectors(profile_path, repo_root=ROOT)
+                self.assertTrue(prof_vec_res.ok, prof_vec_res.message)
+
+                # Marker matches staging image's version word directly from disk.
+                staging_img = _read_mcuboot_image_header_and_sec_cnt(staging_path)
+                exec_img = _read_mcuboot_image_header_and_sec_cnt(exec_path)
+                self.assertIsNotNone(profile.success_criteria.marker_address)
+                self.assertEqual(
+                    profile.success_criteria.marker_address,
+                    profile.memory.slots["exec"].base + 0x14,
+                )
+                marker_off = (
+                    profile.success_criteria.marker_address
+                    - profile.memory.slots["exec"].base
+                )
+                expected_word = struct.unpack_from("<I", staging_img["data"], marker_off)[0]
+                self.assertEqual(profile.success_criteria.marker_value, expected_word)
+                self.assertIsNone(staging_img["sec_cnt"])
+                self.assertIsNone(exec_img["sec_cnt"])
+
+                # Staging image is padded larger than exec (not truncated), fits within the
+                # 128 KiB slot, and has every core exception vector inside its signed image.
+                self.assertGreater(staging_img["img_size"], exec_img["img_size"])
+                self.assertLess(len(staging_img["data"]), profile.memory.slots["staging"].size)
+
+                sram_size_kb = (profile.memory.sram_end - profile.memory.sram_start) // 1024
+                app_cfg = {
+                    "CONFIG_ROM_START_OFFSET": staging_img["hdr_size"],
+                    "CONFIG_FLASH_BASE_ADDRESS": profile.bootloader_entry,
+                    "CONFIG_FLASH_LOAD_OFFSET": (
+                        profile.memory.slots["exec"].base - profile.bootloader_entry
+                    ),
+                    "CONFIG_FLASH_SIZE": 1024,
+                    "CONFIG_SRAM_BASE_ADDRESS": profile.memory.sram_start,
+                    "CONFIG_SRAM_SIZE": sram_size_kb,
+                }
+                self.assertEqual(vec_check.check_image(exec_img["data"], app_cfg), [])
+                self.assertEqual(vec_check.check_image(staging_img["data"], app_cfg), [])
+
+                code_lo = profile.memory.slots["exec"].base + staging_img["hdr_size"]
+                code_hi = code_lo + staging_img["img_size"]
+                vectors = struct.unpack_from("<16I", staging_img["data"], staging_img["hdr_size"])
+                self.assertNotEqual(vectors[1], 0)
+                self.assertNotEqual(vectors[2], 0)
+                oob_vectors = [
+                    vec
+                    for vec in vectors[1:]
+                    if vec != 0 and not (vec & 1 and code_lo <= (vec & ~1) < code_hi)
+                ]
+                self.assertEqual(
+                    oob_vectors,
+                    [],
+                    f"{relname}: staging image has out-of-bounds core vectors {oob_vectors}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1192,6 +1192,146 @@ class BootstrapMcubootMatrixAssetsScriptTests(unittest.TestCase):
                 self.assertTrue(res.ok, res.message)
                 self.assertEqual(res.location, ".symtab", res.message)
 
+    @staticmethod
+    def _extract_bash_function(script_text: str, func_name: str) -> str:
+        lines = script_text.splitlines()
+        prefix = f"{func_name}() {{"
+        for idx, line in enumerate(lines):
+            if line.startswith(prefix):
+                if line.rstrip().endswith("}"):
+                    return line
+                for end_idx in range(idx + 1, len(lines)):
+                    if lines[end_idx] == "}":
+                        return "\n".join(lines[idx : end_idx + 1])
+                raise AssertionError(f"unterminated bash function {func_name}")
+        raise AssertionError(f"bash function {func_name} not found")
+
+    def test_head_matrix_refuses_truncation_and_pads_small_slot1_images(self) -> None:
+        import tempfile
+        import uuid
+
+        proc = subprocess.run(
+            ["bash", "-n", str(HEAD_MATRIX_SCRIPT)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        text = HEAD_MATRIX_SCRIPT.read_text(encoding="utf-8")
+        extracted_funcs = "\n\n".join(
+            self._extract_bash_function(text, fn)
+            for fn in ("msg", "require_file", "app_rom_start_offset", "sign_image")
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            build_tmp = tmp / "build"
+            assets_dir = tmp / "assets"
+            mcuboot_repo = tmp / "mcuboot"
+            scripts_dir = tmp / "scripts"
+            for d in (build_tmp, assets_dir, mcuboot_repo, scripts_dir):
+                d.mkdir(parents=True, exist_ok=True)
+            (mcuboot_repo / "root-rsa-2048.pem").write_text("dummy-key\n", encoding="utf-8")
+
+            fake_imgtool = tmp / "fake_imgtool.py"
+            fake_imgtool.write_text(
+                "import pathlib, sys\n"
+                "assert sys.argv[1] == 'sign', sys.argv\n"
+                "src, dst = pathlib.Path(sys.argv[-2]), pathlib.Path(sys.argv[-1])\n"
+                "dst.write_bytes(src.read_bytes())\n",
+                encoding="utf-8",
+            )
+            fake_vec_check = scripts_dir / "check_mcuboot_image_vectors.py"
+            fake_vec_check.write_text(
+                "import pathlib, sys\n"
+                "img = pathlib.Path(sys.argv[sys.argv.index('--image') + 1])\n"
+                "assert img.is_file(), img\n",
+                encoding="utf-8",
+            )
+
+            def run_sign_image(case: str, payload: bytes, payload_size: str) -> tuple[subprocess.CompletedProcess, Path]:
+                unique_name = f"sign_{os.getpid()}_{uuid.uuid4().hex[:8]}_{case}"
+                version = "1.1.0+0"
+                zephyr_dir = build_tmp / f"hello_{unique_name}" / "zephyr"
+                zephyr_dir.mkdir(parents=True, exist_ok=True)
+                (zephyr_dir / "zephyr.bin").write_bytes(payload)
+                (zephyr_dir / ".config").write_text(
+                    "CONFIG_ROM_START_OFFSET=0x200\n",
+                    encoding="utf-8",
+                )
+                out_name = f"{unique_name}.bin"
+                out_path = assets_dir / out_name
+                scratch_tmp = Path(f"/tmp/zephyr_head_{unique_name}_{version}.bin")
+                harness = (
+                    "set -euo pipefail\n"
+                    f'BUILD_TMP="{build_tmp}"\n'
+                    f'ASSETS_DIR="{assets_dir}"\n'
+                    f'MCUBOOT_REPO="{mcuboot_repo}"\n'
+                    f'IMGTOOL_PYTHON="{sys.executable}"\n'
+                    f'IMGTOOL_PY="{fake_imgtool}"\n'
+                    f'SCRIPT_DIR="{scripts_dir}"\n'
+                    f"{extracted_funcs}\n"
+                    f'sign_image "{unique_name}" "0x20000" "{version}" "{out_name}" "{payload_size}"\n'
+                )
+                try:
+                    result = subprocess.run(
+                        ["bash", "-c", harness],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                finally:
+                    scratch_tmp.unlink(missing_ok=True)
+                return result, out_path
+
+            # 1. Smaller input is zero-padded to the requested payload_size.
+            with self.subTest(case="pad_small_input"):
+                small_payload = b"\xA5\x5A\x3C" * 80 + b"\x11\x22"  # 242 bytes
+                pad_proc, pad_out = run_sign_image("pad", small_payload, "512")
+                self.assertEqual(pad_proc.returncode, 0, pad_proc.stderr)
+                self.assertTrue(pad_out.is_file())
+                padded_bytes = pad_out.read_bytes()
+                self.assertEqual(len(padded_bytes), 512)
+                self.assertEqual(
+                    padded_bytes,
+                    small_payload + b"\x00" * (512 - len(small_payload)),
+                )
+
+            # 2. Exact-size input passes through unchanged.
+            with self.subTest(case="exact_size_input"):
+                exact_payload = b"\x33" * 512
+                exact_proc, exact_out = run_sign_image("exact", exact_payload, "512")
+                self.assertEqual(exact_proc.returncode, 0, exact_proc.stderr)
+                self.assertEqual(exact_out.read_bytes(), exact_payload)
+
+            # 3. Oversized input exits non-zero and never invokes imgtool.
+            with self.subTest(case="refuse_oversized_input"):
+                oversized_payload = b"\x7E" * 600
+                trunc_proc, trunc_out = run_sign_image("trunc", oversized_payload, "512")
+                self.assertNotEqual(
+                    trunc_proc.returncode,
+                    0,
+                    "sign_image accepted payload_size smaller than zephyr.bin",
+                )
+                self.assertIn("refusing to truncate executable image", trunc_proc.stderr)
+                self.assertFalse(trunc_out.exists(), "imgtool ran despite oversized input")
+
+            # 4. Realistic small-slot binary size (20,372 bytes) is refused at 16,384.
+            with self.subTest(case="refuse_legacy_16384_limit"):
+                real_size_payload = b"\xCC" * 20372
+                old_limit_proc, old_limit_out = run_sign_image("old16k", real_size_payload, "16384")
+                self.assertNotEqual(old_limit_proc.returncode, 0)
+                self.assertFalse(old_limit_out.exists())
+
+        with self.subTest(case="small_slot1_callsites"):
+            self.assertNotIn('"16384"', text)
+            for name in ("move_small", "scratch_small", "offset_small"):
+                self.assertIn(
+                    f'sign_image "{name}" "0x20000" "1.1.0+0" "zephyr_head_{name}_slot1.bin" "36864"',
+                    text,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
