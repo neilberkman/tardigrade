@@ -1300,5 +1300,57 @@ class FaultPointGenerationTest(unittest.TestCase):
         self.assertEqual(patch["patched_halfwords"], [0xBF00, 0xBF00, 0xBF00])
 
 
+class TrackedInstructionSkipProfileTest(unittest.TestCase):
+    """Validate tracked example instruction-skip profile layout and planning."""
+
+    def test_instruction_skip_symbols_example_has_valid_boot_layout_and_mixed_targets(self) -> None:
+        from elftools.elf.elffile import ELFFile
+
+        profile_path = ROOT / "profiles" / "examples" / "instruction_skip_symbols.yaml"
+        profile = load_profile(profile_path, strict=True, validate_runtime=True)
+
+        repl_text = (ROOT / profile.platform).read_text(encoding="utf-8")
+        self.assertIn(
+            f"MappedMemory @ sysbus 0x{profile.bootloader_entry:08X}",
+            repl_text,
+            f"Platform {profile.platform} does not map MappedMemory at bootloader_entry 0x{profile.bootloader_entry:X}",
+        )
+        self.assertIn("exec", profile.images)
+        self.assertIn("staging", profile.images)
+        exec_slot = profile.memory.slots["exec"]
+        self.assertFalse(
+            exec_slot.base <= profile.bootloader_entry < exec_slot.base + exec_slot.size,
+            "exec slot must not overlap bootloader.entry",
+        )
+        self.assertEqual(len(profile.fault_sweep.instruction_skip_config.target_addresses), 2)
+
+        with open(ROOT / profile.bootloader_elf, "rb") as handle:
+            elf = ELFFile(handle)
+            symtab = elf.get_section_by_name(".symtab")
+            target_sym = symtab.get_symbol_by_name("validate_image")[0]
+            bounds = (
+                target_sym["st_value"] & ~1,
+                (target_sym["st_value"] & ~1) + target_sym["st_size"],
+            )
+            maps = sorted(
+                (sym["st_value"], sym.name.split(".")[0])
+                for sym in symtab.iter_symbols()
+                if sym["st_shndx"] == target_sym["st_shndx"]
+                and sym.name.split(".")[0] in ("$d", "$t")
+            )
+
+        for quick in (False, True):
+            plan = build_fault_plan(profile, CalibrationInputs(0, 0), quick=quick)
+            selected = [int(entry.split(":")[1], 16) for entry in plan.fault_types_list]
+            self.assertGreater(len(selected), 0)
+            literal_pool_points = [
+                addr
+                for addr in selected
+                if bounds[0] <= addr < bounds[1]
+                and max(m for m in maps if m[0] <= addr)[1] == "$d"
+            ]
+            self.assertEqual(literal_pool_points, [])
+
+
 if __name__ == "__main__":
     unittest.main()

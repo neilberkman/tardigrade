@@ -6,33 +6,37 @@ description: >-
   critical paths are stable function names and others are small
   hand-picked windows from a disassembly review.
 
-platform: platforms/cortex_m4_flash_fast.repl
+platform: platforms/cortex_m0_mapped_faultctrl.repl
 flash_backend: faultFlash
 bootloader:
-  elf: examples/vulnerable_ota/firmware.elf
+  elf: examples/nxboot_style/bootloader_nxboot_none.elf
   entry: 0x10000000
 
 memory:
   sram: { start: 0x20000000, end: 0x20020000 }
   write_granularity: 4
   slots:
-    exec: { base: 0x10000000, size: 0x1000 }
-    staging: { base: 0x10001000, size: 0x1000 }
+    exec: { base: 0x10002000, size: 0x23000 }
+    staging: { base: 0x10025000, size: 0x23000 }
 
 images:
-  staging: examples/vulnerable_ota/firmware.bin
+  exec: examples/nxboot_style/nxboot_primary.bin
+  staging: examples/nxboot_style/nxboot_update.bin
 
 success_criteria:
   vtor_in_slot: exec
+  vector_table_offset: 0x200
 
 fault_sweep:
   mode: runtime
   evaluation_mode: execute
+  run_duration: "0.5"
+  phase1_time_slice: "0.10"
   fault_types: [instruction_skip]
   instruction_skip_config:
     target_addresses:
-      - { symbol: Reset }
-      - { start: 0x10000040, end: 0x10000042 }
+      - { symbol: validate_image }
+      - { start: 0x10000110, end: 0x10000120 }
     skip_count: 1
 
 expect:

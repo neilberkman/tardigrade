@@ -1483,6 +1483,22 @@ or a `Changelog: none` line in the PR description or commit message).
   `interrupted_erase` (and erase-to-erase `phase2_fault` with `max_points: 1`
   for the phase-2 profile) so campaigns exercise the 118-sector erase-only
   rejection path instead of planning zero write faults.
+- Fixed two broken instruction-skip profiles:
+  - `profiles/examples/instruction_skip_symbols.yaml` now uses the
+    `platforms/cortex_m0_mapped_faultctrl.repl` / `examples/nxboot_style/`
+    layout with mixed `{symbol: validate_image}` and explicit
+    `{start: 0x10000110, end: 0x10000120}` targets, instead of pairing a
+    Cortex-M0+ `0x10000000` ELF with `platforms/cortex_m4_flash_fast.repl`
+    (whose `0x10000000` region is FICR) and omitting the `exec` image.
+  - `profiles/nxboot_style_instruction_skip_severity.yaml` now keeps the
+    primary-executable `examples/nxboot_style/nxboot_update.bin` in `staging`
+    while corrupting its header CRC via `pre_boot_state` (`0x10025008`), checks
+    the primary image's version marker (`marker_address: 0x1000201C`,
+    `marker_value: 0x00000001`), and targets `validate_image`'s CRC verdict
+    window (`0x100000d8..0x100000e6`) so single-instruction skips that bypass
+    CRC validation actually install and boot the corrupted update from `exec`
+    as `wrong_image` / `security_bypass` findings matching
+    `expect.should_find_issues: true`.
 - Instruction-skip execute-mode sweeps in `scripts/run_runtime_fault_sweep.py`
   now scale Phase-1 wall-clock budgets from `run_duration`
   (`min(90s, max(10s, 10 * run_duration))`, honoring explicit
