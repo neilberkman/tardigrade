@@ -1422,6 +1422,9 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Runtime NVS corruption points convert the faulted data to a CLR byte array
+  before writing it to the emulator. Passing a length to IronPython's array
+  constructor failed before any NVS variant could boot.
 - A `SIGINT` or `SIGTERM` that arrives right after a Renode child is launched
   stops that child before the interrupt propagates. `run_renode_subprocess`
   (`scripts/renode_runner.py`) registered the child and took its first
