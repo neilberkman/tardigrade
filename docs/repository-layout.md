@@ -16,6 +16,7 @@ Where things live in the repository and which workflows run.
 | `nuttx-nxboot-revert-canary.yml`      | schedule, dispatch       | NuttX revert property canary          |
 | `nuttx-nxboot-multi-fault-canary.yml` | schedule, dispatch       | NuttX nxboot multi-fault sweep canary |
 | `renode-latest-canary.yml`            | schedule, dispatch       | Tests against latest Renode build     |
+| `tracked-profiles-sweep.yml`          | schedule, dispatch       | Every tracked profile against its recorded outcome |
 
 See [MCUboot canary results](zero-day-results.md) for recorded runs of
 `mcuboot-head-zero-day.yml`. The current matrix dispatches eight profiles.
@@ -27,6 +28,51 @@ worktree is created; any failed command stops validation without accepting an
 older worktree. Revision resolution and the ordinary build commands run only
 after preparation succeeds. The MCUboot current guard is the sole user of its
 full workspace bootstrap, so the workflow does not invoke it a second time.
+
+## Tracked-profile sweep
+
+`tracked-profiles-sweep.yml` runs `scripts/run_tracked_profiles.py` weekly in
+four shards. The script audits every tracked profile under `profiles/` and
+`examples/` that is not marked `requires_build`, and compares what each run
+does with what is expected of it:
+
+- A profile without an entry in `scripts/tracked_profile_sweep_manifest.json`
+  runs with `--quick` and must exit `0` with a `PASS` verdict.
+- A profile with an entry runs in the entry's `mode` (`quick`, or `full` for
+  no `--quick`) and must reproduce the entry's `exit_status`, `verdict_status`
+  (the report's `summary.verdict_status`) and `verdict_causes`. The causes are
+  the identifiers of the report's `summary.verdict_causes`: each cause's `id`,
+  followed by its `kind` and `stopped_reason` where it carries them, such as
+  `coverage_incomplete:stopped:max_new_states`. `observed` is one line
+  stating what the run reports. An entry with `unstable_outcomes` records a
+  profile whose runs disagree, and each outcome listed there is accepted too.
+
+A shard fails when any profile differs from its expectation: a profile
+without an entry that does not pass, a listed profile that now passes with
+`--quick` (remove its entry), a listed profile whose exit status, verdict
+status or causes changed, a run that passes the per-profile time limit
+(`--time-limit-s`, 60 minutes by default) where the entry does not record
+that, or an entry that names no tracked profile. Each shard uploads a
+JSON summary as the `tracked-profiles-sweep-summary-<shard>` artifact, whether
+it failed or not, with the mode, seconds, exit status, verdict, verdict status
+and cause identifiers of each profile and whether and why it differed.
+
+After a change that is meant to alter an outcome, write the manifest from the
+summaries of a run instead of editing it:
+
+```bash
+gh run download <run-id> --dir sweep-summaries
+python3 scripts/run_tracked_profiles.py --write-manifest sweep-summaries/*/summary-*.json
+```
+
+Profiles that the summaries do not cover keep their entry. A profile gets
+`mode: full` only when the summaries hold a passing run of it without
+`--quick`; dispatch the workflow with `mode: full` (and `profiles` naming the
+candidates) to measure that. Summaries of several runs can be given together,
+and a profile whose runs disagree is written with every outcome seen. The
+manifest's `seconds` are the measured runtimes that balance the four shards.
+The profile counts in `README.md` come from the manifest and discovery;
+`tests/test_tracked_profile_sweep.py` fails when they differ.
 
 ## Repository layout
 
@@ -40,6 +86,7 @@ tardigrade/
 │   ├── invariants.py                 # Built-in postcondition invariants
 │   ├── self_test.py                  # Self-test across known defect corpus
 │   ├── pytest_shards.py              # Duration-balanced pytest CI sharding
+│   ├── run_tracked_profiles.py       # Tracked-profile sweep against recorded outcomes
 │   ├── run_runtime_fault_sweep.resc  # Renode fault sweep engine
 │   ├── write_trace_heuristic.py      # Write-trace classification
 │   ├── writeback_reconstruction.py   # Durable snapshot reconstruction

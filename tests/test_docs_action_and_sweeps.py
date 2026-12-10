@@ -29,6 +29,7 @@ import export_repro  # noqa: E402
 import profile_loader  # noqa: E402
 import report_formats  # noqa: E402
 import run_scenario  # noqa: E402
+import run_tracked_profiles  # noqa: E402
 import sweep  # noqa: E402
 import tardigrade.cli as tardigrade_cli  # noqa: E402
 
@@ -263,6 +264,7 @@ def test_all_documented_cli_and_script_commands_parse() -> None:
         ),
         "scripts/export_repro.py": export_repro.build_arg_parser(),
         "scripts/debug_point.py": debug_point.build_arg_parser(),
+        "scripts/run_tracked_profiles.py": run_tracked_profiles.build_arg_parser(),
     }
     cli_parser = check_changelog_cli._capture_parser(lambda: tardigrade_cli.main([]))
 

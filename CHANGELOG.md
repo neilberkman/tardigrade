@@ -633,6 +633,27 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- The weekly `tracked-profiles-sweep` workflow
+  (`.github/workflows/tracked-profiles-sweep.yml`) now runs
+  `scripts/run_tracked_profiles.py`, which compares each tracked profile that
+  is not marked `requires_build` with a recorded expectation; it used to
+  require every one of them to exit `0` under `--quick`, which about a quarter
+  of them do not. A profile absent from
+  `scripts/tracked_profile_sweep_manifest.json` runs with `--quick` and must
+  exit `0` with a `PASS` verdict. A listed profile runs in its `mode` (`quick`,
+  or `full` for no `--quick`) and must reproduce the listed exit status,
+  `summary.verdict_status` and `summary.verdict_causes` identifiers (`id`
+  with `kind` and `stopped_reason`, such as
+  `coverage_incomplete:stopped:max_new_states`). A shard fails when an
+  unlisted profile does not pass, a listed profile now passes with `--quick`,
+  a listed profile's outcome changes, a profile passes the per-profile time
+  limit, or an entry names no tracked profile. Each shard uploads a JSON
+  summary of every profile's outcome, shards are balanced by the runtimes the
+  manifest records, and `--write-manifest` writes the manifest from such
+  summaries. `README.md` now states how many tracked profiles the sweep runs,
+  how many pass as shipped with and without `--quick`, and where the others
+  are listed, in place of "over 240 runnable profiles checked in CI"
+  (`docs/repository-layout.md` describes the sweep).
 - `schemas/corpus.schema.json` now accepts on corpus entries and cut keys only
   the fields the loader accepts (`ENTRY_FIELDS`, `KEY_IDENTITY_FIELDS`, and
   `KEY_HINT_FIELDS` in `scripts/chain_corpus.py`). It no longer declares the
