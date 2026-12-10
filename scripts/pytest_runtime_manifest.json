@@ -225,6 +225,7 @@
     "tests/test_r70_reset_torn_word_bisect.py": 1.47,
     "tests/test_r70_stimulus_early_stop_and_routing.py": 0.25,
     "tests/test_r71_wide_unit_erase_trace_replay.py": 0.3,
+    "tests/test_r72_group_size_refresh.py": 0.25,
     "tests/test_rc_injection.py": 1.18,
     "tests/test_read_bit_flip.py": 0.1,
     "tests/test_read_fault_aggregation.py": 0.1,

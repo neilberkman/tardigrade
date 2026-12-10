@@ -480,6 +480,9 @@ def _corpus_profile_settings(profile_path: Path, repo_root: Path | None = None):
             "error_on_not_found": bool(corpus.error_on_not_found),
             "error_on_deferred": bool(corpus.error_on_deferred),
             "error_on_approximate": bool(corpus.error_on_approximate),
+            "accept_group_size_change": bool(
+                getattr(corpus, "accept_group_size_change", False)
+            ),
         },
     }
 

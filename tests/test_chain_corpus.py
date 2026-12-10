@@ -1859,6 +1859,7 @@ def test_profile_corpus_policy_validates_budgets_strict_modes_and_seeds():
         "error_on_not_found": True,
         "error_on_deferred": True,
         "error_on_approximate": True,
+        "accept_group_size_change": False,
     }
     with pytest.raises(ProfileError, match="invalid point-id"):
         ChainCorpusConfig(seed_chains=["1,2"])
@@ -2213,12 +2214,24 @@ def test_same_target_group_growth_prevents_exact_replay_and_hint_refresh():
         base, [replay], [record], exact_replay_keys_only=True
     )
 
-    assert updated["entries"][0]["keys"][0]["group_size_hint"] == 4
-    assert updated["entries"][0]["last_outcome"] == existing["last_outcome"]
-    assert corpus_history_refusals(base, updated, [record]) == []
+    assert updated["entries"][0]["keys"][0]["group_size_hint"] == 5
+    assert updated["entries"][0]["last_outcome"] == "pass"
+    assert summary["group_size_refreshed"] == [{
+        "entry_id": existing["id"],
+        "cuts": [{"cut_index": 0, "old_group_size": 4, "new_group_size": 5}],
+    }]
+    assert corpus_history_refusals(
+        base, updated, [record], exact_replay_keys_only=True
+    ) == []
     assert "approximate resolution" in corpus_policy_failure(
-        summary, {"error_on_approximate": True}, [record]
+        summary, {"error_on_approximate": True}, [record], entries=base["entries"]
     )
+    assert corpus_policy_failure(
+        summary,
+        {"error_on_approximate": True, "accept_group_size_change": True},
+        [record],
+        entries=base["entries"],
+    ) is None
 
 
 def test_unrelated_target_group_keeps_exact_replay():
@@ -3835,6 +3848,7 @@ def test_corpus_merge_profile_forwards_all_replay_policy_guards(tmp_path):
         "error_on_not_found": corpus.error_on_not_found,
         "error_on_deferred": corpus.error_on_deferred,
         "error_on_approximate": corpus.error_on_approximate,
+        "accept_group_size_change": corpus.accept_group_size_change,
     }
     assert settings["policy"]["error_on_regression"] is True
     assert settings["policy"]["error_on_different_failure"] is True

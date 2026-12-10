@@ -13,6 +13,20 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- `fault_sweep.phase2_fault.state_search.corpus.accept_group_size_change`
+  (default `false`) and `summary.chain_corpus.summary.group_size_refreshed`
+  (`scripts/chain_corpus.py`, `scripts/profile_loader.py`,
+  `scripts/profile_schema.py`, `scripts/audit_bootloader.py`,
+  `tardigrade/cli.py`, `scripts/report_schema.py`): when every non-exact cut in
+  a chain-corpus replay differs only in `group_size` (with unchanged cut
+  identities, occurrences, and `call_chain_occurrence_hint`), `update_corpus`
+  treats the replay as exact for outcome and history, refreshes
+  `group_size_hint` on the entry's keys (including under `replay_only: true`),
+  and reports the old and new group sizes under `group_size_refreshed`.
+  `error_on_approximate: true` still fails that run unless
+  `accept_group_size_change: true` is enabled, while any combined or
+  non-`group_size` difference remains approximate with committed keys
+  unchanged.
 - `tardigrade bisect` (`tardigrade/verdict_bisect.py` and
   `scripts/record_recovery_trial.py`) now accepts `--torn-word-mode`,
   `--report`, and `--keys` (`BISECT_TORN_WORD_MODE`, `BISECT_POINT_KEYS`) to

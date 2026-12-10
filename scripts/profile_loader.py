@@ -1574,6 +1574,7 @@ class ChainCorpusConfig:
         "error_on_not_found",
         "error_on_deferred",
         "error_on_approximate",
+        "accept_group_size_change",
         "seed_chains",
         "replay_shard",
         "_error_on_deferred_explicit",
@@ -1592,6 +1593,7 @@ class ChainCorpusConfig:
         error_on_not_found: bool = False,
         error_on_deferred: bool = False,
         error_on_approximate: bool = False,
+        accept_group_size_change: bool = False,
         seed_chains: Optional[List[str]] = None,
         replay_shard: Any = 0,
         error_on_deferred_explicit: bool = False,
@@ -1639,6 +1641,7 @@ class ChainCorpusConfig:
         self.error_on_not_found = bool(error_on_not_found)
         self.error_on_deferred = bool(error_on_deferred)
         self.error_on_approximate = bool(error_on_approximate)
+        self.accept_group_size_change = bool(accept_group_size_change)
         if replay_shard != "all" and (type(replay_shard) is not int or replay_shard < 0):
             raise ProfileError(
                 "state_search.corpus.replay_shard must be a non-negative integer or 'all'"
@@ -1678,6 +1681,7 @@ class ChainCorpusConfig:
             "error_on_not_found": self.error_on_not_found,
             "error_on_deferred": self.error_on_deferred,
             "error_on_approximate": self.error_on_approximate,
+            "accept_group_size_change": self.accept_group_size_change,
             **({"replay_shard": self.replay_shard} if self.replay_shard != 0 else {}),
         }
 
@@ -10883,6 +10887,10 @@ def _parse_recovery_state_search(
             error_on_approximate=_parse_bool(
                 corpus_raw.get("error_on_approximate", False),
                 "fault_sweep.phase2_fault.state_search.corpus.error_on_approximate",
+            ),
+            accept_group_size_change=_parse_bool(
+                corpus_raw.get("accept_group_size_change", False),
+                "fault_sweep.phase2_fault.state_search.corpus.accept_group_size_change",
             ),
             seed_chains=corpus_raw.get("seed_chains", []),
             replay_shard=corpus_raw.get("replay_shard", 0),

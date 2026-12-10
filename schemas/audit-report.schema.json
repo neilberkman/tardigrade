@@ -2600,7 +2600,7 @@
             },
             "policy": {
               "type": "object",
-              "description": "Active corpus policy gates (error_on_regression, error_on_different_failure, error_on_not_found, error_on_deferred, error_on_approximate).",
+              "description": "Active corpus policy gates (error_on_regression, error_on_different_failure, error_on_not_found, error_on_deferred, error_on_approximate, accept_group_size_change).",
               "x-stability": "stable",
               "additionalProperties": {
                 "type": "boolean"
@@ -2702,7 +2702,7 @@
                 "object",
                 "null"
               ],
-              "description": "Update counter summary (known_failing, fixed, regressed, new, not_found, classifications, entries, discoveries, rekeyed, retired).",
+              "description": "Update counter summary (known_failing, fixed, regressed, new, not_found, classifications, entries, discoveries, rekeyed, group_size_refreshed, retired).",
               "x-stability": "stable",
               "additionalProperties": true
             },

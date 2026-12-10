@@ -4172,6 +4172,9 @@ def _finish_chain_corpus(context, profile, rows):
         "error_on_not_found": config.error_on_not_found,
         "error_on_deferred": config.error_on_deferred,
         "error_on_approximate": config.error_on_approximate,
+        "accept_group_size_change": bool(
+            getattr(config, "accept_group_size_change", False)
+        ),
     }
     refusal = None
     structured_refusals = None
