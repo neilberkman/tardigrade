@@ -1909,7 +1909,7 @@ fault_sweep:
 
 - `half`: default mode. The lower half of the programmed word receives the new bytes and the upper half receives `EraseFill`.
 - `half_retain`: the lower half of the programmed word receives the new bytes and the upper half keeps the bytes that were in storage before the interrupted program began.
-- `untouched`: the faulted word keeps the bytes that were in storage before the interrupted program began.
+- `untouched`: the faulted word keeps the bytes that were in storage before the interrupted program began. A word that was already marked unreadable by an earlier `uncorrectable` cut stays marked, in the peripheral models, in trace replay and in computed recovery states alike; every other mode except `uncorrectable` rewrites the word and clears such a mark.
 - `erased`: the faulted word is filled with `EraseFill`.
 - `programmed`: the faulted word receives the full intended program bytes before the CPU stops.
 - `uncorrectable`: models an embedded MRAM macro whose word-level ECC rejects a partially programmed codeword. Storage retains the pre-program bytes (`untouched`) and the word is marked unreadable. Any CPU read overlapping a marked word raises a bus error to the CPU (BusFault on ARMv7-M/v8-M when `SHCSR.BUSFAULTENA` is enabled, otherwise HardFault) so the target's fault handler runs. Programming or erasing the word clears the mark. Tooling reads (snapshots, image hashing, memory checks) still return the stored bytes without raising and report the marked word(s). Recovery observations record the marked word's address and whether the target `recovered`, `stalled`, or `faulted`.

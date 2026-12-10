@@ -776,8 +776,12 @@ def _apply_write_fault(
             )
         result = state.write(region_name, offset, faulted, clear_uncorrectable=False)
         marks = set(result.uncorrectable_words)
-        marks = set(_clear_marks_in_range(marks, region_name, offset, width))
-        if str(torn_word_mode).strip().lower() == "uncorrectable":
+        mode_name = str(torn_word_mode).strip().lower()
+        # An untouched MRAM program cut does not rewrite the unit, so a mark
+        # the unit already carried stays, as in the MRAM peripheral models.
+        if not (str(backend_kind).lower() == "mram" and mode_name == "untouched"):
+            marks = set(_clear_marks_in_range(marks, region_name, offset, width))
+        if mode_name == "uncorrectable":
             marks.add((region_name, offset))
         return result.with_uncorrectable_words(marks)
 
