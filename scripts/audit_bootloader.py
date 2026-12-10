@@ -66,9 +66,13 @@ from trigger_discovery import (
     validate_compiled_flash_map,
 )
 from audit_report import (
-    apply_complete_state_search_policy,
-    apply_unclassified_finding_policy,
-    compute_verdict,
+    _VerdictState,
+    _apply_authorization_review,
+    _apply_ownership_assessment,
+    _apply_unclassified_finding_policy,
+    _verdict_cause,
+    assemble_audit_verdict,
+    complete_state_search_policy_reason,
     finalize_runtime_sweep_summary,
     git_metadata,
     non_ignored_issue_counts,
@@ -91,6 +95,7 @@ from chain_corpus import (
     CorpusSizeLimitError,
     corpus_history_refusals,
     corpus_policy_failure,
+    corpus_refusal_message,
     corpus_summary,
     corpus_text,
     count_approximate_records,
@@ -777,15 +782,39 @@ def _allow_expected_control_only_issues(profile: ProfileConfig) -> bool:
     return bool(getattr(expect, "allow_control_only_issues", False))
 
 
-def _multi_component_verdict(
+def _multi_component_base_verdict(
     result: Dict[str, Any],
     profile: ProfileConfig,
-) -> str:
-    """Derive one fail-closed verdict from every observed component run."""
+) -> _VerdictState:
+    """Derive one fail-closed verdict from every observed component run.
+
+    The returned state carries the cause that decided the verdict, as the
+    single-component base verdict does.
+    """
     per_component = result.get("per_component") or {}
     combined = result.get("combined_summary") or {}
+
+    def _decided(
+        status: str,
+        cause_id: str,
+        body: str,
+        *,
+        missing_findings_only: bool = False,
+        **details: Any
+    ) -> _VerdictState:
+        return _VerdictState(
+            status,
+            body,
+            cause=_verdict_cause(cause_id, body, **details),
+            missing_findings_only=missing_findings_only,
+        )
+
     if not isinstance(per_component, dict) or not per_component:
-        return "INCONCLUSIVE — multi-component campaign produced no component results"
+        return _decided(
+            "INCONCLUSIVE",
+            "component_results",
+            "multi-component campaign produced no component results",
+        )
 
     issue_points = 0
     unreliable_points = 0
@@ -819,32 +848,49 @@ def _multi_component_verdict(
             differences.append("missing {}".format(", ".join(missing)))
         if unexpected:
             differences.append("unexpected {}".format(", ".join(unexpected)))
-        return (
-            "INCONCLUSIVE — multi-component results did not match configured "
-            "components ({})".format("; ".join(differences))
+        return _decided(
+            "INCONCLUSIVE",
+            "component_results",
+            "multi-component results did not match configured "
+            "components ({})".format("; ".join(differences)),
         )
     for name, data in per_component.items():
         if not isinstance(data, dict):
-            return "INCONCLUSIVE — component '{}' result was malformed".format(
-                name
+            return _decided(
+                "INCONCLUSIVE",
+                "component_results",
+                "component '{}' result was malformed".format(name),
+                component=name,
             )
         summary = data.get("summary")
         if not isinstance(summary, dict):
-            return "INCONCLUSIVE — component '{}' summary was malformed".format(
-                name
+            return _decided(
+                "INCONCLUSIVE",
+                "component_results",
+                "component '{}' summary was malformed".format(name),
+                component=name,
             )
         if summary.get("expected_points_error"):
-            return "FAIL — component '{}' {}".format(
-                name, summary["expected_points_error"]
+            return _decided(
+                "FAIL",
+                "expected_points_mismatch",
+                "component '{}' {}".format(name, summary["expected_points_error"]),
+                component=name,
             )
         if summary.get("campaign_complete") is not True:
-            return "INCONCLUSIVE — component '{}' campaign was incomplete".format(
-                name
+            return _decided(
+                "INCONCLUSIVE",
+                "coverage_incomplete",
+                "component '{}' campaign was incomplete".format(name),
+                component=name,
             )
         component_planned = int(data.get("fault_points_tested", 0) or 0)
         if component_planned <= 0:
-            return "INCONCLUSIVE — component '{}' planned no fault points".format(
-                name
+            return _decided(
+                "INCONCLUSIVE",
+                "no_points_executed",
+                "component '{}' planned no fault points".format(name),
+                component=name,
             )
         total_planned += component_planned
         counted = non_ignored_issue_counts(summary, ignored_fault_types)
@@ -921,227 +967,164 @@ def _multi_component_verdict(
         control_security_issue_points = 1
     found_issues = canonical_issue_points > 0
     if control_failures:
-        return "FAIL — component control checks failed: {}".format(
-            "; ".join(control_failures)
+        return _decided(
+            "FAIL",
+            "control_checks",
+            "component control checks failed: {}".format("; ".join(control_failures)),
         )
     if control_security_issue_points:
-        return "FAIL — component control state relation checks failed"
+        return _decided(
+            "FAIL",
+            "control_checks",
+            "component control state relation checks failed",
+            kind="state_relation",
+        )
     if total_planned <= 0:
-        return "INCONCLUSIVE — multi-component campaign planned no fault points"
+        return _decided(
+            "INCONCLUSIVE",
+            "no_points_executed",
+            "multi-component campaign planned no fault points",
+        )
     if unreliable_points:
-        return "INCONCLUSIVE — {} component fault results were incomplete".format(
-            unreliable_points
+        return _decided(
+            "INCONCLUSIVE",
+            "infrastructure",
+            "{} component fault results were incomplete".format(unreliable_points),
+            kind="incomplete_results",
         )
     if expectation_requires_findings(profile.expect) and not found_issues:
-        return "FAIL — expected to find multi-component issues but found none"
+        return _decided(
+            "FAIL",
+            "expected_findings_missing",
+            "expected to find multi-component issues but found none",
+            missing_findings_only=True,
+        )
     if expectation_requires_findings(profile.expect):
         missing_reasons = required_issue_reasons_missing(
             getattr(profile.expect, "required_issue_reasons", None), counted_reasons
         )
         if len(missing_reasons) == 1:
-            return "FAIL — required issue reason {} not found".format(
-                missing_reasons[0]
+            return _decided(
+                "FAIL",
+                "required_issue_reason_missing",
+                "required issue reason {} not found".format(missing_reasons[0]),
+                reasons=list(missing_reasons),
             )
         if missing_reasons:
-            return "FAIL — required issue reasons not found: {}".format(
-                ", ".join(missing_reasons)
+            return _decided(
+                "FAIL",
+                "required_issue_reason_missing",
+                "required issue reasons not found: {}".format(
+                    ", ".join(missing_reasons)
+                ),
+                reasons=list(missing_reasons),
             )
     if (
         not is_exploratory_expectation(profile.expect)
         and not profile.expect.should_find_issues
         and found_issues
     ):
-        return "FAIL — found {} component issues".format(
-            canonical_issue_points
+        return _decided(
+            "FAIL",
+            "sweep_findings",
+            "found {} component issues".format(canonical_issue_points),
+            issue_points=canonical_issue_points,
         )
     if not found_issues and component_ignored_points > 0:
-        return "PASS — 0 non-ignored issue points ({} ignored)".format(
-            ", ".join(
-                "{} {}".format(count, fault_type)
-                for fault_type, count in sorted(ignored_by_type.items())
-            )
-            or component_ignored_points
+        return _VerdictState(
+            "PASS",
+            "0 non-ignored issue points ({} ignored)".format(
+                ", ".join(
+                    "{} {}".format(count, fault_type)
+                    for fault_type, count in sorted(ignored_by_type.items())
+                )
+                or component_ignored_points
+            ),
         )
-    return "PASS"
+    return _VerdictState("PASS")
 
 
-def _is_finding_bearing_fail_verdict(verdict: str) -> bool:
-    """True when a FAIL verdict already reports concrete issues rather than missing expected findings."""
-    text = str(verdict or "").strip()
-    upper = text.upper()
-    if not upper.startswith("FAIL"):
-        return False
-    return "EXPECTED TO FIND ISSUES BUT FOUND NONE" not in upper
-
-
-def _apply_auxiliary_inconclusive(
-    base_verdict: str,
-    inconclusive_reason: str,
-    fail_append_note: Optional[str] = None,
+def _multi_component_verdict(
+    result: Dict[str, Any],
+    profile: ProfileConfig,
 ) -> str:
-    """Downgrade PASS (or missing-findings FAIL) to INCONCLUSIVE, preserving finding-bearing FAIL."""
-    if _is_finding_bearing_fail_verdict(base_verdict):
-        note = (fail_append_note or inconclusive_reason).strip()
-        return "{}; {}".format(base_verdict.strip(), note)
-    return "INCONCLUSIVE \u2014 {}".format(inconclusive_reason)
+    """Return the verdict text of :func:`_multi_component_base_verdict`."""
+    return _multi_component_base_verdict(result, profile).text
 
 
-def _aggregate_auxiliary_verdict(
-    base_verdict: str,
+def assemble_multi_component_verdict(
+    result: Dict[str, Any],
     profile: ProfileConfig,
     *,
-    state_fuzz_results: Optional[List[Dict[str, Any]]],
-    state_fuzz_summary: Optional[Dict[str, Any]],
-    fuzz_crash_results: Optional[List[Dict[str, Any]]],
-    fuzz_crash_summary: Optional[Dict[str, Any]],
-    geometry_preflight: Optional[Dict[str, Any]],
-) -> str:
-    """Fold every enabled campaign and preflight into the top verdict."""
-    verdict = base_verdict
-    if geometry_preflight and geometry_preflight.get("status") == "mismatch":
-        reason = "geometry preflight mismatch: {}".format(
-            geometry_preflight.get("reason") or "compiled map differs from profile"
+    fail_on_unclassified_findings: bool = False,
+    require_complete_state_search: bool = False,
+    allow_empty_corpus: bool = False,
+    allow_deferred_corpus_replay: bool = False,
+    authorization_review_analysis: Optional[Dict[str, Any]] = None,
+    ownership_plan: Any = None,
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """Assemble a multi-component verdict and the causes that make it non-PASS.
+
+    The component verdict is combined with the same command-line policies,
+    authorization review and ownership assessment as a single-component
+    audit (``audit_report.assemble_audit_verdict``).
+    """
+    state = _multi_component_base_verdict(result, profile)
+    per_component = result.get("per_component")
+    component_summaries = (
+        {
+            name: data["summary"]
+            for name, data in per_component.items()
+            if isinstance(data, dict) and isinstance(data.get("summary"), dict)
+        }
+        if isinstance(per_component, dict)
+        else {}
+    )
+    if fail_on_unclassified_findings:
+        _apply_unclassified_finding_policy(
+            state,
+            sum(
+                int(
+                    summary.get(
+                        "unclassified_findings", summary.get("issue_points", 0)
+                    )
+                    or 0
+                )
+                for summary in component_summaries.values()
+            ),
         )
-        verdict = _apply_auxiliary_inconclusive(verdict, reason)
-        if not _is_finding_bearing_fail_verdict(base_verdict):
-            return verdict
-
-    auxiliary_findings = 0
-    if state_fuzz_summary is not None:
-        sf_inconclusive: Optional[Tuple[str, str]] = None
-        requested = int(state_fuzz_summary.get("iterations_requested", 0) or 0)
-        completed = int(state_fuzz_summary.get("iterations_completed", 0) or 0)
-        if requested <= 0:
-            sf_inconclusive = (
-                "state-fuzz campaign planned no scenarios",
-                "state-fuzz campaign planned no scenarios",
+    if require_complete_state_search:
+        for component_name, summary in sorted(component_summaries.items()):
+            policy_reason = complete_state_search_policy_reason(
+                summary,
+                allow_empty_corpus=allow_empty_corpus,
+                allow_deferred_corpus_replay=allow_deferred_corpus_replay,
             )
-        elif completed != requested:
-            msg = "state-fuzz completed {}/{} scenarios".format(completed, requested)
-            sf_inconclusive = (msg, msg)
-        elif int(state_fuzz_summary.get("infrastructure_errors", 0) or 0):
-            sf_inconclusive = (
-                "state-fuzz produced infrastructure errors",
-                "state-fuzz campaign incomplete",
+            if policy_reason is None:
+                continue
+            gated = "FAIL \u2014 complete state-search policy: {}".format(
+                policy_reason
             )
-        elif int(state_fuzz_summary.get("timeouts", 0) or 0):
-            sf_inconclusive = (
-                "state-fuzz produced timeouts",
-                "state-fuzz campaign incomplete (timeouts)",
+            cause = _verdict_cause(
+                "complete_state_search_policy",
+                policy_reason,
+                component=component_name,
             )
-        else:
-            for entry in state_fuzz_results or []:
-                outcome = str(entry.get("boot_outcome") or "unknown")
-                if entry.get("infrastructure_error"):
-                    sf_inconclusive = (
-                        "state-fuzz produced an infrastructure error",
-                        "state-fuzz campaign incomplete",
-                    )
-                    break
-                if entry.get("timeout"):
-                    sf_inconclusive = (
-                        "state-fuzz produced a timeout",
-                        "state-fuzz campaign incomplete (timeout)",
-                    )
-                    break
-                if outcome in {"infra_error", "timeout", "unknown"}:
-                    sf_inconclusive = (
-                        "state-fuzz produced {}".format(outcome),
-                        "state-fuzz campaign incomplete ({})".format(outcome),
-                    )
-                    break
-        if sf_inconclusive is not None:
-            verdict = _apply_auxiliary_inconclusive(
-                verdict, sf_inconclusive[0], sf_inconclusive[1]
-            )
-            if not _is_finding_bearing_fail_verdict(base_verdict):
-                return verdict
-        else:
-            reported_findings = int(state_fuzz_summary.get("findings", 0) or 0)
-            observed_findings = sum(
-                1 for entry in state_fuzz_results or [] if entry.get("finding")
-            )
-            if observed_findings != reported_findings:
-                verdict = _apply_auxiliary_inconclusive(
-                    verdict, "state-fuzz finding count is inconsistent"
-                )
-                if not _is_finding_bearing_fail_verdict(base_verdict):
-                    return verdict
+            if state.status == "PASS":
+                state.status = "FAIL"
+                state.text = "{} (component {})".format(gated, component_name)
             else:
-                auxiliary_findings += reported_findings
-
-    if fuzz_crash_summary is not None:
-        fc_inconclusive: Optional[Tuple[str, str]] = None
-        fc_fail: Optional[str] = None
-        expected_results = int(fuzz_crash_summary.get("generated_profiles", 0) or 0)
-        completed_results = int(fuzz_crash_summary.get("results", 0) or 0)
-        if expected_results <= 0:
-            fc_inconclusive = (
-                "fuzz-crash campaign generated no regressions",
-                "fuzz-crash campaign generated no regressions",
-            )
-        elif completed_results != expected_results:
-            msg = "fuzz-crash completed {}/{} regressions".format(
-                completed_results, expected_results
-            )
-            fc_inconclusive = (msg, msg)
-        else:
-            for entry in fuzz_crash_results or []:
-                returncode = int(entry.get("returncode", -1))
-                if returncode != 0:
-                    msg = "fuzz-crash child exited with status {}".format(returncode)
-                    fc_inconclusive = (msg, msg)
-                    break
-                child_verdict = str(entry.get("verdict") or "")
-                if not child_verdict:
-                    msg = "fuzz-crash regression produced no verdict"
-                    fc_inconclusive = (msg, msg)
-                    break
-                if not is_pass_verdict(child_verdict):
-                    fc_fail = "fuzz-crash regression failed: {}".format(child_verdict)
-                    break
-        if fc_fail is not None:
-            if _is_finding_bearing_fail_verdict(verdict):
-                verdict = "{}; {}".format(verdict.strip(), fc_fail)
-            else:
-                return "FAIL \u2014 {}".format(fc_fail)
-        elif fc_inconclusive is not None:
-            verdict = _apply_auxiliary_inconclusive(
-                verdict, fc_inconclusive[0], fc_inconclusive[1]
-            )
-            if not _is_finding_bearing_fail_verdict(base_verdict):
-                return verdict
-        else:
-            reported_security_findings = int(
-                fuzz_crash_summary.get("security_findings", 0) or 0
-            )
-            observed_security_findings = sum(
-                1 for entry in fuzz_crash_results or [] if entry.get("security_finding")
-            )
-            if observed_security_findings != reported_security_findings:
-                verdict = _apply_auxiliary_inconclusive(
-                    verdict, "fuzz-crash finding count is inconsistent"
+                state.text = "{} (component {}: {})".format(
+                    state.text, component_name, gated
                 )
-                if not _is_finding_bearing_fail_verdict(base_verdict):
-                    return verdict
-            else:
-                auxiliary_findings += reported_security_findings
+            state.missing_findings_only = False
+            state.causes.append(cause)
+            break
+    _apply_authorization_review(state, authorization_review_analysis)
+    _apply_ownership_assessment(state, ownership_plan)
+    return state.text, state.causes
 
-    if auxiliary_findings:
-        if (
-            not is_exploratory_expectation(profile.expect)
-            and not profile.expect.should_find_issues
-        ):
-            if _is_finding_bearing_fail_verdict(verdict):
-                return "{}; auxiliary campaigns found {} issues".format(
-                    verdict.strip(), auxiliary_findings
-                )
-            return "FAIL \u2014 auxiliary campaigns found {} issues".format(
-                auxiliary_findings
-            )
-        if "expected to find issues but found none" in verdict:
-            return "PASS"
-    return verdict
+
 
 
 def _merge_calibration_expected_exec_hash(
@@ -1558,9 +1541,10 @@ def _write_geometry_preflight_failure(
     repo_root: Path,
     geometry: Dict[str, Any],
 ) -> None:
-    verdict = "INCONCLUSIVE — geometry preflight mismatch: {}".format(
+    reason = "geometry preflight mismatch: {}".format(
         geometry.get("reason") or "compiled map differs from profile"
     )
+    verdict = "INCONCLUSIVE — {}".format(reason)
     payload = {
         "engine": "renode-test",
         "profile": profile.name,
@@ -1569,7 +1553,10 @@ def _write_geometry_preflight_failure(
         "report_schema_version": REPORT_SCHEMA_VERSION,
         "schema_version": profile.schema_version,
         "verdict": verdict,
-        "summary": {"geometry_preflight": geometry},
+        "summary": {
+            "verdict_causes": [_verdict_cause("geometry_preflight", reason)],
+            "geometry_preflight": geometry,
+        },
         "expect": {
             "should_find_issues": profile.expect.should_find_issues,
             "mode": profile.expect.mode,
@@ -4375,8 +4362,14 @@ def _finish_chain_corpus(context, profile, rows):
                 exact_replay_keys_only=search.replay_only,
             )
         except CorpusSizeLimitError as exc:
-            refusal = str(exc)
             structured_refusals = copy.deepcopy(list(exc.report.get("refused") or []))
+            # The verdict renders the stored refusal list, so the message
+            # returned here is rendered from the same list.
+            refusal = (
+                corpus_refusal_message(structured_refusals)
+                if structured_refusals
+                else str(exc)
+            )
             summary = exc.summary
         else:
             structured_refusals = corpus_history_refusals(
@@ -4386,10 +4379,7 @@ def _finish_chain_corpus(context, profile, rows):
                 exact_replay_keys_only=search.replay_only,
             )
             if structured_refusals:
-                refusal = "corpus update refused: " + "; ".join(
-                    str(item.get("reason") or item)
-                    for item in structured_refusals
-                )
+                refusal = corpus_refusal_message(structured_refusals)
             elif "records" in budget:
                 policy_error = corpus_policy_failure(
                     summary,
@@ -4494,6 +4484,11 @@ def _finish_chain_corpus(context, profile, rows):
         policy_error = corpus_policy_failure(
             summary, policy, records, entries=base.get("entries") or ()
         )
+        if policy_error:
+            # A shard, and an update without replay records, reach the policy
+            # only here.  The report carries the failure so the verdict can
+            # be assembled, and rejudged, from the report alone.
+            report["policy_failure"] = policy_error
     return report, refusal or policy_error
 
 
@@ -4977,57 +4972,25 @@ def _main_single(
             # Determine a verdict from all per-component controls, fault
             # results, and combined outcomes.
             combined_summary = mc_result["combined_summary"]
-            mc_verdict = _multi_component_verdict(mc_result, profile)
-            if args.fail_on_unclassified_findings:
-                unclassified = sum(
-                    int(
-                        data["summary"].get(
-                            "unclassified_findings",
-                            data["summary"].get("issue_points", 0),
-                        )
-                        or 0
-                    )
-                    for data in mc_result["per_component"].values()
-                )
-                mc_verdict = apply_unclassified_finding_policy(
-                    mc_verdict, unclassified
-                )
-            if args.require_complete_state_search:
-                for component_name, data in sorted(mc_result["per_component"].items()):
-                    gated = apply_complete_state_search_policy(
-                        "PASS", data["summary"],
-                        allow_empty_corpus=bool(args.allow_empty_corpus),
-                        allow_deferred_corpus_replay=bool(
-                            getattr(args, "allow_deferred_corpus_replay", False)
-                        ),
-                    )
-                    if not gated.startswith("PASS"):
-                        if mc_verdict.startswith("PASS"):
-                            mc_verdict = "{} (component {})".format(
-                                gated, component_name
-                            )
-                        else:
-                            mc_verdict = "{} (component {}: {})".format(
-                                mc_verdict, component_name, gated
-                            )
-                        break
-            if authorization_review_analysis is not None:
-                if authorization_review_analysis["verdict"] == "FAIL":
-                    if _is_finding_bearing_fail_verdict(mc_verdict):
-                        mc_verdict = "{}; authorization review analysis found a mismatch".format(
-                            mc_verdict.strip()
-                        )
-                    else:
-                        mc_verdict = "FAIL \u2014 authorization review analysis found a mismatch"
-                elif authorization_review_analysis["verdict"] != "PASS":
-                    mc_verdict = _apply_auxiliary_inconclusive(
-                        mc_verdict,
-                        "authorization review evidence incomplete",
-                    )
             ownership_plan = ownership_plan_for_report(
                 getattr(profile, "ownership_plan", None)
             )
-            mc_verdict = qualify_ownership_verdict(mc_verdict, ownership_plan)
+            mc_verdict, mc_verdict_causes = assemble_multi_component_verdict(
+                mc_result,
+                profile,
+                fail_on_unclassified_findings=bool(
+                    args.fail_on_unclassified_findings
+                ),
+                require_complete_state_search=bool(
+                    args.require_complete_state_search
+                ),
+                allow_empty_corpus=bool(args.allow_empty_corpus),
+                allow_deferred_corpus_replay=bool(
+                    getattr(args, "allow_deferred_corpus_replay", False)
+                ),
+                authorization_review_analysis=authorization_review_analysis,
+                ownership_plan=ownership_plan,
+            )
 
             payload: Dict[str, Any] = {
                 "engine": "renode-test",
@@ -5043,6 +5006,7 @@ def _main_single(
                 },
                 "verdict": mc_verdict,
                 "summary": {
+                    "verdict_causes": mc_verdict_causes,
                     "combined": combined_summary,
                     "ownership_layout": ownership_plan,
                     "per_component": {
@@ -6242,7 +6206,7 @@ def _main_single(
             erase_trace_file=erase_trace_file,
             program_trace_file=program_trace_file,
         )
-        chain_corpus_report, chain_corpus_error = _finish_chain_corpus(
+        chain_corpus_report, _ = _finish_chain_corpus(
             chain_corpus_context, profile, sweep_results
         )
         for row in sweep_results:
@@ -6676,82 +6640,49 @@ def _main_single(
                         )
                     )
                 if ctrl_parts:
-                    verdict = "ERROR \u2014 clean control timed out ({})".format(
+                    clean_control_reason = "clean control timed out ({})".format(
                         "; ".join(ctrl_parts)
                     )
                 else:
-                    verdict = "ERROR \u2014 clean control timed out"
+                    clean_control_reason = "clean control timed out"
             else:
-                verdict = "ERROR \u2014 {}".format(clean_control_failure)
+                clean_control_reason = str(clean_control_failure)
+            verdict = "ERROR \u2014 {}".format(clean_control_reason)
+            verdict_causes = [_verdict_cause("clean_control", clean_control_reason)]
             ownership_plan = ownership_plan_for_report(
                 getattr(profile, "ownership_plan", None)
             )
         else:
-            verdict = compute_verdict(
+            ownership_plan = ownership_plan_for_report(
+                getattr(profile, "ownership_plan", None)
+            )
+            # Every argument is persisted in the report, so
+            # ``tardigrade report --rejudge`` reaches the same verdict.
+            verdict, verdict_causes = assemble_audit_verdict(
                 sweep_summary,
                 profile.expect,
                 multi_fault_summary=multi_fault_summary,
                 partial_staging_summary=partial_staging_summary,
-            )
-            if args.fail_on_unclassified_findings:
-                unclassified = int(
-                    sweep_summary.get(
-                        "unclassified_findings",
-                        sweep_summary.get("issue_points", 0),
-                    )
-                    or 0
-                )
-                verdict = apply_unclassified_finding_policy(
-                    verdict, unclassified
-                )
-            if args.require_complete_state_search:
-                verdict = apply_complete_state_search_policy(
-                    verdict, sweep_summary,
-                    allow_empty_corpus=bool(args.allow_empty_corpus),
-                    allow_deferred_corpus_replay=bool(
-                        getattr(args, "allow_deferred_corpus_replay", False)
-                    ),
-                )
-            verdict = _aggregate_auxiliary_verdict(
-                verdict,
-                profile,
-                state_fuzz_results=state_fuzz_results,
+                fail_on_unclassified_findings=bool(
+                    args.fail_on_unclassified_findings
+                ),
+                require_complete_state_search=bool(
+                    args.require_complete_state_search
+                ),
+                allow_empty_corpus=bool(args.allow_empty_corpus),
+                allow_deferred_corpus_replay=bool(
+                    getattr(args, "allow_deferred_corpus_replay", False)
+                ),
                 state_fuzz_summary=state_fuzz_summary,
-                fuzz_crash_results=fuzz_crash_results,
+                state_fuzz_results=state_fuzz_results,
                 fuzz_crash_summary=fuzz_crash_summary,
+                fuzz_crash_results=fuzz_crash_results,
                 geometry_preflight=geometry_preflight,
+                terminal_error_summary=terminal_error_summary,
+                authorization_review_analysis=authorization_review_analysis,
+                chain_corpus=chain_corpus_report,
+                ownership_plan=ownership_plan,
             )
-            if terminal_error_summary is not None:
-                if terminal_error_summary.get("infrastructure_errors") or terminal_error_summary.get("unresolved_candidates"):
-                    verdict = _apply_auxiliary_inconclusive(
-                        verdict,
-                        "terminal-error campaign infrastructure failure",
-                        "terminal-error campaign incomplete",
-                    )
-                elif terminal_error_summary.get("findings"):
-                    if _is_finding_bearing_fail_verdict(verdict):
-                        verdict = "{}; terminal-error path escaped".format(verdict.strip())
-                    else:
-                        verdict = "FAIL \u2014 terminal-error path escaped"
-            if authorization_review_analysis is not None:
-                if authorization_review_analysis["verdict"] == "FAIL":
-                    if _is_finding_bearing_fail_verdict(verdict):
-                        verdict = "{}; authorization review analysis found a mismatch".format(
-                            verdict.strip()
-                        )
-                    else:
-                        verdict = "FAIL \u2014 authorization review analysis found a mismatch"
-                elif authorization_review_analysis["verdict"] != "PASS":
-                    verdict = _apply_auxiliary_inconclusive(
-                        verdict,
-                        "authorization review evidence incomplete",
-                    )
-            if chain_corpus_error:
-                verdict = "FAIL \u2014 chain corpus " + chain_corpus_error
-            ownership_plan = ownership_plan_for_report(
-                getattr(profile, "ownership_plan", None)
-            )
-            verdict = qualify_ownership_verdict(verdict, ownership_plan)
 
         finalize_runtime_sweep_summary(
             sweep_summary,
@@ -6857,6 +6788,7 @@ def _main_single(
             "multi_fault": multi_fault_plan_summary(multi_fault_plan),
             "verdict": verdict,
             "summary": {
+                "verdict_causes": verdict_causes,
                 "runtime_sweep": sweep_summary,
                 **({"chain_corpus": chain_corpus_report} if chain_corpus_report else {}),
                 **(
@@ -6940,6 +6872,12 @@ def _main_single(
                 ),
                 "require_expected_points": bool(args.require_expected_points),
                 "assert_expected_points": bool(args.assert_expected_points),
+                "fail_on_unclassified_findings": bool(
+                    args.fail_on_unclassified_findings
+                ),
+                "require_complete_state_search": bool(
+                    args.require_complete_state_search
+                ),
                 "allow_empty_corpus": bool(args.allow_empty_corpus),
                 "allow_deferred_corpus_replay": bool(
                     getattr(args, "allow_deferred_corpus_replay", False)

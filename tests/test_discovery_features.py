@@ -243,7 +243,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                                                         summary=None,
                                                     ),
                                                 ):
-                                                    with mock.patch("audit_bootloader.compute_verdict", return_value="PASS"):
+                                                    with mock.patch("audit_bootloader.assemble_audit_verdict", return_value=("PASS", [])):
                                                         with mock.patch("audit_bootloader.git_metadata", return_value={}):
                                                             rc = audit_bootloader.main()
 
@@ -396,7 +396,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                             summary=None,
                         ),
                     ),
-                    mock.patch("audit_bootloader.compute_verdict", return_value="PASS"),
+                    mock.patch("audit_bootloader.assemble_audit_verdict", return_value=("PASS", [])),
                     mock.patch("audit_bootloader.git_metadata", return_value={}),
                 )
                 with ExitStack() as stack:
@@ -521,7 +521,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                                                         summary=None,
                                                     ),
                                                 ):
-                                                    with mock.patch("audit_bootloader.compute_verdict", return_value="PASS"):
+                                                    with mock.patch("audit_bootloader.assemble_audit_verdict", return_value=("PASS", [])):
                                                         with mock.patch("audit_bootloader.git_metadata", return_value={}):
                                                             rc = audit_bootloader.main()
 

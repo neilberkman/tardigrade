@@ -10,7 +10,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from boot_outcomes import PREVIOUS_IMAGE_EXPLANATION, PREVIOUS_IMAGE_VERDICT_NOTE
 from boot_time_breakdown import summarize_boot_time_breakdowns
@@ -71,7 +71,11 @@ from read_fault_translation import (
 )
 from recovery_coverage import summarize_recovery_coverage
 from report_points import annotate_point_ids, point_label
-from verdicts import expectation_requires_findings, is_exploratory_expectation
+from verdicts import (
+    expectation_requires_findings,
+    is_exploratory_expectation,
+    is_pass_verdict,
+)
 
 
 MAIN_RUNTIME_COMPATIBILITY_FIELD_SCOPES = {
@@ -4235,6 +4239,88 @@ def _aggregate_read_fault_summaries(
     return aggregate
 
 
+def _verdict_cause(cause_id: str, reason: Any, **details: Any) -> Dict[str, Any]:
+    """Return one ``summary.verdict_causes`` entry.
+
+    ``id`` is the stable identifier of the independent source
+    (``report_enums.VERDICT_CAUSES``); ``reason`` is the text that source
+    contributes to the verdict.  Extra details are kept when they are set.
+    """
+    cause: Dict[str, Any] = {"id": cause_id, "reason": str(reason)}
+    for key, value in details.items():
+        if value is not None:
+            cause[key] = value
+    return cause
+
+
+class _VerdictState:
+    """A verdict under assembly: status, rendered text, and its causes.
+
+    ``missing_findings_only`` marks a FAIL whose text reports nothing but the
+    absence of expected findings.  An incomplete auxiliary check replaces
+    that verdict, like a PASS or an INCONCLUSIVE one, with its own reason;
+    every other FAIL keeps its text and gains a note.  The decision is taken
+    from this flag and ``status``, never from the rendered text.
+    """
+
+    __slots__ = ("status", "text", "warnings", "causes", "missing_findings_only")
+
+    def __init__(
+        self,
+        status: str,
+        body: str = "",
+        *,
+        annotation: str = "",
+        warnings: str = "",
+        cause: Optional[Dict[str, Any]] = None,
+        missing_findings_only: bool = False,
+    ) -> None:
+        self.status = status
+        self.warnings = warnings
+        self.text = self._head(status, body) + annotation + warnings
+        self.causes: List[Dict[str, Any]] = [cause] if cause else []
+        self.missing_findings_only = bool(missing_findings_only)
+
+    @staticmethod
+    def _head(status: str, body: str) -> str:
+        return "{} \u2014 {}".format(status, body) if body else status
+
+    def keeps_failing(self) -> bool:
+        """Whether this is a FAIL that an incomplete check must not displace."""
+        return self.status == "FAIL" and not self.missing_findings_only
+
+    def replace(self, status: str, body: str, cause: Optional[Dict[str, Any]] = None) -> None:
+        """Substitute a new head; the sweep warnings stay in the text."""
+        self.status = status
+        self.text = self._head(status, body) + self.warnings
+        self.missing_findings_only = False
+        if cause:
+            self.causes.append(cause)
+
+    def fail(self, reason: str, cause: Dict[str, Any]) -> None:
+        """Add a failing source: a note on a kept FAIL, else the new verdict."""
+        if self.keeps_failing():
+            self.text = "{}; {}".format(self.text.strip(), reason)
+            self.causes.append(cause)
+        else:
+            self.replace("FAIL", reason, cause)
+
+    def inconclusive(
+        self,
+        reason: str,
+        cause: Dict[str, Any],
+        fail_note: Optional[str] = None,
+    ) -> None:
+        """Add an incomplete check: a note on a kept FAIL, else INCONCLUSIVE."""
+        if self.keeps_failing():
+            self.text = "{}; {}".format(
+                self.text.strip(), (fail_note or reason).strip()
+            )
+            self.causes.append(cause)
+        else:
+            self.replace("INCONCLUSIVE", reason, cause)
+
+
 def _coverage_gate_reason(sweep_summary: Dict[str, Any]) -> Optional[str]:
     """Return a clean-verdict coverage failure reason, if any."""
     coverage = sweep_summary.get("calibration_coverage")
@@ -4286,17 +4372,21 @@ STATE_SEARCH_STOPPED_REASON_OPTIONS = {
 }
 
 
-def _campaign_integrity_gate_reason(
+def _campaign_integrity_gate(
     sweep_summary: Dict[str, Any],
     *,
     allow_control_only: bool = False,
-) -> Optional[str]:
-    """Return a fail-closed reason for an incomplete runtime campaign.
+) -> Optional[Dict[str, Any]]:
+    """Return the verdict cause for an incomplete runtime campaign, if any.
 
     Older imported summaries do not contain ``campaign_integrity`` and keep
     their historical verdict behavior.  Every summary produced by
     ``summarize_runtime_sweep`` includes the block, which lets current runs
     distinguish an explicitly requested control-only run from an empty plan.
+
+    The cause carries the fail-closed ``reason`` printed in the verdict, the
+    ``id`` of the independent source it belongs to, and a ``kind`` naming the
+    condition within that source.
     """
     integrity = sweep_summary.get("campaign_integrity")
     if not isinstance(integrity, dict):
@@ -4304,13 +4394,19 @@ def _campaign_integrity_gate_reason(
 
     zero_kind_error = sweep_summary.get("zero_point_fault_kind_error")
     if isinstance(zero_kind_error, str) and zero_kind_error.strip():
-        return zero_kind_error.strip()
+        return _verdict_cause(
+            "fault_kind_coverage", zero_kind_error.strip(), kind="zero_planned_points"
+        )
     zero_eval_error = sweep_summary.get("zero_evaluated_fault_kind_error")
     if isinstance(zero_eval_error, str) and zero_eval_error.strip():
-        return zero_eval_error.strip()
+        return _verdict_cause(
+            "fault_kind_coverage", zero_eval_error.strip(), kind="zero_evaluated_points"
+        )
     per_mode_error = sweep_summary.get("per_mode_coverage_error")
     if isinstance(per_mode_error, str) and per_mode_error.strip():
-        return per_mode_error.strip()
+        return _verdict_cause(
+            "fault_kind_coverage", per_mode_error.strip(), kind="per_mode_coverage"
+        )
 
     requested = int(integrity.get("requested", 0) or 0)
     returned = int(integrity.get("returned", requested) or 0)
@@ -4339,31 +4435,63 @@ def _campaign_integrity_gate_reason(
     intentional_control_only = bool(integrity.get("intentional_control_only"))
 
     if malformed_controls:
-        return "control run returned malformed fault-injection telemetry"
+        return _verdict_cause(
+            "infrastructure",
+            "control run returned malformed fault-injection telemetry",
+            kind="control_malformed",
+        )
     if faulted_controls:
-        return "control run reported that fault injection fired"
+        return _verdict_cause(
+            "infrastructure",
+            "control run reported that fault injection fired",
+            kind="control_fault_fired",
+        )
     if control_infra_errors:
-        return "control run failed with an infrastructure error"
+        return _verdict_cause(
+            "infrastructure",
+            "control run failed with an infrastructure error",
+            kind="control_infrastructure_error",
+        )
     if control_timeouts:
-        return "control run timed out"
+        return _verdict_cause(
+            "infrastructure", "control run timed out", kind="control_timeout"
+        )
     if control_skipped:
-        return "control run was skipped"
+        return _verdict_cause(
+            "infrastructure", "control run was skipped", kind="control_skipped"
+        )
     if control_points != expected_control_points:
-        return "campaign requires {} clean control point(s), observed {}".format(
-            expected_control_points, control_points
+        return _verdict_cause(
+            "infrastructure",
+            "campaign requires {} clean control point(s), observed {}".format(
+                expected_control_points, control_points
+            ),
+            kind="control_points",
         )
     if missing_results or extra_results:
-        return (
-            "campaign incomplete: planner/result cardinality mismatch "
-            "(requested {}, returned {}; {} missing, {} extra)"
-        ).format(requested, returned, missing_results, extra_results)
+        return _verdict_cause(
+            "infrastructure",
+            (
+                "campaign incomplete: planner/result cardinality mismatch "
+                "(requested {}, returned {}; {} missing, {} extra)"
+            ).format(requested, returned, missing_results, extra_results),
+            kind="result_cardinality",
+        )
     if protocol_errors:
-        return "campaign incomplete: {} runner protocol/cardinality error(s)".format(
-            protocol_errors
+        return _verdict_cause(
+            "infrastructure",
+            "campaign incomplete: {} runner protocol/cardinality error(s)".format(
+                protocol_errors
+            ),
+            kind="protocol_errors",
         )
     if malformed_results:
-        return "campaign incomplete: {} malformed fault result(s)".format(
-            malformed_results
+        return _verdict_cause(
+            "infrastructure",
+            "campaign incomplete: {} malformed fault result(s)".format(
+                malformed_results
+            ),
+            kind="malformed_results",
         )
     if oom_kills:
         worker_count = (
@@ -4380,8 +4508,12 @@ def _campaign_integrity_gate_reason(
             if worker_count is not None and worker_count > 0
             else ""
         )
-        return "campaign incomplete: {} worker OOM kill(s){}".format(
-            oom_kills, worker_clause
+        return _verdict_cause(
+            "infrastructure",
+            "campaign incomplete: {} worker OOM kill(s){}".format(
+                oom_kills, worker_clause
+            ),
+            kind="oom_kills",
         )
     rs_summary = sweep_summary.get("recovery_state_search")
     if (
@@ -4390,27 +4522,55 @@ def _campaign_integrity_gate_reason(
         == "first_cut_selection_error"
     ):
         selection_error = str(rs_summary.get("error") or "").strip()
-        return selection_error or "first-cut key selection failed"
+        return _verdict_cause(
+            "infrastructure",
+            selection_error or "first-cut key selection failed",
+            kind="first_cut_selection_error",
+        )
     if infra_errors:
-        return "campaign incomplete: {} infrastructure error(s)".format(infra_errors)
+        return _verdict_cause(
+            "infrastructure",
+            "campaign incomplete: {} infrastructure error(s)".format(infra_errors),
+            kind="infrastructure_errors",
+        )
     cross_check_error = sweep_summary.get("trace_replay_cross_check_error")
     if isinstance(cross_check_error, str) and cross_check_error.strip():
-        return cross_check_error.strip()
+        return _verdict_cause("trace_replay_cross_check", cross_check_error.strip())
     if timeouts:
-        return "campaign incomplete: {} fault point(s) timed out".format(timeouts)
+        return _verdict_cause(
+            "infrastructure",
+            "campaign incomplete: {} fault point(s) timed out".format(timeouts),
+            kind="timeouts",
+        )
     if skipped_results:
-        return "campaign incomplete: {} fault point(s) were skipped".format(
-            skipped_results
+        return _verdict_cause(
+            "coverage_incomplete",
+            "campaign incomplete: {} fault point(s) were skipped".format(
+                skipped_results
+            ),
+            kind="skipped_points",
         )
     if requested == 0:
         if control_points and (intentional_control_only or allow_control_only):
             return None
-        return "campaign executed no fault points"
+        return _verdict_cause(
+            "no_points_executed",
+            "campaign executed no fault points",
+            kind="none_requested",
+        )
     if injected == 0:
-        return "campaign injected none of {} requested fault point(s)".format(requested)
+        return _verdict_cause(
+            "no_points_executed",
+            "campaign injected none of {} requested fault point(s)".format(requested),
+            kind="none_injected",
+        )
     if not_injected:
-        return "campaign incomplete: {} of {} requested fault(s) did not fire".format(
-            not_injected, requested
+        return _verdict_cause(
+            "coverage_incomplete",
+            "campaign incomplete: {} of {} requested fault(s) did not fire".format(
+                not_injected, requested
+            ),
+            kind="not_injected",
         )
     if not bool(integrity.get("complete", False)):
         rs_summary = sweep_summary.get("recovery_state_search")
@@ -4422,21 +4582,49 @@ def _campaign_integrity_gate_reason(
         if stopped_reason and stopped_reason != "complete":
             raise_opt = STATE_SEARCH_STOPPED_REASON_OPTIONS.get(stopped_reason)
             if raise_opt:
-                return (
+                return _verdict_cause(
+                    "coverage_incomplete",
                     "campaign result coverage is incomplete "
-                    "(stopped_reason={}; raise {})".format(stopped_reason, raise_opt)
+                    "(stopped_reason={}; raise {})".format(stopped_reason, raise_opt),
+                    kind="stopped",
+                    stopped_reason=stopped_reason,
                 )
-            return "campaign result coverage is incomplete (stopped_reason={})".format(
-                stopped_reason
+            return _verdict_cause(
+                "coverage_incomplete",
+                "campaign result coverage is incomplete (stopped_reason={})".format(
+                    stopped_reason
+                ),
+                kind="stopped",
+                stopped_reason=stopped_reason,
             )
-        return "campaign result coverage is incomplete"
+        return _verdict_cause(
+            "coverage_incomplete",
+            "campaign result coverage is incomplete",
+            kind="stopped",
+        )
     return None
 
 
-def _partial_staging_integrity_gate_reason(
-    partial_staging_summary: Optional[Dict[str, Any]],
+def _campaign_integrity_gate_reason(
+    sweep_summary: Dict[str, Any],
+    *,
+    allow_control_only: bool = False,
 ) -> Optional[str]:
-    """Require a complete-image control and conclusive staging results."""
+    """Return a fail-closed reason for an incomplete runtime campaign."""
+    cause = _campaign_integrity_gate(
+        sweep_summary, allow_control_only=allow_control_only
+    )
+    return cause["reason"] if cause is not None else None
+
+
+def _partial_staging_integrity_gate(
+    partial_staging_summary: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Return the verdict cause when partial staging lacks conclusive results.
+
+    The campaign needs a complete-image control and conclusive staging
+    results.
+    """
     if partial_staging_summary is None:
         return None
     total = int(partial_staging_summary.get("total_points", 0) or 0)
@@ -4456,24 +4644,56 @@ def _partial_staging_integrity_gate_reason(
     control_failed = int(
         partial_staging_summary.get("complete_image_failed", 0) or 0
     )
+
+    def _cause(cause_id: str, reason: str, kind: str) -> Dict[str, Any]:
+        return _verdict_cause(cause_id, reason, kind=kind, campaign="partial_staging")
+
     if total == 0:
-        return "partial-staging campaign executed no points"
+        return _cause(
+            "no_points_executed",
+            "partial-staging campaign executed no points",
+            "none_requested",
+        )
     if missing_results or extra_results:
-        return (
-            "partial-staging campaign incomplete: {} missing and {} extra result(s)"
-        ).format(missing_results, extra_results)
+        return _cause(
+            "infrastructure",
+            (
+                "partial-staging campaign incomplete: {} missing and {} extra result(s)"
+            ).format(missing_results, extra_results),
+            "result_cardinality",
+        )
     if partial_points_raw is not None and int(partial_points_raw or 0) < 1:
-        return "partial-staging campaign executed no partial-image points"
+        return _cause(
+            "no_points_executed",
+            "partial-staging campaign executed no partial-image points",
+            "none_requested",
+        )
     if infra_errors:
-        return "partial-staging campaign incomplete: {} infrastructure error(s)".format(
-            infra_errors
+        return _cause(
+            "infrastructure",
+            "partial-staging campaign incomplete: {} infrastructure error(s)".format(
+                infra_errors
+            ),
+            "infrastructure_errors",
         )
     if timeouts:
-        return "partial-staging campaign incomplete: {} timeout(s)".format(timeouts)
+        return _cause(
+            "infrastructure",
+            "partial-staging campaign incomplete: {} timeout(s)".format(timeouts),
+            "timeouts",
+        )
     if control_failed or control_ok < 1:
-        return "partial-staging complete-image control did not succeed"
+        return _cause(
+            "control_checks",
+            "partial-staging complete-image control did not succeed",
+            "complete_image_control",
+        )
     if complete_points_raw is not None and int(complete_points_raw or 0) != 1:
-        return "partial-staging campaign requires exactly one complete-image control"
+        return _cause(
+            "infrastructure",
+            "partial-staging campaign requires exactly one complete-image control",
+            "control_points",
+        )
     return None
 
 
@@ -4735,13 +4955,20 @@ def _snapshot_start_mismatch_reason(sweep_summary: Dict[str, Any]) -> Optional[s
     return None
 
 
-def compute_verdict(
+def _base_verdict(
     sweep_summary: Dict[str, Any],
     profile_expect: Any,
     multi_fault_summary: Optional[Dict[str, Any]] = None,
     partial_staging_summary: Optional[Dict[str, Any]] = None,
-) -> str:
-    """Derive a PASS/FAIL verdict from sweep summaries and profile expectations."""
+    *,
+    auxiliary_findings: int = 0,
+) -> "_VerdictState":
+    """Derive the verdict of the sweep campaigns, with the cause that decided it.
+
+    *auxiliary_findings* is the number of findings from auxiliary campaigns
+    (state fuzzing, fuzz-crash regressions).  It only answers the expectation
+    that issues are found; see :func:`assemble_audit_verdict`.
+    """
     control_summary = sweep_summary.get("control") or {}
     expected_control_outcome = str(
         getattr(profile_expect, "control_outcome", "success") or "success"
@@ -4797,12 +5024,16 @@ def compute_verdict(
     )
     effective_total_issues = effective_sweep_issues + mf_issues + ps_issues
     found_issues = effective_total_issues > 0
+    # Findings from an auxiliary campaign satisfy the expectation that some
+    # issue is found.  They satisfy nothing else: a required issue reason is
+    # still looked up among the sweep's own non-ignored points.
+    findings_present = found_issues or int(auxiliary_findings or 0) > 0
     missing_required_reasons = (
         required_issue_reasons_missing(
             getattr(profile_expect, "required_issue_reasons", None),
             counted["issue_reasons"],
         )
-        if expectation_requires_findings(profile_expect) and found_issues
+        if expectation_requires_findings(profile_expect) and findings_present
         else []
     )
     control_issue_count = int(
@@ -4816,16 +5047,16 @@ def compute_verdict(
     resilient_rollbacks = int(sweep_summary.get("resilient_rollbacks", 0))
     invariant_observations = int(sweep_summary.get("invariant_issue_points", 0))
     coverage_gate_reason = _coverage_gate_reason(sweep_summary)
-    campaign_integrity_reason = _campaign_integrity_gate_reason(
+    campaign_integrity_cause = _campaign_integrity_gate(
         sweep_summary,
         allow_control_only=allow_control_only_issues,
     )
-    multi_fault_integrity_reason = (
-        _campaign_integrity_gate_reason(multi_fault_summary)
+    multi_fault_integrity_cause = (
+        _campaign_integrity_gate(multi_fault_summary)
         if multi_fault_summary is not None
         else None
     )
-    partial_staging_integrity_reason = _partial_staging_integrity_gate_reason(
+    partial_staging_integrity_cause = _partial_staging_integrity_gate(
         partial_staging_summary
     )
     snapshot_mismatch_reason = _snapshot_start_mismatch_reason(sweep_summary)
@@ -4837,132 +5068,204 @@ def compute_verdict(
     issue_breakdown = counted["issue_breakdown"] or {}
     previous_image_points = int(issue_breakdown.get("previous_image", 0) or 0)
 
-    def _append_warnings(text):
-        """Append timeout + read-fault coverage warnings to a verdict string.
+    # Sweep warnings follow every verdict head, including one that a later
+    # policy or auxiliary check substitutes for this one.
+    warnings = ""
+    timeouts = int(sweep_summary.get("timeout_points", 0))
+    point_budget_timeouts = int(
+        sweep_summary.get("point_budget_timeout_points", 0) or 0
+    )
+    if timeouts > 0:
+        if point_budget_timeouts > 0 and point_budget_timeouts >= timeouts:
+            warnings += (
+                " (WARNING: {} points exceeded point budget — consider "
+                "increasing --point-budget-s)".format(timeouts)
+            )
+        elif point_budget_timeouts > 0:
+            warnings += (
+                " (WARNING: {} points timed out ({} exceeded point budget) — "
+                "consider increasing --point-budget-s or run_duration)".format(
+                    timeouts, point_budget_timeouts
+                )
+            )
+        else:
+            warnings += (
+                " (WARNING: {} points timed out — consider increasing "
+                "run_duration)".format(timeouts)
+            )
+    rf_warning = (sweep_summary.get("read_fault") or {}).get("warning")
+    if rf_warning:
+        warnings += " (WARNING: {})".format(rf_warning)
+    dropped_ft = sweep_summary.get("dropped_fault_types") or []
+    if dropped_ft:
+        dropped_desc = ", ".join(
+            "{} (missing {})".format(
+                item.get("fault_type", "unknown"),
+                item.get("missing_peripheral", "required peripheral"),
+            )
+            if isinstance(item, dict)
+            else str(item)
+            for item in dropped_ft
+        )
+        warnings += " (WARNING: dropped unsupported fault type(s): {})".format(
+            dropped_desc
+        )
+    writes_cap = sweep_summary.get("writes_cap")
+    if isinstance(writes_cap, dict):
+        wc_cal = int(writes_cap.get("calibrated", 0) or 0)
+        wc_cap = int(writes_cap.get("cap", 0) or 0)
+        if wc_cal > wc_cap:
+            warnings += " (WARNING: writes {}..{} not cut: max_writes_cap)".format(
+                wc_cap, wc_cal - 1
+            )
 
-        compute_verdict has several early returns; routing them all through
-        here keeps the read-fault coverage warning from being silently
-        dropped on the security-bypass FAIL paths (which return before the
-        tail), matching how the timeout warning is surfaced everywhere.
-        """
-        out = text
+    def _finish(
+        status: str,
+        body: str = "",
+        cause: Optional[Dict[str, Any]] = None,
+        *,
+        names_previous_image: bool = False,
+        missing_findings_only: bool = False,
+    ) -> "_VerdictState":
+        annotation = ""
         if previous_image_points:
-            if "previous_image" not in out:
-                out += " ({} previous_image points)".format(previous_image_points)
-            out += " \u2014 previous_image: " + PREVIOUS_IMAGE_VERDICT_NOTE
+            if not names_previous_image:
+                annotation += " ({} previous_image points)".format(previous_image_points)
+            annotation += " \u2014 previous_image: " + PREVIOUS_IMAGE_VERDICT_NOTE
         elif control_outcome == "previous_image":
-            if "previous_image" in out:
-                out += " (the previous image booted intact)"
+            if names_previous_image:
+                annotation += " (the previous image booted intact)"
             else:
-                out += " (control outcome previous_image: the previous image booted intact)"
-        timeouts = int(sweep_summary.get("timeout_points", 0))
-        point_budget_timeouts = int(
-            sweep_summary.get("point_budget_timeout_points", 0) or 0
+                annotation += (
+                    " (control outcome previous_image: the previous image booted intact)"
+                )
+        return _VerdictState(
+            status,
+            body,
+            annotation=annotation,
+            warnings=warnings,
+            cause=cause,
+            missing_findings_only=missing_findings_only,
         )
-        if timeouts > 0:
-            if point_budget_timeouts > 0 and point_budget_timeouts >= timeouts:
-                out += (
-                    " (WARNING: {} points exceeded point budget — consider "
-                    "increasing --point-budget-s)".format(timeouts)
-                )
-            elif point_budget_timeouts > 0:
-                out += (
-                    " (WARNING: {} points timed out ({} exceeded point budget) — "
-                    "consider increasing --point-budget-s or run_duration)".format(
-                        timeouts, point_budget_timeouts
-                    )
-                )
-            else:
-                out += (
-                    " (WARNING: {} points timed out — consider increasing "
-                    "run_duration)".format(timeouts)
-                )
-        rf_warning = (sweep_summary.get("read_fault") or {}).get("warning")
-        if rf_warning:
-            out += " (WARNING: {})".format(rf_warning)
-        dropped_ft = sweep_summary.get("dropped_fault_types") or []
-        if dropped_ft:
-            dropped_desc = ", ".join(
-                "{} (missing {})".format(
-                    item.get("fault_type", "unknown"),
-                    item.get("missing_peripheral", "required peripheral"),
-                )
-                if isinstance(item, dict)
-                else str(item)
-                for item in dropped_ft
-            )
-            out += " (WARNING: dropped unsupported fault type(s): {})".format(
-                dropped_desc
-            )
-        writes_cap = sweep_summary.get("writes_cap")
-        if isinstance(writes_cap, dict):
-            wc_cal = int(writes_cap.get("calibrated", 0) or 0)
-            wc_cap = int(writes_cap.get("cap", 0) or 0)
-            if wc_cal > wc_cap:
-                out += " (WARNING: writes {}..{} not cut: max_writes_cap)".format(
-                    wc_cap, wc_cal - 1
-                )
-        return out
 
-    verdict = "PASS"
     if sweep_summary.get("expected_points_error"):
-        verdict = "FAIL \u2014 {}".format(sweep_summary["expected_points_error"])
-    elif campaign_integrity_reason:
-        verdict = "FAIL \u2014 {}".format(campaign_integrity_reason)
-    elif multi_fault_integrity_reason:
-        verdict = "FAIL \u2014 multi-fault {}".format(
-            multi_fault_integrity_reason
+        reason = str(sweep_summary["expected_points_error"])
+        return _finish(
+            "FAIL", reason, _verdict_cause("expected_points_mismatch", reason)
         )
-    elif partial_staging_integrity_reason:
-        verdict = "FAIL \u2014 {}".format(partial_staging_integrity_reason)
-    elif sweep_summary.get("per_mode_findings_error"):
-        verdict = "FAIL \u2014 {}".format(sweep_summary["per_mode_findings_error"])
-    elif snapshot_mismatch_reason:
-        verdict = "INCONCLUSIVE \u2014 {}".format(snapshot_mismatch_reason)
-    elif (
+    if campaign_integrity_cause:
+        return _finish(
+            "FAIL", campaign_integrity_cause["reason"], campaign_integrity_cause
+        )
+    if multi_fault_integrity_cause:
+        return _finish(
+            "FAIL",
+            "multi-fault {}".format(multi_fault_integrity_cause["reason"]),
+            dict(multi_fault_integrity_cause, campaign="multi_fault"),
+        )
+    if partial_staging_integrity_cause:
+        return _finish(
+            "FAIL",
+            partial_staging_integrity_cause["reason"],
+            partial_staging_integrity_cause,
+        )
+    if sweep_summary.get("per_mode_findings_error"):
+        reason = str(sweep_summary["per_mode_findings_error"])
+        return _finish("FAIL", reason, _verdict_cause("per_mode_expectations", reason))
+    if snapshot_mismatch_reason:
+        return _finish(
+            "INCONCLUSIVE",
+            snapshot_mismatch_reason,
+            _verdict_cause("snapshot_verification", snapshot_mismatch_reason),
+        )
+    if (
         coverage_gate_reason
         and not found_issues
         and not intentional_control_only_campaign
     ):
-        verdict = "FAIL \u2014 {}".format(coverage_gate_reason)
-    elif control_only_issue and not found_issues:
-        verdict = "PASS \u2014 control exhibits expected {}".format(control_outcome)
-    elif control_issue_count:
+        return _finish(
+            "FAIL",
+            coverage_gate_reason,
+            _verdict_cause(
+                "calibration_coverage",
+                coverage_gate_reason,
+                status=str(
+                    (sweep_summary.get("calibration_coverage") or {}).get("status")
+                    or ""
+                ),
+            ),
+        )
+    if control_only_issue and not found_issues:
+        return _finish(
+            "PASS",
+            "control exhibits expected {}".format(control_outcome),
+            names_previous_image=control_outcome == "previous_image",
+        )
+    if control_issue_count:
         hf_reason = str(control_summary.get("hard_fault_reason") or "").strip()
         if control_outcome == "hard_fault" and hf_reason:
-            verdict = "FAIL \u2014 control checks failed (hard_fault: {})".format(
-                hf_reason
-            )
+            body = "control checks failed (hard_fault: {})".format(hf_reason)
         else:
-            verdict = "FAIL \u2014 control checks failed"
-    elif expectation_requires_findings(profile_expect) and not found_issues:
-        verdict = "FAIL \u2014 expected to find issues but found none"
-    elif missing_required_reasons:
+            body = "control checks failed"
+        return _finish(
+            "FAIL",
+            body,
+            _verdict_cause("control_checks", body, issue_count=control_issue_count),
+        )
+    if expectation_requires_findings(profile_expect) and not findings_present:
+        body = "expected to find issues but found none"
+        return _finish(
+            "FAIL",
+            body,
+            _verdict_cause("expected_findings_missing", body),
+            missing_findings_only=True,
+        )
+    if missing_required_reasons:
         if len(missing_required_reasons) == 1:
-            verdict = "FAIL \u2014 required issue reason {} not found".format(
+            body = "required issue reason {} not found".format(
                 missing_required_reasons[0]
             )
         else:
-            verdict = "FAIL \u2014 required issue reasons not found: {}".format(
+            body = "required issue reasons not found: {}".format(
                 ", ".join(missing_required_reasons)
             )
-    elif (
+        return _finish(
+            "FAIL",
+            body,
+            _verdict_cause(
+                "required_issue_reason_missing",
+                body,
+                reasons=list(missing_required_reasons),
+            ),
+        )
+    if (
         not is_exploratory_expectation(profile_expect)
         and not profile_expect.should_find_issues
         and found_issues
     ):
+        findings_cause = _verdict_cause(
+            "sweep_findings",
+            "found {} issue points".format(effective_total_issues),
+            issue_points=effective_total_issues,
+            **{
+                key: value
+                for key, value in (
+                    ("multi_fault_issue_points", mf_issues),
+                    ("partial_staging_issue_points", ps_issues),
+                )
+                if value
+            }
+        )
         non_instruction_issues = max(0, int(effective_total_issues) - int(security_bypass_points))
         if security_bypass_points > 0 and non_instruction_issues == 0:
-            verdict = "FAIL \u2014 found {} security bypass points".format(
-                security_bypass_points
-            )
+            body = "found {} security bypass points".format(security_bypass_points)
             if dos_crash_points > 0:
-                verdict += " ({} DoS crash points, expected for glitch model)".format(
+                body += " ({} DoS crash points, expected for glitch model)".format(
                     dos_crash_points
                 )
             if dos_recovery_points > 0:
-                verdict += " ({} recovering DoS points)".format(dos_recovery_points)
-            return _append_warnings(verdict)
+                body += " ({} recovering DoS points)".format(dos_recovery_points)
+            return _finish("FAIL", body, findings_cause)
         if security_bypass_points > 0:
             parts = []
             if non_instruction_issues > 0:
@@ -4972,11 +5275,13 @@ def compute_verdict(
                 parts.append("{} DoS crashes".format(dos_crash_points))
             if dos_recovery_points > 0:
                 parts.append("{} recovering DoS".format(dos_recovery_points))
-            verdict = "FAIL \u2014 found {} issue points ({})".format(
-                effective_total_issues,
-                ", ".join(parts),
+            return _finish(
+                "FAIL",
+                "found {} issue points ({})".format(
+                    effective_total_issues, ", ".join(parts)
+                ),
+                findings_cause,
             )
-            return _append_warnings(verdict)
         raw_breakdown = counted["issue_breakdown"]
         if ignored_issue_points > 0 and not isinstance(raw_breakdown, dict):
             # The summary cannot say which categories the ignored points fell
@@ -4986,10 +5291,10 @@ def compute_verdict(
                 parts_unsplit.append("{} multi-fault".format(mf_issues))
             if ps_issues > 0:
                 parts_unsplit.append("{} partial staging".format(ps_issues))
-            verdict = "FAIL \u2014 found {} issue points".format(effective_total_issues)
+            body = "found {} issue points".format(effective_total_issues)
             if parts_unsplit:
-                verdict += " ({})".format(", ".join(parts_unsplit))
-            return _append_warnings(verdict)
+                body += " ({})".format(", ".join(parts_unsplit))
+            return _finish("FAIL", body, findings_cause)
         if isinstance(raw_breakdown, dict):
             boot_mismatches = int(raw_breakdown.get("boot_mismatch", 0) or 0)
             recovered_after_failure = int(
@@ -5056,61 +5361,467 @@ def compute_verdict(
             parts_fmt.append("{} partial staging".format(ps_issues))
         if other_count > 0:
             parts_fmt.append("{} other".format(other_count))
-        verdict = (
-            "FAIL \u2014 found {} issue points ({})"
-        ).format(effective_total_issues, ", ".join(parts_fmt))
-    elif found_issues:
+        return _finish(
+            "FAIL",
+            "found {} issue points ({})".format(
+                effective_total_issues, ", ".join(parts_fmt)
+            ),
+            findings_cause,
+            names_previous_image=bool(previous_image_points),
+        )
+    if found_issues:
         if is_exploratory_expectation(profile_expect):
             if total_bricks is None:
-                verdict = "PASS \u2014 exploratory: {} issue points".format(
-                    effective_total_issues
+                return _finish(
+                    "PASS",
+                    "exploratory: {} issue points".format(effective_total_issues),
                 )
-            else:
-                verdict = "PASS \u2014 exploratory: {} issue points ({} bricks)".format(
+            return _finish(
+                "PASS",
+                "exploratory: {} issue points ({} bricks)".format(
                     effective_total_issues, total_bricks
-                )
-        elif total_bricks:
-            verdict = "PASS \u2014 found {} issue points ({} bricks, expected)".format(
-                effective_total_issues, total_bricks
+                ),
             )
-        else:
-            verdict = "PASS \u2014 found {} issue points (expected)".format(
-                effective_total_issues
+        if total_bricks:
+            return _finish(
+                "PASS",
+                "found {} issue points ({} bricks, expected)".format(
+                    effective_total_issues, total_bricks
+                ),
             )
-    elif not found_issues and ignored_issue_points > 0:
+        return _finish(
+            "PASS", "found {} issue points (expected)".format(effective_total_issues)
+        )
+    if ignored_issue_points > 0:
         if ignored_by_type:
             ignored_desc = ", ".join(
                 "{} {}".format(cnt, ft)
                 for ft, cnt in sorted(ignored_by_type.items())
             )
-            verdict = "PASS \u2014 0 non-ignored issue points ({} ignored)".format(
-                ignored_desc
-            )
         else:
-            verdict = "PASS \u2014 0 non-ignored issue points ({} ignored)".format(
-                ignored_issue_points
-            )
-    elif not found_issues and resilient_rollbacks > 0:
+            ignored_desc = str(ignored_issue_points)
+        return _finish(
+            "PASS", "0 non-ignored issue points ({} ignored)".format(ignored_desc)
+        )
+    if resilient_rollbacks > 0:
         # All fault points recovered or rolled back correctly — no real issues.
         parts = ["0 bricks", "{} resilient rollbacks".format(resilient_rollbacks)]
         if invariant_observations > 0:
             parts.append("{} invariant observations".format(invariant_observations))
-        verdict = "PASS \u2014 " + ", ".join(parts)
-    elif (
-        not found_issues
-        and instruction_skip_points > 0
+        return _finish("PASS", ", ".join(parts))
+    if (
+        instruction_skip_points > 0
         and security_bypass_points == 0
         and (dos_crash_points > 0 or dos_recovery_points > 0)
     ):
-        verdict = (
-            "PASS \u2014 0 security bypass points "
+        body = (
+            "0 security bypass points "
             "({} DoS crash points, expected for glitch model)".format(
                 dos_crash_points
             )
         )
         if dos_recovery_points > 0:
-            verdict += " ({} recovering DoS points)".format(dos_recovery_points)
-    return _append_warnings(verdict)
+            body += " ({} recovering DoS points)".format(dos_recovery_points)
+        return _finish("PASS", body)
+    return _finish("PASS")
+
+
+def compute_verdict(
+    sweep_summary: Dict[str, Any],
+    profile_expect: Any,
+    multi_fault_summary: Optional[Dict[str, Any]] = None,
+    partial_staging_summary: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Derive a PASS/FAIL verdict from sweep summaries and profile expectations."""
+    return _base_verdict(
+        sweep_summary,
+        profile_expect,
+        multi_fault_summary=multi_fault_summary,
+        partial_staging_summary=partial_staging_summary,
+    ).text
+
+
+def _auxiliary_campaign_steps(
+    *,
+    state_fuzz_results: Optional[List[Dict[str, Any]]],
+    state_fuzz_summary: Optional[Dict[str, Any]],
+    fuzz_crash_results: Optional[List[Dict[str, Any]]],
+    fuzz_crash_summary: Optional[Dict[str, Any]],
+    geometry_preflight: Optional[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Judge the geometry preflight and each auxiliary campaign on its own.
+
+    Each step is ``inconclusive`` (the check could not be completed), ``fail``
+    (a fuzz-crash regression did not pass) or ``findings`` (a complete,
+    consistent campaign and its finding count).
+    """
+    steps: List[Dict[str, Any]] = []
+
+    def _incomplete(campaign: str, reason: str, fail_note: Optional[str] = None) -> None:
+        steps.append({
+            "kind": "inconclusive",
+            "reason": reason,
+            "fail_note": fail_note or reason,
+            "cause": _verdict_cause(
+                "auxiliary_infrastructure", reason, campaign=campaign
+            ),
+        })
+
+    if geometry_preflight and geometry_preflight.get("status") == "mismatch":
+        reason = "geometry preflight mismatch: {}".format(
+            geometry_preflight.get("reason") or "compiled map differs from profile"
+        )
+        steps.append({
+            "kind": "inconclusive",
+            "reason": reason,
+            "fail_note": reason,
+            "cause": _verdict_cause("geometry_preflight", reason),
+        })
+
+    if state_fuzz_summary is not None:
+        requested = int(state_fuzz_summary.get("iterations_requested", 0) or 0)
+        completed = int(state_fuzz_summary.get("iterations_completed", 0) or 0)
+        sf_incomplete: Optional[Tuple[str, str]] = None
+        if requested <= 0:
+            sf_incomplete = (
+                "state-fuzz campaign planned no scenarios",
+                "state-fuzz campaign planned no scenarios",
+            )
+        elif completed != requested:
+            msg = "state-fuzz completed {}/{} scenarios".format(completed, requested)
+            sf_incomplete = (msg, msg)
+        elif int(state_fuzz_summary.get("infrastructure_errors", 0) or 0):
+            sf_incomplete = (
+                "state-fuzz produced infrastructure errors",
+                "state-fuzz campaign incomplete",
+            )
+        elif int(state_fuzz_summary.get("timeouts", 0) or 0):
+            sf_incomplete = (
+                "state-fuzz produced timeouts",
+                "state-fuzz campaign incomplete (timeouts)",
+            )
+        else:
+            for entry in state_fuzz_results or []:
+                outcome = str(entry.get("boot_outcome") or "unknown")
+                if entry.get("infrastructure_error"):
+                    sf_incomplete = (
+                        "state-fuzz produced an infrastructure error",
+                        "state-fuzz campaign incomplete",
+                    )
+                    break
+                if entry.get("timeout"):
+                    sf_incomplete = (
+                        "state-fuzz produced a timeout",
+                        "state-fuzz campaign incomplete (timeout)",
+                    )
+                    break
+                if outcome in {"infra_error", "timeout", "unknown"}:
+                    sf_incomplete = (
+                        "state-fuzz produced {}".format(outcome),
+                        "state-fuzz campaign incomplete ({})".format(outcome),
+                    )
+                    break
+        if sf_incomplete is not None:
+            _incomplete("state_fuzz", sf_incomplete[0], sf_incomplete[1])
+        else:
+            reported_findings = int(state_fuzz_summary.get("findings", 0) or 0)
+            observed_findings = sum(
+                1 for entry in state_fuzz_results or [] if entry.get("finding")
+            )
+            if observed_findings != reported_findings:
+                _incomplete("state_fuzz", "state-fuzz finding count is inconsistent")
+            else:
+                steps.append({
+                    "kind": "findings",
+                    "campaign": "state_fuzz",
+                    "count": reported_findings,
+                })
+
+    if fuzz_crash_summary is not None:
+        fc_incomplete: Optional[str] = None
+        fc_fail: Optional[str] = None
+        expected_results = int(fuzz_crash_summary.get("generated_profiles", 0) or 0)
+        completed_results = int(fuzz_crash_summary.get("results", 0) or 0)
+        if expected_results <= 0:
+            fc_incomplete = "fuzz-crash campaign generated no regressions"
+        elif completed_results != expected_results:
+            fc_incomplete = "fuzz-crash completed {}/{} regressions".format(
+                completed_results, expected_results
+            )
+        else:
+            for entry in fuzz_crash_results or []:
+                returncode = int(entry.get("returncode", -1))
+                if returncode != 0:
+                    fc_incomplete = "fuzz-crash child exited with status {}".format(
+                        returncode
+                    )
+                    break
+                child_verdict = str(entry.get("verdict") or "")
+                if not child_verdict:
+                    fc_incomplete = "fuzz-crash regression produced no verdict"
+                    break
+                if not is_pass_verdict(child_verdict):
+                    fc_fail = "fuzz-crash regression failed: {}".format(child_verdict)
+                    break
+        if fc_fail is not None:
+            steps.append({
+                "kind": "fail",
+                "reason": fc_fail,
+                "cause": _verdict_cause("fuzz_crash_regression", fc_fail),
+            })
+        elif fc_incomplete is not None:
+            _incomplete("fuzz_crash", fc_incomplete)
+        else:
+            reported_security_findings = int(
+                fuzz_crash_summary.get("security_findings", 0) or 0
+            )
+            observed_security_findings = sum(
+                1 for entry in fuzz_crash_results or [] if entry.get("security_finding")
+            )
+            if observed_security_findings != reported_security_findings:
+                _incomplete("fuzz_crash", "fuzz-crash finding count is inconsistent")
+            else:
+                steps.append({
+                    "kind": "findings",
+                    "campaign": "fuzz_crash",
+                    "count": reported_security_findings,
+                })
+    return steps
+
+
+def _apply_unclassified_finding_policy(state: "_VerdictState", unclassified: int) -> None:
+    """Apply ``--fail-on-unclassified-findings`` to a verdict under assembly.
+
+    The policy is monotonic: it fails a passing verdict and never rewrites
+    one that is already failing or incomplete.
+    """
+    if int(unclassified or 0) <= 0:
+        return
+    reason = "{} unclassified finding state(s)".format(int(unclassified))
+    cause = _verdict_cause("unclassified_findings", reason, count=int(unclassified))
+    if state.status == "PASS":
+        state.replace("FAIL", reason, cause)
+    else:
+        state.causes.append(cause)
+
+
+def _apply_authorization_review(
+    state: "_VerdictState",
+    authorization_review_analysis: Optional[Mapping[str, Any]],
+) -> None:
+    """Fold the authorization review analysis into a verdict under assembly."""
+    if authorization_review_analysis is None:
+        return
+    review_verdict = authorization_review_analysis.get("verdict")
+    if review_verdict == "FAIL":
+        reason = "authorization review analysis found a mismatch"
+        state.fail(reason, _verdict_cause("authorization_review", reason))
+    elif review_verdict != "PASS":
+        reason = "authorization review evidence incomplete"
+        state.inconclusive(
+            reason, _verdict_cause("authorization_review_incomplete", reason)
+        )
+
+
+def _apply_ownership_assessment(state: "_VerdictState", ownership_plan: Any) -> None:
+    """Keep a PASS from implying a whole-device analysis that was not done."""
+    assessed, _reason = ownership_assessment(ownership_plan)
+    if state.status == "PASS" and not assessed:
+        state.text += " \u2014 whole-device layout not assessed"
+
+
+def assemble_audit_verdict(
+    sweep_summary: Dict[str, Any],
+    profile_expect: Any,
+    *,
+    multi_fault_summary: Optional[Dict[str, Any]] = None,
+    partial_staging_summary: Optional[Dict[str, Any]] = None,
+    fail_on_unclassified_findings: bool = False,
+    require_complete_state_search: bool = False,
+    allow_empty_corpus: bool = False,
+    allow_deferred_corpus_replay: bool = False,
+    state_fuzz_summary: Optional[Dict[str, Any]] = None,
+    state_fuzz_results: Optional[List[Dict[str, Any]]] = None,
+    fuzz_crash_summary: Optional[Dict[str, Any]] = None,
+    fuzz_crash_results: Optional[List[Dict[str, Any]]] = None,
+    geometry_preflight: Optional[Dict[str, Any]] = None,
+    terminal_error_summary: Optional[Dict[str, Any]] = None,
+    authorization_review_analysis: Optional[Mapping[str, Any]] = None,
+    chain_corpus: Optional[Mapping[str, Any]] = None,
+    unavailable_inputs: Sequence[Mapping[str, str]] = (),
+    ownership_plan: Any = None,
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """Assemble the final audit verdict and the causes that make it non-PASS.
+
+    This is the one place where the sweep verdict, the command-line policies,
+    the auxiliary campaigns, the terminal-error campaign, the authorization
+    review, the chain corpus and the ownership assessment are combined.  A
+    live audit and ``tardigrade report --rejudge`` both call it, and every
+    argument is something an audit report stores, so a saved report yields
+    the verdict its audit printed.
+
+    Returns ``(verdict, causes)``.  ``causes`` is ``summary.verdict_causes``:
+    one entry per independent source that keeps the verdict from being a
+    PASS, recorded where that source is decided.  A source is listed even
+    when another source's text replaced the head of the verdict.
+
+    *unavailable_inputs* names inputs a saved report does not record
+    (``{"input": ..., "reason": ...}``); the verdict cannot be a PASS then.
+    """
+    aux_steps = _auxiliary_campaign_steps(
+        state_fuzz_results=state_fuzz_results,
+        state_fuzz_summary=state_fuzz_summary,
+        fuzz_crash_results=fuzz_crash_results,
+        fuzz_crash_summary=fuzz_crash_summary,
+        geometry_preflight=geometry_preflight,
+    )
+    finding_steps = [step for step in aux_steps if step["kind"] == "findings"]
+    auxiliary_findings = sum(int(step["count"]) for step in finding_steps)
+
+    state = _base_verdict(
+        sweep_summary,
+        profile_expect,
+        multi_fault_summary=multi_fault_summary,
+        partial_staging_summary=partial_staging_summary,
+        auxiliary_findings=auxiliary_findings,
+    )
+
+    if fail_on_unclassified_findings:
+        _apply_unclassified_finding_policy(
+            state,
+            int(
+                sweep_summary.get(
+                    "unclassified_findings",
+                    sweep_summary.get("issue_points", 0),
+                )
+                or 0
+            ),
+        )
+
+    if require_complete_state_search:
+        policy_reason = complete_state_search_policy_reason(
+            sweep_summary,
+            allow_empty_corpus=allow_empty_corpus,
+            allow_deferred_corpus_replay=allow_deferred_corpus_replay,
+        )
+        if policy_reason is not None:
+            detail = "complete state-search policy: {}".format(policy_reason)
+            cause = _verdict_cause("complete_state_search_policy", policy_reason)
+            if state.status == "PASS":
+                state.replace("FAIL", detail, cause)
+            elif state.status == "FAIL":
+                state.text = "{} ({})".format(state.text, detail)
+                state.missing_findings_only = False
+                state.causes.append(cause)
+            else:
+                prior = state.text.strip()
+                state.status = "FAIL"
+                state.text = "FAIL \u2014 {} (prior verdict: {})".format(
+                    detail, prior or "unavailable"
+                )
+                state.missing_findings_only = False
+                state.causes.append(cause)
+
+    # An incomplete check replaces a verdict that is not a kept FAIL, and the
+    # campaigns after it then no longer change the text.  Their causes are
+    # still recorded.
+    kept_fail_at_entry = state.keeps_failing()
+    text_settled = False
+    for step in aux_steps:
+        if step["kind"] == "findings":
+            continue
+        if text_settled:
+            state.causes.append(step["cause"])
+        elif step["kind"] == "inconclusive":
+            state.inconclusive(step["reason"], step["cause"], step["fail_note"])
+            text_settled = not kept_fail_at_entry
+        else:
+            kept_fail = state.keeps_failing()
+            state.fail(step["reason"], step["cause"])
+            text_settled = not kept_fail
+    if (
+        auxiliary_findings
+        and not is_exploratory_expectation(profile_expect)
+        and not profile_expect.should_find_issues
+    ):
+        reason = "auxiliary campaigns found {} issues".format(auxiliary_findings)
+        cause = _verdict_cause(
+            "auxiliary_findings",
+            reason,
+            count=auxiliary_findings,
+            campaigns={
+                step["campaign"]: int(step["count"])
+                for step in finding_steps
+                if int(step["count"])
+            },
+        )
+        if text_settled:
+            state.causes.append(cause)
+        else:
+            state.fail(reason, cause)
+
+    if terminal_error_summary is not None:
+        if terminal_error_summary.get(
+            "infrastructure_errors"
+        ) or terminal_error_summary.get("unresolved_candidates"):
+            reason = "terminal-error campaign infrastructure failure"
+            state.inconclusive(
+                reason,
+                _verdict_cause("terminal_error_infrastructure", reason),
+                "terminal-error campaign incomplete",
+            )
+        elif terminal_error_summary.get("findings"):
+            reason = "terminal-error path escaped"
+            state.fail(reason, _verdict_cause("terminal_error", reason))
+
+    _apply_authorization_review(state, authorization_review_analysis)
+
+    if isinstance(chain_corpus, Mapping):
+        from chain_corpus import corpus_refusal_message
+
+        refused = chain_corpus.get("refused")
+        policy_failure = chain_corpus.get("policy_failure")
+        corpus_causes: List[Dict[str, Any]] = []
+        if refused:
+            corpus_causes.append(
+                _verdict_cause(
+                    "chain_corpus_refusal",
+                    corpus_refusal_message(refused),
+                    rules=sorted(
+                        {
+                            str(item.get("rule"))
+                            for item in refused
+                            if isinstance(item, Mapping) and item.get("rule")
+                        }
+                    ),
+                )
+            )
+        if policy_failure:
+            corpus_causes.append(
+                _verdict_cause("chain_corpus_policy", str(policy_failure))
+            )
+        if corpus_causes:
+            # A corpus refusal or policy failure heads the verdict whatever
+            # the campaigns found; the refusal is named first.
+            state.replace(
+                "FAIL", "chain corpus " + corpus_causes[0]["reason"], corpus_causes[0]
+            )
+            state.causes.extend(corpus_causes[1:])
+
+    if unavailable_inputs:
+        names = [str(item["input"]) for item in unavailable_inputs]
+        reason = "cannot re-evaluate {}".format(
+            "; ".join(
+                "{} ({})".format(item["input"], item["reason"])
+                for item in unavailable_inputs
+            )
+        )
+        state.inconclusive(
+            reason, _verdict_cause("verdict_input_missing", reason, inputs=names)
+        )
+
+    _apply_ownership_assessment(state, ownership_plan)
+    return state.text, state.causes
 
 
 def report_skip_reasons(

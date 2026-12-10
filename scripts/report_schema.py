@@ -691,7 +691,7 @@ def _chain_corpus_report_summary_schema() -> Dict[str, Any]:
                 stability="stable",
                 additionalProperties={"type": "boolean"},
             ),
-            "policy_failure": _prop("boolean", "True when a configured corpus policy gate failed.", stability="stable"),
+            "policy_failure": _prop("string", "Joined reasons of the configured corpus policy gates that failed; absent when every gate passed.", stability="stable"),
             "policy_refusals": _prop("array", "Structured policy refusal objects.", stability="stable", items={"type": "object", "additionalProperties": True}),
             "refused": _prop(
                 "array",
@@ -1014,6 +1014,29 @@ def build_audit_report_schema() -> Dict[str, Any]:
                 additionalProperties=False,
                 properties={
                     "verdict_status": _enum_prop(report_enums.VERDICT_STATUSES, "Structured verdict status (pass, fail, or error).", stability="stable"),
+                    "verdict_causes": _prop(
+                        "array",
+                        "Independent sources that keep the verdict from being PASS, each recorded where it is decided; empty for a PASS. A source is listed even when another source's text heads the verdict.",
+                        stability="stable",
+                        items={
+                            "type": "object",
+                            "required": ["id", "reason"],
+                            "additionalProperties": True,
+                            "properties": {
+                                "id": _enum_prop(
+                                    report_enums.VERDICT_CAUSES,
+                                    "Stable identifier of the source. An identifier never covers both a finding and an incomplete or failed check.",
+                                    stability="stable",
+                                ),
+                                "reason": _prop("string", "Text this source contributes to the verdict (for complete_state_search_policy, the policy's own reason).", stability="stable"),
+                                "kind": _prop("string", "Condition within the source (for example timeouts, result_cardinality, stopped).", stability="diagnostic"),
+                                "campaign": _prop("string", "Campaign the cause belongs to when it is not the main sweep (multi_fault, partial_staging, state_fuzz, fuzz_crash).", stability="diagnostic"),
+                                "stopped_reason": _prop("string", "State-search stopped_reason behind a coverage_incomplete cause.", stability="stable"),
+                                "component": _prop("string", "Component a multi-component cause belongs to.", stability="diagnostic"),
+                                "inputs": _prop("array", "Report fields a rejudge could not re-evaluate (verdict_input_missing).", stability="stable", items={"type": "string"}),
+                            },
+                        },
+                    ),
                     "has_warnings": _prop("boolean", "True when timeouts, read-fault warnings, or verdict warnings occurred.", stability="stable"),
                     "unclassified_findings": _nonneg_int("Total findings not matched by configured known_findings.", stability="stable"),
                     "unknown_profile_keys": _str_list("Unknown profile keys accepted via --allow-unknown-keys.", stability="diagnostic"),

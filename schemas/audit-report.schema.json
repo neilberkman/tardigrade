@@ -2403,6 +2403,89 @@
             "error"
           ]
         },
+        "verdict_causes": {
+          "type": "array",
+          "description": "Independent sources that keep the verdict from being PASS, each recorded where it is decided; empty for a PASS. A source is listed even when another source's text heads the verdict.",
+          "x-stability": "stable",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "reason"
+            ],
+            "additionalProperties": true,
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Stable identifier of the source. An identifier never covers both a finding and an incomplete or failed check.",
+                "x-stability": "stable",
+                "enum": [
+                  "expected_points_mismatch",
+                  "fault_kind_coverage",
+                  "infrastructure",
+                  "trace_replay_cross_check",
+                  "coverage_incomplete",
+                  "no_points_executed",
+                  "per_mode_expectations",
+                  "snapshot_verification",
+                  "calibration_coverage",
+                  "control_checks",
+                  "clean_control",
+                  "expected_findings_missing",
+                  "required_issue_reason_missing",
+                  "sweep_findings",
+                  "unclassified_findings",
+                  "complete_state_search_policy",
+                  "geometry_preflight",
+                  "auxiliary_infrastructure",
+                  "auxiliary_findings",
+                  "fuzz_crash_regression",
+                  "terminal_error_infrastructure",
+                  "terminal_error",
+                  "authorization_review_incomplete",
+                  "authorization_review",
+                  "chain_corpus_refusal",
+                  "chain_corpus_policy",
+                  "component_results",
+                  "verdict_input_missing"
+                ]
+              },
+              "reason": {
+                "type": "string",
+                "description": "Text this source contributes to the verdict (for complete_state_search_policy, the policy's own reason).",
+                "x-stability": "stable"
+              },
+              "kind": {
+                "type": "string",
+                "description": "Condition within the source (for example timeouts, result_cardinality, stopped).",
+                "x-stability": "diagnostic"
+              },
+              "campaign": {
+                "type": "string",
+                "description": "Campaign the cause belongs to when it is not the main sweep (multi_fault, partial_staging, state_fuzz, fuzz_crash).",
+                "x-stability": "diagnostic"
+              },
+              "stopped_reason": {
+                "type": "string",
+                "description": "State-search stopped_reason behind a coverage_incomplete cause.",
+                "x-stability": "stable"
+              },
+              "component": {
+                "type": "string",
+                "description": "Component a multi-component cause belongs to.",
+                "x-stability": "diagnostic"
+              },
+              "inputs": {
+                "type": "array",
+                "description": "Report fields a rejudge could not re-evaluate (verdict_input_missing).",
+                "x-stability": "stable",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
         "has_warnings": {
           "type": "boolean",
           "description": "True when timeouts, read-fault warnings, or verdict warnings occurred.",
@@ -2665,8 +2748,8 @@
               }
             },
             "policy_failure": {
-              "type": "boolean",
-              "description": "True when a configured corpus policy gate failed.",
+              "type": "string",
+              "description": "Joined reasons of the configured corpus policy gates that failed; absent when every gate passed.",
               "x-stability": "stable"
             },
             "policy_refusals": {

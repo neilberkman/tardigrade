@@ -23,6 +23,25 @@ or a `Changelog: none` line in the PR description or commit message).
   or `lambda r: r == b"OK"`. Without the option such an echo is still
   `response_rejected`, as documented for a predicate that returns false.
   Exported reproducers embed the same `scripts/stimulus.py`.
+- `summary.verdict_causes` (`scripts/audit_report.py`,
+  `scripts/audit_bootloader.py`, `scripts/report_schema.py`,
+  `scripts/report_enums.py`): a structured list of the independent sources
+  that keep a verdict from being `PASS`, each with a stable `id`
+  (`sweep_findings`, `unclassified_findings`, `expected_points_mismatch`,
+  `control_checks`, `per_mode_expectations`, `required_issue_reason_missing`,
+  `coverage_incomplete` with its `stopped_reason`, `no_points_executed`,
+  `infrastructure`, `snapshot_verification`, `complete_state_search_policy`
+  with the policy's own reason, `chain_corpus_policy`, `chain_corpus_refusal`,
+  `auxiliary_findings`, `auxiliary_infrastructure`, `geometry_preflight`,
+  `authorization_review`, `terminal_error`, and the others listed in
+  `docs/writing-profiles.md`). Each cause is recorded by the code that decides
+  it, a source is listed even when another source's text heads the verdict,
+  and the list is empty for a `PASS`. Single-component and multi-component
+  audit reports and `tardigrade report --rejudge` output carry it.
+- `execution.fail_on_unclassified_findings` and
+  `execution.require_complete_state_search` in audit reports, recording the
+  policy options the audit ran with beside `allow_empty_corpus`,
+  `allow_deferred_corpus_replay` and `require_expected_points`.
 - `fault_sweep.phase2_fault.state_search.corpus.accept_group_size_change`
   (default `false`) and `summary.chain_corpus.summary.group_size_refreshed`
   (`scripts/chain_corpus.py`, `scripts/profile_loader.py`,
@@ -606,6 +625,12 @@ or a `Changelog: none` line in the PR description or commit message).
   `status: "refused"` summary with rule `write_failed`, prints the refusal,
   and exits `1`. A `--summary` write that fails still exits `2`, now after the
   corpus has been replaced.
+- Sweep warnings stay in an audit verdict when a policy, an auxiliary check or
+  the chain corpus replaces its head (`scripts/audit_report.py`). For example
+  a passing sweep with a `max_writes_cap` warning that fails
+  `--fail-on-unclassified-findings` now reads `FAIL — 1 unclassified finding
+  state(s) (WARNING: writes N..M not cut: max_writes_cap)`; the warning was
+  dropped before. Verdicts without warnings are unchanged.
 - Authenticated-equivalence campaigns (`scripts/authenticated_equivalence.py`)
   now fail closed when a v2 rejected mutant reports a different
   `security_state` than base without explicit
@@ -1622,6 +1647,49 @@ or a `Changelog: none` line in the PR description or commit message).
   then reaches success and enters its deliberate crash handler, classifies as
   `hard_fault` with `earlier_fault_not_suppressed: true` again instead of
   `success` with `post_success_fault_suppressed: true`.
+- `tardigrade report --rejudge` reproduces the verdict of the audit that wrote
+  the report (`scripts/rejudge_report.py`, `scripts/audit_report.py`,
+  `scripts/audit_bootloader.py`). The audit and `--rejudge` now assemble the
+  verdict with one function, `assemble_audit_verdict`, from inputs the report
+  stores. `--rejudge` previously recomputed only the sweep verdict, the two
+  command-line policies and `summary.chain_corpus.policy_failure`, so a report
+  whose audit printed `FAIL — terminal-error path escaped`,
+  `INCONCLUSIVE — terminal-error campaign infrastructure failure`,
+  `FAIL — auxiliary campaigns found N issues`,
+  `FAIL — fuzz-crash regression failed: ...`,
+  `FAIL — authorization review analysis found a mismatch` or
+  `FAIL — chain corpus <refusal>` rejudged as `PASS` with exit status `0`.
+  Related changes:
+  - A policy the audit ran with (`--fail-on-unclassified-findings`,
+    `--require-complete-state-search`, `--allow-empty-corpus`,
+    `--allow-deferred-corpus-replay`) is read back from `execution` and stays
+    in force; the `--rejudge` command line can add one.
+  - A shard audit, and an unsharded update without replay records, now store
+    a corpus replay policy failure in `summary.chain_corpus.policy_failure`.
+    It was returned to the verdict and never written to the report.
+  - `summary.chain_corpus.policy_failure` is documented as the string it has
+    always held (the joined refusal reasons); the report schema and
+    `docs/report-fields.md` declared it boolean.
+  - When a saved report does not record an input (result rows of a
+    state-fuzz or fuzz-crash summary, the terminal-error campaign or
+    authorization analysis of a profile that declares one, or the corpus
+    policy outcome of a shard report written before it was stored),
+    `--rejudge` reports `INCONCLUSIVE — cannot re-evaluate <field> (...)` and a
+    `verdict_input_missing` cause instead of `PASS`.
+- Findings from an auxiliary campaign no longer erase other failures
+  (`scripts/audit_report.py`). With `should_find_issues: true` and no sweep
+  issue points, a state-fuzz or fuzz-crash finding replaced any verdict whose
+  text contained "expected to find issues but found none" with a bare `PASS`,
+  dropping a failed complete state-search policy and every sweep warning.
+  Auxiliary findings now satisfy only the expectation that issues are found:
+  a failed policy keeps the verdict failing with its reason
+  (`FAIL — complete state-search policy: ...`), a missing
+  `expect.required_issue_reasons` entry is still reported, and warnings such
+  as `(WARNING: writes N..M not cut: max_writes_cap)` stay in the text. A
+  `FAIL — expected to find issues but found none` that carries a policy
+  failure is also no longer replaced by an auxiliary `INCONCLUSIVE`. The
+  decision is taken from structured verdict state rather than from the
+  verdict text.
 - `expect.ignored_issue_fault_types` and `expect.required_issue_reasons`
   (`scripts/audit_report.py`, `scripts/audit_bootloader.py`,
   `scripts/self_test.py`):

@@ -46,6 +46,7 @@ _KNOWN_SUMMARY_SECTIONS = {
     "tolerated_followup_timeouts",
     "trigger_discovery",
     "unclassified_findings",
+    "verdict_causes",
     "verdict_status",
 }
 

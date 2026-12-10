@@ -15,13 +15,13 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from audit_bootloader import (  # noqa: E402
     DEFAULT_ROBOT_SUITE,
-    _aggregate_auxiliary_verdict,
     _build_fuzz_audit_command,
     _compute_calibration_cache_key,
     _initial_state_child_command,
     _is_pass_verdict,
     _multi_component_campaign_robot_vars,
     _multi_component_verdict,
+    assemble_multi_component_verdict,
     _renode_cache_identity,
     _retained_audit_runs_dir,
     _run_initial_state_matrix,
@@ -30,14 +30,18 @@ from audit_bootloader import (  # noqa: E402
 )
 import yaml  # noqa: E402
 
-from audit_report import summarize_runtime_sweep  # noqa: E402
+from audit_report import (  # noqa: E402
+    assemble_audit_verdict,
+    ownership_plan_for_report,
+    summarize_runtime_sweep,
+)
 from fault_inject import FaultResult, classify_multi_component_outcome  # noqa: E402
 from fault_classification import (  # noqa: E402
     _effective_boot_result,
     result_issue_reasons,
 )
 from invariants import run_invariants  # noqa: E402
-from profile_loader import load_profile  # noqa: E402
+from profile_loader import ExpectConfig, load_profile  # noqa: E402
 from result_checks import annotate_result_checks  # noqa: E402
 from sweep import (  # noqa: E402
     _multi_component_issue_annotation,
@@ -494,44 +498,131 @@ def test_multi_component_verdict_excludes_ignored_fault_types(tmp_path: Path) ->
     )
 
 
-def test_state_fuzz_findings_affect_clean_profile_verdict() -> None:
-    verdict = _aggregate_auxiliary_verdict(
-        "PASS",
-        _profile(),
-        state_fuzz_results=[{"boot_outcome": "success", "finding": True}],
-        state_fuzz_summary={
-            "iterations_requested": 1,
-            "iterations_completed": 1,
-            "findings": 1,
+def test_multi_component_assembly_records_causes_and_applies_policies(tmp_path: Path) -> None:
+    profile = _load_multi_component_profile(tmp_path, {"should_find_issues": False})
+    plan = ownership_plan_for_report(getattr(profile, "ownership_plan", None))
+    clean = _multi_component_result(
+        profile,
+        {
+            "app_mcu": _component_rows([("w", "success", {})]),
+            "radio_coprocessor": _component_rows([("w", "success", {})]),
         },
-        fuzz_crash_results=None,
-        fuzz_crash_summary=None,
-        geometry_preflight=None,
     )
-    assert verdict.startswith("FAIL")
+    assert assemble_multi_component_verdict(clean, profile, ownership_plan=plan) == (
+        "PASS \u2014 whole-device layout not assessed",
+        [],
+    )
+    verdict, causes = assemble_multi_component_verdict(
+        clean, profile, require_complete_state_search=True, ownership_plan=plan
+    )
+    assert verdict == (
+        "FAIL \u2014 complete state-search policy: recovery_state_search is missing"
+        " (component app_mcu)"
+    )
+    assert causes == [
+        {
+            "id": "complete_state_search_policy",
+            "reason": "recovery_state_search is missing",
+            "component": "app_mcu",
+        }
+    ]
+
+    failing = _multi_component_result(
+        profile,
+        {
+            "app_mcu": _component_rows([("w", "no_boot", {}), ("w", "success", {})]),
+            "radio_coprocessor": _component_rows([("w", "success", {})]),
+        },
+    )
+    verdict, causes = assemble_multi_component_verdict(
+        failing,
+        profile,
+        fail_on_unclassified_findings=True,
+        authorization_review_analysis={"verdict": "INCONCLUSIVE", "findings": []},
+        ownership_plan=plan,
+    )
+    assert verdict == (
+        "FAIL \u2014 found 1 component issues"
+        "; authorization review evidence incomplete"
+    )
+    assert [cause["id"] for cause in causes] == [
+        "sweep_findings",
+        "unclassified_findings",
+        "authorization_review_incomplete",
+    ]
+
+    expecting = _load_multi_component_profile(tmp_path, {"should_find_issues": True})
+    verdict, causes = assemble_multi_component_verdict(
+        clean,
+        expecting,
+        authorization_review_analysis={"verdict": "INCONCLUSIVE", "findings": []},
+        ownership_plan=plan,
+    )
+    assert verdict == "INCONCLUSIVE \u2014 authorization review evidence incomplete"
+    assert [cause["id"] for cause in causes] == [
+        "expected_findings_missing",
+        "authorization_review_incomplete",
+    ]
+
+
+def _assembled_verdict(expect: ExpectConfig, *, bricks: int = 0, **inputs):
+    """Assemble a verdict the way the audit does, from a real sweep summary."""
+    rows = _component_rows(
+        [("w", "no_boot", {})] * bricks + [("w", "success", {})] * 2
+    )
+    summary = summarize_runtime_sweep(
+        rows,
+        total_writes=len(rows) - 1,
+        expected_fault_points=len(rows) - 1,
+        calibration_coverage={"status": "slot_activity", "reason": "ok"},
+    )
+    return assemble_audit_verdict(
+        summary,
+        expect,
+        ownership_plan=ownership_plan_for_report(None),
+        **inputs,
+    )
+
+
+_ONE_STATE_FUZZ_FINDING = {
+    "state_fuzz_results": [{"boot_outcome": "success", "finding": True}],
+    "state_fuzz_summary": {
+        "iterations_requested": 1,
+        "iterations_completed": 1,
+        "findings": 1,
+    },
+}
+
+
+def test_state_fuzz_findings_affect_clean_profile_verdict() -> None:
+    verdict, causes = _assembled_verdict(
+        ExpectConfig(should_find_issues=False), **_ONE_STATE_FUZZ_FINDING
+    )
+    assert verdict == "FAIL \u2014 auxiliary campaigns found 1 issues"
+    assert [cause["id"] for cause in causes] == ["auxiliary_findings"]
+    assert causes[0]["count"] == 1
+    assert causes[0]["campaigns"] == {"state_fuzz": 1}
 
 
 def test_state_fuzz_can_satisfy_expected_finding_policy() -> None:
-    verdict = _aggregate_auxiliary_verdict(
-        "FAIL — expected to find issues but found none",
-        _profile(should_find_issues=True),
-        state_fuzz_results=[{"boot_outcome": "success", "finding": True}],
-        state_fuzz_summary={
-            "iterations_requested": 1,
-            "iterations_completed": 1,
-            "findings": 1,
-        },
-        fuzz_crash_results=None,
-        fuzz_crash_summary=None,
-        geometry_preflight=None,
+    expect = ExpectConfig(should_find_issues=True)
+    assert _assembled_verdict(expect) == (
+        "FAIL \u2014 expected to find issues but found none",
+        [
+            {
+                "id": "expected_findings_missing",
+                "reason": "expected to find issues but found none",
+            }
+        ],
     )
-    assert verdict == "PASS"
+    verdict, causes = _assembled_verdict(expect, **_ONE_STATE_FUZZ_FINDING)
+    assert verdict == "PASS \u2014 whole-device layout not assessed"
+    assert causes == []
 
 
 def test_state_fuzz_infrastructure_error_cannot_satisfy_expected_findings() -> None:
-    verdict = _aggregate_auxiliary_verdict(
-        "FAIL — expected to find issues but found none",
-        _profile(should_find_issues=True),
+    verdict, causes = _assembled_verdict(
+        ExpectConfig(should_find_issues=True),
         state_fuzz_results=[{
             "boot_outcome": "success",
             "infrastructure_error": True,
@@ -544,36 +635,33 @@ def test_state_fuzz_infrastructure_error_cannot_satisfy_expected_findings() -> N
             "findings": 0,
             "infrastructure_errors": 1,
         },
-        fuzz_crash_results=None,
-        fuzz_crash_summary=None,
-        geometry_preflight=None,
     )
-    assert verdict.startswith("INCONCLUSIVE")
+    assert verdict == "INCONCLUSIVE \u2014 state-fuzz produced infrastructure errors"
+    assert [cause["id"] for cause in causes] == [
+        "expected_findings_missing",
+        "auxiliary_infrastructure",
+    ]
+    assert causes[1]["campaign"] == "state_fuzz"
 
 
 def test_fuzz_crash_requires_at_least_one_generated_regression() -> None:
-    verdict = _aggregate_auxiliary_verdict(
-        "PASS",
-        _profile(),
-        state_fuzz_results=None,
-        state_fuzz_summary=None,
+    verdict, causes = _assembled_verdict(
+        ExpectConfig(should_find_issues=False),
         fuzz_crash_results=[],
         fuzz_crash_summary={
             "generated_profiles": 0,
             "results": 0,
             "security_findings": 0,
         },
-        geometry_preflight=None,
     )
     assert verdict == "INCONCLUSIVE \u2014 fuzz-crash campaign generated no regressions"
+    assert [cause["id"] for cause in causes] == ["auxiliary_infrastructure"]
+    assert causes[0]["campaign"] == "fuzz_crash"
 
 
 def test_fuzz_crash_requires_successful_child_exit() -> None:
-    verdict = _aggregate_auxiliary_verdict(
-        "PASS",
-        _profile(),
-        state_fuzz_results=None,
-        state_fuzz_summary=None,
+    verdict, causes = _assembled_verdict(
+        ExpectConfig(should_find_issues=False),
         fuzz_crash_results=[{
             "returncode": 2,
             "verdict": "PASS",
@@ -584,22 +672,85 @@ def test_fuzz_crash_requires_successful_child_exit() -> None:
             "results": 1,
             "security_findings": 1,
         },
-        geometry_preflight=None,
     )
     assert verdict == "INCONCLUSIVE \u2014 fuzz-crash child exited with status 2"
+    assert [cause["id"] for cause in causes] == ["auxiliary_infrastructure"]
+
+
+def test_fuzz_crash_regression_that_does_not_pass_fails_the_verdict() -> None:
+    verdict, causes = _assembled_verdict(
+        ExpectConfig(should_find_issues=False),
+        fuzz_crash_results=[{
+            "returncode": 0,
+            "verdict": "FAIL \u2014 found 1 issue points",
+        }],
+        fuzz_crash_summary={
+            "generated_profiles": 1,
+            "results": 1,
+            "security_findings": 0,
+        },
+    )
+    assert verdict == (
+        "FAIL \u2014 fuzz-crash regression failed: FAIL \u2014 found 1 issue points"
+    )
+    assert [cause["id"] for cause in causes] == ["fuzz_crash_regression"]
 
 
 def test_geometry_mismatch_is_inconclusive() -> None:
-    verdict = _aggregate_auxiliary_verdict(
-        "PASS",
-        _profile(),
-        state_fuzz_results=None,
-        state_fuzz_summary=None,
-        fuzz_crash_results=None,
-        fuzz_crash_summary=None,
+    verdict, causes = _assembled_verdict(
+        ExpectConfig(should_find_issues=False),
         geometry_preflight={"status": "mismatch", "reason": "slot differs"},
     )
-    assert verdict.startswith("INCONCLUSIVE")
+    assert verdict == "INCONCLUSIVE \u2014 geometry preflight mismatch: slot differs"
+    assert causes == [
+        {
+            "id": "geometry_preflight",
+            "reason": "geometry preflight mismatch: slot differs",
+        }
+    ]
+
+
+def test_incomplete_check_keeps_later_campaign_causes_without_changing_the_text() -> None:
+    """The first incomplete check heads the verdict; every other source is still listed."""
+    verdict, causes = _assembled_verdict(
+        ExpectConfig(should_find_issues=False),
+        geometry_preflight={"status": "mismatch", "reason": "slot differs"},
+        **_ONE_STATE_FUZZ_FINDING,
+    )
+    assert verdict == "INCONCLUSIVE \u2014 geometry preflight mismatch: slot differs"
+    assert [cause["id"] for cause in causes] == [
+        "geometry_preflight",
+        "auxiliary_findings",
+    ]
+
+
+def test_sweep_findings_keep_the_verdict_and_gain_each_auxiliary_note() -> None:
+    verdict, causes = _assembled_verdict(
+        ExpectConfig(should_find_issues=False),
+        bricks=3,
+        geometry_preflight={"status": "mismatch", "reason": "slot differs"},
+        terminal_error_summary={
+            "candidates": 1,
+            "unresolved_candidates": [],
+            "infrastructure_errors": [],
+            "results": [{"finding": "TERMINAL_ERROR_PATH_ESCAPED"}],
+            "findings": [{"finding": "TERMINAL_ERROR_PATH_ESCAPED"}],
+        },
+        **_ONE_STATE_FUZZ_FINDING,
+    )
+    assert verdict == (
+        "FAIL \u2014 found 3 issue points (3 boot mismatches, 0 semantic, 0 invariant)"
+        "; geometry preflight mismatch: slot differs"
+        "; auxiliary campaigns found 1 issues"
+        "; terminal-error path escaped"
+    )
+    assert [cause["id"] for cause in causes] == [
+        "sweep_findings",
+        "geometry_preflight",
+        "auxiliary_findings",
+        "terminal_error",
+    ]
+    assert causes[0]["issue_points"] == 3
 
 
 def test_initial_state_child_command_replaces_parent_output(monkeypatch, tmp_path) -> None:

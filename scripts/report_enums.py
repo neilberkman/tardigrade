@@ -38,6 +38,46 @@ SECURITY_AGGREGATE_STATUSES = (
     "INCONCLUSIVE",
 )
 
+# Identifiers of ``summary.verdict_causes`` entries: one per independent
+# source that can keep a verdict from being PASS.  An identifier never covers
+# both a finding and an incomplete or failed check.
+VERDICT_CAUSES = (
+    # Main sweep, multi-fault and partial-staging campaigns.
+    "expected_points_mismatch",
+    "fault_kind_coverage",
+    "infrastructure",
+    "trace_replay_cross_check",
+    "coverage_incomplete",
+    "no_points_executed",
+    "per_mode_expectations",
+    "snapshot_verification",
+    "calibration_coverage",
+    "control_checks",
+    "clean_control",
+    "expected_findings_missing",
+    "required_issue_reason_missing",
+    "sweep_findings",
+    # Command-line policies.
+    "unclassified_findings",
+    "complete_state_search_policy",
+    # Preflight and auxiliary campaigns.
+    "geometry_preflight",
+    "auxiliary_infrastructure",
+    "auxiliary_findings",
+    "fuzz_crash_regression",
+    "terminal_error_infrastructure",
+    "terminal_error",
+    "authorization_review_incomplete",
+    "authorization_review",
+    # Chain corpus.
+    "chain_corpus_refusal",
+    "chain_corpus_policy",
+    # Multi-component audits.
+    "component_results",
+    # tardigrade report --rejudge.
+    "verdict_input_missing",
+)
+
 # ---------------------------------------------------------------------------
 # Result-row field enums (item 306)
 # ---------------------------------------------------------------------------

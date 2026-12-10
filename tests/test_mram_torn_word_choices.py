@@ -16,7 +16,11 @@ RUNTIME = SCRIPTS / "run_runtime_fault_sweep.py"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from audit_report import compute_verdict, summarize_runtime_sweep  # noqa: E402
+from audit_report import (  # noqa: E402
+    assemble_audit_verdict,
+    compute_verdict,
+    summarize_runtime_sweep,
+)
 from point_counts import (  # noqa: E402
     merge_point_counts,
     render_point_counts_markdown,
@@ -476,6 +480,11 @@ def test_per_mode_counts_and_judged_coverage_fail_closed(tmp_path: Path) -> None
     assert "uncorrectable / single-cut erase" in summary["per_mode_coverage_error"]
     assert "programmed / single-cut erase" not in summary["per_mode_coverage_error"]
     assert "uncorrectable" in compute_verdict(summary, profile.expect)
+    _assembled, causes = assemble_audit_verdict(summary, profile.expect)
+    assert [(cause["id"], cause.get("kind")) for cause in causes] == [
+        ("fault_kind_coverage", "per_mode_coverage")
+    ]
+    assert causes[0]["reason"] == summary["per_mode_coverage_error"]
     for kind in ("single_cut_program", "single_cut_erase"):
         row = summary["point_counts"]["kinds"][kind]
         assert sum(
@@ -515,6 +524,13 @@ def test_findings_can_be_required_for_every_or_selected_mode(tmp_path: Path) -> 
     )
     verdict = compute_verdict(summary, all_profile.expect)
     assert "programmed" in verdict and "uncorrectable" in verdict
+    _assembled, causes = assemble_audit_verdict(summary, all_profile.expect)
+    assert causes == [
+        {
+            "id": "per_mode_expectations",
+            "reason": summary["per_mode_findings_error"],
+        }
+    ]
 
     selected_profile = _mode_policy_profile(
         tmp_path, findings_per_mode="[untouched]"

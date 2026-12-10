@@ -58,11 +58,39 @@ When a re-evaluated `success_criteria` check flips a passing row to fail,
 updates to `memory_checks_unmet` (for `memory_checks`-only failures) or
 `criteria_unmet` (for other criteria such as `marker_value`, `vtor_in_slot`, or
 `pc_in_slot`). The output JSON writes the same verdict and summary fields as an
-audit (`verdict`, `summary.verdict_status`, `summary.unclassified_findings`,
+audit (`verdict`, `summary.verdict_status`, `summary.verdict_causes`,
+`summary.unclassified_findings`,
 `summary.runtime_sweep.point_counts.sources`, `compatibility_field_scopes`,
 `issue_points`, `unclassified_findings`, and `known_finding_counts` when
 `known_findings` is configured), prints the rejudged verdict line to stdout, and
 exits `0` when the verdict starts with `PASS` or `1` when it does not.
+
+The audit and `--rejudge` assemble the verdict with one function
+(`assemble_audit_verdict` in `scripts/audit_report.py`), and every input of
+that function is stored in the report: the sweep rows, the multi-fault and
+partial-staging summaries, `summary.state_fuzz` with `state_fuzz_results`,
+`summary.fuzz_crash` with `fuzz_crash_results`, `summary.geometry_preflight`,
+`summary.terminal_error_campaign`, `authorization_review_analysis`,
+`summary.chain_corpus` (`refused` and `policy_failure`), and the policy
+options the audit ran with (`execution.fail_on_unclassified_findings`,
+`execution.require_complete_state_search`, `execution.allow_empty_corpus`,
+`execution.allow_deferred_corpus_replay`, `execution.require_expected_points`).
+Rejudging a report with its own profile therefore gives the verdict the audit
+printed, including one decided by an auxiliary campaign, the terminal-error
+campaign, the authorization review or the chain corpus. A policy the audit ran
+with stays in force without being repeated; an option on the `--rejudge`
+command line adds a policy.
+
+When a saved report does not record an input, `--rejudge` does not assume the
+check passed. The verdict is `INCONCLUSIVE — cannot re-evaluate <field>
+(<why>)`, or that note is appended to a failing verdict, and
+`summary.verdict_causes` carries a `verdict_input_missing` entry naming the
+fields. This applies to a report whose `summary.state_fuzz` or
+`summary.fuzz_crash` lacks its result rows, to a profile that declares
+`terminal_error_paths` or `authorization_review` when the report holds no
+campaign summary or analysis, and to a shard report written before
+`summary.chain_corpus.policy_failure` was recorded for shard replay. Rejudging
+the rejudged report keeps the entry.
 If any evaluated row lacks the evidence required by an enabled check (for
 example, a row stripped of `signals`), `--rejudge` refuses with exit status `2`
 naming the row and the missing field.

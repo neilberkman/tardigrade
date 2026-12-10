@@ -227,7 +227,10 @@ Every replay policy refusal (`error_on_regression`, `error_on_different_failure`
 policy failure leaves the target corpus file unchanged, writes the candidate
 corpus to `<corpus_stem>.rejected.yaml`, and sets
 `summary.chain_corpus.policy_failure` (joined refusal reasons) and
-`summary.chain_corpus.rejected_update` (rejected file basename).
+`summary.chain_corpus.rejected_update` (rejected file basename). A shard audit
+that replays the corpus sets `summary.chain_corpus.policy_failure` to the same
+joined string when a policy gate fails, so the shard's `FAIL — chain corpus
+...` verdict can be reproduced from its report.
 
 Update-summary counters (`summary.chain_corpus.summary` and `merge_summary`):
 `known_failing`, `fixed`, `regressed`, `new`, `not_found`, `incomplete`,

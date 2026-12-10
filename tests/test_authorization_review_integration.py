@@ -19,6 +19,7 @@ if str(SCRIPTS) not in sys.path:
 
 import audit_bootloader  # noqa: E402
 import profile_loader  # noqa: E402
+from tardigrade import cli  # noqa: E402
 from authorization_review_analyzer import (  # noqa: E402
     analyze_authorization_review,
     authorization_review_model_digest,
@@ -193,6 +194,16 @@ def test_profile_info_serializes_authorization_review_analysis(tmp_path, monkeyp
     assert info["authorization_review_analysis"]["verdict"] == "INCONCLUSIVE"
 
 
+def _booted_signals() -> dict:
+    return {
+        "vtor": "0x10000000",
+        "vtor_ok": True,
+        "image_hash_match": "matched",
+        "matched_image": "staging",
+        "expectations_met": True,
+    }
+
+
 @pytest.fixture
 def cheap_audit(monkeypatch):
     """Stub the unrelated runtime campaign while retaining CLI/report wiring."""
@@ -208,8 +219,8 @@ def cheap_audit(monkeypatch):
         audit_bootloader,
         "build_fault_plan",
         lambda **kwargs: SimpleNamespace(
-            fault_points=[],
-            fault_types_list=[],
+            fault_points=[0],
+            fault_types_list=["w"],
             heuristic_summary={},
             swap_progress_summary=None,
             security_state_erase_summary=None,
@@ -219,12 +230,25 @@ def cheap_audit(monkeypatch):
     monkeypatch.setattr(
         audit_bootloader,
         "run_runtime_sweep",
-        lambda **kwargs: [{
-            "is_control": True,
-            "fault_injected": False,
-            "boot_outcome": "success",
-            "boot_slot": "exec",
-        }],
+        lambda **kwargs: [
+            {
+                "is_control": True,
+                "fault_injected": False,
+                "boot_outcome": "success",
+                "boot_slot": "exec",
+                "signals": _booted_signals(),
+            },
+            {
+                "is_control": False,
+                "fault_at": 0,
+                "fault_requested": 0,
+                "fault_type": "w",
+                "fault_injected": True,
+                "boot_outcome": "success",
+                "boot_slot": "exec",
+                "signals": _booted_signals(),
+            },
+        ],
     )
     monkeypatch.setattr(audit_bootloader, "annotate_clean_trace", lambda *args, **kwargs: None)
     monkeypatch.setattr(audit_bootloader, "summarize_calibration_coverage", lambda *args, **kwargs: {})
@@ -232,7 +256,6 @@ def cheap_audit(monkeypatch):
     monkeypatch.setattr(audit_bootloader, "validate_runtime_findings", lambda *args, **kwargs: None)
     monkeypatch.setattr(audit_bootloader, "report_skip_reasons", lambda *args, **kwargs: None)
     monkeypatch.setattr(audit_bootloader, "run_multi_fault_phase", lambda **kwargs: audit_bootloader.MultiFaultPhaseResult())
-    monkeypatch.setattr(audit_bootloader, "compute_verdict", lambda *args, **kwargs: "PASS")
     monkeypatch.setattr(audit_bootloader, "git_metadata", lambda *args, **kwargs: {})
 
 
@@ -287,6 +310,23 @@ def test_audit_cli_propagates_authorization_verdict_to_exit_and_json(
     out = capsys.readouterr().out
     assert f"Verdict: {expected_verdict}" in out
     assert str(output_path) in out
+
+    # The saved report carries the analysis, so rejudging it gives the verdict
+    # the audit printed.
+    rejudged_path = tmp_path / "rejudged.json"
+    rejudge_exit = cli.main([
+        "report", "--rejudge", "--profile", str(profile_path),
+        "--repo-root", str(ROOT), str(output_path), "--output", str(rejudged_path),
+    ])
+    rejudged = json.loads(rejudged_path.read_text(encoding="utf-8"))
+    assert rejudged["verdict"] == expected_verdict
+    assert rejudged["summary"]["verdict_causes"] == payload["summary"]["verdict_causes"]
+    assert [cause["id"] for cause in rejudged["summary"]["verdict_causes"]] == {
+        "PASS": [],
+        "FAIL": ["authorization_review"],
+        "INCONCLUSIVE": ["authorization_review_incomplete"],
+    }[expected_analysis]
+    assert rejudge_exit == (0 if expected_analysis == "PASS" else 1)
 
 
 def test_authorization_html_renders_semantic_findings_and_infrastructure_status():
