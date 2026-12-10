@@ -502,7 +502,12 @@ different output directories remain compatible for `--siblings` publication.
 infrastructure/policy-`failed`, malformed, tampered, and legacy deltas are refused before any output
 corpus is replaced; `failed_findings` deltas (shards that failed strictly on
 findings) contribute exploration discoveries only (their replay updates are not
-applied).
+applied). What such a shard replayed is still checked with the other deltas:
+a completed replay row that disagrees with another shard's row for the same
+entry is refused `conflicting_final_replay_rows`, and the replay listing
+(`complete_replay_listing`) and the replay policies (`error_on_not_found`,
+`error_on_deferred`, `error_on_approximate`) read the replay records the shard
+wrote.
 All supplied deltas must identify the same firmware and effective campaign,
 use unique in-range shard indexes, agree on the shard count, and match the
 configured count and replay-shard assignment. A structured `--summary` is
