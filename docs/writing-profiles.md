@@ -1647,6 +1647,11 @@ pass. A controller-only `nvm_ctrl` backend cannot provide this trace; select
 its direct NVMemory peripheral when available, or use an exhaustive sweep
 bounded with `--fault-step`.
 
+The [MRAM trace planning example](../examples/heuristic_mram_trace/README.md)
+uses the direct trace for heuristic selection even with `--quick`. Its
+controller-only profile uses a bounded exhaustive sweep and both profiles
+declare the synthetic handoff's expected control outcome.
+
 Calibration coverage can also consume the direct NVMemory backend's exact MRAM
 program trace. Each event carries an absolute address and program width, so a
 program crossing slot-data, trailer, declared-metadata, or outside-slot
