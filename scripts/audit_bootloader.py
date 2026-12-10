@@ -515,7 +515,7 @@ def _calibration_point_coverage(
     if (
         quick
         and has_direct_program_plan
-        and not bool(profile.fault_sweep.quick_use_heuristic)
+        and not (bool(profile.fault_sweep.quick_use_heuristic) and heuristic_used)
     ):
         program_representation.append("quick")
     erase_representation: List[str] = []
@@ -523,7 +523,7 @@ def _calibration_point_coverage(
         erase_representation.append("distinct_states")
     if (
         quick
-        and not bool(profile.fault_sweep.quick_use_heuristic)
+        and not (bool(profile.fault_sweep.quick_use_heuristic) and heuristic_used)
         and planned_base_codes.intersection({"e", "a"})
     ):
         erase_representation.append("quick")

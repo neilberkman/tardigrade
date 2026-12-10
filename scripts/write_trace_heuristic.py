@@ -499,6 +499,13 @@ def classify_trace(
         tier2_selected = tier2_selected & selected
 
     result = sorted(selected)
+    shared_core: Set[int] = set(tier0 | tier1 | tier2_selected)
+    if first_fp is not None:
+        shared_core.add(first_fp)
+    if last_fp is not None:
+        shared_core.add(last_fp)
+    shared_core &= selected
+    shard_exclusive: Set[int] = selected - shared_core
 
     if return_details:
         return {
@@ -507,6 +514,8 @@ def classify_trace(
             "tier1": tier1,
             "tier2_selected": tier2_selected,
             "tier3_selected": tier3_selected,
+            "shared_core": shared_core,
+            "shard_exclusive": shard_exclusive,
             "tier2_total": len(tier2),
             "tier3_total": len(tier3_trace_indices),
             "discontinuity_count": discontinuity_count,
@@ -591,6 +600,15 @@ def summarize_classification(
         result["tier2_total"] = tier_details["tier2_total"]
         result["tier3_total"] = tier_details["tier3_total"]
         result["discontinuity_count"] = tier_details["discontinuity_count"]
-        result["heuristic_config"] = tier_details["heuristic_config"]
+        heuristic_cfg = tier_details["heuristic_config"]
+        result["heuristic_config"] = heuristic_cfg
+        if int(heuristic_cfg.get("shard_count", 1) or 1) > 1:
+            shared_core = tier_details.get("shared_core")
+            shard_exclusive = tier_details.get("shard_exclusive")
+            if shared_core is not None:
+                result["shared_core_count"] = len(shared_core)
+            if shard_exclusive is not None:
+                result["shard_exclusive_count"] = len(shard_exclusive)
+            result["sharding_scope"] = "tier3_only_shared_core"
 
     return result

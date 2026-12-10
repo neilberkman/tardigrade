@@ -1053,6 +1053,7 @@ def build_fault_plan(
         and fault_step == 1
         and heuristic_requested
     )
+    effective_quick_use_heuristic = bool(quick_use_heuristic and use_heuristic)
 
     if distinct_states_requested:
         can_reuse_distinct = (
@@ -1292,17 +1293,60 @@ def build_fault_plan(
                 tier_details=classification,
             )
             if not point_ids_only:
+                shard_note = ""
+                if heuristic_summary.get("shared_core_count") is not None:
+                    h_cfg = heuristic_summary.get("heuristic_config") or {}
+                    shard_note = (
+                        " Shared core across all {} shards: {} points; "
+                        "shard-exclusive tier-3: {}."
+                    ).format(
+                        int(h_cfg.get("shard_count", 1) or 1),
+                        heuristic_summary["shared_core_count"],
+                        heuristic_summary.get("shard_exclusive_count", 0),
+                    )
                 print(
                     "Heuristic: {} fault points from {} writes (reduction {:.1f}x). "
-                    "Trailer writes: {}.".format(
+                    "Trailer writes: {}.{}".format(
                         heuristic_summary["selected_fault_points"],
                         heuristic_summary["total_writes"],
                         1.0 / max(heuristic_summary["reduction_ratio"], 0.001),
                         heuristic_summary["trailer_writes"],
+                        shard_note,
                     ),
                     file=sys.stderr,
                 )
     else:
+        if (
+            not point_ids_only
+            and heuristic_requested
+            and not trace_available
+            and max_writes > 0
+            and fault_start is None
+            and fault_end is None
+            and fault_step == 1
+            and (not quick or quick_use_heuristic)
+        ):
+            backend_name = (
+                calibration.backend_name
+                or getattr(profile, "flash_backend", None)
+                or "unknown"
+            )
+            if quick and quick_use_heuristic:
+                print(
+                    "Note: quick_use_heuristic is enabled, but backend {!r} did not "
+                    "supply an address-bearing calibration write trace; applying "
+                    "--quick three-point reduction.".format(backend_name),
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    "Note: default heuristic sweep could not run because backend {!r} "
+                    "did not supply an address-bearing calibration write trace; "
+                    "falling back to every-write sweep ({} writes).".format(
+                        backend_name, max_writes
+                    ),
+                    file=sys.stderr,
+                )
         if max_writes > 0:
             step = max(1, fault_step)
             fp_start = fault_start if fault_start is not None else 0
@@ -1346,7 +1390,7 @@ def build_fault_plan(
             pre_sample_strategy = "heuristic"
             pre_sample_write_points = tuple(int(p) for p in fault_points)
 
-    if quick and not quick_use_heuristic:
+    if quick and not effective_quick_use_heuristic:
         fault_points = quick_subset_with_pins(fault_points, "program")
     if max_cuts is not None and len(fault_points) > max_cuts:
         fault_points = [
@@ -1493,7 +1537,7 @@ def build_fault_plan(
                     swap_fps,
                     source=summary_source,
                 )
-                if quick and not quick_use_heuristic:
+                if quick and not effective_quick_use_heuristic:
                     swap_fps = quick_subset(swap_fps)
                 if distinct_states_requested:
                     if not include_power_loss:
@@ -1537,7 +1581,7 @@ def build_fault_plan(
                     swap_fps,
                     source="erase_trace",
                 )
-                if quick and not quick_use_heuristic:
+                if quick and not effective_quick_use_heuristic:
                     swap_fps = quick_subset(swap_fps)
                 if distinct_states_requested and not include_power_loss:
                     combined.extend(
@@ -1580,7 +1624,7 @@ def build_fault_plan(
                     fault_start=fault_start,
                     fault_end=fault_end,
                 )
-            if quick and not quick_use_heuristic:
+            if quick and not effective_quick_use_heuristic:
                 erase_fps = quick_subset_with_pins(erase_fps, "erase")
             if max_cuts is not None and len(erase_fps) > max_cuts:
                 erase_fps = [
@@ -1623,7 +1667,7 @@ def build_fault_plan(
         clustered_bit_count = 0
         if include_bit_corruption:
             bit_fps = list(fault_points)
-            if quick and not quick_use_heuristic:
+            if quick and not effective_quick_use_heuristic:
                 bit_fps = quick_subset(bit_fps)
 
             combined.extend((bp, 'b') for bp in bit_fps)
@@ -1653,7 +1697,7 @@ def build_fault_plan(
         silent_count = 0
         if include_silent_write_failure:
             silent_fps = list(fault_points)
-            if quick and not quick_use_heuristic:
+            if quick and not effective_quick_use_heuristic:
                 silent_fps = quick_subset(silent_fps)
             combined.extend((sp, 's') for sp in silent_fps)
             silent_count = len(silent_fps)
@@ -1661,7 +1705,7 @@ def build_fault_plan(
         driver_error_count = 0
         if include_driver_error:
             driver_error_fps = list(fault_points)
-            if quick and not quick_use_heuristic:
+            if quick and not effective_quick_use_heuristic:
                 driver_error_fps = quick_subset(driver_error_fps)
             combined.extend((gp, 'g') for gp in driver_error_fps)
             driver_error_count = len(driver_error_fps)
@@ -1669,7 +1713,7 @@ def build_fault_plan(
         rc_injection_count = 0
         if include_rc_injection:
             rc_injection_fps = list(fault_points)
-            if quick and not quick_use_heuristic:
+            if quick and not effective_quick_use_heuristic:
                 rc_injection_fps = quick_subset(rc_injection_fps)
             combined.extend((xp, 'x') for xp in rc_injection_fps)
             rc_injection_count = len(rc_injection_fps)
@@ -1677,7 +1721,7 @@ def build_fault_plan(
         disturb_count = 0
         if include_write_disturb:
             disturb_fps = list(fault_points)
-            if quick and not quick_use_heuristic:
+            if quick and not effective_quick_use_heuristic:
                 disturb_fps = quick_subset(disturb_fps)
             combined.extend((dp, 'd') for dp in disturb_fps)
             disturb_count = len(disturb_fps)
@@ -1685,7 +1729,7 @@ def build_fault_plan(
         wear_count = 0
         if include_wear_leveling:
             wear_fps = list(fault_points)
-            if quick and not quick_use_heuristic:
+            if quick and not effective_quick_use_heuristic:
                 wear_fps = quick_subset(wear_fps)
             combined.extend((wp, 'l') for wp in wear_fps)
             wear_count = len(wear_fps)
@@ -1693,7 +1737,7 @@ def build_fault_plan(
         rejection_count = 0
         if include_write_rejection:
             rejection_fps = list(fault_points)
-            if quick and not quick_use_heuristic:
+            if quick and not effective_quick_use_heuristic:
                 rejection_fps = quick_subset(rejection_fps)
             combined.extend((rp, 'r') for rp in rejection_fps)
             rejection_count = len(rejection_fps)
@@ -1703,7 +1747,7 @@ def build_fault_plan(
             timed_reset_fps = list(fault_points)
             if not timed_reset_fps:
                 timed_reset_fps = [0]
-            if quick and not quick_use_heuristic:
+            if quick and not effective_quick_use_heuristic:
                 timed_reset_fps = quick_subset(timed_reset_fps)
             combined.extend((tp, 't') for tp in timed_reset_fps)
             timed_reset_count = len(timed_reset_fps)
@@ -1711,7 +1755,7 @@ def build_fault_plan(
         read_flip_count = 0
         if include_read_bit_flip:
             read_flip_fps = list(fault_points)
-            if quick and not quick_use_heuristic:
+            if quick and not effective_quick_use_heuristic:
                 read_flip_fps = quick_subset(read_flip_fps)
             combined.extend((fp, 'f') for fp in read_flip_fps)
             read_flip_count = len(read_flip_fps)
@@ -1719,7 +1763,7 @@ def build_fault_plan(
         command_drop_count = 0
         if include_command_drop:
             command_drop_fps = list(fault_points)
-            if quick and not quick_use_heuristic:
+            if quick and not effective_quick_use_heuristic:
                 command_drop_fps = quick_subset(command_drop_fps)
             combined.extend((fp, 'k') for fp in command_drop_fps)
             command_drop_count = len(command_drop_fps)
@@ -1734,7 +1778,7 @@ def build_fault_plan(
                 fault_start=fault_start,
                 fault_end=fault_end,
             )
-            if quick and not quick_use_heuristic:
+            if quick and not effective_quick_use_heuristic:
                 i2c_fps = quick_subset(i2c_fps)
             for i2c_ft in i2c_fault_types:
                 i2c_code = FAULT_TYPE_NAME_TO_CODE[i2c_ft]
@@ -1751,7 +1795,7 @@ def build_fault_plan(
                 fault_start=fault_start,
                 fault_end=fault_end,
             )
-            if quick and not quick_use_heuristic:
+            if quick and not effective_quick_use_heuristic:
                 otp_fps = quick_subset(otp_fps)
             for otp_ft in otp_fault_types:
                 otp_code = FAULT_TYPE_NAME_TO_CODE[otp_ft]
@@ -1869,7 +1913,7 @@ def build_fault_plan(
                     skip_ranges.append(region_skip_addrs)
                 if (
                     quick
-                    and not quick_use_heuristic
+                    and not effective_quick_use_heuristic
                     and fault_step == 1
                     and fault_start is None
                     and fault_end is None
@@ -1890,7 +1934,7 @@ def build_fault_plan(
                         fault_start=fault_start,
                         fault_end=fault_end,
                     )
-                    if quick and not quick_use_heuristic:
+                    if quick and not effective_quick_use_heuristic:
                         skip_addrs = quick_subset(skip_addrs)
                 for addr in skip_addrs:
                     combined.append((addr, "i:0x{:X}".format(addr)))
@@ -1938,7 +1982,7 @@ def build_fault_plan(
                     fault_start=fault_start,
                     fault_end=fault_end,
                 )
-                if quick and not quick_use_heuristic:
+                if quick and not effective_quick_use_heuristic:
                     mf_fps = quick_subset(mf_fps)
                 for mf_fp in mf_fps:
                     for mf_name in mf_types:
@@ -1967,7 +2011,7 @@ def build_fault_plan(
                 fault_start=fault_start,
                 fault_end=fault_end,
             )
-            if quick and not quick_use_heuristic:
+            if quick and not effective_quick_use_heuristic:
                 hook_fps = quick_subset(hook_fps)
             for hf_fp in hook_fps:
                 for hf_code in hf_types:
@@ -1991,7 +2035,7 @@ def build_fault_plan(
                 fault_start=fault_start,
                 fault_end=fault_end,
             )
-            if quick and not quick_use_heuristic:
+            if quick and not effective_quick_use_heuristic:
                 cc_fps = quick_subset(cc_fps)
             for cc_fp in cc_fps:
                 for cc_code in cc_types:
@@ -2135,7 +2179,7 @@ def build_fault_plan(
                             phase2_count += 1
             elif p2_write_codes:
                 p2_range = list(range(0, p2_max))
-                if quick and not quick_use_heuristic:
+                if quick and not effective_quick_use_heuristic:
                     p2_range = quick_subset(p2_range)
                 p1_representatives = []
                 if "w" in p2_first_codes:
@@ -2143,7 +2187,7 @@ def build_fault_plan(
                         p1_representatives.extend(
                             (fp, "w") for fp in fault_points
                         )
-                    elif quick_use_heuristic:
+                    elif effective_quick_use_heuristic:
                         p1_representatives.extend(
                             (fp, "w") for fp, _ in write_fps
                         )
@@ -2166,7 +2210,7 @@ def build_fault_plan(
                             fault_end=fault_end,
                         )
                     if distinct_states_requested and (
-                        not quick or quick_use_heuristic
+                        not quick or effective_quick_use_heuristic
                     ):
                         p1_representatives.extend(
                             (fp, "e") for fp in erase_first_points
@@ -2188,7 +2232,7 @@ def build_fault_plan(
                 if p2_first_codes == ["w"]:
                     # Preserve the historical timed-reset grid exactly.
                     timed_p1_fps = list(fault_points) if fault_points else [0]
-                    if quick_use_heuristic:
+                    if effective_quick_use_heuristic:
                         timed_p1_reps = [(fp, "t") for fp in timed_p1_fps]
                     else:
                         timed_p1_reps = [
@@ -2216,7 +2260,7 @@ def build_fault_plan(
                             )
                         )
                 timed_p2_range = list(range(0, p2_max))
-                if quick and not quick_use_heuristic:
+                if quick and not effective_quick_use_heuristic:
                     timed_p2_range = quick_subset(timed_p2_range)
                 for p1_fp, p1_code in timed_p1_reps:
                     for p2_fp in timed_p2_range:
