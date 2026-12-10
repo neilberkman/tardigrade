@@ -1622,6 +1622,19 @@ or a `Changelog: none` line in the PR description or commit message).
   then reaches success and enters its deliberate crash handler, classifies as
   `hard_fault` with `earlier_fault_not_suppressed: true` again instead of
   `success` with `post_success_fault_suppressed: true`.
+- A failing follow-up boot cycle is no longer dropped when the row's effective
+  boot passes (`result_recovered_after_failure`, `_effective_boot_result` in
+  `scripts/fault_classification.py`; `scripts/result_checks.py`). Any
+  concrete failure on a cycle other than the effective one raises the
+  `recovered_after_failure` issue reason whatever its position, so
+  `[success, hard_fault, success]` (`oscillating`) and
+  `[success, no_boot, success, success]` (`converged`) are issue points like
+  `[hard_fault, success]`; `multi_boot_analysis.status` labels are unchanged.
+  `allow_followup_timeout: true` excuses only the timed-out cycle:
+  `[success, hard_fault, timeout]` is an issue point, and
+  `[success, timeout, hard_fault]` reports `effective_outcome: hard_fault`.
+  A `rollback_converged` row with a crashed cycle is an issue point too;
+  slot or image changes without a failing cycle are not.
 - `known_findings` classes whose only matcher is empty no longer load
   (`_parse_known_findings` in `scripts/profile_loader.py`). An empty or `null`
   `fault_class` / `fault_classes`, `boot_outcomes` or `cut_index_ranges` is a

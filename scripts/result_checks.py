@@ -18,6 +18,7 @@ from fault_classification import (
     _effective_boot_cycle_is_final,
     _effective_boot_result,
     _effective_boot_signals,
+    _final_failure_after_tolerated_timeout,
 )
 from fault_inject import FaultResult, decode_multi_fault_sequence
 from fault_types import operation_kind_for_fault_type
@@ -577,11 +578,19 @@ def _finalize_result_status(
         if allow_followup_timeout:
             result["followup_timeout_tolerated"] = True
             result["status"] = "cut_and_judged"
-            result["effective_outcome"] = (
-                "checks_failed"
-                if initial_effective_outcome == "success" and failed_checks
-                else initial_effective_outcome
-            )
+            # The opt-in excuses the timed-out cycle only: a concrete failure
+            # on the last cycle is still the row's outcome.
+            later_failure = _final_failure_after_tolerated_timeout(result)
+            if later_failure is not None:
+                result["effective_outcome"] = (
+                    str(later_failure[0] or "").strip().lower()
+                )
+            else:
+                result["effective_outcome"] = (
+                    "checks_failed"
+                    if initial_effective_outcome == "success" and failed_checks
+                    else initial_effective_outcome
+                )
             if result.get("error_kind") == "followup_timeout":
                 result.pop("error_kind", None)
         else:
