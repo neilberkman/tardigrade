@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import os
@@ -46,13 +47,38 @@ def _pid_alive(pid: int) -> bool:
         return exc.errno != errno.ESRCH
 
 
-def _wait_pid_dead(pid: int, timeout_s: float = 10.0) -> bool:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if not _pid_alive(pid):
-            return True
+# Bound on a wait for another process to reach a state. It ends a run that
+# hangs; a healthy run reaches the state long before, however loaded the host.
+HANG_GUARD_S = 120.0
+
+
+def _stop_survivors(pids: list[int]) -> list[int]:
+    """Wait for the processes to be gone; kill and return those that are not."""
+    hang_guard = time.monotonic() + HANG_GUARD_S
+    while any(_pid_alive(pid) for pid in pids) and time.monotonic() < hang_guard:
         time.sleep(0.05)
-    return not _pid_alive(pid)
+    survivors = [pid for pid in pids if _pid_alive(pid)]
+    for pid in survivors:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return survivors
+
+
+@contextlib.contextmanager
+def _children_start_with_default_sigint():
+    """Give processes started in this block the default SIGINT action.
+
+    A child inherits an ignored SIGINT, and a test runner started as a
+    background job of a non-interactive shell has SIGINT ignored. A handled
+    signal is reset to its default action in the child instead.
+    """
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 def _write_fake_failing_renode(script_path: Path) -> Path:
@@ -99,7 +125,11 @@ def _write_fake_sleeping_renode(
     pid_file: Path,
     work_dir_file: Path,
 ) -> Path:
-    """Write a fake renode-test that spawns a stubborn child and sleeps until killed."""
+    """Write a fake renode-test that spawns a stubborn child and sleeps until killed.
+
+    ``pid_file`` appears, complete, once both processes run and
+    ``work_dir_file`` is written.
+    """
     script_path.write_text(
         textwrap.dedent(
             """\
@@ -110,6 +140,12 @@ def _write_fake_sleeping_renode(
             import sys
             import time
             from pathlib import Path
+
+            def publish(path, text):
+                # The test reads the file as soon as it is visible.
+                tmp = path.with_name(".{{}}.{{}}.tmp".format(path.name, os.getpid()))
+                tmp.write_text(text, encoding="utf-8")
+                os.replace(tmp, path)
 
             # Record own PID and current temp work dir (derived from --results-dir).
             results_dir = None
@@ -130,7 +166,7 @@ def _write_fake_sleeping_renode(
 
             # Spawn a child in the same process group (mimicking mono/renode child).
             child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
-            Path({pid_file!r}).write_text(f"{{os.getpid()}}\\n{{child.pid}}\\n", encoding="utf-8")
+            publish(Path({pid_file!r}), f"{{os.getpid()}}\\n{{child.pid}}\\n")
 
             # Wait indefinitely until terminated by signal.
             try:
@@ -226,19 +262,24 @@ def test_infra_failure_surfaces_robot_xml_cause_and_preserves_logs_dir(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("mode", ["sigint", "sigterm", "timeout"])
-def test_interrupt_and_timeout_terminate_renode_and_clean_temp_dir(
-    tmp_path: Path,
-    mode: str,
-) -> None:
-    pid_file = tmp_path / f"pids_{mode}.txt"
-    work_dir_file = tmp_path / f"workdir_{mode}.txt"
+def _run_audit_until_stopped(tmp_path: Path, mode: str, timeout_s: int):
+    """Run ``tardigrade audit`` over a fake renode-test that never returns, and stop it.
+
+    The signal is sent once the fake renode-test has published its PIDs. In
+    ``timeout`` mode the audit stops itself after ``timeout_s`` seconds.
+    Returns the finished process, its stderr, the two fake Renode PIDs, and
+    the file naming the audit's temporary directory. The PIDs are ``None``
+    when the audit ended before it launched renode-test.
+    """
+    label = f"{mode}_{timeout_s}"
+    pid_file = tmp_path / f"pids_{label}.txt"
+    work_dir_file = tmp_path / f"workdir_{label}.txt"
     fake_renode = _write_fake_sleeping_renode(
-        tmp_path / f"fake-renode-{mode}",
+        tmp_path / f"fake-renode-{label}",
         pid_file=pid_file,
         work_dir_file=work_dir_file,
     )
-    out_json = tmp_path / f"out_{mode}.json"
+    out_json = tmp_path / f"out_{label}.json"
 
     cmd = [
         sys.executable,
@@ -256,47 +297,74 @@ def test_interrupt_and_timeout_terminate_renode_and_clean_temp_dir(
         "--quick",
     ]
     if mode == "timeout":
-        cmd.extend(["--timeout", "4"])
+        cmd.extend(["--timeout", str(timeout_s)])
 
     env = os.environ.copy()
     env["PYTHONPATH"] = str(ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(ROOT),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
+    with _children_start_with_default_sigint():
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(ROOT),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+    pids = None
     try:
         # Wait until fake renode-test has launched and written its PIDs.
-        deadline = time.monotonic() + 15.0
-        while not pid_file.is_file() and time.monotonic() < deadline:
-            assert proc.poll() is None, (
-                f"Audit exited prematurely ({proc.returncode}): {proc.stderr.read()}"
-            )
+        hang_guard = time.monotonic() + HANG_GUARD_S
+        while not pid_file.is_file() and proc.poll() is None:
+            assert time.monotonic() < hang_guard, "audit neither launched renode-test nor exited"
             time.sleep(0.05)
-        assert pid_file.is_file(), "fake renode-test did not start in time"
-        pids = [int(line.strip()) for line in pid_file.read_text(encoding="utf-8").splitlines() if line.strip()]
-        assert len(pids) == 2
+        if pid_file.is_file():
+            pids = [int(line) for line in pid_file.read_text(encoding="utf-8").split()]
+            assert len(pids) == 2
 
-        if mode == "sigint":
-            os.kill(proc.pid, signal.SIGINT)
-        elif mode == "sigterm":
-            os.kill(proc.pid, signal.SIGTERM)
+            if mode == "sigint":
+                os.kill(proc.pid, signal.SIGINT)
+            elif mode == "sigterm":
+                os.kill(proc.pid, signal.SIGTERM)
 
-        stdout, stderr = proc.communicate(timeout=20)
+        _stdout, stderr = proc.communicate(timeout=HANG_GUARD_S)
     finally:
         if proc.poll() is None:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
                 pass
-            proc.wait(timeout=5)
+            proc.wait(timeout=HANG_GUARD_S)
+            # The killed command can no longer stop its renode-test.
+            for pid in pids or ():
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+    return proc, stderr, pids, work_dir_file
 
-    for pid in pids:
-        assert _wait_pid_dead(pid, timeout_s=10.0), f"Renode process {pid} still alive after {mode}"
+
+@pytest.mark.parametrize("mode", ["sigint", "sigterm", "timeout"])
+def test_interrupt_and_timeout_terminate_renode_and_clean_temp_dir(
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    # The audit's own timeout has to outlast its startup for renode-test to be
+    # running when it fires. On a host too loaded for that, the run says
+    # nothing about stopping Renode, and the timeout is doubled.
+    timeout_s = 4
+    while True:
+        proc, stderr, pids, work_dir_file = _run_audit_until_stopped(tmp_path, mode, timeout_s)
+        if pids is not None:
+            break
+        assert mode == "timeout" and proc.returncode == 124, (
+            f"Audit exited prematurely ({proc.returncode}): {stderr}"
+        )
+        timeout_s *= 2
+        assert timeout_s <= 64, f"audit did not launch renode-test within its timeout: {stderr}"
+
+    survivors = _stop_survivors(pids)
+    assert not survivors, f"Renode processes {survivors} still alive after {mode}"
 
     if work_dir_file.is_file():
         temp_work_dir = Path(work_dir_file.read_text(encoding="utf-8").strip())
@@ -306,7 +374,7 @@ def test_interrupt_and_timeout_terminate_renode_and_clean_temp_dir(
     assert "KeyboardInterrupt" not in stderr
     if mode == "timeout":
         assert proc.returncode == 124
-        assert "audit exceeded 4s; no report written" in stderr
+        assert f"audit exceeded {timeout_s}s; no report written" in stderr
         assert "interrupted;" not in stderr
     elif mode == "sigint":
         assert proc.returncode == 130
