@@ -69,7 +69,13 @@ def _pgid_alive(pgid: int) -> bool:
         return exc.errno != errno.ESRCH
 
 
-def _safe_killpg(pgid: int, sig: int) -> bool:
+def signal_process_group(pgid: int, sig: int) -> bool:
+    """Send ``sig`` to a process group; return whether the group took it.
+
+    A group that has already exited is not an error for a caller that is
+    cleaning up: the kernel reports it as ``ProcessLookupError``, or as
+    ``PermissionError`` on macOS while only unreaped members remain.
+    """
     if pgid <= 0:
         return False
     try:
@@ -86,7 +92,7 @@ def terminate_process_group(pgid: int, *, grace_s: float = 2.0) -> bool:
     """
     if not _pgid_alive(pgid):
         return False
-    if not _safe_killpg(pgid, signal.SIGTERM):
+    if not signal_process_group(pgid, signal.SIGTERM):
         return False
     deadline = time.monotonic() + max(0.0, float(grace_s))
     while time.monotonic() < deadline:
@@ -94,7 +100,7 @@ def terminate_process_group(pgid: int, *, grace_s: float = 2.0) -> bool:
             return True
         time.sleep(0.05)
     if _pgid_alive(pgid):
-        _safe_killpg(pgid, signal.SIGKILL)
+        signal_process_group(pgid, signal.SIGKILL)
         kill_deadline = time.monotonic() + 0.5
         while time.monotonic() < kill_deadline and _pgid_alive(pgid):
             time.sleep(0.02)
@@ -135,7 +141,7 @@ def terminate_registered_process_groups(
 
     live: List[int] = []
     for pgid in sorted(pgids):
-        if _pgid_alive(pgid) and _safe_killpg(pgid, signal.SIGTERM):
+        if _pgid_alive(pgid) and signal_process_group(pgid, signal.SIGTERM):
             live.append(pgid)
 
     if not live:
@@ -149,7 +155,7 @@ def terminate_registered_process_groups(
             time.sleep(0.05)
 
     for pgid in remaining:
-        _safe_killpg(pgid, signal.SIGKILL)
+        signal_process_group(pgid, signal.SIGKILL)
     if remaining:
         kill_deadline = time.monotonic() + 0.5
         while time.monotonic() < kill_deadline:

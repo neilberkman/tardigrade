@@ -107,10 +107,20 @@ def worktree(repo, path, commit):
         remove_worktree(repo, path)
 
 
+def _signal_process_group():
+    scripts_dir = str(RUNTIME / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from process_cleanup import signal_process_group
+
+    return signal_process_group
+
+
 def execute(command, cwd, env, timeout, log):
     start = time.monotonic()
     reason = None
     code = None
+    signal_process_group = _signal_process_group()
     with log.open("wb") as stream:
         try:
             with subprocess.Popen(command, cwd=cwd, env=env, stdout=stream,
@@ -119,10 +129,8 @@ def execute(command, cwd, env, timeout, log):
                     code = process.wait(timeout=timeout)
                 finally:
                     # Include helpers left behind by a timed-out or interrupted command.
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                    # A group that has already exited leaves the command's result as it is.
+                    signal_process_group(process.pid, signal.SIGKILL)
         except subprocess.TimeoutExpired:
             reason = f"timeout after {timeout}s"
         except OSError as exc:
@@ -565,6 +573,7 @@ def configuration(args, state):
 def git_probe(select, state, session_lock):
     command = ["git", "-C", select, "bisect", "run", sys.executable, str(Path(__file__).resolve()),
                "--step", str(state)]
+    signal_process_group = _signal_process_group()
     with (state / "git-run.log").open("w") as log:
         # Keep the session locked while Git drives its callbacks, even if the
         # parent is killed before it can wait for Git.
@@ -573,10 +582,7 @@ def git_probe(select, state, session_lock):
             try:
                 return process.wait()
             except BaseException:
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+                signal_process_group(process.pid, signal.SIGTERM)
                 raise
 
 
