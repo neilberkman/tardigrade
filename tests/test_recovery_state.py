@@ -403,6 +403,57 @@ def test_interrupted_erase_modes(mode, expected, marks):
     assert result.uncorrectable_words == marks
 
 
+@pytest.mark.parametrize(
+    ("mode", "completes"),
+    [
+        ("fixed", False),
+        ("half", False),
+        ("half_retain", False),
+        ("untouched", False),
+        ("uncorrectable", False),
+        ("corrupted", False),
+        ("erased", True),
+        ("programmed", True),
+    ],
+)
+def test_cfi_interrupted_erase_changes_bytes_only_in_modes_cfiflash_implements(
+    mode, completes
+):
+    # CFIFlash.CompleteErase fills the sector for programmed and erased,
+    # applies partial_bits, and otherwise leaves bytes alone; it has no
+    # uncorrectable marks.
+    before = bytes(range(16))
+    state = PersistentState.from_bytes(before)
+    result = apply_interrupted_operation(
+        state,
+        erase(size=8),
+        fault_type="interrupted_erase",
+        backend_kind="cfi",
+        torn_word_mode=mode,
+        erase_fill=0xFF,
+        corruption_seed=7,
+        program_unit=4,
+    )
+
+    assert raw(result) == (b"\xFF" * 8 + before[8:] if completes else before)
+    assert result.uncorrectable_words == frozenset()
+
+
+def test_cfi_partial_bits_erase_matches_the_other_flash_backends():
+    state = PersistentState.from_bytes(bytes(range(16)))
+    kwargs = dict(
+        fault_type="interrupted_erase",
+        torn_word_mode="partial_bits",
+        erase_fill=0xFF,
+        corruption_seed=7,
+        program_unit=4,
+    )
+    cfi = apply_interrupted_operation(state, erase(size=8), backend_kind="cfi", **kwargs)
+    fast = apply_interrupted_operation(state, erase(size=8), backend_kind="fast", **kwargs)
+    assert raw(cfi) == raw(fast)
+    assert raw(cfi)[:8] not in (bytes(range(8)), b"\xFF" * 8)
+
+
 def test_corrupted_erase_is_deterministic_and_not_plain_erased_fill():
     state = PersistentState.from_bytes(bytes(range(8)))
     one = apply_interrupted_operation(

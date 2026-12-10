@@ -192,6 +192,9 @@ def test_build_trace_replay_erase_snapshot_matches_recovery_state_oracle(
             "_trace_replay_erase_region",
             "_trace_replay_write_value",
             "_deferred_mram_erase_replay_fault_evidence",
+            "_recovery_model_backend_kind",
+            "_recovery_model_program_unit",
+            "_recovery_model_erase_torn_word",
             "_build_trace_replay_erase_snapshot",
         },
         env,
@@ -315,6 +318,9 @@ def test_erase_only_trace_and_native_fallback() -> None:
             "_trace_replay_erase_region",
             "_trace_replay_write_value",
             "_deferred_mram_erase_replay_fault_evidence",
+            "_recovery_model_backend_kind",
+            "_recovery_model_program_unit",
+            "_recovery_model_erase_torn_word",
             "_build_trace_replay_erase_snapshot",
             "run_trace_replay_fault_native",
         },
@@ -330,6 +336,242 @@ def test_erase_only_trace_and_native_fallback() -> None:
     assert fault_addr == base_addr + 16
     # Page 0 fully erased (0xFF), page 1 half-erased (first 8 bytes 0xFF, last 8 bytes 0xAA).
     assert snap_bytes == bytes([0xFF] * 16 + [0xFF] * 8 + [0xAA] * 8)
+
+
+def _erase_cut_states(
+    backend_data: Any,
+    backend_kind: str,
+    initial: bytes,
+    erase_trace: List[tuple],
+    *,
+    erase_fill: int,
+    page_size: int,
+    mram_torn_word: str = "half",
+    torn_word: str = "fixed",
+    torn_word_explicit: bool = False,
+    seed: int = 11,
+) -> tuple:
+    """Rebuild erase cut 0 through both runtime paths that compute it from traces.
+
+    Returns ``((bytes, marks) from _build_trace_replay_erase_snapshot,
+    (bytes, marks) from _computed_erase_cross_check_state)``.
+    """
+    base_addr = 0x10000000
+    storage = bytearray(initial)
+    env = {
+        "backend": {"kind": backend_kind, "data": backend_data, "bus_base": base_addr},
+        "trace_data_loaded": [],
+        "erase_trace_loaded": list(erase_trace),
+        "torn_word": torn_word,
+        "torn_word_seed": seed,
+        "torn_word_explicit": torn_word_explicit,
+        "mram_torn_word": mram_torn_word,
+        "mram_torn_word_seed": seed,
+        "tracking_start_address_config": 0,
+        "PersistentState": PersistentState,
+        "apply_interrupted_operation": apply_interrupted_operation,
+        "apply_completed_operation": apply_completed_operation,
+        "merge_operation_traces": merge_operation_traces,
+        "fmt_u32": lambda v: "0x{:08X}".format(int(v) & 0xFFFFFFFF),
+        "to_py_bytes": lambda b: bytes(b),
+        "to_clr_bytes": lambda b: bytes(b),
+        "_program_bytes_hex": lambda b: bytes(b).hex(),
+        "_validated_writeback_trace": lambda evs: list(evs),
+        "_replay_storage_read_bytes": lambda off, sz: bytes(storage[off : off + sz]),
+        "_replay_storage_write_bytes": lambda off, data: storage.__setitem__(
+            slice(off, off + len(data)), data
+        ),
+        "_replay_storage_geometry": lambda: (base_addr, len(initial), page_size, erase_fill),
+        "_replay_cross_check_expected_traces": lambda: ([], list(erase_trace)),
+        "reload_images_cached": lambda: storage.__setitem__(slice(0, len(initial)), initial),
+        "_hash_bypass_active": False,
+        "_clear_mram_uncorrectable_words": lambda: None,
+        "_snapshot_mram_uncorrectable_offsets": lambda: [],
+        "_require_mram_uncorrectable_support": lambda: None,
+        "_require_torn_word_support": lambda: None,
+    }
+    ns = _load_runtime_symbols(
+        {
+            "_trace_replay_erase_region",
+            "_trace_replay_write_value",
+            "_deferred_mram_erase_replay_fault_evidence",
+            "_recovery_model_backend_kind",
+            "_recovery_model_program_unit",
+            "_recovery_model_erase_torn_word",
+            "_build_trace_replay_erase_snapshot",
+            "_computed_erase_cross_check_state",
+        },
+        env,
+    )
+    out = ns["_build_trace_replay_erase_snapshot"](
+        0, "e", base_addr, len(initial), page_size, erase_fill
+    )
+    assert out[2] is True
+    replayed = (bytes(out[1]), list(out[5]))
+    computed_state = ns["_computed_erase_cross_check_state"](0, "e")
+    computed = (
+        bytes(computed_state.region("nvm").materialize()),
+        sorted(int(off) for _region, off in computed_state.uncorrectable_words),
+    )
+    return replayed, computed
+
+
+def _nvmemory_corrupted_word(word: bytes, erase_index: int, word_offset: int, seed: int) -> bytes:
+    """NVMemory.ApplyCorruptedTornWord, transcribed from NVMemoryController.cs."""
+    out = bytearray(word)
+    total_bits = len(out) * 8
+    state = seed if seed != 0 else 0x5A3C96A5
+    state ^= (erase_index * 2654435761) & 0xFFFFFFFF
+    state ^= (word_offset * 2246822519) & 0xFFFFFFFF
+    if state == 0:
+        state = 0x9E3779B9
+    state = (state * 1103515245 + 12345) & 0xFFFFFFFF
+    flip_count = min(total_bits, 3 + state % 3)
+    flipped = [False] * total_bits
+    for _ in range(flip_count):
+        state = (state * 1103515245 + 12345) & 0xFFFFFFFF
+        bit = state % total_bits
+        while flipped[bit]:
+            bit = (bit + 1) % total_bits
+        flipped[bit] = True
+        out[bit // 8] ^= 1 << (bit % 8)
+    return bytes(out)
+
+
+def test_erase_cut_on_an_nvmemory_backend_uses_its_word_size() -> None:
+    """NVMemory declares WordSize and no ProgramUnitSize; its erase cut works in WordSize units."""
+
+    class NVMemory:
+        WordSize = 8
+        EnforceWordWriteSemantics = True
+
+    assert not hasattr(NVMemory, "ProgramUnitSize")
+    initial = bytes((0x20 + i) & 0xFF for i in range(64))
+    erase_trace = [(0, 0, 32)]
+    seed = 11
+
+    # NVMemory.ApplyTornEraseToStorage, "uncorrectable": bytes stay, every
+    # WordSize unit of the span is marked.
+    for result in _erase_cut_states(
+        NVMemory(), "mram", initial, erase_trace,
+        erase_fill=0x00, page_size=32, mram_torn_word="uncorrectable", seed=seed,
+    ):
+        assert result == (initial, [0, 8, 16, 24])
+
+    # "corrupted": the span is filled with EraseFill, then each WordSize unit
+    # gets 3 to 5 bit flips seeded by the one-based erase index and the unit
+    # offset.
+    expected = bytearray(initial)
+    for unit in range(0, 32, 8):
+        expected[unit : unit + 8] = _nvmemory_corrupted_word(b"\x00" * 8, 1, unit, seed)
+    for result in _erase_cut_states(
+        NVMemory(), "mram", initial, erase_trace,
+        erase_fill=0x00, page_size=32, mram_torn_word="corrupted", seed=seed,
+    ):
+        assert result == (bytes(expected), [])
+
+
+def test_erase_cut_on_cfiflash_leaves_the_sector_as_the_peripheral_does() -> None:
+    """CFIFlash.CompleteErase changes bytes only in programmed, erased and partial_bits modes."""
+
+    class CFIFlash:
+        ProgramUnitSize = 4
+        TornWordMode = "fixed"
+
+    class NRF52NVMC:
+        ProgramUnitSize = 4
+
+    initial = bytes((0x20 + i) & 0xFF for i in range(64))
+    erase_trace = [(0, 0, 32)]
+    erased_sector = b"\xFF" * 32 + initial[32:]
+    half_erased = b"\xFF" * 16 + initial[16:]
+
+    cases = [
+        # torn_word not set in the profile: CFIFlash runs its default, fixed,
+        # whatever mram_torn_word says.
+        ({"mram_torn_word": "half"}, initial),
+        ({"mram_torn_word": "erased"}, initial),
+        ({"torn_word": "fixed", "torn_word_explicit": True}, initial),
+        ({"torn_word": "untouched", "torn_word_explicit": True}, initial),
+        ({"torn_word": "programmed", "torn_word_explicit": True}, erased_sector),
+    ]
+    for kwargs, expected in cases:
+        for result in _erase_cut_states(
+            CFIFlash(), "fast", initial, erase_trace,
+            erase_fill=0xFF, page_size=32, **kwargs
+        ):
+            assert result == (expected, []), kwargs
+
+    # Every other flash backend erases the first half of the span in fixed mode.
+    for kwargs in ({"mram_torn_word": "half"}, {"torn_word": "fixed", "torn_word_explicit": True}):
+        for result in _erase_cut_states(
+            NRF52NVMC(), "fast", initial, erase_trace,
+            erase_fill=0xFF, page_size=32, **kwargs
+        ):
+            assert result == (half_erased, []), kwargs
+
+
+def test_recovery_model_helpers_describe_the_backend_once_for_every_caller() -> None:
+    def helpers(kind: str, data: Any, **overrides: Any) -> Dict[str, Any]:
+        env = {
+            "backend": {"kind": kind, "data": data},
+            "torn_word": "fixed",
+            "torn_word_seed": 3,
+            "torn_word_explicit": False,
+            "mram_torn_word": "half",
+            "mram_torn_word_seed": 5,
+        }
+        env.update(overrides)
+        return _load_runtime_symbols(
+            {
+                "_recovery_model_backend_kind",
+                "_recovery_model_program_unit",
+                "_recovery_model_erase_torn_word",
+            },
+            env,
+        )
+
+    CFIFlash = type("CFIFlash", (), {"ProgramUnitSize": 4})
+    NVMemory = type("NVMemory", (), {"WordSize": 8})
+    Tracker = type("MappedMRAMTracker", (), {"ProgramUnitSize": 16, "WordSize": 8})
+    Plain = type("NRF52NVMC", (), {})
+
+    assert helpers("fast", CFIFlash())["_recovery_model_backend_kind"]() == "cfi"
+    assert helpers("fast", Plain())["_recovery_model_backend_kind"]() == "fast"
+    assert helpers("mram", NVMemory())["_recovery_model_backend_kind"]() == "mram"
+    assert helpers("slow", NVMemory())["_recovery_model_backend_kind"]() == "mram"
+
+    assert helpers("mram", NVMemory())["_recovery_model_program_unit"]() == 8
+    assert helpers("mram", Tracker())["_recovery_model_program_unit"]() == 16
+    assert helpers("fast", Plain())["_recovery_model_program_unit"]() == 4
+
+    assert helpers("mram", NVMemory())["_recovery_model_erase_torn_word"]() == ("half", 5)
+    assert helpers("fast", Plain())["_recovery_model_erase_torn_word"]() == ("half", 5)
+    assert helpers("fast", CFIFlash())["_recovery_model_erase_torn_word"]() == ("fixed", 3)
+    assert helpers(
+        "fast", Plain(), torn_word="programmed", torn_word_explicit=True
+    )["_recovery_model_erase_torn_word"]() == ("programmed", 3)
+
+    # Every runtime function that hands a backend kind or program unit to the
+    # recovery-state model takes it from these helpers.
+    tree = ast.parse(RUNTIME.read_text(encoding="utf-8"), filename=str(RUNTIME))
+    called: Dict[str, set] = {}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            called[node.name] = {
+                inner.func.id
+                for inner in ast.walk(node)
+                if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name)
+            }
+    for function_name in (
+        "_build_trace_replay_erase_snapshot",
+        "_computed_erase_cross_check_state",
+        "run_recovery_state_search",
+        "run_recovery_state_search_worker",
+    ):
+        assert "_recovery_model_backend_kind" in called[function_name], function_name
+        assert "_recovery_model_program_unit" in called[function_name], function_name
+    assert "_recovery_model_program_unit" in called["_state_search_boot_state"]
 
 
 # ---------------------------------------------------------------------------

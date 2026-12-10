@@ -1437,6 +1437,48 @@ def resolve_backend():
 backend = resolve_backend()
 
 
+def _recovery_model_backend_kind():
+    """Backend kind as scripts/recovery_state.py names it.
+
+    CFIFlash resolves to the generic 'fast' kind but leaves an interrupted
+    erase differently from the other flash backends, and the command-register
+    NVM controller ('slow') fronts an MRAM array.
+    """
+    if 'CFIFlash' in str(type(backend.get('data'))):
+        return 'cfi'
+    if backend.get('kind') == 'slow':
+        return 'mram'
+    return backend.get('kind')
+
+
+def _recovery_model_program_unit():
+    """Program unit of the active backend in bytes.
+
+    ProgramUnitSize where the backend declares one, else WordSize (NVMemory),
+    else four bytes.
+    """
+    target = backend.get('data')
+    return int(
+        getattr(target, 'ProgramUnitSize', 0)
+        or getattr(target, 'WordSize', 0)
+        or 4
+    )
+
+
+def _recovery_model_erase_torn_word():
+    """Torn-word mode and seed the live backend applies to an interrupted erase.
+
+    A flash backend follows torn_word when the profile sets one and the legacy
+    mram_torn_word erase behavior otherwise.  CFIFlash has no MramTornWordMode:
+    without an explicit torn_word it runs its default, fixed.
+    """
+    if _recovery_model_backend_kind() == 'cfi' or (
+        torn_word_explicit and backend.get('kind') != 'mram'
+    ):
+        return torn_word, torn_word_seed
+    return mram_torn_word, mram_torn_word_seed
+
+
 def _resolve_backend_cut_cpu():
     try:
         m = monitor.Machine
@@ -23847,12 +23889,7 @@ def _computed_erase_cross_check_state(fault_at, fault_type):
             name='nvm',
             base_address=flash_base,
         )
-    if torn_word_explicit and backend.get('kind') != 'mram':
-        expected_torn_word = torn_word
-        expected_torn_word_seed = torn_word_seed
-    else:
-        expected_torn_word = mram_torn_word
-        expected_torn_word_seed = mram_torn_word_seed
+    expected_torn_word, expected_torn_word_seed = _recovery_model_erase_torn_word()
     for operation in operations:
         if (
             operation.get('kind') == 'erase'
@@ -23862,14 +23899,12 @@ def _computed_erase_cross_check_state(fault_at, fault_type):
                 state,
                 operation,
                 fault_type=fault_type,
-                backend_kind=backend.get('kind'),
+                backend_kind=_recovery_model_backend_kind(),
                 torn_word_mode=expected_torn_word,
                 erase_fill=erase_fill,
                 corruption_seed=expected_torn_word_seed,
                 page_size=page_size,
-                program_unit=int(
-                    getattr(backend.get('data'), 'ProgramUnitSize', 4) or 4
-                ),
+                program_unit=_recovery_model_program_unit(),
             )
         state = apply_completed_operation(
             state, operation, erase_fill=erase_fill
@@ -29537,15 +29572,8 @@ def _build_trace_replay_erase_snapshot(
             except Exception:
                 inherited_uncorr = ()
 
-        if torn_word_explicit and backend.get('kind') != 'mram':
-            expected_torn_word = torn_word
-            expected_torn_word_seed = torn_word_seed
-        else:
-            expected_torn_word = mram_torn_word
-            expected_torn_word_seed = mram_torn_word_seed
-        program_unit = int(
-            getattr(backend.get('data'), 'ProgramUnitSize', 4) or 4
-        )
+        expected_torn_word, expected_torn_word_seed = _recovery_model_erase_torn_word()
+        program_unit = _recovery_model_program_unit()
         prefix_state = PersistentState.from_bytes(
             flash_bytes,
             name='nvm',
@@ -29564,7 +29592,7 @@ def _build_trace_replay_erase_snapshot(
             prefix_state,
             target_op,
             fault_type=fault_type,
-            backend_kind=backend.get('kind'),
+            backend_kind=_recovery_model_backend_kind(),
             torn_word_mode=expected_torn_word,
             erase_fill=fill_byte,
             corruption_seed=expected_torn_word_seed,
@@ -33628,11 +33656,7 @@ def _state_search_boot_state(
             _post_marks = tuple(
                 ('nvm', int(off)) for off in _snapshot_mram_uncorrectable_offsets()
             )
-            _eff_unit = int(
-                getattr(backend.get('data'), 'ProgramUnitSize', 0)
-                or getattr(backend.get('data'), 'WordSize', 0)
-                or 4
-            )
+            _eff_unit = _recovery_model_program_unit()
             if _rs_tracking_started:
                 _rs_segs = list(_rs_session.get('segments') or ()) if isinstance(_rs_session, dict) else []
                 _rs_all_ok, _read_spans, _written_spans, _rs_reason = _merge_read_set_segments(_rs_segs)
@@ -34386,16 +34410,8 @@ def run_recovery_state_search():
             globals().get('torn_word_point_modes') or {},
         )
 
-    effective_backend_kind = (
-        'cfi'
-        if 'CFIFlash' in str(type(backend.get('data')))
-        else ('mram' if backend.get('kind') == 'slow' else backend.get('kind'))
-    )
-    effective_program_unit = int(
-        getattr(backend.get('data'), 'ProgramUnitSize', 0)
-        or getattr(backend.get('data'), 'WordSize', 0)
-        or 4
-    )
+    effective_backend_kind = _recovery_model_backend_kind()
+    effective_program_unit = _recovery_model_program_unit()
     first_cuts_config = phase2_state_search.get('first_cuts') or {}
     first_cut_mode = str(
         first_cuts_config.get('mode') or ''
@@ -35148,16 +35164,8 @@ def run_recovery_state_search_worker():
                 initial_state, calibration_operations
             )
 
-        effective_backend_kind = (
-            'cfi'
-            if 'CFIFlash' in str(type(backend.get('data')))
-            else ('mram' if backend.get('kind') == 'slow' else backend.get('kind'))
-        )
-        effective_program_unit = int(
-            getattr(backend.get('data'), 'ProgramUnitSize', 0)
-            or getattr(backend.get('data'), 'WordSize', 0)
-            or 4
-        )
+        effective_backend_kind = _recovery_model_backend_kind()
+        effective_program_unit = _recovery_model_program_unit()
         active_mode = torn_word if torn_word_explicit else mram_torn_word
         active_choices = torn_word_choices if torn_word_explicit else mram_torn_word_choices
         active_seed = torn_word_seed if torn_word_explicit else mram_torn_word_seed
