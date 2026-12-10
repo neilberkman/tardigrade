@@ -20,7 +20,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Mapping, TextIO
 
-from verdicts import is_pass_verdict
+from verdicts import (
+    SEARCH_BOUND_VERDICT_CLASSES,
+    classify_failed_verdict_causes,
+    is_pass_verdict,
+)
 from report_security_status import (
     build_security_aggregate,
     validate_security_aggregate,
@@ -30,7 +34,6 @@ from audit_report import (
     _require_zero,
     _required_int,
     _required_object,
-    classify_failed_verdict_causes,
     complete_state_search_policy_reason,
     require_clean_bounded_state_search_evidence,
 )
@@ -635,7 +638,10 @@ def require_bounded_state_search_report(
         return
     summary = _required_object(payload, "summary", "report")
     # The verdict rests on the new-state bound, with or without findings.
-    if classify_failed_verdict_causes(summary.get("verdict_causes")) != "search_bound":
+    if (
+        classify_failed_verdict_causes(summary.get("verdict_causes"))
+        not in SEARCH_BOUND_VERDICT_CLASSES
+    ):
         raise ValueError("report must have the bounded incomplete-coverage verdict")
 
     if evidence_policy == "complete-first-cuts":

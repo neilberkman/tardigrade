@@ -281,7 +281,7 @@ merge shard corpus deltas.
 | `--retain-not-found-runs` | int | — | `count` | Consecutive not-found runs before retiring an entry (>=1; default: profile setting or 3). |
 | `--max-entries` | int | — | `count` | Maximum active entries retained in the corpus (>=1; default: profile setting or 1000). |
 | `--ignore-replay-policy` | flag | `false` | `flag` | Publish despite profile replay completeness policy failures. |
-| `--allow-bounded-search` | flag | `false` | `flag` | Publish the discoveries of shards whose state search stopped at its configured max_new_states bound (failed_search_bound deltas). |
+| `--allow-bounded-search` | flag | `false` | `flag` | Publish shards whose state search stopped at its configured max_new_states bound (failed_search_bound deltas): in full when the bound is the only verdict cause, discoveries only when findings accompany it. |
 | `--summary` | path | — | `output_path` | Write the merge summary, including retired entries, as JSON. |
 
 **Exit statuses:**
@@ -304,7 +304,7 @@ validate and publish replay or exploration-only shard deltas.
 | `--exploration-only` | flag | `false` | `flag` | Validate exploration-only shard delta(s) without requiring the replay shard. |
 | `--siblings` | flag | `false` | `flag` | Gather compatible passed sibling shard deltas beside the given delta. |
 | `--ignore-replay-policy` | flag | `false` | `flag` | Publish despite profile replay completeness policy failures. |
-| `--allow-bounded-search` | flag | `false` | `flag` | Publish the discoveries of shards whose state search stopped at its configured max_new_states bound (failed_search_bound deltas). |
+| `--allow-bounded-search` | flag | `false` | `flag` | Publish shards whose state search stopped at its configured max_new_states bound (failed_search_bound deltas): in full when the bound is the only verdict cause, discoveries only when findings accompany it. |
 | `--summary` | path | — | `output_path` | Write the publication/validation summary as JSON. |
 
 **Exit statuses:**

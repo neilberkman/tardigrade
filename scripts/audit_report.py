@@ -74,6 +74,7 @@ from report_points import annotate_point_ids, point_label
 from verdicts import (
     expectation_requires_findings,
     is_exploratory_expectation,
+    is_new_state_bound_cause,
     is_pass_verdict,
 )
 
@@ -4297,52 +4298,6 @@ def _aggregate_read_fault_summaries(
     if warning is not None:
         aggregate["warning"] = warning
     return aggregate
-
-
-# Verdict causes raised by findings of the sweep itself, with or without a
-# command-line policy that fails the audit on them.  A sharded state search
-# whose verdict has no other cause failed on what the firmware did, and still
-# publishes what it discovered.
-SWEEP_FINDING_VERDICT_CAUSES = frozenset({
-    "sweep_findings",
-    "unclassified_findings",
-    "complete_search_unclassified_findings",
-})
-
-
-def is_new_state_bound_cause(cause: Any) -> bool:
-    """Whether a verdict cause is the main sweep's search stopping at ``max_new_states``."""
-    return (
-        isinstance(cause, Mapping)
-        and cause.get("id") == "coverage_incomplete"
-        and cause.get("kind") == "stopped"
-        and cause.get("stopped_reason") == "max_new_states"
-        and "campaign" not in cause
-    )
-
-
-def classify_failed_verdict_causes(causes: Any) -> Optional[str]:
-    """Say what a non-PASS verdict rests on, for chain-corpus publication.
-
-    ``"findings"``: every cause is a sweep finding.  ``"search_bound"``: one
-    cause is the state search stopping at its configured ``max_new_states``
-    bound and every other cause is a sweep finding.  ``None``: any other
-    cause, a cause that is not recognized, or a missing or empty list.
-    """
-    if not isinstance(causes, list) or not causes:
-        return None
-    bounds = 0
-    for cause in causes:
-        if is_new_state_bound_cause(cause):
-            bounds += 1
-        elif (
-            not isinstance(cause, Mapping)
-            or cause.get("id") not in SWEEP_FINDING_VERDICT_CAUSES
-        ):
-            return None
-    if bounds == 0:
-        return "findings"
-    return "search_bound" if bounds == 1 else None
 
 
 def _verdict_cause(cause_id: str, reason: Any, **details: Any) -> Dict[str, Any]:

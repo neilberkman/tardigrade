@@ -1047,7 +1047,7 @@ def build_arg_parser(runner: str | None = None) -> argparse.ArgumentParser:
     corpus_merge.add_argument(
         "--allow-bounded-search",
         action="store_true",
-        help="Publish the discoveries of shards whose state search stopped at its configured max_new_states bound (failed_search_bound deltas).",
+        help="Publish shards whose state search stopped at its configured max_new_states bound (failed_search_bound deltas): in full when the bound is the only verdict cause, discoveries only when findings accompany it.",
     )
     corpus_merge.add_argument(
         "--summary",
@@ -1109,7 +1109,7 @@ def build_arg_parser(runner: str | None = None) -> argparse.ArgumentParser:
     corpus_publish_shard.add_argument(
         "--allow-bounded-search",
         action="store_true",
-        help="Publish the discoveries of shards whose state search stopped at its configured max_new_states bound (failed_search_bound deltas).",
+        help="Publish shards whose state search stopped at its configured max_new_states bound (failed_search_bound deltas): in full when the bound is the only verdict cause, discoveries only when findings accompany it.",
     )
     corpus_publish_shard.add_argument(
         "--summary",
