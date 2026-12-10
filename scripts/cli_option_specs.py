@@ -75,6 +75,9 @@ SHARED_AUDIT_OPTION_HELP: Dict[str, str] = {
     "--allow-empty-corpus": (
         "Allow a configured zero-entry chain corpus under --require-complete-state-search or replay_only."
     ),
+    "--allow-deferred-corpus-replay": (
+        "Allow deferred chain corpus replay entries under --require-complete-state-search."
+    ),
     "--require-expected-points": (
         "Fail when an expect.points cut falls outside the requested fault plan."
     ),
@@ -269,6 +272,7 @@ CANONICAL_OPTION_ROLES: Dict[str, str] = {
     "--state-dir": "output_path",
     "--summary": "output_path",
     # Flags (nargs == 0)
+    "--allow-deferred-corpus-replay": "flag",
     "--allow-empty-corpus": "flag",
     "--allow-mcuboot-state-evaluator": "flag",
     "--allow-unknown-keys": "flag",

@@ -153,6 +153,7 @@ def complete_state_search_policy_reason(
     sweep_summary: Dict[str, Any],
     *,
     allow_empty_corpus: bool = False,
+    allow_deferred_corpus_replay: bool = False,
 ) -> Optional[str]:
     """Return the first failed complete-state-search requirement.
 
@@ -406,6 +407,10 @@ def complete_state_search_policy_reason(
         return (
             "recovery_state_search.corpus.entries_approximate must be zero, got {}"
         ).format(approximate)
+    if replayed_here is not False and deferred > 0 and not allow_deferred_corpus_replay:
+        return (
+            "recovery_state_search.corpus.entries_deferred must be zero, got {}"
+        ).format(deferred)
 
     replay_boots, error = _count(
         corpus, "replay_boots", "recovery_state_search.corpus"
@@ -515,10 +520,13 @@ def apply_complete_state_search_policy(
     sweep_summary: Dict[str, Any],
     *,
     allow_empty_corpus: bool = False,
+    allow_deferred_corpus_replay: bool = False,
 ) -> str:
     """Apply the opt-in complete-search gate without hiding prior failures."""
     reason = complete_state_search_policy_reason(
-        sweep_summary, allow_empty_corpus=allow_empty_corpus
+        sweep_summary,
+        allow_empty_corpus=allow_empty_corpus,
+        allow_deferred_corpus_replay=allow_deferred_corpus_replay,
     )
     if reason is None:
         return verdict

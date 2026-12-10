@@ -360,6 +360,7 @@ def _normalize_entry(raw: Any, context: str) -> Dict[str, Any]:
         "ever_passed", "pass_streak", "failure_streak", "retired_reason",
         "coverage_signature", "seed_ids", "superseded_by",
         "supersession_reason", "supersession_forced", "displaced_by",
+        "last_replayed_generation",
     }
     unknown = sorted(set(raw) - allowed)
     if unknown:
@@ -423,6 +424,14 @@ def _normalize_entry(raw: Any, context: str) -> Dict[str, Any]:
         if type(value) is not int or value < 0:
             raise ChainCorpusError(context + "." + field + " must be a non-negative integer")
         entry[field] = value
+    if "last_replayed_generation" in entry:
+        gen_val = entry["last_replayed_generation"]
+        if type(gen_val) is not int or gen_val < 0:
+            raise ChainCorpusError(
+                context + ".last_replayed_generation must be a non-negative integer"
+            )
+        if gen_val == 0:
+            entry.pop("last_replayed_generation", None)
     entry["ever_passed"] = bool(entry.get("ever_passed", False))
     return entry
 
@@ -529,11 +538,14 @@ def supersede_corpus_entry(
     if force:
         retired_source["supersession_forced"] = True
     retired[source["id"]] = retired_source
-    result = normalize_corpus({
+    result_payload: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "entries": sorted(active.values(), key=lambda item: item["id"]),
         "retired": sorted(retired.values(), key=lambda item: item["id"]),
-    })
+    }
+    if normalized.get("replay_generation"):
+        result_payload["replay_generation"] = normalized["replay_generation"]
+    result = normalize_corpus(result_payload)
     guard = _corpus_history_guard(normalized, result, [])
     if guard["refused"]:
         raise CorpusPublishRefused({
@@ -569,12 +581,20 @@ def normalize_corpus(raw: Any) -> Dict[str, Any]:
         return empty_corpus()
     if not isinstance(raw, dict):
         raise ChainCorpusError("chain corpus must be a mapping")
-    unknown = sorted(set(raw) - {"schema_version", "entries", "retired"})
+    unknown = sorted(
+        set(raw) - {"schema_version", "entries", "retired", "replay_generation"}
+    )
     if unknown:
         raise ChainCorpusError("chain corpus has unknown keys: " + ", ".join(unknown))
     if raw.get("schema_version") != SCHEMA_VERSION:
         raise ChainCorpusError("unsupported chain corpus schema version")
     normalized = empty_corpus()
+    if "replay_generation" in raw:
+        rg = raw["replay_generation"]
+        if type(rg) is not int or rg < 0:
+            raise ChainCorpusError("chain corpus replay_generation must be a non-negative integer")
+        if rg > 0:
+            normalized["replay_generation"] = rg
     for section in ("entries", "retired"):
         values = raw.get(section, [])
         if not isinstance(values, list):
@@ -816,6 +836,27 @@ def replay_order(entries: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
         else:
             bucket = 2
         return bucket, str(entry.get("id") or "")
+    return [copy.deepcopy(dict(entry)) for entry in sorted(entries, key=priority)]
+
+
+def replay_schedule_order(entries: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """Order active entries for live replay, rotating least-recently-replayed first.
+
+    Within the same ``last_replayed_generation`` (including legacy corpora where
+    all entries default to 0), preserves ``replay_order`` (passing first, then
+    failing, then remaining entries, each in ID order).
+    """
+    def priority(entry: Mapping[str, Any]):
+        outcome = str(entry.get("last_outcome") or "")
+        purposes = set(entry.get("purposes") or ())
+        if outcome == "pass":
+            bucket = 0
+        elif outcome == "fail" or "failure" in purposes:
+            bucket = 1
+        else:
+            bucket = 2
+        last_gen = int(entry.get("last_replayed_generation", 0) or 0)
+        return last_gen, bucket, str(entry.get("id") or "")
     return [copy.deepcopy(dict(entry)) for entry in sorted(entries, key=priority)]
 
 
@@ -1151,6 +1192,10 @@ def _merge_candidate(existing: MutableMapping[str, Any], candidate: Mapping[str,
         existing["seed_ids"] = sorted(seeds)
     if candidate.get("coverage_signature") and not existing.get("coverage_signature"):
         existing["coverage_signature"] = candidate["coverage_signature"]
+    cand_gen = int(candidate.get("last_replayed_generation", 0) or 0)
+    exist_gen = int(existing.get("last_replayed_generation", 0) or 0)
+    if max(cand_gen, exist_gen) > 0:
+        existing["last_replayed_generation"] = max(cand_gen, exist_gen)
 
 
 def _deduplicate_contributions(values: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
@@ -1308,6 +1353,25 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         if _SIZE_PROTECTED_PURPOSES.intersection(entry["purposes"]) or entry.get("ever_passed"):
             entry[_SIZE_PROTECTED] = True
     newly_retired: Dict[str, Dict[str, Any]] = {}
+    prior_replay_gen = int(updated.get("replay_generation", 0) or 0)
+    has_attempted_replay = any(
+        record.get("status") in {"replayed", "not_found"}
+        for record in replay_records
+    )
+    has_deferred_replay = any(
+        record.get("status") in {"deferred", "budget_exhausted"}
+        for record in replay_records
+    )
+    next_replay_gen = (
+        prior_replay_gen + 1
+        if has_attempted_replay and (prior_replay_gen > 0 or has_deferred_replay)
+        else prior_replay_gen
+    )
+    stamp_replay_gen = (
+        next_replay_gen
+        if has_attempted_replay and next_replay_gen > prior_replay_gen
+        else 0
+    )
     rows_by_entry: Dict[str, List[Mapping[str, Any]]] = {}
     for row in rows:
         replay = row.get("corpus_replay")
@@ -1338,10 +1402,13 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         if record.get("status") == "not_found":
             entry["last_resolution"] = resolutions
             entry["not_found_runs"] = int(entry.get("not_found_runs", 0)) + 1
+            if stamp_replay_gen > 0:
+                entry["last_replayed_generation"] = stamp_replay_gen
             classification = "not_found"
             if entry["not_found_runs"] > retain_not_found_runs:
                 entry["retired_reason"] = "not_found_for_{}_runs".format(entry["not_found_runs"])
                 entry.pop(_SIZE_PROTECTED, None)
+                entry.pop("last_replayed_generation", None)
                 newly_retired[entry_id_value] = entry
                 del active[entry_id_value]
                 classification = "retired_not_found"
@@ -1448,6 +1515,8 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
                         )
                 entry["keys"] = refreshed_keys
             retained_replay_row_ids.add(id(row))
+            if stamp_replay_gen > 0:
+                entry["last_replayed_generation"] = stamp_replay_gen
             completed_updates.setdefault(target_id, []).append(entry)
             classification = replay_classification(
                 committed_entry,
@@ -1541,6 +1610,8 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
                             observed["call_chain_occurrence_hint"]
                         )
                 entry["keys"] = enriched_keys
+        if stamp_replay_gen > 0:
+            entry["last_replayed_generation"] = stamp_replay_gen
         completed_updates.setdefault(target_id, []).append(entry)
         classifications[classification] = classifications.get(classification, 0) + 1
         details.append({"entry_id": entry_id_value, "classification": classification,
@@ -1662,6 +1733,7 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
     for entry in values:
         if entry["id"] not in kept_ids:
             dropped = copy.deepcopy(entry)
+            dropped.pop("last_replayed_generation", None)
             if entry["id"] in displaced_by_failure:
                 dropped["retired_reason"] = "displaced_by_failure"
                 dropped["displaced_by"] = displaced_by_failure[entry["id"]]
@@ -1674,6 +1746,8 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
         "entries": sorted(keep, key=lambda item: item["id"]),
         "retired": [retired[chain_id] for chain_id in sorted(retired.keys() - kept_ids)],
     }
+    if next_replay_gen > 0:
+        result["replay_generation"] = next_replay_gen
     rekeyed_targets = {
         dst for src, dst in rekeyed_map.items() if dst in kept_ids and src != dst
     }

@@ -56,9 +56,15 @@ live replay. The replay wall-time limit is unset by default. These limits
 apply only to replay. Exploration still receives `max_new_states` and
 `max_wall_time_s`. The report records `replay_boots`, `exploration_boots`,
 elapsed replay time, replayed entries, deferred entries, and entries that
-could not be found. Entries whose last outcome was a pass run first,
-followed by failing entries and then the remaining entries, each in ID order.
-Every whole entry skipped by a replay count or wall-time limit receives a
+could not be found. Live replay rotates across runs least-recently-replayed
+first (using each entry's `last_replayed_generation`, which starts at `0` for
+unreplayed and deferred entries), and within the same replay generation runs
+entries whose last outcome was a pass first, followed by failing entries and
+then the remaining entries, each in ID order. When `entries_deferred > 0`, the
+audit prints a warning on stderr so capped replay windows are visible, and
+`--require-complete-state-search` requires `entries_deferred == 0` unless
+`--allow-deferred-corpus-replay` is explicitly passed. Every whole entry
+skipped by a replay count or wall-time limit receives a
 `status: deferred` record with the limiting reason. A partially attempted entry
 retains `status: budget_exhausted`; later untouched entries are listed as
 deferred. These records let guarded publication distinguish budget omissions
@@ -177,7 +183,8 @@ legacy derivation (leaving out `affected_paths` and row-level `finding_codes`
 when absent from the stored signature) and writes the refreshed signature and
 `signature_version` for subsequent full comparisons. `summary.chain_corpus` also
 exposes canonical `entries_approximate` and `entries_not_found` counts
-(enforced under `--require-complete-state-search`). Replay classification is:
+(enforced under `--require-complete-state-search`, alongside
+`entries_deferred == 0` unless `--allow-deferred-corpus-replay` is passed). Replay classification is:
 
 | Classification | Meaning |
 | --- | --- |

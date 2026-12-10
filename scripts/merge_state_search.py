@@ -1364,6 +1364,9 @@ def merge_reports(reports):
             verdict,
             sweep,
             allow_empty_corpus=bool(context.get("allow_empty_corpus", False)),
+            allow_deferred_corpus_replay=bool(
+                context.get("allow_deferred_corpus_replay", False)
+            ),
         )
     report = {k: first[k] for k in ("profile", "profile_path", "project_root", "schema_version", "expect", "git",
                                      "emulation", "calibrated_writes", "calibrated_erases", "fault_points_tested",

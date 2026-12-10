@@ -595,6 +595,7 @@ def require_bounded_state_search_report(
     expected_replay_max_entries: int | None = None,
     evidence_policy: str = "complete-first-cuts",
     allow_empty_corpus: bool = False,
+    allow_deferred_corpus_replay: bool = False,
 ) -> None:
     """Accept only a clean search stopped solely by its new-state bound."""
     if evidence_policy != "complete" and (
@@ -628,7 +629,9 @@ def require_bounded_state_search_report(
         ):
             runtime_view["chain_corpus"] = summary["chain_corpus"]
         reason = complete_state_search_policy_reason(
-            runtime_view, allow_empty_corpus=allow_empty_corpus
+            runtime_view,
+            allow_empty_corpus=allow_empty_corpus,
+            allow_deferred_corpus_replay=allow_deferred_corpus_replay,
         )
         if reason is not None:
             raise ValueError(reason)
@@ -934,6 +937,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default="complete-first-cuts",
     )
     bounded.add_argument("--allow-empty-corpus", action="store_true")
+    bounded.add_argument("--allow-deferred-corpus-replay", action="store_true")
     return parser
 
 
@@ -999,6 +1003,7 @@ def main() -> int:
                 expected_replay_max_entries=args.corpus_replay_max_entries,
                 evidence_policy=args.evidence_policy,
                 allow_empty_corpus=bool(args.allow_empty_corpus),
+                allow_deferred_corpus_replay=bool(args.allow_deferred_corpus_replay),
             )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print("ERROR: {}".format(exc), file=os.sys.stderr)

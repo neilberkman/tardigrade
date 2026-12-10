@@ -96,6 +96,7 @@ from chain_corpus import (
     load_corpus,
     make_delta,
     replay_order,
+    replay_schedule_order,
     update_corpus,
     write_corpus_atomic,
     write_delta_atomic,
@@ -1718,6 +1719,11 @@ def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
         "--allow-empty-corpus",
         action="store_true",
         help=SHARED_AUDIT_OPTION_HELP["--allow-empty-corpus"],
+    )
+    parser.add_argument(
+        "--allow-deferred-corpus-replay",
+        action="store_true",
+        help=SHARED_AUDIT_OPTION_HELP["--allow-deferred-corpus-replay"],
     )
     parser.add_argument(
         "--require-expected-points",
@@ -3759,7 +3765,7 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
         or search.shard_index == configured.replay_shard
     )
     envelope = {
-        "entries": replay_order(corpus["entries"]) if search.plan_only or replays_here else [],
+        "entries": replay_schedule_order(corpus["entries"]) if search.plan_only or replays_here else [],
         "config": configured.to_runtime_dict(),
         "named_ranges": named_ranges,
     }
@@ -4182,6 +4188,21 @@ def _finish_chain_corpus(context, profile, rows):
             report["rejected_update"] = rejected_update
     report["entries_approximate"] = entries_approximate
     report["entries_not_found"] = entries_not_found
+    entries_deferred = sum(
+        1
+        for rec in records
+        if isinstance(rec, dict)
+        and rec.get("status") in {"deferred", "budget_exhausted"}
+    )
+    if entries_deferred > 0:
+        noun = "entry" if entries_deferred == 1 else "entries"
+        print(
+            "WARNING: chain corpus replay deferred {} {} "
+            "(next run rotates least-recently-replayed entries first; "
+            "raise corpus.replay_max_entries or corpus.replay_max_wall_time_s "
+            "to replay all entries in one run).".format(entries_deferred, noun),
+            file=sys.stderr,
+        )
     _, candidates_without_keys = discovery_candidates_with_stats(
         rows, expected_outcome=expected
     )
@@ -4715,6 +4736,9 @@ def _main_single(
                     gated = apply_complete_state_search_policy(
                         "PASS", data["summary"],
                         allow_empty_corpus=bool(args.allow_empty_corpus),
+                        allow_deferred_corpus_replay=bool(
+                            getattr(args, "allow_deferred_corpus_replay", False)
+                        ),
                     )
                     if not gated.startswith("PASS"):
                         if mc_verdict.startswith("PASS"):
@@ -6423,6 +6447,9 @@ def _main_single(
                 verdict = apply_complete_state_search_policy(
                     verdict, sweep_summary,
                     allow_empty_corpus=bool(args.allow_empty_corpus),
+                    allow_deferred_corpus_replay=bool(
+                        getattr(args, "allow_deferred_corpus_replay", False)
+                    ),
                 )
             verdict = _aggregate_auxiliary_verdict(
                 verdict,
@@ -6652,6 +6679,9 @@ def _main_single(
                 "require_expected_points": bool(args.require_expected_points),
                 "assert_expected_points": bool(args.assert_expected_points),
                 "allow_empty_corpus": bool(args.allow_empty_corpus),
+                "allow_deferred_corpus_replay": bool(
+                    getattr(args, "allow_deferred_corpus_replay", False)
+                ),
                 "tracking_boundaries": {
                     "tracking_start_symbol": profile.fault_sweep.tracking_start_symbol,
                     "tracking_start_address": "0x{:08X}".format(
@@ -6695,6 +6725,9 @@ def _main_single(
                             args.require_complete_state_search
                         ),
                         "allow_empty_corpus": bool(args.allow_empty_corpus),
+                        "allow_deferred_corpus_replay": bool(
+                            getattr(args, "allow_deferred_corpus_replay", False)
+                        ),
                         "mram_torn_word_choices": [
                             list(item)
                             for item in profile.fault_sweep.mram_torn_word_choices

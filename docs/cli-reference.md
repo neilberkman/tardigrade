@@ -108,6 +108,7 @@ run the profile-driven bootloader audit.
 | `--fail-on-unclassified-findings` | flag | `false` | `flag` | Fail the audit verdict only when a finding does not match exactly one configured known_findings class. |
 | `--require-complete-state-search` | flag | `false` | `flag` | Fail unless the recovery state search completed with all required evidence checked. |
 | `--allow-empty-corpus` | flag | `false` | `flag` | Allow a configured zero-entry chain corpus under --require-complete-state-search or replay_only. |
+| `--allow-deferred-corpus-replay` | flag | `false` | `flag` | Allow deferred chain corpus replay entries under --require-complete-state-search. |
 | `--require-expected-points` | flag | `false` | `flag` | Fail when an expect.points cut falls outside the requested fault plan. |
 | `--assert-expected-points` | flag | `false` | `flag` | Return assertion failure (exit 1) when expect.points fails, even with --no-assert-verdict. |
 | `--timeout` | float | — | `count` | Optional total audit wall-clock timeout in seconds (>0); forwards --sweep-deadline-s for graceful report writing with a hard-kill backstop (does not alter --point-budget-s). |
@@ -237,6 +238,7 @@ render or rejudge saved audit JSON reports.
 | `--fail-on-unclassified-findings` | flag | `false` | `flag` | With --rejudge, fail the verdict if unclassified_findings is nonzero. |
 | `--require-complete-state-search` | flag | `false` | `flag` | With --rejudge, enforce complete state-search policy. |
 | `--allow-empty-corpus` | flag | `false` | `flag` | With --rejudge and --require-complete-state-search, allow empty corpus. |
+| `--allow-deferred-corpus-replay` | flag | `false` | `flag` | With --rejudge and --require-complete-state-search, allow deferred corpus replay entries. |
 | `--require-expected-points` | flag | `false` | `flag` | With --rejudge, enforce expect.points. |
 
 **Exit statuses:**
