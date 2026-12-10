@@ -104,7 +104,7 @@ Replay reports one resolution for each cut:
 | `approximate` | `[group_size]` | The recorded identity and per-chain occurrence are unchanged, but the operation group grew or shrank (for example, an additional write to the same target after the recorded cut). |
 | `approximate` | `[call_chain]` | The group size is unchanged (or legacy key without hints) and the unique operation at the recorded global occurrence now has a different call chain. |
 | `approximate` | `[call_chain_occurrence]` | The group size, call chain, and global occurrence are unchanged, but the per-chain occurrence shifted (for example, `[A, A]` became `[B, A]`). |
-| `not_found` | *(none)* | No safe keyed operation exists in the current trace. The entry and key remain for the configured retention count and are then moved to `retired` with a reason. |
+| `not_found` | *(none)* | No safe keyed operation exists in the current trace. Unprotected entries remain for `retain_not_found_runs` and are then moved to `retired` with a reason; protected entries (`seed` or `boundary`) stay active, keep incrementing `not_found_runs`, and are reported with `protected: true` until explicitly superseded. |
 
 A removed program operation is reported as: `The write this cut landed on no
 longer happens`. A removed erase uses the corresponding erase wording. When
@@ -194,8 +194,8 @@ exposes canonical `entries_approximate` and `entries_not_found` counts
 | `now_passes` | An entry whose prior outcome failed now passes. It remains as a regression check. |
 | `fails_again_after_passing` | An entry that passed on an earlier run fails again. |
 | `still_passes` | A passing regression check still passes. |
-| `not_found` | The entry could not be resolved in the current firmware trace (kept until `retain_not_found_runs` expires). |
-| `retired_not_found` | The entry exceeded `retain_not_found_runs` without resolving and was retired. |
+| `not_found` | The entry could not be resolved in the current firmware trace (unprotected entries remain until `retain_not_found_runs` expires; protected `seed` and `boundary` entries remain active with `protected: true` and keep counting runs until superseded). |
+| `retired_not_found` | An unprotected entry exceeded `retain_not_found_runs` without resolving and was retired. |
 | `approximate_replay` | Legacy/ungraded approximate-resolution classification; approximate replays are now graded against committed history with `approximate: true` in `summary.chain_corpus.summary.entries[]`. |
 | `incomplete_replay` | The replayed row timed out, was invalidated by finding validation, was skipped, or hit an infrastructure error; committed history and `ever_passed` are left unchanged and counted in `incomplete`. |
 | `new` | Entry-level `last_classification` recorded on newly discovered corpus entries. |
@@ -302,7 +302,7 @@ retirements.
 
 ## Retired entries in the result
 
-A corpus update keeps one current record per ID. When a chain is retired again, the latest record and reason replace its previous retirement. When a retired chain is rediscovered and kept active, the update revives it and removes its retirement record. Older corpus files with the same ID in both lists can still be read.
+A corpus update keeps one current record per ID. When a chain is retired again, the latest record and reason replace its previous retirement. When a retired chain is rediscovered and kept active, the update revives it, merges its retired history (including `ever_passed` and prior purposes/streaks), classifies it with `replay_classification` (for example `fails_again_after_passing` or `now_passes`), and removes its retirement record. Older corpus files with the same ID in both lists can still be read.
 
 The update summary lists each entry newly retired and still retired at the end of this update once, sorted by ID, under `retired`. The field is omitted when there are no such entries, even if the corpus already holds retired entries.
 
@@ -330,9 +330,10 @@ corpus:
 
 The numeric IDs are used only for the initial import. The corpus keeps the seed
 ID with the resolved entry, so the seed can stay in the profile while later
-builds resolve the stored keys. Publication refuses to retire or remove an
-entry carrying a `seed` or `boundary` purpose merely because replay reported it
-as `not_found` repeatedly. A seed is re-keyed only after a replay finishes with
+builds resolve the stored keys. Protected entries (`seed` and `boundary`) stay active and keep incrementing
+`not_found_runs` (reported with `protected: true`) rather than retiring past
+`retain_not_found_runs`; publication also refuses any update that directly
+removes or retires a protected entry without explicit supersession. A seed is re-keyed only after a replay finishes with
 `status: replayed` and resolves every cut. A partial prefix from a `not_found`
 or budget-exhausted replay does not change the seed identity; nor does a
 `replayed` record whose resolved-key and resolution counts differ. This re-key
