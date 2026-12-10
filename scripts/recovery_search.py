@@ -43,6 +43,9 @@ class RecoverySearchError(ValueError):
 
 SUPPORTED_SEARCH_ORDERS = ("breadth_first", "coverage_guided", "best_first", "write_site")
 DEFERRED_REPLAY_REASONS = ("replay_entry_limit", "replay_wall_time_limit")
+# ``reason`` of a ``budget_exhausted`` replay record whose boot before the
+# entry's last cut was cut off by the per-boot point budget.
+POINT_BUDGET_REPLAY_REASON = "point_budget_exceeded"
 STOPPED_REASONS = (
     "complete",
     "replay_complete",
@@ -50,6 +53,7 @@ STOPPED_REASONS = (
     "max_wall_time_s",
     "max_new_states",
     "coverage_plateau",
+    "point_budget_exceeded",
     "determinism_preflight",
     "first_cut_selection_error",
     "in_progress",
@@ -2013,8 +2017,17 @@ class RecoveryStateExplorer(object):
         """Record whether determinism preflight passed for this search."""
         self._determinism_verified = bool(verified)
 
-    def _commit_corpus_boot(self, state, chain, booted, elapsed_s=None):
-        """Commit one completed corpus replay boot into explorer state in serial order."""
+    def _commit_corpus_boot(
+        self, state, chain, booted, elapsed_s=None, has_deeper_cut=False
+    ):
+        """Commit one completed corpus replay boot into explorer state in serial order.
+
+        ``has_deeper_cut`` says the entry has a further cut to resolve in this
+        boot's recovery trace. A boot cut off by the point budget has a
+        truncated trace: it is neither expanded by exploration nor used to
+        resolve that further cut, and the search reports
+        ``point_budget_exceeded`` when either was skipped.
+        """
         generation = len(chain)
         self.budget.booted += 1
         if elapsed_s is not None:
@@ -2038,6 +2051,9 @@ class RecoveryStateExplorer(object):
         normalized = self._normalize_trace(operations)
         self.results.append(result)
         self._traces.append(normalized)
+        budget_truncated = self._result_timed_out_by_point_budget(result)
+        if budget_truncated and has_deeper_cut:
+            self._point_budget_truncated = True
         if not self._reuse_corpus_states:
             return result, normalized, trace_base_state
         identity = state.identity_hex()
@@ -2045,7 +2061,10 @@ class RecoveryStateExplorer(object):
         self._state_result_index[identity] = parent
         self._trace_bases[parent] = trace_base_state
         self._booted_states[identity] = {"state": state, "parent": None, "chain": chain}
-        if normalized:
+        if budget_truncated:
+            if generation < self.max_cuts:
+                self._point_budget_truncated = True
+        elif normalized:
             self._frames.append((parent, 0, trace_base_state, 0))
         self.summary["states_booted"] += 1
         if generation == 1:
@@ -2061,7 +2080,9 @@ class RecoveryStateExplorer(object):
         self._record_boot_coverage(parent, result, state, chain, generation)
         return result, normalized, trace_base_state
 
-    def _corpus_boot(self, state, chain, operation, needs_trace=True):
+    def _corpus_boot(
+        self, state, chain, operation, needs_trace=True, has_deeper_cut=False
+    ):
         """Boot one replay step without consulting computed verdict caches."""
         generation = len(chain)
         self._corpus_replay_active = True
@@ -2073,7 +2094,9 @@ class RecoveryStateExplorer(object):
         finally:
             self._corpus_replay_active = False
             self._corpus_replay_needs_trace = True
-        return self._commit_corpus_boot(state, chain, booted)
+        return self._commit_corpus_boot(
+            state, chain, booted, has_deeper_cut=has_deeper_cut
+        )
 
     def _replay_corpus(self):
         if self._corpus_replayed or not self.corpus_entries:
@@ -2164,6 +2187,7 @@ class RecoveryStateExplorer(object):
                 trace_base = self.initial_state
                 chain = ()
                 final_result = None
+                replay_wall_time_exhausted = False
                 for cut_index in range(expected_cuts):
                     position, resolution, requested_key = self._resolve_corpus_cut(
                         entry, cut_index, operations
@@ -2248,11 +2272,22 @@ class RecoveryStateExplorer(object):
                         if not self.budget.work_fits("boot", self.corpus_replay_max_wall_time_s - elapsed_s):
                             record["status"] = "budget_exhausted"
                             self.summary["corpus"]["entries_deferred"] += 1
+                            replay_wall_time_exhausted = True
                             break
                     final_result, operations, trace_base = self._corpus_boot(
-                        candidate, chain, operation, needs_trace=needs_trace
+                        candidate, chain, operation, needs_trace=needs_trace,
+                        has_deeper_cut=not is_final_cut,
                     )
-                    if prefix_dedup_enabled and prefix_key is not None:
+                    budget_truncated = self._result_timed_out_by_point_budget(
+                        final_result
+                    )
+                    # A boot the point budget cut off has a truncated trace:
+                    # no other entry reuses it as its prefix.
+                    if (
+                        prefix_dedup_enabled
+                        and prefix_key is not None
+                        and not budget_truncated
+                    ):
                         prev_cached = prefix_cache.get(prefix_key)
                         if prev_cached is None or (
                             needs_trace and not prev_cached["has_trace"]
@@ -2284,6 +2319,13 @@ class RecoveryStateExplorer(object):
                         final_result["corpus_replay"]["recorded_point_ids"] = (
                             copy.deepcopy(list(entry["point_ids"]))
                         )
+                    if budget_truncated and not is_final_cut:
+                        # The next cut cannot be resolved in a truncated
+                        # trace. The entry has no complete replay in this run.
+                        record["status"] = "budget_exhausted"
+                        record["reason"] = POINT_BUDGET_REPLAY_REASON
+                        self.summary["corpus"]["entries_deferred"] += 1
+                        break
                 if record["status"] == "replayed" and final_result is not None:
                     final_result["corpus_replay"] = {
                         "entry_id": record["entry_id"],
@@ -2310,7 +2352,7 @@ class RecoveryStateExplorer(object):
                     ):
                         self.summary["corpus"]["entries_approximate"] += 1
                 records.append(record)
-                if record["status"] == "budget_exhausted":
+                if replay_wall_time_exhausted:
                     defer_entries(
                         self.corpus_entries[entry_ordinal + 1:],
                         "replay_wall_time_limit",
@@ -5437,7 +5479,7 @@ class RecoveryStateExplorer(object):
                 if visit:
                     self._pending.append(visit)
 
-        if reason == "complete" and self._point_budget_truncated:
+        if reason in ("complete", "replay_complete") and self._point_budget_truncated:
             reason = "point_budget_exceeded"
         if self.plan_only:
             if reason != "complete":

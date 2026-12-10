@@ -4500,3 +4500,212 @@ def test_unsharded_audit_still_retires_unprotected_failure(tmp_path) -> None:
     updated = load_corpus(path)
     assert updated["entries"] == []
     assert updated["retired"][0]["id"] == failure["id"]
+
+
+def point_budget_stopped_boot(point_budget_s=0.1):
+    """Result of a recovery boot that the point budget stopped.
+
+    These are the fields the runtime's result builder sets on such a boot;
+    ``test_point_budget_boot_fixture_has_the_fields_the_runtime_sets`` checks
+    them against ``scripts/run_runtime_fault_sweep.py``.
+    """
+    return {
+        "fault_injected": True,
+        "boot_outcome": "timeout",
+        "fault_class": "incomplete",
+        "timeout": True,
+        "point_budget_exceeded": True,
+        "point_budget_s": point_budget_s,
+        "point_elapsed_s": point_budget_s,
+        "signals": {
+            "phase2_stop_reason": "wall_timeout({:.1f}s;point_budget)".format(point_budget_s),
+            "point_budget_exceeded": True,
+            "point_budget_s": point_budget_s,
+            "point_elapsed_s": point_budget_s,
+        },
+    }
+
+
+def test_point_budget_boot_fixture_has_the_fields_the_runtime_sets():
+    runtime = (ROOT / "scripts/run_runtime_fault_sweep.py").read_text(encoding="utf-8")
+    for statement in (
+        "result['timeout'] = True",
+        "result['point_budget_exceeded'] = True",
+        "signals['point_budget_exceeded'] = True",
+        "result['point_budget_s'] = float(_pb_cfg_s)",
+        "signals['point_budget_s'] = float(_pb_cfg_s)",
+        "result['point_elapsed_s'] = _pb_el_s",
+        "signals['point_elapsed_s'] = _pb_el_s",
+        "result['boot_outcome'] = 'timeout'",
+        "result['fault_class'] = 'incomplete'",
+        "signals[prefix + '_stop_reason'] = status.get('reason')",
+        "return 'wall_timeout({:.1f}s;{})'.format(_point_budget_elapsed_s(), label)",
+    ):
+        assert statement in runtime, statement
+    boot = point_budget_stopped_boot()
+    assert boot["signals"]["phase2_stop_reason"] == "wall_timeout({:.1f}s;{})".format(
+        0.1, "point_budget"
+    )
+
+
+def _replay_explorer(
+    entries, boot, *, max_cuts=2, replay_only=False, first_cuts=(), sharded=False
+):
+    """Explorer whose calibration trace has one write per distinct first cut of ``entries``."""
+    from recovery_search import RecoveryStateExplorer
+    from recovery_search_shard import ShardedRecoveryStateExplorer
+    from recovery_state import PersistentState
+
+    first_keys = []
+    for entry in entries:
+        if entry["keys"][0] not in first_keys:
+            first_keys.append(entry["keys"][0])
+    explorer_class = RecoveryStateExplorer
+    shard_options = {}
+    if sharded:
+        explorer_class = ShardedRecoveryStateExplorer
+        shard_options = {"shard_count": 2, "shard_index": 0}
+    return explorer_class(
+        initial_state=PersistentState.from_bytes(b"\x00" * 8, base_address=0x1000),
+        calibration_operations=[
+            dict(
+                operation(key["index_hint"], offset=key["index_hint"]),
+                write_index=key["index_hint"] + 1, value=1, width=1, corpus_key=key,
+            )
+            for key in first_keys
+        ],
+        first_cuts=list(first_cuts), max_cuts=max_cuts,
+        max_new_states=0 if replay_only else 10, max_wall_time_s=60, clock=lambda: 0,
+        boot_state=boot, flash_base=0x1000, backend_kind="mram",
+        torn_word_mode="programmed", corpus_entries=entries,
+        corpus_replay_max_entries=len(entries), replay_only=replay_only,
+        **shard_options
+    )
+
+
+def test_replay_boot_stopped_by_point_budget_is_not_expanded_by_exploration():
+    keys = key_chain(indices=(0,))
+    entry = corpus_entry(keys)
+    seen_before_budget = [dict(operation(1, offset=1), write_index=2, value=2, width=1)]
+    generations = []
+
+    def boot(_state, _chain, generation):
+        generations.append(generation)
+        if generation == 1:
+            return point_budget_stopped_boot(), list(seen_before_budget)
+        return {"fault_injected": True, "boot_outcome": "success", "signals": {}}, ()
+
+    explorer = _replay_explorer([entry], boot, first_cuts=[("write", 0)])
+    rows, summary = explorer.run()
+
+    # The part of the recovery trace seen before the budget ran out is not cut.
+    assert generations == [1]
+    assert [r["boot_outcome"] for r in rows] == ["timeout"]
+    assert summary["complete"] is False
+    assert summary["stopped_reason"] == "point_budget_exceeded"
+    # The entry's only cut was replayed: its row is graded, as an incomplete replay.
+    assert [r["status"] for r in summary["corpus"]["records"]] == ["replayed"]
+    base = dict(empty_corpus(), entries=[entry])
+    updated, update = update_corpus(base, rows, summary["corpus"]["records"])
+    assert update["classifications"] == {"incomplete_replay": 1}
+    assert updated["entries"][0]["not_found_runs"] == 0
+
+
+@pytest.mark.parametrize(
+    "replay_only,sharded", [(True, False), (False, False), (False, True)]
+)
+def test_replay_stopped_by_point_budget_before_last_cut_is_incomplete_not_not_found(
+    tmp_path, capsys, replay_only, sharded
+):
+    from audit_bootloader import _finish_chain_corpus
+
+    keys = key_chain(indices=(0, 4))
+    stopped = corpus_entry(keys)
+    other = corpus_entry(key_chain(function="other", indices=(1,)))
+    recovery = [dict(operation(4, offset=4), write_index=1, value=2, width=1, corpus_key=keys[1])]
+    boots = []
+
+    def boot(_state, chain, generation):
+        boots.append((generation, len(boots)))
+        if len(boots) == 1:
+            # The budget stopped the first-cut boot before the second cut's write.
+            return point_budget_stopped_boot(), []
+        outcome = "wrong_image" if generation == 2 else "success"
+        return (
+            {"fault_injected": True, "boot_outcome": outcome, "signals": {}},
+            recovery if generation == 1 else (),
+        )
+
+    explorer = _replay_explorer(
+        [stopped, other], boot, replay_only=replay_only, sharded=sharded
+    )
+    rows, summary = explorer.run()
+    corpus = summary["corpus"]
+
+    assert summary["complete"] is False
+    assert summary["stopped_reason"] == "point_budget_exceeded"
+    first, second = corpus["records"]
+    assert (first["status"], first.get("reason")) == ("budget_exhausted", "point_budget_exceeded")
+    assert first["resolved_keys"] == [keys[0]]
+    # The next entry is still replayed; this budget is per boot.
+    assert second["status"] == "replayed"
+    assert (corpus["entries_replayed"], corpus["entries_not_found"], corpus["entries_deferred"]) == (
+        1, 0, 1,
+    )
+    assert rows[0]["corpus_replay"]["final"] is False
+    assert rows[0]["boot_outcome"] == "timeout"
+
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    search = profile.fault_sweep.phase2_fault.state_search
+    search.replay_only = replay_only
+    base = dict(empty_corpus(), entries=[stopped, other])
+    path = tmp_path / "corpus.yaml"
+    write_corpus_atomic(path, base)
+    context = {
+        "path": path, "base": base, "config": search.corpus,
+        "file_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
+    if sharded:
+        search.shard_count, search.shard_index = 2, 0
+    report, error = _finish_chain_corpus(context, profile, rows)
+
+    assert error is None
+    graded = {item["entry_id"]: item for item in report["summary"]["entries"]}
+    assert graded[stopped["id"]]["classification"] == "incomplete_replay"
+    assert graded[stopped["id"]]["reason"] == "point_budget_exceeded"
+    assert report["summary"]["incomplete"] == 1
+    assert report["summary"]["not_found"] == 0
+    if sharded:
+        # The shard's delta carries the record; merging grades it the same way.
+        merged, merge_summary = merge_deltas([load_delta(tmp_path / report["delta"])])
+        assert merge_summary["classifications"]["incomplete_replay"] == 1
+        after = {entry["id"]: entry for entry in merged["entries"]}
+    else:
+        after = {entry["id"]: entry for entry in load_corpus(path)["entries"]}
+    kept = after[stopped["id"]]
+    assert (kept["not_found_runs"], kept["last_outcome"], kept["last_classification"]) == (
+        0, "fail", "new",
+    )
+    warning = capsys.readouterr().err
+    assert "cut off by the point budget" in warning
+    assert "replay deferred" not in warning
+
+
+def test_error_on_deferred_refuses_update_when_point_budget_stopped_a_replay():
+    keys = key_chain(indices=(0, 4))
+    entry = corpus_entry(keys)
+
+    def boot(_state, _chain, _generation):
+        return point_budget_stopped_boot(), []
+
+    explorer = _replay_explorer([entry], boot, replay_only=True)
+    rows, summary = explorer.run()
+    records = summary["corpus"]["records"]
+    base = dict(empty_corpus(), entries=[entry])
+    _updated, update = update_corpus(base, rows, records)
+
+    failure = corpus_policy_failure(
+        update, {"error_on_deferred": True, "error_on_not_found": True}, records,
+        entries=base["entries"],
+    )
+    assert failure == "deferred: " + entry["id"]

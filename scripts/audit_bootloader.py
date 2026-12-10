@@ -83,6 +83,7 @@ from recovery_checkpoint import (
     validate_checkpoint,
 )
 from chain_corpus import (
+    POINT_BUDGET_REPLAY_REASON,
     ChainCorpusError,
     CorpusSizeLimitError,
     corpus_history_refusals,
@@ -4369,12 +4370,19 @@ def _finish_chain_corpus(context, profile, rows):
             report["rejected_update"] = rejected_update
     report["entries_approximate"] = entries_approximate
     report["entries_not_found"] = entries_not_found
+    entries_cut_off_by_point_budget = sum(
+        1
+        for rec in records
+        if isinstance(rec, dict)
+        and rec.get("status") == "budget_exhausted"
+        and rec.get("reason") == POINT_BUDGET_REPLAY_REASON
+    )
     entries_deferred = sum(
         1
         for rec in records
         if isinstance(rec, dict)
         and rec.get("status") in {"deferred", "budget_exhausted"}
-    )
+    ) - entries_cut_off_by_point_budget
     if entries_deferred > 0:
         noun = "entry" if entries_deferred == 1 else "entries"
         print(
@@ -4382,6 +4390,15 @@ def _finish_chain_corpus(context, profile, rows):
             "(next run rotates least-recently-replayed entries first; "
             "raise corpus.replay_max_entries or corpus.replay_max_wall_time_s "
             "to replay all entries in one run).".format(entries_deferred, noun),
+            file=sys.stderr,
+        )
+    if entries_cut_off_by_point_budget > 0:
+        noun = "entry" if entries_cut_off_by_point_budget == 1 else "entries"
+        print(
+            "WARNING: chain corpus replay of {} {} was cut off by the point "
+            "budget before the last cut; the corpus history of those entries "
+            "is unchanged (raise --point-budget-s to replay them to the "
+            "end).".format(entries_cut_off_by_point_budget, noun),
             file=sys.stderr,
         )
     _, candidates_without_keys = discovery_candidates_with_stats(

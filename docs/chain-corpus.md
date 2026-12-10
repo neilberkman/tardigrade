@@ -68,7 +68,16 @@ audit prints a warning on stderr so capped replay windows are visible, and
 skipped by a replay count or wall-time limit receives a
 `status: deferred` record with the limiting reason. A partially attempted entry
 retains `status: budget_exhausted`; later untouched entries are listed as
-deferred. These records let guarded publication distinguish budget omissions
+deferred. A replay boot that `--point-budget-s` stops has a truncated recovery
+trace. When that boot is not the entry's last cut, the later cuts are not
+resolved in the truncated trace: the entry gets `status: budget_exhausted` with
+`reason: point_budget_exceeded`, counts in `entries_deferred`, and is graded
+`incomplete_replay`; replay continues with the next entry, and no other entry
+reuses the stopped boot as a shared prefix. Exploration never expands the trace
+of a stopped boot. Whenever a stopped boot kept a later cut from being replayed
+or a trace from being expanded, the search reports
+`stopped_reason: point_budget_exceeded` instead of `complete` or
+`replay_complete`. These records let guarded publication distinguish budget omissions
 from an unexplained missing replay record and preserve the committed entries
 without changing their history. When multiple shard deltas mention the same
 entry, any completed replay record supersedes a `deferred` or
@@ -209,7 +218,7 @@ exposes canonical `entries_approximate` and `entries_not_found` counts
 | `not_found` | The entry could not be resolved in the current firmware trace (unprotected entries remain until `retain_not_found_runs` expires; protected `seed` and `boundary` entries remain active with `protected: true` and keep counting runs until superseded). |
 | `retired_not_found` | An unprotected entry exceeded `retain_not_found_runs` without resolving and was retired. |
 | `approximate_replay` | Legacy/ungraded approximate-resolution classification; approximate replays are now graded against committed history with `approximate: true` in `summary.chain_corpus.summary.entries[]`. |
-| `incomplete_replay` | The replayed row timed out, was invalidated by finding validation, was skipped, or hit an infrastructure error; committed history and `ever_passed` are left unchanged and counted in `incomplete`. |
+| `incomplete_replay` | The replayed row timed out, was invalidated by finding validation, was skipped, or hit an infrastructure error, or a replay boot before the entry's last cut was stopped by `--point-budget-s` (`reason: point_budget_exceeded` in `summary.chain_corpus.summary.entries[]`); committed history and `ever_passed` are left unchanged and counted in `incomplete`. |
 | `new` | Entry-level `last_classification` recorded on newly discovered corpus entries. |
 
 Every replay policy refusal (`error_on_regression`, `error_on_different_failure`,
@@ -227,11 +236,15 @@ Update-summary counters (`summary.chain_corpus.summary` and `merge_summary`):
 `entries_not_found`.
 
 Deferred replay record `reason` values (`DEFERRED_REPLAY_REASONS`):
-`replay_entry_limit`, `replay_wall_time_limit`.
+`replay_entry_limit`, `replay_wall_time_limit`. A `budget_exhausted` record
+whose replay was stopped by the point budget before its last cut carries
+`reason: point_budget_exceeded` (`POINT_BUDGET_REPLAY_REASON`).
 
 State-search `stopped_reason` values (`STOPPED_REASONS` in
 `scripts/recovery_search.py`): `complete`, `replay_complete`, `plan_complete`,
 `max_wall_time_s`, `max_new_states`, `coverage_plateau`,
+`point_budget_exceeded` (a boot whose recovery trace would have been cut
+further, or replayed further, was stopped by `--point-budget-s`),
 `determinism_preflight`, `first_cut_selection_error`, `in_progress` (checkpoint partial reports), and
 cross-check mismatch kinds (`recovery_state_cross_check_mismatch`,
 `recovery_state_read_set_mismatch`, `recovery_state_determinism_preflight`,

@@ -2569,7 +2569,7 @@
             },
             "entries_deferred": {
               "type": "integer",
-              "description": "Active corpus entries deferred by replay limits.",
+              "description": "Active corpus entries without a complete replay in this run: deferred by replay limits, or stopped by the point budget before their last cut.",
               "x-stability": "stable",
               "minimum": 0
             },
