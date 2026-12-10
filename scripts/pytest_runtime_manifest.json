@@ -221,6 +221,7 @@
     "tests/test_r70_chain_corpus_fixes.py": 0.35,
     "tests/test_r70_coverage_state_search_heuristic_crosscheck.py": 0.3,
     "tests/test_r70_early_stop_budgets.py": 0.5,
+    "tests/test_r70_explanations_cache_and_small_fixes.py": 0.3,
     "tests/test_r70_reset_torn_word_bisect.py": 1.47,
     "tests/test_r70_stimulus_early_stop_and_routing.py": 0.25,
     "tests/test_rc_injection.py": 1.18,

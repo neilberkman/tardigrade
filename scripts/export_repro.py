@@ -31,6 +31,7 @@ REPO_ROOT = SCRIPT_DIR.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from boot_outcomes import FAULT_EXCEPTION_NUMBERS  # noqa: E402
 from debug_point import (  # noqa: E402
     CODE_TO_FAULT_NAME,
     DEFAULT_RENODE_TEST,
@@ -2717,7 +2718,8 @@ def _render_reproduce_recovery_py() -> str:
     """Return the recovery boot and outcome script for Renode's IronPython 2.7."""
     shared_checks = (SCRIPT_DIR / "success_checks.py").read_text(encoding="utf-8")
     stimulus_api = (SCRIPT_DIR / "stimulus.py").read_text(encoding="utf-8")
-    return shared_checks + "\n" + stimulus_api + '''
+    boot_outcomes_src = (SCRIPT_DIR / "boot_outcomes.py").read_text(encoding="utf-8")
+    return shared_checks + "\n" + stimulus_api + "\n" + boot_outcomes_src + '''
 
 # Standalone Renode recovery boot and outcome evaluator (IronPython 2.7 compatible).
 
@@ -4213,13 +4215,13 @@ def run_standalone_reproducer():
                 pending = int(raw_pending)
             except Exception:
                 return
-            if pending not in (3, 4, 5, 6):
+            if pending not in FAULT_EXCEPTION_NUMBERS:
                 return
             try:
                 cur_ipsr = _as_int(getattr(cpu_ref, 'XProgramStatusRegister', 0)) & 0x1FF
             except Exception:
                 cur_ipsr = 0
-            if cur_ipsr in (3, 4, 5, 6):
+            if cur_ipsr in FAULT_EXCEPTION_NUMBERS:
                 return
             now_s = _now_emulated_s()
             now_insns = _now_insns()
@@ -4265,7 +4267,7 @@ def run_standalone_reproducer():
             now_s = _now_emulated_s()
             now_insns = _now_insns()
             uncorr_now = _current_uncorrectable_read_count()
-            if ipsr_now in (3, 4, 5, 6):
+            if ipsr_now in FAULT_EXCEPTION_NUMBERS:
                 if state['fault_first_active'] is None:
                     uncorr_triggered = bool(
                         uncorr_now > state['seen_uncorrectable_reads']
@@ -4307,7 +4309,7 @@ def run_standalone_reproducer():
             ipsr_val = int(current_ipsr_now)
             checks_rec = state['checks_first_held']
             fault_rec = state['fault_first_active']
-            fault_active_now = ipsr_val in (3, 4, 5, 6)
+            fault_active_now = ipsr_val in FAULT_EXCEPTION_NUMBERS
             uncorr_triggered = bool(state['uncorrectable_read_triggered_fault'])
             if not fault_active_now:
                 checks_held_before_fault = None
@@ -4316,7 +4318,7 @@ def run_standalone_reproducer():
                 uncorr_triggered = True
             elif checks_rec is None:
                 checks_held_before_fault = False
-            elif checks_rec.get('ipsr', 0) in (3, 4, 5, 6):
+            elif checks_rec.get('ipsr', 0) in FAULT_EXCEPTION_NUMBERS:
                 checks_held_before_fault = False
             elif fault_rec is None:
                 uncorr_now = _current_uncorrectable_read_count()
@@ -4432,7 +4434,7 @@ def run_standalone_reproducer():
                 pass
             try:
                 ipsr_v = _as_int(getattr(cpu_ref, 'XProgramStatusRegister', 0)) & 0x1FF
-                if ipsr_v in (3, 4, 5, 6):
+                if ipsr_v in FAULT_EXCEPTION_NUMBERS:
                     return True
             except Exception:
                 pass
@@ -4679,7 +4681,7 @@ def run_standalone_reproducer():
             try:
                 xpsr = _as_int(getattr(cpu_ref, 'XProgramStatusRegister', 0))
                 ipsr = xpsr & 0x1FF
-                if ipsr in (3, 4, 5, 6):
+                if ipsr in FAULT_EXCEPTION_NUMBERS:
                     exception_active = ipsr
             except Exception:
                 pass
@@ -4697,7 +4699,7 @@ def run_standalone_reproducer():
 
             pending_checks = False
             if poll_address_checks:
-                if lockup_observed or exception_active in (3, 4, 5, 6):
+                if lockup_observed or exception_active in FAULT_EXCEPTION_NUMBERS:
                     stop_reason = 'fault_exception'
                     break
                 sample_slot = sticky_vtor['slot'] or sticky_pc['slot']
@@ -4745,7 +4747,7 @@ def run_standalone_reproducer():
                         stop_reason = 'pc_captured'
                         break
 
-                if lockup_observed or exception_active in (3, 4, 5, 6):
+                if lockup_observed or exception_active in FAULT_EXCEPTION_NUMBERS:
                     stop_reason = 'fault_exception'
                     break
 
@@ -4950,7 +4952,7 @@ def run_standalone_reproducer():
         and cycle0_expectations_met
     )
     cycle0_fault_fatal = bool(
-        exception_active in (3, 4, 5, 6)
+        exception_active in FAULT_EXCEPTION_NUMBERS
         and not cycle0_suppress_post_success_fault
     )
 
@@ -5064,14 +5066,14 @@ def run_standalone_reproducer():
         check_signals['stimulus_early_stop'] = dict(cycle0_ses['state'])
     check_signals['recovery_execution'] = {
         'ipsr': int(exception_active),
-        'fault_exception_active': bool(exception_active in (3, 4, 5, 6)),
+        'fault_exception_active': bool(exception_active in FAULT_EXCEPTION_NUMBERS),
         'lockup_observed': bool(lockup_observed),
         'allow_fault_after_success': bool(allow_fault_after_success),
         'checks_held_before_fault': bool(
             cycle0_checks_held_before_fault and cycle0_expectations_met
         ),
         'post_success_fault_suppressed': bool(
-            exception_active in (3, 4, 5, 6) and cycle0_suppress_post_success_fault
+            exception_active in FAULT_EXCEPTION_NUMBERS and cycle0_suppress_post_success_fault
         ),
         'fault_timing': dict(cycle0_fault_timing),
     }
@@ -5286,7 +5288,7 @@ def run_standalone_reproducer():
                 ipsr = 0
                 try:
                     ipsr = _as_int(getattr(cpu_ref, 'XProgramStatusRegister', 0)) & 0x1FF
-                    if ipsr in (3, 4, 5, 6):
+                    if ipsr in FAULT_EXCEPTION_NUMBERS:
                         local_exception = ipsr
                     if bool(getattr(cpu_ref, 'IsLockedUp', False)) or (pc_value & ~1) == 0xEFFFFFFE:
                         local_lockup = True
@@ -5298,7 +5300,7 @@ def run_standalone_reproducer():
                     cycle_ses['resume_if_mid_slice_halted']()
                 sample_slot = local_vtor['slot'] or local_pc['slot']
                 if sample_slot and poll_address_checks:
-                    if local_lockup or local_exception in (3, 4, 5, 6):
+                    if local_lockup or local_exception in FAULT_EXCEPTION_NUMBERS:
                         local_stop = 'fault_exception'
                         break
                     if settle_remaining > 0:
@@ -5421,7 +5423,7 @@ def run_standalone_reproducer():
             and cycle_expectations_met
         )
         cycle_fault_fatal = bool(
-            local_exception in (3, 4, 5, 6)
+            local_exception in FAULT_EXCEPTION_NUMBERS
             and not cycle_suppress_post_success_fault
         )
         if cycle_fault_fatal and local_exception == 5:
@@ -5467,14 +5469,14 @@ def run_standalone_reproducer():
             cycle_signals['stimulus_early_stop'] = dict(cycle_ses['state'])
         cycle_signals['recovery_execution'] = {
             'ipsr': int(local_exception),
-            'fault_exception_active': bool(local_exception in (3, 4, 5, 6)),
+            'fault_exception_active': bool(local_exception in FAULT_EXCEPTION_NUMBERS),
             'lockup_observed': bool(local_lockup),
             'allow_fault_after_success': bool(allow_fault_after_success),
             'checks_held_before_fault': bool(
                 cycle_checks_held_before_fault and cycle_expectations_met
             ),
             'post_success_fault_suppressed': bool(
-                local_exception in (3, 4, 5, 6) and cycle_suppress_post_success_fault
+                local_exception in FAULT_EXCEPTION_NUMBERS and cycle_suppress_post_success_fault
             ),
             'fault_timing': dict(cycle_fault_timing),
         }
