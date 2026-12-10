@@ -12,6 +12,7 @@ import struct
 import sys
 import tempfile
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +20,7 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 from recovery_state import completed_writes_before_cut  # noqa: E402
+from profile_loader import NvsCorruptionConfig  # noqa: E402
 
 RESC_PATH = ROOT / "scripts" / "run_runtime_fault_sweep.resc"
 PY_PATH = ROOT / "scripts" / "run_runtime_fault_sweep.py"
@@ -836,6 +838,87 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
                 del sys.modules["System"]
             else:
                 sys.modules["System"] = previous_system
+
+    def test_nvs_corruption_writes_clr_bytes_before_boot(self) -> None:
+        names = {
+            "_generate_nvs_corruption",
+            "_load_nvs_clean_data",
+            "run_nvs_corruption_fault",
+            "to_clr_bytes",
+            "to_py_bytes",
+        }
+        tree = ast.parse(PY_PATH.read_text(encoding="utf-8"))
+        functions = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name in names
+        ]
+
+        class FakeArray(list):
+            def __class_getitem__(cls, _byte_type):
+                def construct(values):
+                    # IronPython's generic array constructor takes a sequence.
+                    if isinstance(values, int):
+                        raise TypeError("expected object with __len__ function, got int")
+                    return cls(values)
+
+                return construct
+
+            @staticmethod
+            def CreateInstance(_byte_type, length):
+                return FakeArray([None] * length)
+
+        address = 0x10103000
+        clean = bytes.fromhex("01 00 A5 FF")
+        cpu = Mock()
+        bus = Mock()
+        bus.ReadBytes.return_value = clean
+
+        def observe_boot(cpu_ref, **_kwargs):
+            self.assertIs(cpu_ref, cpu)
+            payload, destination = bus.WriteBytes.call_args.args
+            self.assertIsInstance(payload, FakeArray)
+            self.assertEqual(destination, address)
+            observed.append(bytes(payload))
+            return {}
+
+        observed = []
+        namespace = dict.fromkeys((
+            "_build_fault_result", "_machine_reset", "_reset_trial_boot_history",
+            "apply_pre_boot_state", "arm_vtor_watchpoint", "disarm_fault",
+            "disarm_vtor_watchpoint", "get_effective_criteria", "log",
+            "merge_stop_status_signals", "prime_bootloader_entry", "reload_images",
+            "reset_nvmc_for_sweep", "restore_hw_init",
+        ), Mock())
+        namespace.update({
+            "_hash_bypass_active": False,
+            "_nvs_clean_data": None,
+            "_time": SimpleNamespace(time=lambda: 0),
+            "as_int": lambda _value: 0,
+            "bus": bus,
+            "evaluate_boot_outcome": lambda *_args, **_kwargs: ("success", "exec", {}),
+            "monitor": SimpleNamespace(Machine={"sysbus.cpu": cpu}, Parse=Mock()),
+            "nvs_corruption_seed": 0,
+            "nvs_corruption_variants": NvsCorruptionConfig(
+                modes=["truncate"], truncate_offsets=[2, 3],
+            ).variant_specs(),
+            "nvs_region_addr": address,
+            "nvs_region_size": len(clean),
+            "nvs_snapshot_path": "",
+            "phase2_time_slice": 0.02,
+            "phase2_wall_timeout_s": 1,
+            "run_until_done": observe_boot,
+            "string_types": (str,),
+        })
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(PY_PATH), "exec"), namespace)
+
+        system = SimpleNamespace(Array=FakeArray, Byte=object())
+        with patch.dict(sys.modules, {"System": system}):
+            for variant_index in range(2):
+                namespace["run_nvs_corruption_fault"](variant_index)
+
+        self.assertEqual(observed, [b"\x01\x00\x00\x00", b"\x01\x00\xA5\x00"])
+        bus.ReadBytes.assert_called_once_with(address, len(clean))
 
     def test_runtime_helper_modules_avoid_unsupported_future_annotations(self) -> None:
         for path in IRONPYTHON_HELPERS:

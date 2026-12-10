@@ -22403,11 +22403,7 @@ def run_nvs_corruption_fault(variant_idx):
         apply_hash_bypass()
 
     # Write corrupted NVS data to the region.
-    from System import Array, Byte
-    arr = Array[Byte](len(corrupted))
-    for i, b in enumerate(corrupted):
-        arr[i] = b
-    bus.WriteBytes(arr, nvs_region_addr)
+    bus.WriteBytes(to_clr_bytes(corrupted), nvs_region_addr)
     log('nvs_corruption: wrote {} bytes of mode={} to 0x{:08X}'.format(
         len(corrupted), mode, nvs_region_addr))
 
