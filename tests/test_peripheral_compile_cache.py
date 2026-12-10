@@ -347,6 +347,158 @@ def test_load_or_compile_peripherals_reuse_and_invalidation(tmp_path: Path) -> N
     assert len(compiled_calls) == 5
 
 
+class _StubPeripheralBuild:
+    """Stub compile and scan functions; a scan loads only a complete stub build."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.source = tmp_path / "Periph.cs"
+        self.source.write_text("class Periph {}\n", encoding="utf-8")
+        self.cache_dir = tmp_path / "cache"
+        self.out_dir = tmp_path / "compiler_out"
+        self.out_dir.mkdir()
+        self.compiled: list[bytes] = []
+        self.scanned: list[tuple[str, bytes]] = []
+        self.during_compile = None
+
+    def compile(self, paths):
+        content = f"DLL-{len(self.compiled) + 1}-complete".encode("ascii")
+        self.compiled.append(content)
+        out = self.out_dir / f"compiled_{len(self.compiled)}.dll"
+        out.write_bytes(content)
+        if self.during_compile is not None:
+            self.during_compile()
+        return str(out)
+
+    def scan(self, dll_path):
+        content = Path(dll_path).read_bytes()
+        self.scanned.append((str(dll_path), content))
+        return content.startswith(b"DLL-") and content.endswith(b"-complete")
+
+    def load(self):
+        return load_peripherals.load_or_compile_peripherals(
+            [str(self.source)],
+            cache_dir=str(self.cache_dir),
+            emulator_identity="renode-x",
+            compile_fn=self.compile,
+            scan_fn=self.scan,
+        )
+
+
+def test_unloadable_cached_assembly_is_replaced_by_the_fresh_build(tmp_path: Path) -> None:
+    build = _StubPeripheralBuild(tmp_path)
+    first = build.load()
+    cached = Path(first["assembly_path"])
+    assert cached.parent == build.cache_dir
+    assert cached.read_bytes() == build.compiled[0]
+
+    # The file under the cache name is left empty, as after a host crash
+    # between the publish and the data reaching the disk.
+    cached.write_bytes(b"")
+    build.scanned.clear()
+
+    second = build.load()
+
+    assert second["cache_hit"] is False
+    assert "cache=replaced" in second["message"]
+    assert len(build.compiled) == 2
+    assert second["assembly_path"] == str(cached)
+    assert cached.read_bytes() == build.compiled[1]
+    # The unloadable file was tried once; the assembly loaded is the fresh build.
+    assert build.scanned == [(str(cached), b""), (str(cached), build.compiled[1])]
+    assert [p.name for p in build.cache_dir.iterdir()] == [cached.name]
+
+    third = build.load()
+    assert third["cache_hit"] is True
+    assert third["assembly_path"] == str(cached)
+    assert len(build.compiled) == 2
+
+
+def test_cached_assembly_is_synced_under_a_temporary_name_before_it_is_visible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build = _StubPeripheralBuild(tmp_path)
+    key = load_peripherals.compute_peripheral_cache_key(
+        [str(build.source)], emulator_identity="renode-x"
+    )
+    cached = build.cache_dir / f"peripherals-{key[:32]}.dll"
+    synced: list[tuple[list[str], bytes | None]] = []
+    real_fsync = os.fsync
+
+    def recording_fsync(fd):
+        real_fsync(fd)
+        names = sorted(p.name for p in build.cache_dir.iterdir())
+        synced.append((names, cached.read_bytes() if cached.exists() else None))
+
+    monkeypatch.setattr(load_peripherals.os, "fsync", recording_fsync)
+
+    first = build.load()
+    assert first["assembly_path"] == str(cached)
+    # When the copy was synced it had a temporary name only.
+    assert len(synced) == 1
+    names, visible = synced[0]
+    assert visible is None
+    assert len(names) == 1 and names[0].endswith(".tmp")
+    assert cached.read_bytes() == build.compiled[0]
+
+    # Replacing an unloadable file: the old bytes stay under the cache name
+    # until the synced copy is renamed over them.
+    cached.write_bytes(b"torn")
+    synced.clear()
+    build.load()
+    assert len(synced) == 1
+    names, visible = synced[0]
+    assert visible == b"torn"
+    assert sorted(n for n in names if n != cached.name)[0].endswith(".tmp")
+    assert cached.read_bytes() == build.compiled[1]
+    assert [p.name for p in build.cache_dir.iterdir()] == [cached.name]
+
+
+def test_unloadable_assembly_published_during_compile_is_replaced(tmp_path: Path) -> None:
+    build = _StubPeripheralBuild(tmp_path)
+    key = load_peripherals.compute_peripheral_cache_key(
+        [str(build.source)], emulator_identity="renode-x"
+    )
+    cached = build.cache_dir / f"peripherals-{key[:32]}.dll"
+
+    def other_session_leaves_partial_file():
+        build.cache_dir.mkdir(parents=True, exist_ok=True)
+        cached.write_bytes(b"DLL-partial")
+
+    build.during_compile = other_session_leaves_partial_file
+    result = build.load()
+
+    assert result["cache_hit"] is False
+    assert "cache=replaced" in result["message"]
+    assert result["assembly_path"] == str(cached)
+    assert cached.read_bytes() == build.compiled[0]
+    assert build.scanned == [
+        (str(cached), b"DLL-partial"),
+        (str(cached), build.compiled[0]),
+    ]
+
+
+def test_loadable_assembly_published_first_by_another_session_is_kept(tmp_path: Path) -> None:
+    build = _StubPeripheralBuild(tmp_path)
+    key = load_peripherals.compute_peripheral_cache_key(
+        [str(build.source)], emulator_identity="renode-x"
+    )
+    cached = build.cache_dir / f"peripherals-{key[:32]}.dll"
+    other = b"DLL-other-session-complete"
+
+    def other_session_publishes_first():
+        build.cache_dir.mkdir(parents=True, exist_ok=True)
+        cached.write_bytes(other)
+
+    build.during_compile = other_session_publishes_first
+    result = build.load()
+
+    assert result["cache_hit"] is False
+    assert result["assembly_path"] == str(cached)
+    assert cached.read_bytes() == other
+    assert build.scanned == [(str(cached), other)]
+    assert [p.name for p in build.cache_dir.iterdir()] == [cached.name]
+
+
 def test_load_peripherals_is_ironpython_27_compatible() -> None:
     """scripts/load_peripherals.py runs inside Renode's IronPython 2.7 engine."""
     source = (SCRIPTS_DIR / "load_peripherals.py").read_text(encoding="utf-8")

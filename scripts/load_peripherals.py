@@ -82,8 +82,41 @@ def _ensure_dir(directory):
             raise
 
 
-def _publish_cached_assembly(compiled_dll, cache_path):
-    """Atomically store ``compiled_dll`` at ``cache_path`` without clobbering an existing file."""
+def _write_synced_copy(source_path, tmp_path):
+    """Copy ``source_path`` to ``tmp_path`` and flush the copy to disk."""
+    with open(source_path, "rb") as source:
+        with open(tmp_path, "wb") as target:
+            shutil.copyfileobj(source, target)
+            target.flush()
+            os.fsync(target.fileno())
+
+
+def _replace_file(tmp_path, final_path):
+    """Atomically move ``tmp_path`` to ``final_path``, replacing an existing file."""
+    if hasattr(os, "replace"):
+        os.replace(tmp_path, final_path)
+        return
+    try:
+        from System.IO import File
+    except ImportError:
+        os.rename(tmp_path, final_path)
+        return
+    if os.path.isfile(final_path):
+        File.Replace(tmp_path, final_path, None)
+    else:
+        File.Move(tmp_path, final_path)
+
+
+def _publish_cached_assembly(compiled_dll, cache_path, replace_existing=False):
+    """Store ``compiled_dll`` at ``cache_path``; return ``(path, adopted_existing)``.
+
+    The copy is written and fsynced under a temporary name before it becomes
+    visible at ``cache_path``, so a file under the cache name is never a
+    partial write. A file another session published first is kept and
+    returned with ``adopted_existing`` set, so concurrent sessions load one
+    assembly. ``replace_existing`` atomically replaces the file instead; the
+    caller sets it when the file under the cache name failed to load.
+    """
     cache_dir = os.path.dirname(cache_path)
     _ensure_dir(cache_dir)
     tmp_name = ".{}.{}.{}.tmp".format(
@@ -93,23 +126,31 @@ def _publish_cached_assembly(compiled_dll, cache_path):
     )
     tmp_path = os.path.join(cache_dir, tmp_name)
     try:
-        shutil.copy2(compiled_dll, tmp_path)
-        if hasattr(os, "link"):
+        _write_synced_copy(compiled_dll, tmp_path)
+        if not replace_existing and hasattr(os, "link"):
             try:
                 os.link(tmp_path, cache_path)
-                return cache_path
+                return cache_path, False
             except OSError as exc:
                 if exc.errno == errno.EEXIST and os.path.isfile(cache_path):
-                    return cache_path
+                    return cache_path, True
                 # Fallback for filesystems that do not support hard links.
-        os.rename(tmp_path, cache_path)
-        return cache_path
+        _replace_file(tmp_path, cache_path)
+        return cache_path, False
     finally:
         if os.path.exists(tmp_path):
             try:
                 os.unlink(tmp_path)
             except OSError:
                 pass
+
+
+def _assembly_loads(scan_fn, dll_path):
+    """Return True when ``scan_fn`` loads ``dll_path``; a raising scan is a failed load."""
+    try:
+        return bool(scan_fn(dll_path))
+    except Exception:
+        return False
 
 
 def load_or_compile_peripherals(
@@ -155,14 +196,12 @@ def load_or_compile_peripherals(
             str(cache_dir), "peripherals-{}.dll".format(digest[:32])
         )
 
+    cache_unloadable = False
     if cache_path and os.path.isfile(cache_path):
         t0 = now()
-        loaded = False
-        try:
-            loaded = bool(scan_fn(cache_path))
-        except Exception:
-            loaded = False
+        loaded = _assembly_loads(scan_fn, cache_path)
         load_s = max(0.0, now() - t0)
+        cache_unloadable = not loaded
         if loaded:
             msg = (
                 "{} cache hit: key={} sources={} load_s={:.3f} assembly={} files={}"
@@ -190,16 +229,36 @@ def load_or_compile_peripherals(
 
     cache_state = "disabled"
     target_dll = compiled_dll
+    adopted_existing = False
     if cache_path:
+        # A file under the cache name that failed to load is replaced by this
+        # build. Otherwise a file another session published first is kept.
         try:
-            target_dll = _publish_cached_assembly(compiled_dll, cache_path)
-            cache_state = "stored"
+            target_dll, adopted_existing = _publish_cached_assembly(
+                compiled_dll, cache_path, replace_existing=cache_unloadable
+            )
+            cache_state = "replaced" if cache_unloadable else "stored"
         except Exception:
             target_dll = compiled_dll
             cache_state = "store_failed"
 
     t_scan = now()
-    ok = bool(scan_fn(target_dll))
+    ok = False
+    if adopted_existing:
+        ok = _assembly_loads(scan_fn, target_dll)
+        if not ok:
+            # The file another session left under the cache name does not
+            # load: put this build in its place and load that.
+            try:
+                target_dll, _ = _publish_cached_assembly(
+                    compiled_dll, cache_path, replace_existing=True
+                )
+                cache_state = "replaced"
+            except Exception:
+                target_dll = compiled_dll
+                cache_state = "store_failed"
+    if not ok:
+        ok = bool(scan_fn(target_dll))
     load_s = max(0.0, now() - t_scan)
     if not ok:
         raise RuntimeError(

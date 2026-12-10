@@ -1480,6 +1480,13 @@ or a `Changelog: none` line in the PR description or commit message).
   `scripts/profile_schema.py` (rendered in `docs/writing-profiles.md`): the
   reference listed `after_cut` and `after_repeat` with no default, while the
   loader accepts only `final` and `fault_snapshot` and defaults to `final`.
+- Replaced an unloadable compiled peripheral assembly in the shared cache
+  (`scripts/load_peripherals.py`) with the fresh build instead of scanning the
+  same bad `peripherals-<key>.dll` again, which failed every later audit with
+  `TypeManager.Instance.ScanFile failed`. The fresh build is loaded and
+  atomically renamed over the cache file (logged as `cache=replaced`), and a
+  cached assembly is now written and fsynced under a temporary name before it
+  becomes visible under the cache name.
 - Completed the claimed shard chain-corpus delta with empty rows and replay
   records before returning from `_finish_chain_corpus` in
   `scripts/audit_bootloader.py` when a sharded state search stops on
