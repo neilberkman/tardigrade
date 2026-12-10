@@ -705,6 +705,215 @@ def test_handled_uncorrectable_read_then_checks_then_deliberate_fault_passes() -
     assert slot == "exec"
 
 
+def _evaluate_run(ns, state, cpu, **run_kwargs):
+    status = ns["run_until_done"](cpu, time_slice="0.02", max_iters=8, **run_kwargs)
+    outcome, _slot, signals = ns["evaluate_boot_outcome"](
+        state["vtor"], state["pc"], fault_injected=False, p2_status=status
+    )
+    return status, outcome, signals["recovery_execution"]
+
+
+def test_fault_returned_before_checks_held_is_not_suppressed_by_later_deliberate_fault() -> None:
+    def make_step(pre_success_fault: bool, handler_clears_status: bool = False):
+        def step(state, _machine, cpu, mem, fire_fault):
+            if state["run_calls"] != 1:
+                return
+            hook = state["hooks"].get(0x10100020)
+            if hook is not None:
+                hook(cpu, 0x10100020)
+            if pre_success_fault:
+                # Recovery takes a UsageFault before any success check holds
+                # and its handler returns to thread mode.
+                state["pc"] = 0x10100050
+                state["instructions"] = 100
+                state["virtual_time"].seconds = 0.001
+                fire_fault(6, set_cfsr=0x00010000)
+                if handler_clears_status:
+                    state["cfsr"] = 0
+                state["ipsr"] = 0
+            state["pc"] = 0x10100060
+            state["instructions"] = 500
+            state["virtual_time"].seconds = 0.005
+            mem[0x20000200] = 1
+            mem[0x20000204] = 5
+            # Deliberate post-success crash handler that keeps CFSR/HFSR.
+            state["instructions"] = 1000
+            state["virtual_time"].seconds = 0.010
+            if handler_clears_status:
+                fire_fault(3)
+            else:
+                fire_fault(3, set_cfsr=0x00000100, set_hfsr=0x40000000)
+            state["pc"] = 0x10100090
+            state["writes"] = 4
+            state["virtual_time"].seconds = 0.020
+
+        return step
+
+    def run(step, **harness_kwargs):
+        ns, state, _machine, cpu = _build_harness(
+            step_fn=step,
+            memory_specs=CHECKS,
+            mem_values={0x20000200: 0, 0x20000204: 0},
+            allow_fault_after_success=True,
+            **harness_kwargs,
+        )
+        return _evaluate_run(ns, state, cpu)
+
+    # A fault entered before the checks held, returned from, leaving sticky
+    # CFSR: the later deliberate fault does not hide it.
+    for model in ("cortex-m4", "cortex-m33"):
+        status, outcome, rec = run(make_step(True), cpu_model=model)
+        assert outcome == "hard_fault", model
+        assert rec["cfsr"] == "0x00010100", model
+        assert rec["post_success_fault_suppressed"] is False, model
+        assert rec["earlier_fault_not_suppressed"] is True, model
+        assert rec["hardfault_observed"] is True, model
+        ft = status["fault_timing"]
+        assert ft["checks_held_before_fault"] is True, model
+        assert ft["fault_first_active"]["exception"] == 3, model
+        assert ft["first_fault_without_checks_held"]["exception"] == 6, model
+        assert ft["first_fault_without_checks_held"]["instructions"] == 100, model
+        assert ft["first_fault_without_checks_held"]["checks_held_at_entry"] is False, model
+
+    # Deliberate fault only: suppressed, CFSR/HFSR included.
+    _status, outcome, rec = run(make_step(False), cpu_model="cortex-m4")
+    assert outcome == "success"
+    assert rec["post_success_fault_suppressed"] is True
+    assert rec["fault_timing"]["first_fault_without_checks_held"] is None
+
+    # The earlier handler cleared the status registers and the deliberate
+    # handler left none: nothing remains to attribute, as without the crash.
+    _status, outcome, rec = run(make_step(True, handler_clears_status=True), cpu_model="cortex-m4")
+    assert outcome == "success"
+    assert rec["cfsr"] == "0x00000000"
+    assert rec["post_success_fault_suppressed"] is True
+    assert rec["fault_timing"]["first_fault_without_checks_held"]["exception"] == 6
+    assert "earlier_fault_not_suppressed" not in rec
+
+    # ARMv6-M has no CFSR/HFSR, so a returned fault leaves no evidence there.
+    _status, outcome, rec = run(make_step(True), cpu_model="cortex-m0+")
+    assert outcome == "success"
+    assert rec["fault_status_registers_supported"] is False
+
+    # VTOR captured without a VTOR expectation: the stop reason agrees.
+    status, outcome, _rec = run(
+        make_step(True), cpu_model="cortex-m4", initial_vtor=0x10100000
+    )
+    assert status["reason"] == "vtor_captured_hardfault"
+    assert outcome == "hard_fault"
+    status, outcome, _rec = run(
+        make_step(False), cpu_model="cortex-m4", initial_vtor=0x10100000
+    )
+    assert status["reason"] == "vtor_captured"
+    assert outcome == "success"
+
+
+def test_fault_active_at_poll_before_checks_held_is_remembered_after_it_returns() -> None:
+    def make_step(use_hook: bool):
+        def step(state, _machine, _cpu, mem, fire_fault):
+            if state["run_calls"] == 1:
+                # Fault entered before the checks hold, still active at the poll.
+                state["vtor"] = 0x10100000
+                state["pc"] = 0x10100088
+                state["instructions"] = 100
+                state["virtual_time"].seconds = 0.02
+                if use_hook:
+                    fire_fault(6, set_cfsr=0x00010000)
+                else:
+                    state["ipsr"] = 6
+                    state["cfsr"] = 0x00010000
+            elif state["run_calls"] == 2:
+                # Handler returned; recovery finishes and the checks hold.
+                state["ipsr"] = 0
+                state["pc"] = 0x10100050
+                state["instructions"] = 500
+                state["virtual_time"].seconds = 0.04
+                mem[0x20000200] = 1
+                mem[0x20000204] = 5
+            elif state["run_calls"] == 3:
+                # Deliberate post-success fault.
+                state["instructions"] = 1000
+                state["virtual_time"].seconds = 0.06
+                if use_hook:
+                    fire_fault(3, set_cfsr=0x00000100, set_hfsr=0x40000000)
+                else:
+                    state["ipsr"] = 3
+                    state["cfsr"] |= 0x00000100
+                    state["hfsr"] = 0x40000000
+                state["pc"] = 0x10100090
+
+        return step
+
+    for use_hook in (True, False):
+        ns, state, _machine, cpu = _build_harness(
+            step_fn=make_step(use_hook),
+            memory_specs=CHECKS,
+            mem_values={0x20000200: 0, 0x20000204: 0},
+            supports_interrupt_hook=use_hook,
+            initial_vtor=0x10100000,
+            success_vtor_slot="exec",
+            success_pc_slot="",
+            allow_fault_after_success=True,
+            cpu_model="cortex-m4",
+        )
+        status, outcome, rec = _evaluate_run(ns, state, cpu, vtor_settle_iters=2)
+        ft = status["fault_timing"]
+        assert ft["interrupt_hook_installed"] is use_hook
+        assert ft["checks_first_held"]["iter"] == 2, use_hook
+        assert ft["checks_held_before_fault"] is True, use_hook
+        assert ft["fault_first_active"]["exception"] == 3, use_hook
+        assert outcome == "hard_fault", use_hook
+        assert rec["post_success_fault_suppressed"] is False, use_hook
+        assert rec["earlier_fault_not_suppressed"] is True, use_hook
+        assert ft["first_fault_without_checks_held"]["exception"] == 6, use_hook
+        assert ft["first_fault_without_checks_held"]["source"] == (
+            "interrupt_begin" if use_hook else "slice_poll"
+        )
+
+
+def test_sticky_fault_status_seen_in_thread_mode_before_checks_held_is_remembered() -> None:
+    # Without the interrupt hook a fault that enters and returns inside one
+    # slice is never seen active; its sticky CFSR at the next poll is.
+    def step(state, _machine, _cpu, mem, _fire_fault):
+        if state["run_calls"] == 1:
+            state["vtor"] = 0x10100000
+            state["pc"] = 0x10100050
+            state["cfsr"] = 0x00010000
+            state["ipsr"] = 0
+            state["instructions"] = 500
+            state["virtual_time"].seconds = 0.02
+            mem[0x20000200] = 1
+            mem[0x20000204] = 5
+        elif state["run_calls"] == 2:
+            state["instructions"] = 1000
+            state["virtual_time"].seconds = 0.04
+            state["ipsr"] = 3
+            state["cfsr"] |= 0x00000100
+            state["hfsr"] = 0x40000000
+            state["pc"] = 0x10100090
+
+    ns, state, _machine, cpu = _build_harness(
+        step_fn=step,
+        memory_specs=CHECKS,
+        mem_values={0x20000200: 0, 0x20000204: 0},
+        supports_interrupt_hook=False,
+        initial_vtor=0x10100000,
+        success_vtor_slot="exec",
+        success_pc_slot="",
+        allow_fault_after_success=True,
+        cpu_model="cortex-m4",
+    )
+    status, outcome, rec = _evaluate_run(ns, state, cpu, vtor_settle_iters=1)
+    ft = status["fault_timing"]
+    assert ft["checks_first_held"]["iter"] == 1
+    assert ft["checks_held_before_fault"] is True
+    assert outcome == "hard_fault"
+    assert rec["post_success_fault_suppressed"] is False
+    assert rec["earlier_fault_not_suppressed"] is True
+    assert ft["first_fault_without_checks_held"]["source"] == "slice_poll_fault_status"
+    assert ft["first_fault_without_checks_held"]["cfsr"] == "0x00010000"
+
+
 def test_post_fault_check_corruption_revokes_suppression() -> None:
     def step(state, _machine, cpu, mem, fire_fault):
         hook = state["hooks"].get(0x10100020)

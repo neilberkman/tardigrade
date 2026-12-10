@@ -1122,6 +1122,15 @@ fault-handler `CFSR`/`HFSR` escalation only when **all** of the following hold:
 - The CPU remains in the post-success fault exception (`IPSR` 2–6) if `CFSR` or
   `HFSR` is nonzero (a fault that returned to thread mode leaving sticky
   `CFSR`/`HFSR` set on ARMv7-M/v8-M still classifies as `hard_fault`).
+- No fault earlier in the same boot was entered before the success checks first
+  held (or was triggered by an `uncorrectable` read) while `CFSR` or `HFSR` is
+  nonzero at run end. Such a fault is remembered for the boot in
+  `recovery_execution.fault_timing.first_fault_without_checks_held` even after
+  its handler returns; because its sticky status bits cannot be told apart from
+  those of the post-success handler, the run classifies as `hard_fault` with
+  `recovery_execution.earlier_fault_not_suppressed: true`. With `CFSR` and
+  `HFSR` both zero at run end (and on ARMv6-M, which has neither register) the
+  post-success fault is still suppressed.
 - The active fault was not triggered by an `uncorrectable` MRAM read (uncorrectable
   NVM reads are never suppressed).
 

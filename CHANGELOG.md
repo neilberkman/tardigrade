@@ -1536,6 +1536,17 @@ or a `Changelog: none` line in the PR description or commit message).
   atomically renamed over the cache file (logged as `cache=replaced`), and a
   cached assembly is now written and fsynced under a temporary name before it
   becomes visible under the cache name.
+- `success_criteria.allow_fault_after_success: true` no longer suppresses a
+  fault that was entered before the success checks first held. `run_until_done`
+  in `scripts/run_runtime_fault_sweep.py` now keeps the first such fault of the
+  boot (or one triggered by an `uncorrectable` read) in
+  `recovery_execution.fault_timing.first_fault_without_checks_held` after its
+  handler returns and after a later fault entry replaces `fault_first_active`,
+  and also records sticky `CFSR`/`HFSR` seen in thread mode before the checks
+  held. A boot that recovers from an early fault leaving `CFSR`/`HFSR` set,
+  then reaches success and enters its deliberate crash handler, classifies as
+  `hard_fault` with `earlier_fault_not_suppressed: true` again instead of
+  `success` with `post_success_fault_suppressed: true`.
 - Completed the claimed shard chain-corpus delta with empty rows and replay
   records before returning from `_finish_chain_corpus` in
   `scripts/audit_bootloader.py` when a sharded state search stops on
