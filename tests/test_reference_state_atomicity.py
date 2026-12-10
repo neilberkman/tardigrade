@@ -428,6 +428,7 @@ def _check_custom_reference(
     *,
     boot_outcome="success",
     final_boot_outcome="success",
+    control_cycle_count=2,
 ):
     cut = cycles[0]["semantic_state"]
     result_dict = {
@@ -457,6 +458,7 @@ def _check_custom_reference(
         result_dict=result_dict,
         boot_cycles=cycles,
         control_state=after,
+        control_cycle_count=control_cycle_count,
     )
 
 
@@ -2754,6 +2756,7 @@ def test_append_once_unreadable_cut_with_valid_repeat_fails_only_cut() -> None:
             result_dict=result_dict,
             boot_cycles=cycles,
             control_state=after,
+            control_cycle_count=2,
         )
 
     # 1. Unreadable cut followed by a valid repeat fails only rewritten_cut.
@@ -2850,6 +2853,7 @@ def test_append_once_repeat_after_unexpected_cut_checks_cut_prefix() -> None:
             result_dict=result_dict,
             boot_cycles=cycles,
             control_state=ref_after,
+            control_cycle_count=2,
         )
 
     # AT1: Cut leaves [A', B] and repeat writes [A, B, B], rewriting position 0.
@@ -3164,3 +3168,184 @@ def test_non_success_fault_row_still_validates_worker_clean_phase_baseline_and_f
     )
 
 
+
+
+# ---------------------------------------------------------------------------
+# append_once with a control that ran more than two boot cycles
+# ---------------------------------------------------------------------------
+
+
+def _runtime_functions(*names, **runtime_globals):
+    """Compile the named functions from the runtime script with the given globals."""
+    import ast
+
+    runtime_path = ROOT / "scripts" / "run_runtime_fault_sweep.py"
+    tree = ast.parse(runtime_path.read_text(encoding="utf-8"), filename=str(runtime_path))
+    selected = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in names
+    ]
+    assert {node.name for node in selected} == set(names)
+    namespace = dict(runtime_globals)
+    exec(
+        compile(ast.Module(body=selected, type_ignores=[]), str(runtime_path), "exec"),
+        namespace,
+        namespace,
+    )
+    return namespace
+
+
+def _append_log_row(before_log, cycle_logs, *, control):
+    """One sweep row, with cycle records and phase records written by the runtime."""
+    probed = iter({"log": {"entries": list(entries)}} for entries in cycle_logs)
+    runtime = _runtime_functions(
+        "build_cycle_record",
+        "_update_sequence_summary",
+        "annotate_update_sequence_result",
+        collect_semantic_state=lambda _context: next(probed),
+        _current_boot_reset_kind="warm",
+        update_sequence_enabled=True,
+        update_sequence_fault_phase_index=1,
+        update_sequence_fault_phase={"name": "append", "fault_injection": True},
+        update_sequence_phases=[
+            {"name": "seed", "fault_injection": False},
+            {"name": "append", "fault_injection": True},
+        ],
+        # The clean phase record the runtime keeps for every fault point.
+        _update_sequence_phase_results=[
+            {
+                "phase_name": "seed",
+                "fault_injection": False,
+                "semantic_state": {"log": {"entries": list(before_log)}},
+            }
+        ],
+    )
+    cycles = [
+        runtime["build_cycle_record"](index, "success", "exec", {})
+        for index in range(len(cycle_logs))
+    ]
+    row = {
+        "fault_at": -1 if control else 2,
+        "fault_type": "control" if control else "w",
+        "fault_injected": not control,
+        "is_control": control,
+        "boot_outcome": "success",
+        "boot_slot": "exec",
+        "signals": {},
+        "semantic_state": cycles[0]["semantic_state"],
+        "boot_cycles": cycles,
+    }
+    return runtime["annotate_update_sequence_result"](row)
+
+
+def _append_once_profile():
+    return SimpleNamespace(
+        invariants=["reference_state_atomicity"],
+        invariant_config={
+            "reference_state_atomicity": {"repeat": {"log.entries": "append_once"}}
+        },
+        invariant_providers=[],
+        resolve_path=lambda _root, path: path,
+        success_criteria=SimpleNamespace(boot_register_values=None),
+        memory=SimpleNamespace(slots={}, write_granularity=4),
+        ownership_plan=None,
+        expect=SimpleNamespace(control_outcome="success"),
+        semantic_assertions={},
+        state_probe=None,
+        fault_sweep=None,
+    )
+
+
+@pytest.mark.parametrize("boot_cycles", [2, 3, 4])
+def test_append_once_judges_faulted_rows_with_the_controls_cycle_count(boot_cycles) -> None:
+    before = ["x"]
+    # The firmware appends one entry on every boot.
+    control = _append_log_row(
+        before, [before + ["d"] * (index + 1) for index in range(boot_cycles)], control=True
+    )
+    applied_at_cut = _append_log_row(
+        before, [before + ["d"] * (index + 1) for index in range(boot_cycles)], control=False
+    )
+    lost_at_cut = _append_log_row(
+        before, [before + ["d"] * index for index in range(boot_cycles)], control=False
+    )
+    doubled_at_cut = _append_log_row(
+        before, [before + ["d"] * (index + 2) for index in range(boot_cycles)], control=False
+    )
+
+    annotate_result_checks(
+        [control, applied_at_cut, lost_at_cut, doubled_at_cut], _append_once_profile()
+    )
+
+    for row in (control, applied_at_cut, lost_at_cut):
+        assert "invariant_violations" not in row
+        assert "invariant_evaluation_errors" not in row
+    assert "invariant_evaluation_errors" not in doubled_at_cut
+    violation = doubled_at_cut["invariant_violations"][0]
+    assert violation["name"] == "reference_state_atomicity"
+    first = violation["details"]["violations"][0]
+    assert (first["stage"], first["path"]) == ("cut", "log.entries")
+    assert first["append_once_delta"] == ["d"]
+
+
+def test_append_once_uses_the_controls_count_when_a_faulted_row_ran_fewer_cycles() -> None:
+    before = ["x"]
+    control = _append_log_row(
+        before, [before + ["d"] * (index + 1) for index in range(4)], control=True
+    )
+    # The row stopped after two successful cycles; its cut boot appended twice.
+    short_doubled = _append_log_row(
+        before, [before + ["d", "d"], before + ["d", "d", "d"]], control=False
+    )
+
+    annotate_result_checks([control, short_doubled], _append_once_profile())
+
+    violation = short_doubled["invariant_violations"][0]
+    assert violation["name"] == "reference_state_atomicity"
+    assert violation["details"]["violations"][0]["append_once_delta"] == ["d"]
+
+
+def test_append_once_on_a_faulted_row_fails_closed_without_the_controls_cycle_count() -> None:
+    before = ["x"]
+    row = _append_log_row(before, [before + ["d"], before + ["d", "d"]], control=False)
+
+    violations = run_invariants(
+        _fault_result(row["semantic_state"]),
+        [check_reference_state_atomicity],
+        invariant_config=_append_once_profile().invariant_config,
+        result_dict=row,
+        boot_cycles=row["boot_cycles"],
+        control_state={"log": {"entries": before + ["d", "d"]}},
+    )
+
+    assert [item.invariant_name for item in violations] == ["invariant_evaluation_error"]
+    assert "control's boot cycle count" in violations[0].description
+
+
+def test_bundle_inputs_carry_the_controls_cycle_count_to_the_bundle_checks() -> None:
+    from repro_bundle_checks import bundle_observation, evaluate_checks
+
+    before = ["x"]
+    control = _append_log_row(
+        before, [before + ["d"] * (index + 1) for index in range(3)], control=True
+    )
+    doubled_at_cut = _append_log_row(
+        before, [before + ["d"] * (index + 2) for index in range(3)], control=False
+    )
+    profile = _append_once_profile()
+
+    inputs = _row_inputs(
+        doubled_at_cut, {"runtime_sweep_results": [control, doubled_at_cut]}, profile
+    )
+    assert inputs["control_cycle_count"] == 3
+
+    evaluated = evaluate_checks(
+        bundle_observation(doubled_at_cut, inputs),
+        {
+            "invariants": ["reference_state_atomicity"],
+            "invariant_config": profile.invariant_config,
+        },
+        ROOT,
+    )
+    names = [item["name"] for item in evaluated["invariant_violations"]]
+    assert names == ["reference_state_atomicity"]

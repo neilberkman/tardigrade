@@ -193,6 +193,7 @@ def test_append_once_expected_delta_rejects_wrong_control_item_and_accepts_right
         invariant_config=cfg,
         result_dict=_fault_result_dict(before, good_fault_cycles),
         control_state=good_multi[-1]["semantic_state"],
+        control_cycle_count=len(good_multi),
     )
 
     bad_fault_cycles = [
@@ -205,6 +206,7 @@ def test_append_once_expected_delta_rejects_wrong_control_item_and_accepts_right
             invariant_config=cfg,
             result_dict=_fault_result_dict(before, bad_fault_cycles),
             control_state=good_multi[-1]["semantic_state"],
+            control_cycle_count=len(good_multi),
         )
     assert exc.value.details["violations"][0]["path"] == "queue.entries"
 
@@ -265,6 +267,7 @@ def test_append_once_expected_cycle_deltas_and_profile_validation(tmp_path: Path
         invariant_config=cfg,
         result_dict=_fault_result_dict(before, good_control),
         control_state=good_control[-1]["semantic_state"],
+        control_cycle_count=len(good_control),
     )
     # Faulted cut rolled back cycle 0, repeat appends cycle 1 ("item_c").
     rolled_back = [
@@ -276,6 +279,7 @@ def test_append_once_expected_cycle_deltas_and_profile_validation(tmp_path: Path
         invariant_config=cfg,
         result_dict=_fault_result_dict(before, rolled_back),
         control_state=good_control[-1]["semantic_state"],
+        control_cycle_count=len(good_control),
     )
 
     # Rejects mutually exclusive expected_delta + expected_cycle_deltas in profile_loader.

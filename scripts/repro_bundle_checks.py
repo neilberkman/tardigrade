@@ -500,6 +500,8 @@ def bundle_observation(source: Dict[str, Any], inputs: Dict[str, Any]) -> Dict[s
         observation["pre_state"] = inputs["pre_state"]
     if isinstance(inputs.get("control_state"), dict):
         observation["control_state"] = inputs["control_state"]
+    if inputs.get("control_cycle_count") is not None:
+        observation["control_cycle_count"] = inputs["control_cycle_count"]
     if isinstance(inputs.get("update_sequence"), dict):
         observation["update_sequence"] = inputs["update_sequence"]
     if cycles:
@@ -562,6 +564,7 @@ def evaluate_checks(
             _profile_view(config, root, names),
             pre_state=observation.get("pre_state"),
             control_state=observation.get("control_state"),
+            control_cycle_count=observation.get("control_cycle_count"),
             repo_root=root,
         )
 

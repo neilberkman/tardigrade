@@ -598,11 +598,12 @@ def _row_inputs(row: Dict[str, Any], report_data: Optional[Dict[str, Any]], prof
     if isinstance(pre_state, dict):
         inputs["pre_state"] = pre_state
     if isinstance(control, dict):
-        from result_checks import _result_state_payload
+        from result_checks import _result_cycle_count, _result_state_payload
 
         control_state = _result_state_payload(control)
         if isinstance(control_state, dict):
             inputs["control_state"] = control_state
+            inputs["control_cycle_count"] = _result_cycle_count(control)
     sequence = row.get("update_sequence")
     if (
         isinstance(sequence, dict)

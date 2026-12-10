@@ -402,6 +402,7 @@ def test_item127_at3_cross_cut_comparison_still_catches_raw_mutation() -> None:
             invariant_config={"reference_state_atomicity": cfg},
             result_dict=fault_dict,
             control_state=after_state,
+            control_cycle_count=2,
         )
     assert "queue_items" in exc_info.value.details.get("rewritten_paths", [])
 
@@ -572,6 +573,7 @@ def test_item148_at1_independent_appends_with_distinct_raw_pass(
         invariant_config={"reference_state_atomicity": cfg},
         result_dict=fault_drop,
         control_state=after_state,
+        control_cycle_count=2,
     )
 
     # Faulted run B: cut commits append with distinct raw=55555555; repeat preserves
@@ -605,6 +607,7 @@ def test_item148_at1_independent_appends_with_distinct_raw_pass(
         invariant_config={"reference_state_atomicity": cfg},
         result_dict=fault_commit,
         control_state=after_state,
+        control_cycle_count=2,
     )
 
 
@@ -659,6 +662,7 @@ def test_item148_at2_persisted_item_raw_mutation_across_cut_or_repeat_fails() ->
                 },
             },
             control_state=after_state,
+            control_cycle_count=2,
         )
     assert "queue_items" in exc_drop.value.details.get("rewritten_paths", [])
 
@@ -688,6 +692,7 @@ def test_item148_at2_persisted_item_raw_mutation_across_cut_or_repeat_fails() ->
                 },
             },
             control_state=after_state,
+            control_cycle_count=2,
         )
     assert "queue_items" in exc_rep.value.details.get("rewritten_paths", [])
     assert any(
@@ -765,6 +770,7 @@ def test_item148_at3_mismatch_on_selected_field_fails_control_and_repeat() -> No
                 },
             },
             control_state=after_state,
+            control_cycle_count=2,
         )
     assert "queue_items" in exc_info.value.details.get("rewritten_paths", [])
 
@@ -837,6 +843,7 @@ def test_item148_expected_cycle_deltas_and_validation() -> None:
             },
         },
         control_state=after_state,
+        control_cycle_count=2,
     )
 
 
@@ -912,6 +919,7 @@ def test_item127_and_148_combined_with_multi_repeat_prefix_preservation() -> Non
             },
         },
         control_state=after_state,
+        control_cycle_count=2,
     )
 
     # Repeat cycle 2 mutating repeat cycle 1's already-persisted raw fails with rewritten violation
@@ -940,5 +948,6 @@ def test_item127_and_148_combined_with_multi_repeat_prefix_preservation() -> Non
                 },
             },
             control_state=after_state,
+            control_cycle_count=2,
         )
     assert "queue_items" in exc_info.value.details.get("rewritten_paths", [])
