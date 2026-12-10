@@ -2538,6 +2538,14 @@
               "description": "Whether this shard replayed the corpus.",
               "x-stability": "stable"
             },
+            "skipped_reason": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Reason corpus replay was skipped before execution (for example first_cut_selection_error).",
+              "x-stability": "stable"
+            },
             "entries_available": {
               "type": "integer",
               "description": "Active corpus and seed entries available to replay.",

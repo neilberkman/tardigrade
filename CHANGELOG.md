@@ -1315,6 +1315,13 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Completed the claimed shard chain-corpus delta with empty rows and replay
+  records before returning from `_finish_chain_corpus` in
+  `scripts/audit_bootloader.py` when a sharded state search stops on
+  `first_cut_selection_error`, so `_record_chain_corpus_delta_audit` durably
+  marks the delta `failed` (`audit_failed` in `tardigrade corpus publish-shard`)
+  instead of crashing with `invalid chain corpus delta transition from
+  'campaign_bound'` and hiding the unresolved first-cut key cause in the report.
 - Unified trace-replay write/read helpers (`_trace_replay_read_value`,
   `_trace_replay_write_value`, `_trace_replay_flash_torn_value`, and
   `_build_trace_replay_power_loss_snapshot` in
