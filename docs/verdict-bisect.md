@@ -27,9 +27,13 @@ are **raw zero-based write or erase indices** (`w1`, `w1,e2`, or `w1,e2,w0`).
 If an intermediate revision adds or removes an earlier write or erase, a raw
 index refers to a different operation in that revision: the built-in runner
 records each revision's observed cut identity (`fault_address`, `fault_pc`,
-`function`, `call_chain`) and the bisect report sets `point_moved: true` with a
-warning under `warnings` and `point_moved_commits` whenever an intermediate
-revision shifts away from the baseline cut.
+`fault_call_context`, and the `function` and `call_chain` it resolves from that
+revision's ELF) and the bisect report sets `point_moved: true` with a warning
+under `warnings` and `point_moved_commits` whenever a revision's
+`fault_address`, `function`, or `call_chain` differs from the baseline cut.
+`fault_pc` is compared only when no function was resolved for either revision,
+and the raw `fault_call_context` is never compared: both change whenever
+unrelated code moves, also when the same write stays at the same index.
 
 To track the same logical operation across revisions that add or remove earlier
 writes, pass a chain key (the same format used by [chain corpora](chain-corpus.md))

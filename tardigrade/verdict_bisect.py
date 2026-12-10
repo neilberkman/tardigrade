@@ -324,17 +324,14 @@ def _cut_identities_differ(reference, observed):
         reasons.append(
             f"call_chain changed from {reference['call_chain']} to {observed['call_chain']}"
         )
-    if (
-        not reasons
-        and reference.get("fault_call_context") is not None
-        and observed.get("fault_call_context") is not None
-        and str(reference["fault_call_context"]) != str(observed["fault_call_context"])
-    ):
-        reasons.append("fault_call_context changed")
+    # fault_call_context holds the PC, link register, stack pointer and stack
+    # bytes of the write.  Every one of them shifts when unrelated code moves,
+    # so the raw context never identifies the cut and is not compared.  The PC
+    # alone stands in for the function only when neither revision resolved one.
     if (
         not reasons
         and reference.get("function") is None
-        and reference.get("fault_call_context") is None
+        and observed.get("function") is None
         and reference.get("fault_pc") is not None
         and observed.get("fault_pc") is not None
         and str(reference["fault_pc"]).lower() != str(observed["fault_pc"]).lower()

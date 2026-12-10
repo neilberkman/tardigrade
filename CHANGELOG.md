@@ -1393,6 +1393,15 @@ or a `Changelog: none` line in the PR description or commit message).
   `write_corpus_atomic_if_unchanged` is exclusive between processes that run
   with different `TMPDIR` values or as different users. The lock still adds no
   file to the corpus directory.
+- `tardigrade bisect` (`tardigrade/verdict_bisect.py`) no longer reports
+  `point_moved` when the same write stays at the same index and address and
+  only unrelated code moved. Cut identities were compared by their raw
+  `fault_call_context` string, which holds the PC, link register, stack
+  pointer, and stack bytes of the write and therefore changes with any code
+  shift. A revision's cut is now compared by `fault_address`, `function`, and
+  `call_chain`; `fault_pc` is compared only when neither revision resolved a
+  function, and `fault_call_context` is never compared
+  (`docs/verdict-bisect.md`).
 - `stimulus_completion` (`scripts/invariants.py`) no longer drops a failed
   boot when a later cycle is filtered by `only_on_success_boots` or
   `ignore_boot_outcomes`, or is `skipped` / `unreached`. A cycle whose record
