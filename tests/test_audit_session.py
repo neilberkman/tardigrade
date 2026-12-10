@@ -66,8 +66,14 @@ def test_persistent_audit_session_runs_calibrate_control_batch_and_shutdown(tmp_
 import json, os, sys, time
 from pathlib import Path
 
+def publish(path, text):
+    # The host parses this file as soon as it is visible: write a temp file, then rename.
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
 session_dir = Path(sys.argv[1])
-(session_dir / "ready.json").write_text(json.dumps({"ok": True, "startup_s": 1.25}), encoding="utf-8")
+publish(session_dir / "ready.json", json.dumps({"ok": True, "startup_s": 1.25}))
 
 seq = 0
 seen = []
@@ -81,7 +87,7 @@ while True:
     cmd = req["cmd"]
     seen.append(cmd)
     if cmd == "shutdown":
-        resp_path.write_text(json.dumps({"ok": True, "seq": seq}), encoding="utf-8")
+        publish(resp_path, json.dumps({"ok": True, "seq": seq}))
         req_path.unlink()
         break
     res_path = Path(req["result_file"])
@@ -120,7 +126,7 @@ while True:
         Path(str(res_path) + ".read_fault_summary.json").write_text(
             json.dumps({"requested": False, "stats": {"planned": 0}}), encoding="utf-8"
         )
-    resp_path.write_text(json.dumps({"ok": True, "seq": seq, "result_file": str(res_path)}), encoding="utf-8")
+    publish(resp_path, json.dumps({"ok": True, "seq": seq, "result_file": str(res_path)}))
     req_path.unlink()
 (session_dir / "seen_cmds.json").write_text(json.dumps(seen), encoding="utf-8")
 """.lstrip(),
@@ -180,10 +186,17 @@ def test_persistent_audit_session_timeout_kills_hung_process(tmp_path, monkeypat
     hung_worker = tmp_path / "hung_worker.py"
     hung_worker.write_text(
         """
-import json, sys, time
+import json, os, sys, time
 from pathlib import Path
+
+def publish(path, text):
+    # The host parses this file as soon as it is visible: write a temp file, then rename.
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
 session_dir = Path(sys.argv[1])
-(session_dir / "ready.json").write_text(json.dumps({"ok": True, "startup_s": 0.1}), encoding="utf-8")
+publish(session_dir / "ready.json", json.dumps({"ok": True, "startup_s": 0.1}))
 time.sleep(60)
 """.lstrip(),
         encoding="utf-8",
@@ -387,6 +400,12 @@ def test_persistent_audit_session_enters_and_finishes_rs_worker_mode(tmp_path, m
 import json, os, sys, time
 from pathlib import Path
 
+def publish(path, text):
+    # The host parses this file as soon as it is visible: write a temp file, then rename.
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
 session_dir = None
 for i, arg in enumerate(sys.argv):
     if arg == "--variable" and i + 1 < len(sys.argv):
@@ -395,7 +414,7 @@ for i, arg in enumerate(sys.argv):
             session_dir = Path(val.split(":", 1)[1])
 
 assert session_dir is not None
-(session_dir / "ready.json").write_text(json.dumps({"ok": True, "startup_s": 0.05}), encoding="utf-8")
+publish(session_dir / "ready.json", json.dumps({"ok": True, "startup_s": 0.05}))
 
 seq = 0
 seen = []
@@ -410,14 +429,14 @@ while True:
     seen.append(cmd)
     req_path.unlink()
     if cmd == "shutdown":
-        resp_path.write_text(json.dumps({"ok": True, "seq": seq}), encoding="utf-8")
+        publish(resp_path, json.dumps({"ok": True, "seq": seq}))
         break
     if cmd == "rs_worker":
         worker_dir = Path(req["worker_dir"])
         worker_dir.mkdir(parents=True, exist_ok=True)
-        (worker_dir / "ready.json").write_text(
+        publish(
+            worker_dir / "ready.json",
             json.dumps({"ok": True, "flash_base": 0x10000000, "startup_s": 0.0}),
-            encoding="utf-8",
         )
         wreq = worker_dir / "req_1.json"
         while not wreq.is_file():
@@ -425,13 +444,13 @@ while True:
         wdata = json.loads(wreq.read_text(encoding="utf-8"))
         wreq.unlink()
         assert wdata["cmd"] == "shutdown"
-        (worker_dir / "resp_1.json").write_text(
+        publish(
+            worker_dir / "resp_1.json",
             json.dumps({"ok": True, "seq": 1, "snapshot_start": None}),
-            encoding="utf-8",
         )
-        resp_path.write_text(json.dumps({"ok": True, "seq": seq, "cmd": cmd}), encoding="utf-8")
+        publish(resp_path, json.dumps({"ok": True, "seq": seq, "cmd": cmd}))
         continue
-    resp_path.write_text(json.dumps({"ok": True, "seq": seq, "cmd": cmd}), encoding="utf-8")
+    publish(resp_path, json.dumps({"ok": True, "seq": seq, "cmd": cmd}))
 (session_dir / "seen_cmds.json").write_text(json.dumps(seen), encoding="utf-8")
 """,
         encoding="utf-8",
@@ -462,9 +481,10 @@ while True:
         while not (worker_dir / "ready.json").is_file():
             assert time.monotonic() < deadline
             time.sleep(0.01)
-        (worker_dir / "req_1.json").write_text(
-            json.dumps({"cmd": "shutdown", "seq": 1}), encoding="utf-8"
-        )
+        # The fake worker parses the request as soon as it is visible.
+        req_tmp = worker_dir / ".req_1.json.tmp"
+        req_tmp.write_text(json.dumps({"cmd": "shutdown", "seq": 1}), encoding="utf-8")
+        req_tmp.replace(worker_dir / "req_1.json")
         while not (worker_dir / "resp_1.json").is_file():
             assert time.monotonic() < deadline
             time.sleep(0.01)
@@ -883,6 +903,12 @@ expect:
 import json, os, sys, time
 from pathlib import Path
 
+def publish(path, text):
+    # The host parses this file as soon as it is visible: write a temp file, then rename.
+    tmp = path.with_name(f".{{path.name}}.{{os.getpid()}}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
 session_dir = None
 setup_once = None
 for i, arg in enumerate(sys.argv):
@@ -898,9 +924,7 @@ launch_log = Path({str(launch_log)!r})
 with launch_log.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps({{"pid": os.getpid(), "setup_once": setup_once}}) + "\\n")
 
-(session_dir / "ready.json").write_text(
-    json.dumps({{"ok": True, "startup_s": 0.05}}), encoding="utf-8"
-)
+publish(session_dir / "ready.json", json.dumps({{"ok": True, "startup_s": 0.05}}))
 
 seq = 0
 seen = []
@@ -915,7 +939,7 @@ while True:
     seen.append(cmd)
     req_path.unlink()
     if cmd == "shutdown":
-        resp_path.write_text(json.dumps({{"ok": True, "seq": seq}}), encoding="utf-8")
+        publish(resp_path, json.dumps({{"ok": True, "seq": seq}}))
         break
     res_file = Path(req["result_file"])
     if cmd == "calibrate":
@@ -966,9 +990,9 @@ while True:
             for fp, ft in zip(req["fault_points"], req["fault_types"])
         ]
         res_file.write_text(json.dumps(rows), encoding="utf-8")
-    resp_path.write_text(
+    publish(
+        resp_path,
         json.dumps({{"ok": True, "seq": seq, "cmd": cmd, "result_file": str(res_file)}}),
-        encoding="utf-8",
     )
 
 (session_dir / "seen_cmds.json").write_text(json.dumps(seen), encoding="utf-8")
@@ -1319,6 +1343,7 @@ def test_mid_batch_deadline_recovers_checkpointed_rows_and_marks_unreached_cuts(
     import subprocess
     import time
     import renode_runner
+    from test_batch_checkpoint_read_faults import _ClockHeldUntilWorkerStalls
 
     mock_worker = tmp_path / "mock_hang_cut11_worker.py"
     mock_worker.write_text(
@@ -1326,8 +1351,15 @@ def test_mid_batch_deadline_recovers_checkpointed_rows_and_marks_unreached_cuts(
 import json, os, sys, time
 from pathlib import Path
 
+def publish(path, text):
+    # The host parses this file as soon as it is visible: write a temp file, then rename.
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
 session_dir = Path(sys.argv[1])
-(session_dir / "ready.json").write_text(json.dumps({"ok": True, "startup_s": 0.05}), encoding="utf-8")
+stalled_marker = Path(sys.argv[2])
+publish(session_dir / "ready.json", json.dumps({"ok": True, "startup_s": 0.05}))
 
 seq = 0
 while True:
@@ -1340,7 +1372,7 @@ while True:
     cmd = req["cmd"]
     req_path.unlink()
     if cmd == "shutdown":
-        resp_path.write_text(json.dumps({"ok": True, "seq": seq}), encoding="utf-8")
+        publish(resp_path, json.dumps({"ok": True, "seq": seq}))
         break
     if cmd == "batch":
         res_file = str(req["result_file"])
@@ -1351,6 +1383,8 @@ while True:
                 with ck_path.open("a", encoding="utf-8") as fh:
                     fh.write('{"fault_at": 11, "fault_type": ')
                     fh.flush()
+                # The marker tells the host that the rows of cuts 0..10 are on disk.
+                publish(stalled_marker, "hung at cut 11")
                 time.sleep(30.0)
             row = {
                 "fault_at": int(fp),
@@ -1366,7 +1400,7 @@ while True:
                 fh.write(json.dumps(row, sort_keys=True) + "\\n")
                 fh.flush()
                 os.fsync(fh.fileno())
-        resp_path.write_text(json.dumps({"ok": True, "seq": seq}), encoding="utf-8")
+        publish(resp_path, json.dumps({"ok": True, "seq": seq}))
 """.lstrip(),
         encoding="utf-8",
     )
@@ -1377,7 +1411,7 @@ while True:
             for arg in base_cmd
             if arg.startswith("AUDIT_SESSION_DIR:")
         )
-        return [sys.executable, str(mock_worker), session_dir]
+        return [sys.executable, str(mock_worker), session_dir, str(stalled_marker)]
 
     monkeypatch.setattr(audit_session_mod, "prepare_renode_command", fake_prepare)
     profile = _dummy_profile("success", state_search_enabled=False)
@@ -1387,30 +1421,37 @@ while True:
     # 16 points split into chunk 0 (0..11, 12 cuts) and chunk 1 (12..15, 4 cuts).
     points = list(range(16))
     ftypes = ["w"] * len(points)
-    with PersistentAuditSession(
-        repo_root=ROOT,
-        renode_test="renode-test",
-        robot_suite="tests/ota_fault_point.robot",
-        profile=profile,
-        robot_vars=[],
-        work_dir=work_dir,
-    ) as session:
-        deadline = time.monotonic() + 1.2
-        results = sweep_mod._run_batches_in_audit_session(
-            audit_session=session,
+    # The deadline passes when the worker has hung at cut 11, not after a
+    # fixed time from the start of the batch.
+    stalled_marker = tmp_path / "stalled_at_cut_11"
+    with monkeypatch.context() as clock_patch:
+        clock_patch.setattr(
+            time, "monotonic", _ClockHeldUntilWorkerStalls(stalled_marker, 1.2)
+        )
+        with PersistentAuditSession(
             repo_root=ROOT,
             renode_test="renode-test",
             robot_suite="tests/ota_fault_point.robot",
             profile=profile,
-            fault_points=points,
             robot_vars=[],
             work_dir=work_dir,
-            renode_remote_server_dir="",
-            fault_types_list=ftypes,
-            max_batch_points=12,
-            deadline_monotonic=deadline,
-            deadline_reserve_s=0.0,
-        )
+        ) as session:
+            deadline = time.monotonic() + 1.2
+            results = sweep_mod._run_batches_in_audit_session(
+                audit_session=session,
+                repo_root=ROOT,
+                renode_test="renode-test",
+                robot_suite="tests/ota_fault_point.robot",
+                profile=profile,
+                fault_points=points,
+                robot_vars=[],
+                work_dir=work_dir,
+                renode_remote_server_dir="",
+                fault_types_list=ftypes,
+                max_batch_points=12,
+                deadline_monotonic=deadline,
+                deadline_reserve_s=0.0,
+            )
 
     assert [r["fault_at"] for r in results] == points
     # AT1: cuts 0..10 survive with their real verdicts.

@@ -122,6 +122,15 @@ session_dir = Path(sys.argv[1])
 scripts_dir = Path(sys.argv[2])
 mode = sys.argv[3]
 timeout_at_idx = int(sys.argv[4])
+stalled_marker = Path(sys.argv[5])
+
+
+def publish(path, text):
+    # The host parses this file as soon as it is visible: write a temp file, then rename.
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
 
 sys.path.insert(0, str(scripts_dir))
 from read_fault_translation import ReadFaultStats
@@ -146,9 +155,7 @@ for node in tree.body:
     if isinstance(node, ast.FunctionDef) and node.name in wanted:
         exec(compile(ast.Module(body=[node], type_ignores=[]), str(runtime_path), "exec"), rt)
 
-(session_dir / "ready.json").write_text(
-    json.dumps({"ok": True, "startup_s": 0.02}), encoding="utf-8"
-)
+publish(session_dir / "ready.json", json.dumps({"ok": True, "startup_s": 0.02}))
 
 seq = 0
 while True:
@@ -161,7 +168,7 @@ while True:
     cmd = req["cmd"]
     req_path.unlink()
     if cmd == "shutdown":
-        resp_path.write_text(json.dumps({"ok": True, "seq": seq}), encoding="utf-8")
+        publish(resp_path, json.dumps({"ok": True, "seq": seq}))
         break
     if cmd == "batch":
         res_file = str(req["result_file"])
@@ -186,6 +193,9 @@ while True:
             if timeout_at_idx >= 0 and idx == timeout_at_idx:
                 # Cut hangs mid-execution AFTER arming its read fault (if ft == "f")
                 # and before writing its checkpoint row or updating the sidecar.
+                # The marker tells the host that the rows of all earlier cuts
+                # are on disk and that no further row will be written.
+                publish(stalled_marker, str(idx))
                 time.sleep(30.0)
             if ft == "f":
                 fired = (idx % 2 == 0)
@@ -217,8 +227,32 @@ while True:
         Path(res_file).write_text(rt["_json_dump_text"](results), encoding="utf-8")
         if ck_path and os.path.exists(ck_path):
             os.remove(ck_path)
-        resp_path.write_text(json.dumps({"ok": True, "seq": seq}), encoding="utf-8")
+        publish(resp_path, json.dumps({"ok": True, "seq": seq}))
 """.lstrip()
+
+
+class _ClockHeldUntilWorkerStalls:
+    """Host monotonic clock that stands still until the mock worker has stopped.
+
+    The batch deadline is computed from this clock and is already past when
+    the clock is released, so the batch times out once the worker has written
+    the rows of its completed cuts and published its marker, however long
+    those cuts took. The deadline does not decide how many rows exist.
+    """
+
+    def __init__(self, stalled_marker: Path, deadline_s: float) -> None:
+        self._real = time.monotonic
+        self._stalled_marker = stalled_marker
+        self._held_at = self._real()
+        self._deadline_s = float(deadline_s)
+        self._released_at: float | None = None
+
+    def __call__(self) -> float:
+        if self._released_at is None:
+            if not self._stalled_marker.exists():
+                return self._held_at
+            self._released_at = self._real()
+        return self._held_at + self._deadline_s + (self._real() - self._released_at)
 
 
 def _run_session_batch(
@@ -233,6 +267,7 @@ def _run_session_batch(
 ) -> List[Dict[str, Any]]:
     worker = tmp_path / f"worker_{label}.py"
     worker.write_text(_MOCK_WORKER_SCRIPT, encoding="utf-8")
+    stalled_marker = tmp_path / f"stalled_{label}"
 
     def fake_prepare(_renode_test, base_cmd, _cwd, _env):
         session_dir = next(
@@ -247,36 +282,42 @@ def _run_session_batch(
             str(SCRIPTS_DIR),
             label,
             str(timeout_at_idx),
+            str(stalled_marker),
         ]
 
     monkeypatch.setattr(audit_session_mod, "prepare_renode_command", fake_prepare)
     profile = _dummy_profile()
     work_dir = tmp_path / f"work_{label}"
     work_dir.mkdir()
-    with PersistentAuditSession(
-        repo_root=ROOT,
-        renode_test="renode-test",
-        robot_suite="tests/ota_fault_point.robot",
-        profile=profile,
-        robot_vars=[],
-        work_dir=work_dir,
-    ) as session:
-        deadline = (time.monotonic() + deadline_s) if deadline_s is not None else None
-        return sweep_mod._run_batches_in_audit_session(
-            audit_session=session,
+    with monkeypatch.context() as clock_patch:
+        if deadline_s is not None:
+            clock_patch.setattr(
+                time, "monotonic", _ClockHeldUntilWorkerStalls(stalled_marker, deadline_s)
+            )
+        with PersistentAuditSession(
             repo_root=ROOT,
             renode_test="renode-test",
             robot_suite="tests/ota_fault_point.robot",
             profile=profile,
-            fault_points=fault_points,
             robot_vars=[],
             work_dir=work_dir,
-            renode_remote_server_dir="",
-            fault_types_list=fault_types,
-            max_batch_points=len(fault_points),
-            deadline_monotonic=deadline,
-            deadline_reserve_s=0.0,
-        )
+        ) as session:
+            deadline = (time.monotonic() + deadline_s) if deadline_s is not None else None
+            return sweep_mod._run_batches_in_audit_session(
+                audit_session=session,
+                repo_root=ROOT,
+                renode_test="renode-test",
+                robot_suite="tests/ota_fault_point.robot",
+                profile=profile,
+                fault_points=fault_points,
+                robot_vars=[],
+                work_dir=work_dir,
+                renode_remote_server_dir="",
+                fault_types_list=fault_types,
+                max_batch_points=len(fault_points),
+                deadline_monotonic=deadline,
+                deadline_reserve_s=0.0,
+            )
 
 
 def test_timeout_recovery_preserves_exact_read_fault_counts_for_completed_cuts(

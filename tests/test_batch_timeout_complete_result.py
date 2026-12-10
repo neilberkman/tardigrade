@@ -21,6 +21,7 @@ import audit_session as audit_session_mod
 import renode_runner
 import sweep as sweep_mod
 from audit_session import PersistentAuditSession
+from test_batch_checkpoint_read_faults import _ClockHeldUntilWorkerStalls
 
 
 def _dummy_profile():
@@ -83,10 +84,15 @@ def test_session_timeout_after_complete_result_write_recovers_all_rows(
 import json, os, sys, time
 from pathlib import Path
 
+def publish(path, text):
+    # The host parses this file as soon as it is visible: write a temp file, then rename.
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
 session_dir = Path(sys.argv[1])
-(session_dir / "ready.json").write_text(
-    json.dumps({"ok": True, "startup_s": 0.02}), encoding="utf-8"
-)
+stalled_marker = Path(sys.argv[2])
+publish(session_dir / "ready.json", json.dumps({"ok": True, "startup_s": 0.02}))
 
 seq = 0
 while True:
@@ -99,7 +105,7 @@ while True:
     cmd = req["cmd"]
     req_path.unlink()
     if cmd == "shutdown":
-        resp_path.write_text(json.dumps({"ok": True, "seq": seq}), encoding="utf-8")
+        publish(resp_path, json.dumps({"ok": True, "seq": seq}))
         break
     if cmd == "batch":
         res_path = Path(req["result_file"])
@@ -122,7 +128,8 @@ while True:
                 fh.write(json.dumps(row, sort_keys=True) + "\\n")
                 fh.flush()
                 os.fsync(fh.fileno())
-        sidecar_path.write_text(
+        publish(
+            sidecar_path,
             json.dumps(
                 {
                     "requested": False,
@@ -137,13 +144,14 @@ while True:
                     },
                 }
             ),
-            encoding="utf-8",
         )
-        res_path.write_text(json.dumps(rows), encoding="utf-8")
+        publish(res_path, json.dumps(rows))
         ck_path.unlink()
         # Hang in post-command cleanup before writing resp_<n>.json until deadline expires.
+        # The marker tells the host that the result file is complete.
+        publish(stalled_marker, "result written")
         time.sleep(30.0)
-        resp_path.write_text(json.dumps({"ok": True, "seq": seq}), encoding="utf-8")
+        publish(resp_path, json.dumps({"ok": True, "seq": seq}))
 """.lstrip(),
         encoding="utf-8",
     )
@@ -154,7 +162,7 @@ while True:
             for arg in base_cmd
             if arg.startswith("AUDIT_SESSION_DIR:")
         )
-        return [sys.executable, str(worker), session_dir]
+        return [sys.executable, str(worker), session_dir, str(stalled_marker)]
 
     monkeypatch.setattr(audit_session_mod, "prepare_renode_command", fake_prepare)
     profile = _dummy_profile()
@@ -163,6 +171,10 @@ while True:
     points = [0, 1, 2, 3]
     ftypes = ["w", "w", "w", "w"]
 
+    # The deadline passes when the worker has written its result file and
+    # stopped, not after a fixed time from the start of the batch.
+    stalled_marker = tmp_path / "stalled_after_result_write"
+    monkeypatch.setattr(time, "monotonic", _ClockHeldUntilWorkerStalls(stalled_marker, 1.0))
     with PersistentAuditSession(
         repo_root=ROOT,
         renode_test="renode-test",

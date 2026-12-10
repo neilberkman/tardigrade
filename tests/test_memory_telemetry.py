@@ -68,6 +68,14 @@ def parse_robot_vars(argv):
     return variables
 
 
+def publish(path: Path, text: str) -> None:
+    # The host parses ready/response files as soon as they are visible, so
+    # they appear complete under their final name: temp file, then rename.
+    tmp = path.with_name(f".{{path.name}}.{{os.getpid()}}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def write_calibration(result_file: Path):
     time.sleep(0.12)
     trace_file = result_file.parent / "write_trace.csv"
@@ -111,7 +119,8 @@ def run_rs_worker_loop(ipc_dir: Path):
         encoding="utf-8",
     )
     time.sleep(0.12)
-    (ipc_dir / "ready.json").write_text(
+    publish(
+        ipc_dir / "ready.json",
         json.dumps({{
             "ok": True,
             "startup_s": 0.1,
@@ -138,7 +147,6 @@ def run_rs_worker_loop(ipc_dir: Path):
             "image_loads": [],
             "backend_kind": "mram",
         }}),
-        encoding="utf-8",
     )
     seq = 0
     while True:
@@ -150,11 +158,12 @@ def run_rs_worker_loop(ipc_dir: Path):
         req = json.loads(req_path.read_text(encoding="utf-8"))
         cmd = req.get("cmd")
         if cmd == "shutdown":
-            resp_path.write_text(json.dumps({{"ok": True, "seq": seq}}), encoding="utf-8")
+            publish(resp_path, json.dumps({{"ok": True, "seq": seq}}))
             return
         if cmd == "boot":
             time.sleep(0.08)
-            resp_path.write_text(
+            publish(
+                resp_path,
                 json.dumps({{
                     "ok": True,
                     "seq": seq,
@@ -172,22 +181,21 @@ def run_rs_worker_loop(ipc_dir: Path):
                     "recovery_operations": [],
                     "trace_base_same_as_input": True,
                 }}),
-                encoding="utf-8",
             )
         elif cmd == "cross_check":
-            resp_path.write_text(
+            publish(
+                resp_path,
                 json.dumps({{
                     "ok": True,
                     "seq": seq,
                     "worker_boot_s": 0.02,
                     "status": {{"ok": True}},
                 }}),
-                encoding="utf-8",
             )
         else:
-            resp_path.write_text(
+            publish(
+                resp_path,
                 json.dumps({{"ok": False, "error": f"unexpected cmd {{cmd}}"}}),
-                encoding="utf-8",
             )
 
 
@@ -203,9 +211,9 @@ def main():
         session_dir = Path(v["AUDIT_SESSION_DIR"])
         session_dir.mkdir(parents=True, exist_ok=True)
         time.sleep(0.08)
-        (session_dir / "ready.json").write_text(
+        publish(
+            session_dir / "ready.json",
             json.dumps({{"ok": True, "startup_s": 0.08}}),
-            encoding="utf-8",
         )
         seq = 0
         while True:
@@ -217,14 +225,15 @@ def main():
             req = json.loads(req_path.read_text(encoding="utf-8"))
             cmd = req.get("cmd")
             if cmd == "shutdown":
-                resp_path.write_text(json.dumps({{"ok": True}}), encoding="utf-8")
+                publish(resp_path, json.dumps({{"ok": True}}))
                 return 0
             if cmd == "calibrate":
                 write_calibration(Path(req["result_file"]))
-                resp_path.write_text(json.dumps({{"ok": True}}), encoding="utf-8")
+                publish(resp_path, json.dumps({{"ok": True}}))
             elif cmd == "control":
                 time.sleep(0.08)
-                Path(req["result_file"]).write_text(
+                publish(
+                    Path(req["result_file"]),
                     json.dumps({{
                         "fault_at": int(req.get("fault_at", -1)),
                         "fault_requested": int(req.get("fault_at", -1)),
@@ -235,16 +244,15 @@ def main():
                         "vtor": "0x10100000",
                         "signals": {{"marker_ok": True, "marker_actual": "0x50325041"}},
                     }}),
-                    encoding="utf-8",
                 )
-                resp_path.write_text(json.dumps({{"ok": True}}), encoding="utf-8")
+                publish(resp_path, json.dumps({{"ok": True}}))
             elif cmd == "rs_worker":
                 run_rs_worker_loop(Path(req["worker_dir"]))
-                resp_path.write_text(json.dumps({{"ok": True}}), encoding="utf-8")
+                publish(resp_path, json.dumps({{"ok": True}}))
             else:
-                resp_path.write_text(
+                publish(
+                    resp_path,
                     json.dumps({{"ok": False, "error": f"unsupported session cmd {{cmd}}"}}),
-                    encoding="utf-8",
                 )
         return 0
 
@@ -358,13 +366,18 @@ def test_persistent_audit_session_measures_calibration_peak_rss(
     mock_worker = tmp_path / "mock_session.py"
     mock_worker.write_text(
         """
-import json, sys, time
+import json, os, sys, time
 from pathlib import Path
+
+def publish(path, text):
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 session_dir = Path(sys.argv[1])
 _hold = bytearray(4 * 1024 * 1024)
 _hold[0] = 7
-(session_dir / "ready.json").write_text(json.dumps({"ok": True, "startup_s": 0.1}), encoding="utf-8")
+publish(session_dir / "ready.json", json.dumps({"ok": True, "startup_s": 0.1}))
 seq = 0
 while True:
     seq += 1
@@ -374,7 +387,7 @@ while True:
         time.sleep(0.01)
     req = json.loads(req_path.read_text(encoding="utf-8"))
     if req["cmd"] == "shutdown":
-        resp_path.write_text(json.dumps({"ok": True}), encoding="utf-8")
+        publish(resp_path, json.dumps({"ok": True}))
         break
     if req["cmd"] == "calibrate":
         time.sleep(0.12)
@@ -389,7 +402,7 @@ while True:
             }),
             encoding="utf-8",
         )
-        resp_path.write_text(json.dumps({"ok": True}), encoding="utf-8")
+        publish(resp_path, json.dumps({"ok": True}))
 """,
         encoding="utf-8",
     )
