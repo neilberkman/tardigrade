@@ -1536,6 +1536,12 @@ or a `Changelog: none` line in the PR description or commit message).
   atomically renamed over the cache file (logged as `cache=replaced`), and a
   cached assembly is now written and fsynced under a temporary name before it
   becomes visible under the cache name.
+- Batch sizing and the batch runtime estimate (`_auto_execute_batch_points` in
+  `scripts/sweep.py`, `_is_trace_replay_batch` in `scripts/renode_runner.py`)
+  no longer treat a calibration erase trace without a write trace as trace
+  replay. Erase cuts that follow writes run live in that case, so their
+  batches are sized and timed as live execution again; an erase trace alone
+  still gives replay-sized batches when calibration counted zero writes.
 - A profile audited second or later in a multi-profile session (repeatable
   `--profile`) now starts from the same machine state as in a session of its
   own. When the next profile had the same platform description, watchdog

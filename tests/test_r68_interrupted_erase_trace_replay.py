@@ -14,6 +14,7 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List
 
 import pytest
@@ -79,30 +80,70 @@ def test_interrupted_erase_registered_for_trace_replay() -> None:
     ns = _load_runtime_symbols({"_TRACE_REPLAY_SUPPORTED_FAULT_TYPES"}, {})
     assert "e" in ns["_TRACE_REPLAY_SUPPORTED_FAULT_TYPES"]
 
-    # Both batch detectors accept erase-only and mixed write+erase batches.
+    # Both batch detectors accept mixed write+erase batches that have a write trace.
     assert _is_trace_replay_batch(
-        trace_file=None,
+        trace_file="writes.csv",
         trace_file_bin=None,
-        erase_trace_file="erases.csv",
-        fault_types_list=["e", "e"],
+        fault_types_list=["w", "e"],
     )
-    assert _is_trace_replay_batch(
+    assert _is_trace_replay_execute_batch(
         trace_file="writes.csv",
         trace_file_bin=None,
         erase_trace_file="erases.csv",
         fault_types_list=["w", "e"],
     )
-    assert _is_trace_replay_execute_batch(
+
+
+def test_an_erase_trace_alone_sizes_batches_for_replay_only_without_writes() -> None:
+    """Erase cuts that follow writes run live when the write trace is missing."""
+    from sweep import _auto_execute_batch_points
+
+    profile = SimpleNamespace(
+        platform="platforms/cortex_m4_flash_fast.repl",
+        has_update_sequence=False,
+        fault_sweep=SimpleNamespace(durability_model="direct", run_duration="5.0"),
+    )
+    points = list(range(200))
+    sizing = dict(
+        profile=profile,
+        evaluation_mode="execute",
+        fault_points=points,
+        fault_types_list=["e"] * len(points),
+        max_batch_points=0,
+        trace_file=None,
+        trace_file_bin=None,
+        calibration_elapsed_s=3.0,
+        calibration_total_erases=len(points),
+    )
+    live = _auto_execute_batch_points(calibration_total_writes=8, **sizing)
+    with_erase_trace = _auto_execute_batch_points(
+        calibration_total_writes=8, erase_trace_file="erases.csv", **sizing
+    )
+    replayed = _auto_execute_batch_points(
+        calibration_total_writes=0, erase_trace_file="erases.csv", **sizing
+    )
+    # The erase trace changes nothing while the cuts still run live ...
+    assert with_erase_trace == live
+    # ... and gives replay-sized batches once every cut can be rebuilt.
+    assert replayed == 128
+    assert live < replayed
+
+    erase_only = dict(
         trace_file=None,
         trace_file_bin=None,
         erase_trace_file_bin="erases.bin",
         fault_types_list=["e"],
     )
-    assert _is_trace_replay_execute_batch(
-        trace_file="writes.csv",
+    # A clean run without writes: every erase is covered by the erase trace.
+    assert _is_trace_replay_execute_batch(calibration_total_writes=0, **erase_only)
+    # Writes happened, or their count is unknown: the erase cuts run live.
+    assert not _is_trace_replay_execute_batch(calibration_total_writes=8, **erase_only)
+    assert not _is_trace_replay_execute_batch(**erase_only)
+    # The runtime estimate has no write count: no write trace means live cost.
+    assert not _is_trace_replay_batch(
+        trace_file=None,
         trace_file_bin=None,
-        erase_trace_file="erases.csv",
-        fault_types_list=["w", "e"],
+        fault_types_list=["e", "e"],
     )
 
 
