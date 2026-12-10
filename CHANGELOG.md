@@ -1480,6 +1480,20 @@ or a `Changelog: none` line in the PR description or commit message).
   `scripts/profile_schema.py` (rendered in `docs/writing-profiles.md`): the
   reference listed `after_cut` and `after_repeat` with no default, while the
   loader accepts only `final` and `fault_snapshot` and defaults to `final`.
+- Stopped the concurrent state search from waiting forever once every worker
+  had exited while idle (`ConcurrentBootCoordinator._poll_all` in
+  `scripts/concurrent_state_search.py`): idle workers that exited were removed
+  from the pool, the error was raised only when something was still in flight
+  (which cannot be the case with an empty pool), and the next boot,
+  cross-check, or corpus replay step polled an empty pool without end,
+  ignoring `state_search.max_wall_time_s`. A search with no live worker left
+  now raises that worker's exit error (`worker_oom_kill` or `worker_crash`,
+  `exited_while_idle: true`). A worker that exits with a failure status while
+  idle now fails the search when the exit is seen, with `worker_utilization`
+  (including `unexpected_worker_exits`) attached, instead of running the
+  search to its end on the remaining workers and discarding the result at
+  shutdown. A worker that exits with status 0 while idle still leaves the
+  search to its peers.
 - Carried the point-budget truncation of a state search across
   `--resume-state-search` (`checkpoint` / `restore` in
   `scripts/recovery_search.py`). The flag lived only in the running explorer,
