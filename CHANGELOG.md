@@ -1459,6 +1459,12 @@ or a `Changelog: none` line in the PR description or commit message).
   cannot be launched is still recorded as an error. The same refusal after an
   interrupted `git bisect run` no longer replaces the interrupt, so the
   session still exits `130`.
+- `profiles/mcuboot_scratch_fixed.yaml` and
+  `profiles/mcuboot_scratch_fixed_discovery.yaml` now set
+  `expect.should_find_issues: false`. Both profiles audit the post-fix MCUboot
+  build (`oss_mcuboot_scratch_fixed.elf`, commit `f76fba706a66`) after the
+  backward scratch-erase fix, but inherited `should_find_issues: true` from
+  their pre-fix counterparts and failed whenever zero issues were reported.
 - The corpus merge of the scheduled `.github/workflows/zephyr-fcb-head-hunt.yml`
   is no longer refused. Its shards stop at `state_search.max_new_states` by
   design, so every shard delta was `failed` and `tardigrade corpus merge`
