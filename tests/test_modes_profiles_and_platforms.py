@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import audit_bootloader
 from audit_report import compute_verdict, summarize_runtime_sweep
+from authorization_review_analyzer import analyze_authorization_review, load_trace
 from boot_outcomes import PREVIOUS_IMAGE_EXPLANATION
 from check_examples_to_study import parse_examples_to_study
 from fault_classification import (
@@ -771,3 +772,24 @@ def test_esp_idf_no_crc_copy_guard_keeps_both_reported_findings():
     )
     assert summary["issue_points"] == 2
     assert compute_verdict(summary, profile.expect) == "PASS — found 2 issue points (expected)"
+
+
+@pytest.mark.parametrize(
+    ("fixture", "verdict", "finding_ids"),
+    [
+        ("fixed", "PASS", set()),
+        ("vulnerable", "FAIL", {"REVIEWED_VALUE_DIFFERS_FROM_SIGNED_VALUE"}),
+    ],
+)
+def test_authorization_review_profiles_use_only_a_boot_control(
+    fixture: str, verdict: str, finding_ids: set[str],
+) -> None:
+    profile = load_profile(ROOT / f"profiles/authorization_review_{fixture}.yaml", repo_root=ROOT)
+    assert profile.fault_sweep.evaluation_mode == "execute"
+    assert profile.fault_sweep.max_writes == 0
+    assert profile.expect.should_find_issues is False
+    assert analyze_authorization_review(profile.authorization_review)["verdict"] == "INCONCLUSIVE"
+    trace = load_trace(ROOT / f"examples/authorization_review/{fixture}_trace.json")
+    report = analyze_authorization_review(profile.authorization_review, [trace])
+    assert report["verdict"] == verdict
+    assert {item["id"] for item in report["findings"]} == finding_ids

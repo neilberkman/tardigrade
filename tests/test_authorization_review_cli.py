@@ -62,14 +62,15 @@ def test_cli_emits_incomplete_templates_without_verdict(tmp_path):
 
 
 def test_cli_emits_and_reanalyzes_all_variants_with_repeated_trace(tmp_path):
+    base = ROOT / "profiles" / "authorization_review_fixed.yaml"
     profile_path = tmp_path / "multi_variant.yaml"
     profile_path.write_text(
-        (ROOT / "profiles" / "authorization_review_fixed.yaml")
-        .read_text(encoding="utf-8")
-        .replace(
-            "events: [parse, review, digest, signature, authorize]",
-            "events: [parse, {event: review, optional: true}, digest, signature, authorize]",
-        ),
+        f"base_profile: {base}\n"
+        "name: multi_variant\n"
+        "authorization_review:\n"
+        "  sequences:\n"
+        "    - name: normal\n"
+        "      events: [parse, {event: review, optional: true}, digest, signature, authorize]\n",
         encoding="utf-8",
     )
     output_dir = tmp_path / "templates"

@@ -75,6 +75,22 @@ python3 scripts/authorization_review_analyzer.py \
 The fixed fixture reports `PASS`; substitute the vulnerable profile and trace
 to see the reviewed-versus-signed mismatch finding.
 
+Both profiles also support `tardigrade audit` with the matching trace. They
+run a clean boot control and use the supplied observations for the
+authorization verdict.
+
+```bash
+tardigrade audit --profile profiles/authorization_review_fixed.yaml \
+  --trace examples/authorization_review/fixed_trace.json
+tardigrade audit --profile profiles/authorization_review_vulnerable.yaml \
+  --trace examples/authorization_review/vulnerable_trace.json
+```
+
+The fixed audit exits 0. The vulnerable audit exits 1 with
+`authorization review analysis found a mismatch`. Without the matching trace,
+the authorization evidence is incomplete and a clean boot control yields
+`INCONCLUSIVE`.
+
 To create a starting point for collecting runtime evidence for every expanded
 sequence path, emit incomplete trace templates:
 
