@@ -6750,6 +6750,7 @@ def _main_single(
                 "deadline_skipped_cuts": list(
                     cc_eval_summary.get("deadline_skipped_cuts") or ()
                 ),
+                "failed_cuts": list(cc_eval_summary.get("failed_cuts") or ()),
                 "error_kind": cc_eval_summary.get("error_kind"),
                 "error": cc_eval_summary.get("error"),
             }

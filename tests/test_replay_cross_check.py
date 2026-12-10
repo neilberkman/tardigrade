@@ -17,6 +17,7 @@ from profile_loader import ProfileError, load_profile  # noqa: E402
 from audit_report import summarize_runtime_sweep  # noqa: E402
 from replay_cross_check import (  # noqa: E402
     ReplayCrossCheckError,
+    evaluate_replay_cross_check_summary,
     first_pre_cut_trace_difference,
     format_replay_cross_check_error,
     replay_cross_check_selected,
@@ -687,8 +688,8 @@ def test_live_cross_check_validates_interrupted_operation_fields_in_untouched_mo
     assert status_e_ok["matched"] is True
 
 
-def test_cross_check_cut_point_budget_exceeded_vs_real_divergence():
-    """Item 188 AT1 & AT2: over-budget cross-check cut reports point_budget_exceeded (not cross-check error); real divergence still fails closed."""
+def _execute_fault_cross_check_harness():
+    """run_execute_fault and its cross-check helpers over a fake fast backend."""
     ns = _runtime_functions(
         "_start_point_budget",
         "_clear_point_budget",
@@ -856,6 +857,23 @@ def test_cross_check_cut_point_budget_exceeded_vs_real_divergence():
         }
     )
 
+    return {
+        "ns": ns,
+        "state": state,
+        "fake_flash": fake_flash,
+        "flash_bytes": flash_bytes,
+        "cal_erases": cal_erases,
+    }
+
+
+def test_cross_check_cut_point_budget_exceeded_vs_real_divergence():
+    """Item 188 AT1 & AT2: over-budget cross-check cut reports point_budget_exceeded (not cross-check error); real divergence still fails closed."""
+    harness = _execute_fault_cross_check_harness()
+    ns = harness["ns"]
+    state = harness["state"]
+    fake_flash = harness["fake_flash"]
+    flash_bytes = harness["flash_bytes"]
+    cal_erases = harness["cal_erases"]
     expected_state = PersistentState.from_bytes(flash_bytes, base_address=0x00400000)
 
     # AT1a: Erase cross-check cut whose Phase 1 runs past 1s point budget before injection.
@@ -972,6 +990,149 @@ def test_cross_check_cut_point_budget_exceeded_vs_real_divergence():
     assert missed_row.get("point_budget_exceeded") is not True
     assert missed_row["trace_replay_cross_check"]["checked"] is True
     assert missed_row["trace_replay_cross_check"]["error_kind"] == "live_cut_not_injected"
+
+
+def _rows_sharing_an_erase_cut(atomicity_outcome):
+    """An interrupted_erase row and a multi_sector_atomicity row at erase index 0.
+
+    The interrupted_erase row is a replayed cut whose live cross-check matches.
+    The multi_sector_atomicity row runs live through run_execute_fault with a
+    computed cross-check that either diverges or is skipped on point budget.
+    """
+    harness = _execute_fault_cross_check_harness()
+    ns = harness["ns"]
+    state = harness["state"]
+    fake_flash = harness["fake_flash"]
+    flash_bytes = harness["flash_bytes"]
+    cal_erases = harness["cal_erases"]
+
+    state.update(
+        {
+            "injected": True,
+            "advance_s": 0.1,
+            "p1_status": {"reason": "fault_fired"},
+            "live_trace": {"writes": [], "erases": list(cal_erases)},
+            "live_snapshot": flash_bytes,
+        }
+    )
+    fake_flash.FaultFlashSnapshot = flash_bytes
+    ns["_start_point_budget"](1.0)
+    try:
+        matched_status = ns["_run_replay_cross_check_live_cut"](
+            0, "e", flash_bytes, (), "python"
+        )
+        assert matched_status["checked"] is True
+        assert matched_status["matched"] is True
+        # run_trace_replay_fault builds the replayed row and attaches the status.
+        erase_row = ns["_build_fault_result"](
+            0,
+            "e",
+            True,
+            0x00400000,
+            0,
+            {"trace_replay_mode": "python"},
+            boot_outcome="success",
+            boot_slot="exec",
+        )
+        erase_row["trace_replay_cross_check"] = matched_status
+    finally:
+        ns["_clear_point_budget"]()
+
+    if atomicity_outcome == "mismatch":
+        # The computed state disagrees with what the live cut left.
+        expected_state = PersistentState.from_bytes(
+            b"\x00" + flash_bytes[1:], base_address=0x00400000
+        )
+        fake_flash.FaultFlashSnapshot = flash_bytes
+    else:
+        expected_state = PersistentState.from_bytes(flash_bytes, base_address=0x00400000)
+        state.update(
+            {
+                "injected": False,
+                "advance_s": 1.25,
+                "p1_status": {
+                    "reason": "wall_timeout(1.25s;point_budget)",
+                    "point_budget_exceeded": True,
+                },
+            }
+        )
+    ns["_start_point_budget"](1.0)
+    try:
+        atomicity_row = ns["run_execute_fault"](
+            0,
+            fault_type="a",
+            replay_cross_check_expected=expected_state,
+            replay_cross_check_mode="computed_erase",
+            replay_cross_check_only=False,
+        )
+    finally:
+        ns["_clear_point_budget"]()
+    for row in (erase_row, atomicity_row):
+        assert row["trace_replay_cross_check"]["cut"]["kind"] == "erase"
+        assert row["trace_replay_cross_check"]["cut"]["index"] == 0
+    return [erase_row, atomicity_row]
+
+
+def test_summary_fails_when_one_of_two_rows_sharing_an_erase_cut_mismatches():
+    plan = select_replay_cross_check_cuts([0, 0], ["e", "a"], every=100)
+    assert plan["erase"] == [0]
+    rows = _rows_sharing_an_erase_cut("mismatch")
+
+    summary = evaluate_replay_cross_check_summary(rows, cross_check_plan=plan)
+    assert summary["status"] == "failed"
+    assert summary["error_kind"] == "trace_replay_cross_check_failed"
+    assert "erase:0" in summary["error"]
+    assert summary["failed_cuts"] == [{"kind": "erase", "index": 0, "fault_type": "a"}]
+    assert summary["selected"] == 2
+    assert summary["checked"] == 2
+    assert summary["matched"] == 1
+    assert summary["failed"] == len(summary["failed_cuts"]) == 1
+
+    # Row order does not decide the result.
+    reversed_summary = evaluate_replay_cross_check_summary(
+        list(reversed(rows)), cross_check_plan=plan
+    )
+    assert reversed_summary["status"] == "failed"
+    assert reversed_summary["failed_cuts"] == summary["failed_cuts"]
+
+    sweep = summarize_runtime_sweep(
+        rows,
+        expected_fault_points=2,
+        expected_control_points=0,
+        planned_fault_types=["e", "a"],
+        trace_replay_cross_check_plan=plan,
+    )
+    assert sweep["trace_replay_cross_check"]["status"] == "failed"
+    assert sweep["campaign_complete"] is False
+    assert sweep["trace_replay_cross_check_error_kind"] == "trace_replay_cross_check_failed"
+
+    # A failed cross-check is reported even when no plan is supplied.
+    unplanned = evaluate_replay_cross_check_summary(rows)
+    assert unplanned["status"] == "failed"
+    assert unplanned["failed"] == len(unplanned["failed_cuts"]) == 1
+
+
+def test_summary_lists_a_point_budget_skip_next_to_a_matched_row_on_the_same_erase_cut():
+    plan = select_replay_cross_check_cuts([0, 0], ["e", "a"], every=100)
+    rows = _rows_sharing_an_erase_cut("point_budget")
+
+    summary = evaluate_replay_cross_check_summary(rows, cross_check_plan=plan)
+    assert summary["status"] == "point_budget_exceeded"
+    assert summary["error_kind"] == "trace_replay_cross_check_point_budget_exceeded"
+    assert summary["point_budget_skipped_cuts"] == [
+        {
+            "kind": "erase",
+            "index": 0,
+            "fault_type": "a",
+            "reason": "point_budget_exceeded",
+        }
+    ]
+    assert summary["failed_cuts"] == []
+    assert summary["missing_cuts"] == []
+    assert summary["checked"] == summary["matched"] == 1
+    assert summary["selected"] == summary["checked"] + len(
+        summary["point_budget_skipped_cuts"]
+    )
 
 
 def test_sampled_default_cross_check_includes_later_cuts_and_records_indices_in_report(
@@ -1413,7 +1574,7 @@ expect:
     assert missing_cc["selected"] == 4
     assert missing_cc["checked"] == 3
     assert missing_cc["matched"] == 3
-    assert missing_cc["missing_cuts"] == [{"kind": "program", "index": 11}]
+    assert missing_cc["missing_cuts"] == [{"kind": "program", "index": 11, "fault_type": "w"}]
     assert missing_cc["error_kind"] == "trace_replay_cross_check_missing"
     assert missing_summary["campaign_complete"] is False
     missing_verdict = compute_verdict(missing_summary, profile.expect)
@@ -1435,7 +1596,7 @@ expect:
     assert budget_cc["error_kind"] == "trace_replay_cross_check_point_budget_exceeded"
     assert budget_cc["missing_cuts"] == []
     assert budget_cc["point_budget_skipped_cuts"] == [
-        {"kind": "program", "index": 11, "reason": "point_budget_exceeded"}
+        {"kind": "program", "index": 11, "fault_type": "w", "reason": "point_budget_exceeded"}
     ]
     budget_verdict = compute_verdict(budget_summary, profile.expect)
     assert budget_verdict.startswith("FAIL")

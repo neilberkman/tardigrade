@@ -1536,6 +1536,19 @@ or a `Changelog: none` line in the PR description or commit message).
   atomically renamed over the cache file (logged as `cache=replaced`), and a
   cached assembly is now written and fsynced under a temporary name before it
   becomes visible under the cache name.
+- `summary.runtime_sweep.trace_replay_cross_check` and
+  `report["trace_replay_cross_check"]`
+  (`evaluate_replay_cross_check_summary` in `scripts/replay_cross_check.py`)
+  now account for every row instead of merging rows that share a cut. An
+  `interrupted_erase` and a `multi_sector_atomicity` point at the same erase
+  index are both cross-checked as `erase:<index>`; one matched row no longer
+  hides a mismatched, point-budget-skipped, not-run, or missing sibling, and a
+  failed cross-check on a cut the plan did not select (or without a plan) now
+  sets `status: failed`. Each entry of `failed_cuts`, `missing_cuts`,
+  `point_budget_skipped_cuts`, and `deadline_skipped_cuts` describes one row
+  and carries its `fault_type`, `selected` counts rows, so `selected` equals
+  `checked` plus the three not-checked lists and `failed` equals
+  `len(failed_cuts)`, and the top-level report now includes `failed_cuts`.
 - `success_criteria.allow_fault_after_success: true` no longer suppresses a
   fault that was entered before the success checks first held. `run_until_done`
   in `scripts/run_runtime_fault_sweep.py` now keeps the first such fault of the

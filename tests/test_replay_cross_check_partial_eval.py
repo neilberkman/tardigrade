@@ -102,8 +102,8 @@ def test_no_replayed_cut_with_erase_cross_checks_does_not_report_passed():
     assert summary_no_replay["matched"] == 2
     assert summary_no_replay["missing_cuts"] == []
     assert summary_no_replay["deadline_skipped_cuts"] == [
-        {"kind": "program", "index": 0, "reason": "runner_error"},
-        {"kind": "program", "index": 11, "reason": "runner_error"},
+        {"kind": "program", "index": 0, "fault_type": "w", "reason": "runner_error"},
+        {"kind": "program", "index": 11, "fault_type": "w", "reason": "runner_error"},
     ]
 
     # AT2: replacing unselected program cut 5 with a native-replayed cut gives the exact same status and cuts.
@@ -169,8 +169,8 @@ def test_live_cross_check_with_executed_missing_program_cuts_reports_missing():
     assert summary_no_replay["selected"] == 4
     assert summary_no_replay["checked"] == 2
     assert summary_no_replay["missing_cuts"] == [
-        {"kind": "program", "index": 0},
-        {"kind": "program", "index": 11},
+        {"kind": "program", "index": 0, "fault_type": "w"},
+        {"kind": "program", "index": 11, "fault_type": "w"},
     ]
 
     summary_one_replay = evaluate_replay_cross_check_summary(
