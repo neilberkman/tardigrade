@@ -401,8 +401,11 @@ expected shard count is taken from the deltas' provenance (which must still
 agree across all deltas). An explicitly supplied
 `--working`, limit, or seed list must agree with the profile. `--output` may
 name a staging path; when it differs from the working path, the working corpus
-is left byte-for-byte unchanged. The summary is atomically published before
-the corpus output is replaced, so a summary failure cannot modify the corpus. The
+is left byte-for-byte unchanged. The corpus output is replaced before the
+summary is written, as in `publish-shard`, so a `status: "published"` summary
+always describes a corpus that was written; when the replacement fails, the
+summary records `status: "refused"` with rule `write_failed` and the command
+exits `1`. The
 command also requires the selected replay shard's delta; `replay_shard: all`
 requires a delta from every configured shard. A missing delta is refused and
 names the missing shard.
