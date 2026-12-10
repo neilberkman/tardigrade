@@ -7303,6 +7303,7 @@ class ProfileConfig:
             vars_list.append(
                 "PROGRESS_STALL_TIMEOUT_S:{}".format(fs.progress_stall_timeout_s)
             )
+            vars_list.append("PROGRESS_STALL_TIMEOUT_CONFIGURED:true")
 
         # Metadata fault regions: semicolon-separated list of name,start,end triples.
         if self.metadata_fault_regions:

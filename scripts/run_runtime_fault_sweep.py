@@ -3068,6 +3068,10 @@ except Exception:
     progress_stall_timeout_s = 20.0
 if progress_stall_timeout_s < 0:
     progress_stall_timeout_s = 0.0
+progress_stall_timeout_configured = (
+    get_optional_var('progress_stall_timeout_configured', '').strip().lower()
+    in ('1', 'true', 'yes', 'on')
+)
 expect_control_outcome = str(monitor.GetVariable('expect_control_outcome')).strip().lower()
 no_boot_zero_write_slices_raw = str(monitor.GetVariable('no_boot_zero_write_slices')).strip()
 no_boot_min_emulated_s_raw = str(monitor.GetVariable('no_boot_min_emulated_s')).strip()
@@ -5532,25 +5536,119 @@ _TERMINAL_HALT_SYMBOLS = (
 )
 
 
-def _provable_terminal_self_branch(cpu_ref, pc_value):
-    pc_address = int(pc_value) & ~1
-    try:
-        instruction = as_int(bus.ReadWord(pc_address)) & 0xFFFF
-    except Exception:
-        try:
-            instruction = (
-                (as_int(bus.ReadByte(pc_address + 1)) & 0xFF) << 8
-            ) | (as_int(bus.ReadByte(pc_address)) & 0xFF)
-        except Exception:
-            return None
-    if instruction != 0xE7FE:
+def _read_bus_u32_safe(address):
+    if address is None:
+        return None
+    bus_ref = globals().get('bus')
+    if bus_ref is None or not hasattr(bus_ref, 'ReadDoubleWord'):
         return None
     try:
-        ipsr = as_int(getattr(cpu_ref, 'XProgramStatusRegister', 0)) & 0x1FF
+        raw = bus_ref.ReadDoubleWord(int(address))
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    try:
+        return as_int(raw) & 0xFFFFFFFF
+    except Exception:
+        return None
+
+
+def _read_cpu_pc_safe(cpu_ref):
+    if cpu_ref is None:
+        return None
+    try:
+        if hasattr(cpu_ref, 'GetRegisterUnsafe'):
+            raw_reg = cpu_ref.GetRegisterUnsafe(15)
+            if raw_reg is not None:
+                return as_int(raw_reg) & 0xFFFFFFFF
+    except Exception:
+        pass
+    try:
+        raw_pc = getattr(cpu_ref, 'PC', None)
+        if raw_pc is not None:
+            return as_int(raw_pc) & 0xFFFFFFFF
+    except Exception:
+        pass
+    return None
+
+
+def _read_cpu_executed_instructions_safe(cpu_ref):
+    if cpu_ref is None:
+        return None
+    try:
+        raw = getattr(cpu_ref, 'ExecutedInstructions', None)
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    try:
+        return as_int(raw)
+    except Exception:
+        return None
+
+
+def _slot_containing_pc(pc_value, slot_ranges_map, vector_offset=0):
+    if pc_value is None or not isinstance(slot_ranges_map, dict):
+        return None
+    try:
+        pc_norm = as_int(pc_value) & ~1
+        vec_off = max(0, as_int(vector_offset or 0))
+    except Exception:
+        return None
+    for slot_name, bounds in slot_ranges_map.items():
+        try:
+            s_lo, s_hi = bounds
+            if int(s_lo) + vec_off <= pc_norm < int(s_hi):
+                return slot_name
+        except Exception:
+            continue
+    return None
+
+
+def _provable_terminal_self_branch(cpu_ref, pc_value):
+    if cpu_ref is None or pc_value is None:
+        return None
+    try:
+        pc_address = int(pc_value) & ~1
+    except Exception:
+        return None
+    _read_hw_fn = globals().get('_read_halfword_safe')
+    if callable(_read_hw_fn):
+        instruction = _read_hw_fn(pc_address)
+    else:
+        instruction = None
+        bus_ref = globals().get('bus')
+        if bus_ref is not None:
+            try:
+                if hasattr(bus_ref, 'ReadWord'):
+                    raw = bus_ref.ReadWord(pc_address)
+                    if raw is not None:
+                        instruction = as_int(raw) & 0xFFFF
+            except Exception:
+                instruction = None
+            if instruction is None:
+                try:
+                    if hasattr(bus_ref, 'ReadByte'):
+                        hi = bus_ref.ReadByte(pc_address + 1)
+                        lo = bus_ref.ReadByte(pc_address)
+                        if hi is not None and lo is not None:
+                            instruction = ((as_int(hi) & 0xFF) << 8) | (as_int(lo) & 0xFF)
+                except Exception:
+                    instruction = None
+    if instruction is None or instruction != 0xE7FE:
+        return None
+    try:
+        raw_xpsr = getattr(cpu_ref, 'XProgramStatusRegister', None)
+        ipsr = (as_int(raw_xpsr) & 0x1FF) if raw_xpsr is not None else 0
     except Exception:
         ipsr = 0
-    symbol = _elf_symbol_context(pc_address)
-    symbol_name = symbol.get('name') if symbol is not None else None
+    try:
+        sym_fn = globals().get('_elf_symbol_context')
+        symbol = sym_fn(pc_address) if callable(sym_fn) else None
+    except Exception:
+        symbol = None
+    symbol_name = symbol.get('name') if isinstance(symbol, dict) else None
     if ipsr in globals().get('FAULT_EXCEPTION_NUMBERS', (2, 3, 4, 5, 6)):
         terminal_rule = 'fault_handler_self_branch'
     elif symbol_name in _TERMINAL_HALT_SYMBOLS:
@@ -5564,30 +5662,134 @@ def _provable_terminal_self_branch(cpu_ref, pc_value):
         'ipsr': int(ipsr),
         'symbol': symbol_name,
         'symbol_start': (
-            fmt_u32(symbol.get('start')) if symbol is not None else None
+            fmt_u32(symbol.get('start'))
+            if isinstance(symbol, dict) and symbol.get('start') is not None
+            else None
         ),
     }
 
 
 def _read_halfword_safe(address):
-    addr = int(address) & ~1
+    if address is None:
+        return None
     try:
-        return as_int(bus.ReadWord(addr)) & 0xFFFF
+        addr = int(address) & ~1
     except Exception:
+        return None
+    bus_ref = globals().get('bus')
+    if bus_ref is None:
+        return None
+    try:
+        if hasattr(bus_ref, 'ReadWord'):
+            raw = bus_ref.ReadWord(addr)
+            if raw is not None:
+                return as_int(raw) & 0xFFFF
+    except Exception:
+        pass
+    try:
+        if hasattr(bus_ref, 'ReadByte'):
+            hi = bus_ref.ReadByte(addr + 1)
+            lo = bus_ref.ReadByte(addr)
+            if hi is not None and lo is not None:
+                return ((as_int(hi) & 0xFF) << 8) | (as_int(lo) & 0xFF)
+    except Exception:
+        pass
+    return None
+
+
+def _instruction_skip_phase1_wall_timeout(configured_wall_s, duration_s):
+    """Return Phase-1 wall-clock timeout for an instruction-skip point.
+
+    Honors an explicit profile ``phase1_wall_timeout_s`` when configured;
+    otherwise scales from ``run_duration`` so healthy boots and full
+    ``run_duration`` stall windows finish while runaway points stay bounded.
+    """
+    if configured_wall_s is not None:
         try:
-            return (
-                ((as_int(bus.ReadByte(addr + 1)) & 0xFF) << 8)
-                | (as_int(bus.ReadByte(addr)) & 0xFF)
-            )
+            return max(0.05, float(configured_wall_s))
         except Exception:
-            return None
+            pass
+    try:
+        dur = max(0.0, float(duration_s))
+    except Exception:
+        dur = 2.0
+    return min(90.0, max(10.0, dur * 10.0))
+
+
+def _instruction_skip_stall_timeout(saved_stall_s, configured=False, default_stall_s=20.0):
+    """Return emulated progress-stall timeout for an instruction-skip point.
+
+    Keeps the single global stall default (``20.0`` s) when no stall timeout
+    was configured, matching every other fault type, and uses an explicitly
+    configured value as given (clamping ``<= 0`` to ``0.0`` to keep stall
+    detection disabled).
+    """
+    try:
+        default_s = max(0.0, float(default_stall_s))
+    except Exception:
+        default_s = 20.0
+    if not configured:
+        return default_s
+    try:
+        saved = float(saved_stall_s)
+    except Exception:
+        return default_s
+    if saved <= 0.0:
+        return 0.0
+    return saved
+
+
+def _instruction_skip_phase1_max_iters(
+    duration_s, stall_s, time_slice_s, stall_configured=False
+):
+    """Return Phase-1 max slice count for an instruction-skip point.
+
+    When no stall timeout is configured, keeps ``phase1_max_iters(default_s=4.0)``
+    identical to ordinary Phase-1 runs. When a positive
+    ``progress_stall_timeout_s`` is explicitly configured, ensures enough
+    slices to observe a full ``stall_s`` of zero-progress emulated time plus
+    startup headroom rather than expiring early on ``budget``.
+    """
+    p1_fn = globals().get('phase1_max_iters')
+    if callable(p1_fn):
+        try:
+            base_iters = int(p1_fn(default_s=4.0, time_slice_s=time_slice_s))
+        except Exception:
+            base_iters = 200
+    else:
+        base_iters = 200
+    if not stall_configured:
+        return base_iters
+    try:
+        stall_val = max(0.0, float(stall_s))
+    except Exception:
+        stall_val = 0.0
+    if stall_val <= 0.0:
+        return base_iters
+    try:
+        dur_val = max(0.0, float(duration_s))
+    except Exception:
+        dur_val = stall_val
+    try:
+        slice_val = max(0.001, float(time_slice_s))
+    except Exception:
+        slice_val = 0.02
+    headroom_s = max(1.0, min(2.0, dur_val * 0.05))
+    stall_iters = int(((stall_val + headroom_s) / slice_val) + 0.999)
+    return max(base_iters, stall_iters)
 
 
 def _resolve_provable_fault_self_branch_target(start_addr, max_hops=8):
     """Follow unconditional Thumb branches from a fault handler to a provable self-branch."""
-    cur = int(start_addr) & ~1
+    if start_addr is None:
+        return None
+    try:
+        cur = int(start_addr) & ~1
+        hops = max(1, int(max_hops))
+    except Exception:
+        return None
     seen = set()
-    for _ in range(max(1, int(max_hops))):
+    for _ in range(hops):
         if cur in seen:
             return cur, 'loop'
         seen.add(cur)
@@ -15272,12 +15474,24 @@ def recovery_failure_outcome(
         return 'hard_fault'
     if 'busfault' in reason or 'bus_fault' in reason:
         return 'bus_fault'
+    if execution_evidence.get('instruction_skip_budget_stop') and (
+        reason.startswith('wall_timeout')
+        or reason.startswith('instruction_limit')
+        or reason == 'budget'
+    ):
+        return 'timeout'
     if execution_evidence.get('reset_vector_valid') is False:
         return 'hard_fault'
     if reason.startswith('wall_timeout') or reason.startswith('instruction_limit'):
         return 'timeout'
     if reason == 'budget':
         return 'timeout'
+    if (
+        execution_evidence.get('instruction_skip_budget_stop')
+        and reason.startswith('no_boot_stall')
+        and execution_evidence.get('halt_current_pc_in_slot') is True
+    ):
+        return None
     if reason.startswith(('no_boot', 'no_progress', 'no_writes')):
         return 'no_boot'
     if reason.startswith('console_fatal'):
@@ -15352,8 +15566,36 @@ def evaluate_boot_outcome(
     p2_reason = ''
     if p2_status is not None:
         p2_reason = str(p2_status.get('reason', ''))
+    _is_iskip_mode_eval = bool(
+        isinstance(p2_status, dict)
+        and (
+            p2_status.get('instruction_skip_mode')
+            or p2_status.get('wall_timeout_clamped')
+        )
+    )
+    _is_iskip_stall_reason = bool(
+        _is_iskip_mode_eval and p2_reason.lower().startswith('no_boot_stall')
+    )
+    _slot_pc_fn = globals().get('_slot_containing_pc')
+    if callable(_slot_pc_fn):
+        _current_pc_slot_eval = _slot_pc_fn(
+            pc_value, slot_ranges, eff_vector_offset
+        )
+    else:
+        _current_pc_slot_eval = None
+        if pc_value is not None and isinstance(slot_ranges, dict):
+            _pc_norm_eval_fb = as_int(pc_value) & ~1
+            for _sn_cur, (_lo_cur, _hi_cur) in slot_ranges.items():
+                if _lo_cur + eff_vector_offset <= _pc_norm_eval_fb < _hi_cur:
+                    _current_pc_slot_eval = _sn_cur
+                    break
+    _halt_current_pc_in_slot = bool(
+        _is_iskip_stall_reason and _current_pc_slot_eval is not None
+    )
     no_boot_phase_without_vtor = (
-        p2_reason.startswith('no_boot') and not bool(sticky_vtor['captured'])
+        p2_reason.startswith('no_boot')
+        and not _halt_current_pc_in_slot
+        and not bool(sticky_vtor['captured'])
     )
 
     boot_slot = None
@@ -15363,9 +15605,12 @@ def evaluate_boot_outcome(
             break
 
     vtor_in_known_slot = boot_slot is not None
+    if boot_slot is None and _halt_current_pc_in_slot:
+        boot_slot = _current_pc_slot_eval
     sticky_pc_slot = sticky_pc.get('slot') if sticky_pc.get('captured') else None
     if (
         boot_slot is None
+        and not _is_iskip_stall_reason
         and sticky_pc_slot in slot_ranges
         and not no_boot_phase_without_vtor
     ):
@@ -16036,6 +16281,11 @@ def evaluate_boot_outcome(
         execution_evidence['checks_broken_after_fault'] = True
         execution_evidence['hardfault_handler_active'] = True
         execution_evidence['hardfault_observed'] = True
+    if isinstance(execution_evidence, dict):
+        if _is_iskip_stall_reason:
+            execution_evidence['halt_current_pc_in_slot'] = _halt_current_pc_in_slot
+        if _is_iskip_mode_eval:
+            execution_evidence['instruction_skip_budget_stop'] = True
     if execution_evidence:
         signals['recovery_execution'] = execution_evidence
     primary_execution_failure = recovery_failure_outcome(
@@ -16093,8 +16343,16 @@ def evaluate_boot_outcome(
     _point_budget_truncated = bool(
         isinstance(p2_status, dict) and p2_status.get('point_budget_exceeded')
     )
+    _wall_clamped_truncated = bool(
+        isinstance(p2_status, dict) and p2_status.get('wall_timeout_clamped')
+    )
     if _point_budget_truncated:
         signals['point_budget_exceeded'] = True
+        boot_outcome = 'timeout'
+    elif (
+        _wall_clamped_truncated
+        and primary_execution_failure not in ('hard_fault', 'bus_fault', 'infra_error')
+    ):
         boot_outcome = 'timeout'
     elif approved_failed_part == 'digest':
         if (
@@ -17439,7 +17697,9 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                    zero_writes_is_brick=True, vtor_settle_iters=0,
                    reset_already_observed=False, effective_criteria=None,
                    enforce_content_criteria=True, fault_injected=False,
-                   followup_cycle=False, initial_boot_entry_hits=0):
+                   followup_cycle=False, initial_boot_entry_hits=0,
+                   detect_instruction_skip_hang=False,
+                   wall_timeout_clamp_runfor=False):
     t0 = _time.time()
     # Run CPU in continuous mode until it settles or budget exhausted.
     #
@@ -17702,6 +17962,10 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
     zero_writes_count = 0
     no_boot_zero_write_count = 0
     no_boot_settled_count = 0
+    wall_timeout_clamped_stop = False
+    _is_instruction_skip_mode = bool(
+        detect_instruction_skip_hang or wall_timeout_clamp_runfor
+    )
     prev_progress_key = None
     last_progress_t = t0
     last_progress_emulated_s = 0.0
@@ -17733,7 +17997,16 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
     setup_before_first_slice_s = 0.0
     terminal_self_branch_observation = None
     previous_observed_pc = None
-    instruction_previous = as_int(cpu_ref.ExecutedInstructions)
+    _read_insns_helper = globals().get('_read_cpu_executed_instructions_safe')
+    if callable(_read_insns_helper):
+        _init_insns = _read_insns_helper(cpu_ref)
+    else:
+        try:
+            _raw_init_insns = getattr(cpu_ref, 'ExecutedInstructions', None)
+            _init_insns = as_int(_raw_init_insns) if _raw_init_insns is not None else None
+        except Exception:
+            _init_insns = None
+    instruction_previous = _init_insns if _init_insns is not None else 0
     instructions_executed = 0
     resolve_approved_fn = globals().get('_resolve_effective_approved_image_running')
     approved_cfg = (
@@ -19213,6 +19486,36 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 _insns0 = None
         _eff_wd_s = runfor_watchdog_s
         _pb_clamped = False
+        _wall_clamped = False
+        if wall_timeout_clamp_runfor:
+            if max_step_limit is not None and max_step_limit > 0 and instructions_executed >= max_step_limit:
+                return (
+                    {
+                        'instruction_limit_reached': True,
+                        'before_run': True,
+                        'message': 'Instruction step limit reached before RunFor',
+                    },
+                    0.0,
+                    0.0,
+                    _was_obs,
+                )
+            if wall_timeout is not None and wall_timeout > 0:
+                _wall_left_s = float(wall_timeout) - max(0.0, _time.time() - t0)
+                if _wall_left_s <= 0.0:
+                    return (
+                        {
+                            'error_kind': 'runfor_watchdog',
+                            'wall_timeout_clamped': True,
+                            'before_run': True,
+                            'message': 'Phase wall-clock timeout reached before RunFor',
+                        },
+                        0.0,
+                        0.0,
+                        _was_obs,
+                    )
+                if _wall_left_s < _eff_wd_s:
+                    _eff_wd_s = float(_wall_left_s)
+                    _wall_clamped = True
         if callable(_pb_rem_fn):
             _pb_left = _pb_rem_fn()
             if _pb_left is not None:
@@ -19222,6 +19525,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                         {
                             'error_kind': 'point_budget_timeout',
                             'point_budget_exceeded': True,
+                            'before_run': True,
                             'message': 'Point wall-clock budget exceeded',
                         },
                         0.0,
@@ -19231,6 +19535,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 if _pb_left < _eff_wd_s:
                     _eff_wd_s = max(0.05, float(_pb_left))
                     _pb_clamped = True
+                    _wall_clamped = False
         if _fpr_observer is not None and not is_settle:
             try:
                 _fpr_observer.EnterRunFor()
@@ -19289,6 +19594,17 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                     'pc': _err.get('pc'),
                     'message': 'Point wall-clock budget exceeded during RunFor',
                 }
+        elif (
+            _err is not None
+            and _err.get('error_kind') == 'runfor_watchdog'
+            and _wall_clamped
+        ):
+            _err = {
+                'error_kind': 'runfor_watchdog',
+                'wall_timeout_clamped': True,
+                'pc': _err.get('pc'),
+                'message': 'Phase wall-clock timeout reached during RunFor',
+            }
         _stim1 = _stim_time_fn() if callable(_stim_time_fn) else 0.0
         _stim_dt = max(0.0, _stim1 - _stim0)
         return _err, _rf_dt, _stim_dt, _was_obs
@@ -19354,8 +19670,50 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                         _fpr_xip_fn(_fpr_observer, cpu_ref)
                     if not getattr(_fpr_observer, 'Observed', False):
                         stimulus_before_first_read_s += _slice_stim_dt
-            run_for_calls += 1
+            if not (
+                isinstance(runfor_infrastructure_error, dict)
+                and runfor_infrastructure_error.get('before_run')
+            ):
+                run_for_calls += 1
             if runfor_infrastructure_error is not None:
+                if runfor_infrastructure_error.get('instruction_limit_reached'):
+                    runfor_infrastructure_error = None
+                    reason = 'instruction_limit({})'.format(instructions_executed)
+                    break
+                if runfor_infrastructure_error.get('wall_timeout_clamped'):
+                    _clamped_before = bool(runfor_infrastructure_error.get('before_run'))
+                    runfor_infrastructure_error = None
+                    if not _clamped_before:
+                        _clamped_vtime_after = _current_rel_virtual_s()
+                        if (
+                            '_slice_vtime_before' in locals()
+                            and _slice_vtime_before is not None
+                            and _clamped_vtime_after is not None
+                            and _clamped_vtime_after >= _slice_vtime_before
+                        ):
+                            emulated_s += min(
+                                active_slice_s, _clamped_vtime_after - _slice_vtime_before
+                            )
+                            timing_counters['emulated_s'] = emulated_s
+                        if callable(_read_insns_helper):
+                            _clamped_insns_now = _read_insns_helper(cpu_ref)
+                        else:
+                            try:
+                                _raw_cl_insns = getattr(cpu_ref, 'ExecutedInstructions', None)
+                                _clamped_insns_now = as_int(_raw_cl_insns) if _raw_cl_insns is not None else None
+                            except Exception:
+                                _clamped_insns_now = None
+                        if _clamped_insns_now is not None:
+                            if _clamped_insns_now >= instruction_previous:
+                                instructions_executed += _clamped_insns_now - instruction_previous
+                            else:
+                                instructions_executed += _clamped_insns_now
+                            instruction_previous = _clamped_insns_now
+                            timing_counters['instructions_executed'] = instructions_executed
+                            timing_counters['instruction_previous'] = instruction_previous
+                    wall_timeout_clamped_stop = True
+                    reason = 'wall_timeout({:.0f}s)'.format(max(0.0, _time.time() - t0))
+                    break
                 if runfor_infrastructure_error.get('point_budget_exceeded'):
                     point_budget_exceeded = True
                     runfor_infrastructure_error = None
@@ -19428,7 +19786,15 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             native_stop_sync = globals().get('_sync_native_calibration_stop')
             if native_stop_sync is not None:
                 native_stop_sync()
-            instruction_now = as_int(cpu_ref.ExecutedInstructions)
+            if callable(_read_insns_helper):
+                _insns_read = _read_insns_helper(cpu_ref)
+            else:
+                try:
+                    _raw_slice_insns = getattr(cpu_ref, 'ExecutedInstructions', None)
+                    _insns_read = as_int(_raw_slice_insns) if _raw_slice_insns is not None else None
+                except Exception:
+                    _insns_read = None
+            instruction_now = _insns_read if _insns_read is not None else instruction_previous
             if instruction_now >= instruction_previous:
                 instruction_delta = instruction_now - instruction_previous
                 instructions_executed += instruction_delta
@@ -19442,6 +19808,18 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             instruction_previous = instruction_now
             timing_counters['instructions_executed'] = instructions_executed
             timing_counters['instruction_previous'] = instruction_previous
+            if wall_timeout_clamp_runfor:
+                if max_step_limit is not None and max_step_limit > 0 and instructions_executed >= max_step_limit:
+                    reason = 'instruction_limit({})'.format(instructions_executed)
+                    break
+                if (
+                    wall_timeout is not None
+                    and wall_timeout > 0
+                    and (_time.time() - t0) >= wall_timeout
+                ):
+                    wall_timeout_clamped_stop = True
+                    reason = 'wall_timeout({:.0f}s)'.format(max(0.0, _time.time() - t0))
+                    break
             if reset_observation.get('observed'):
                 if reset_observation['observed_at_iter'] is None:
                     reset_observation['observed_at_iter'] = iters + 1
@@ -19527,7 +19905,16 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                     fault_early_stop_state.get('rule') or 'fault_handler'
                 )
                 break
-            pc_now = as_int(cpu_ref.GetRegisterUnsafe(15))
+            _read_pc_helper = globals().get('_read_cpu_pc_safe')
+            if callable(_read_pc_helper):
+                _pc_slice = _read_pc_helper(cpu_ref)
+            else:
+                try:
+                    _raw_pc_sl = cpu_ref.GetRegisterUnsafe(15)
+                    _pc_slice = as_int(_raw_pc_sl) if _raw_pc_sl is not None else None
+                except Exception:
+                    _pc_slice = None
+            pc_now = _pc_slice if _pc_slice is not None else 0
             _cpu_locked_up = False
             try:
                 _cpu_locked_up = bool(getattr(cpu_ref, 'IsLockedUp', False))
@@ -19653,7 +20040,16 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             # Early exit: check if VTOR has been set to a valid slot.
             # Bus watchpoints don't fire for SCB (CPU-private), so we poll.
             # Always poll — even after capture — so vtor_settle can update.
-            vtor_now = as_int(bus.ReadDoubleWord(0xE000ED08))
+            _read_u32_helper = globals().get('_read_bus_u32_safe')
+            if callable(_read_u32_helper):
+                _vtor_slice = _read_u32_helper(0xE000ED08)
+            else:
+                try:
+                    _raw_vtor_sl = bus.ReadDoubleWord(0xE000ED08)
+                    _vtor_slice = as_int(_raw_vtor_sl) if _raw_vtor_sl is not None else None
+                except Exception:
+                    _vtor_slice = None
+            vtor_now = _vtor_slice if _vtor_slice is not None else 0
             if vtor_now != 0:
                 for sn, (s_lo, s_hi) in slot_ranges.items():
                     if s_lo <= vtor_now < s_hi:
@@ -20026,12 +20422,31 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                             is_settle=True,
                         )
                         run_for_wall_s += _settle_run_for_elapsed
-                        run_for_calls += 1
                         settle_run_for_wall_s += _settle_run_for_elapsed
-                        settle_run_for_calls += 1
+                        if not (
+                            isinstance(runfor_infrastructure_error, dict)
+                            and runfor_infrastructure_error.get('before_run')
+                        ):
+                            run_for_calls += 1
+                            settle_run_for_calls += 1
                         stimulus_in_settle_s += _settle_stim_dt
                         if runfor_infrastructure_error is not None:
-                            if runfor_infrastructure_error.get('firmware_boot_fault'):
+                            if runfor_infrastructure_error.get('instruction_limit_reached'):
+                                runfor_infrastructure_error = None
+                                reason = 'instruction_limit({})'.format(instructions_executed)
+                            elif runfor_infrastructure_error.get('wall_timeout_clamped'):
+                                runfor_infrastructure_error = None
+                                wall_timeout_clamped_stop = True
+                                reason = 'wall_timeout({:.0f}s)'.format(max(0.0, _time.time() - t0))
+                            elif runfor_infrastructure_error.get('point_budget_exceeded'):
+                                point_budget_exceeded = True
+                                runfor_infrastructure_error = None
+                                reason = (
+                                    _pb_reason_fn()
+                                    if callable(_pb_reason_fn)
+                                    else 'wall_timeout({:.1f}s;point_budget)'.format(max(0.0, _time.time() - t0))
+                                )
+                            elif runfor_infrastructure_error.get('firmware_boot_fault'):
                                 unmapped_fetch_observation = dict(runfor_infrastructure_error)
                                 runfor_infrastructure_error = None
                                 reason = str(
@@ -20080,12 +20495,31 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                         is_settle=True,
                     )
                     run_for_wall_s += _settle_run_for_elapsed
-                    run_for_calls += 1
                     settle_run_for_wall_s += _settle_run_for_elapsed
-                    settle_run_for_calls += 1
+                    if not (
+                        isinstance(runfor_infrastructure_error, dict)
+                        and runfor_infrastructure_error.get('before_run')
+                    ):
+                        run_for_calls += 1
+                        settle_run_for_calls += 1
                     stimulus_in_settle_s += _settle_stim_dt
                     if runfor_infrastructure_error is not None:
-                        if runfor_infrastructure_error.get('firmware_boot_fault'):
+                        if runfor_infrastructure_error.get('instruction_limit_reached'):
+                            runfor_infrastructure_error = None
+                            reason = 'instruction_limit({})'.format(instructions_executed)
+                        elif runfor_infrastructure_error.get('wall_timeout_clamped'):
+                            runfor_infrastructure_error = None
+                            wall_timeout_clamped_stop = True
+                            reason = 'wall_timeout({:.0f}s)'.format(max(0.0, _time.time() - t0))
+                        elif runfor_infrastructure_error.get('point_budget_exceeded'):
+                            point_budget_exceeded = True
+                            runfor_infrastructure_error = None
+                            reason = (
+                                _pb_reason_fn()
+                                if callable(_pb_reason_fn)
+                                else 'wall_timeout({:.1f}s;point_budget)'.format(max(0.0, _time.time() - t0))
+                            )
+                        elif runfor_infrastructure_error.get('firmware_boot_fault'):
                             unmapped_fetch_observation = dict(runfor_infrastructure_error)
                             runfor_infrastructure_error = None
                             reason = str(
@@ -20406,6 +20840,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             )
         if (
             not point_budget_exceeded
+            and not wall_timeout_clamp_runfor
             and reason == 'budget'
             and vtor_settle_remaining >= 0
             and sticky_vtor['captured']
@@ -20587,7 +21022,16 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
     else:
         writes_now = get_total_writes()
         erases_now = get_total_erases()
-        pc_now = as_int(cpu_ref.GetRegisterUnsafe(15))
+        _read_pc_end_helper = globals().get('_read_cpu_pc_safe')
+        if callable(_read_pc_end_helper):
+            _pc_end = _read_pc_end_helper(cpu_ref)
+        else:
+            try:
+                _raw_pc_end = cpu_ref.GetRegisterUnsafe(15)
+                _pc_end = as_int(_raw_pc_end) if _raw_pc_end is not None else None
+            except Exception:
+                _pc_end = None
+        pc_now = _pc_end if _pc_end is not None else 0
         console_state = capture_console_state(include_recent=bool(console_fatal))
     elapsed = max(0.0, _time.time() - t0)
     outside_run_for_s = max(0.0, elapsed - run_for_wall_s)
@@ -20757,6 +21201,10 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         status['approved_image_running'] = dict(approved_dwell_state)
     if point_budget_exceeded:
         status['point_budget_exceeded'] = True
+    if _is_instruction_skip_mode:
+        status['instruction_skip_mode'] = True
+    if wall_timeout_clamped_stop:
+        status['wall_timeout_clamped'] = True
     return status
 
 
@@ -22035,34 +22483,49 @@ def run_instruction_skip_fault(skip_addr, skip_count=None, patch_model='nop'):
         except Exception:
             pass
 
-        arm_vtor_watchpoint()
-        p1_max_iters = phase1_max_iters(default_s=4.0)
-        # Instruction-skip phase 1: cap wall time to 2 real seconds.  Normal
-        # boots complete in < 0.5s (VTOR captured early); stuck boots (HardFault,
-        # long loop from NOP'd instruction) would otherwise burn 120-150s via
-        # the default phase1_wall_timeout floor.  With 36 fault points per batch,
-        # ~2s overhead per point (cold reset + ELF reload), and a 3-minute Robot
-        # timeout, the boot phase must stay under ~3s (targets ~4s/fault, 144s/batch).
-        _skip_p1_wall_s = (
-            phase1_wall_timeout_s
-            if phase1_wall_timeout_s is not None
-            else 2.0
-        )
-        # Tighten stall detection to 1 emulated second: no write + no VTOR for
-        # 1s emulated is a reliable bricked-boot indicator; exits at ~2.5s real.
         saved_stall_s = progress_stall_timeout_s
-        if progress_stall_timeout_s <= 0 or progress_stall_timeout_s > 1.0:
-            progress_stall_timeout_s = 1.0
-        phase1_status = globals().get('_run_recovery_boot_until_done', run_until_done)(
-            cpu_ref,
-            label='fp0x{:X}_p1'.format(skip_addr),
-            stop_on_fault=False,
-            max_iters=p1_max_iters,
-            wall_timeout=_skip_p1_wall_s,
-            vtor_settle_iters=_copy_on_boot_vtor_settle_iters(),
+        _skip_stall_configured = bool(
+            globals().get('progress_stall_timeout_configured', False)
         )
-        progress_stall_timeout_s = saved_stall_s
-        disarm_vtor_watchpoint()
+        vtor_watchpoint_armed = False
+        try:
+            arm_vtor_watchpoint()
+            vtor_watchpoint_armed = True
+            _skip_duration_s = parse_duration_seconds(default=2.0)
+            # Instruction-skip phase 1: honor explicit phase1_wall_timeout_s
+            # when set, otherwise scale from run_duration so healthy boots and
+            # configured stall checks finish while runaway loops remain bounded
+            # by clamped RunFor watchdogs.
+            _skip_p1_wall_s = _instruction_skip_phase1_wall_timeout(
+                phase1_wall_timeout_s, _skip_duration_s
+            )
+            _skip_stall_s = _instruction_skip_stall_timeout(
+                saved_stall_s, configured=_skip_stall_configured
+            )
+            p1_max_iters = _instruction_skip_phase1_max_iters(
+                _skip_duration_s,
+                _skip_stall_s,
+                phase1_time_slice,
+                stall_configured=_skip_stall_configured,
+            )
+            progress_stall_timeout_s = _skip_stall_s
+            phase1_status = globals().get('_run_recovery_boot_until_done', run_until_done)(
+                cpu_ref,
+                label='fp0x{:X}_p1'.format(skip_addr),
+                stop_on_fault=False,
+                max_iters=p1_max_iters,
+                wall_timeout=_skip_p1_wall_s,
+                vtor_settle_iters=_copy_on_boot_vtor_settle_iters(),
+                detect_instruction_skip_hang=True,
+                wall_timeout_clamp_runfor=True,
+            )
+        finally:
+            progress_stall_timeout_s = saved_stall_s
+            if vtor_watchpoint_armed:
+                try:
+                    disarm_vtor_watchpoint()
+                except Exception:
+                    pass
 
         # Restore default sysbus log level.
         try:
@@ -22072,8 +22535,10 @@ def run_instruction_skip_fault(skip_addr, skip_count=None, patch_model='nop'):
 
         phase1_ms = int((_time.time() - fp_t0) * 1000)
 
-        vtor_value = as_int(bus.ReadDoubleWord(0xE000ED08))
-        pc_value = as_int(cpu_ref.GetRegisterUnsafe(15))
+        _vtor_read = _read_bus_u32_safe(0xE000ED08)
+        vtor_value = _vtor_read if _vtor_read is not None else 0
+        _pc_read = _read_cpu_pc_safe(cpu_ref)
+        pc_value = _pc_read if _pc_read is not None else 0
         boot_outcome, boot_slot, signals = evaluate_boot_outcome(
             vtor_value, pc_value, fault_injected=True, effective_criteria=eff_criteria,
             p2_status=phase1_status,
@@ -22098,7 +22563,8 @@ def run_instruction_skip_fault(skip_addr, skip_count=None, patch_model='nop'):
             )
         signals['fault_status_registers_supported'] = _skip_has_fsr
         if _skip_has_fsr:
-            cfsr = as_int(bus.ReadDoubleWord(0xE000ED28))
+            _cfsr_read = _read_bus_u32_safe(0xE000ED28)
+            cfsr = _cfsr_read if _cfsr_read is not None else 0
             bfsr = (cfsr >> 8) & 0xFF  # BusFault Status Register is bits [15:8]
             ufsr = (cfsr >> 16) & 0xFFFF  # UsageFault Status Register
         else:

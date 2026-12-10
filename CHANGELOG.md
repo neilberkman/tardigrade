@@ -1483,6 +1483,25 @@ or a `Changelog: none` line in the PR description or commit message).
   `interrupted_erase` (and erase-to-erase `phase2_fault` with `max_points: 1`
   for the phase-2 profile) so campaigns exercise the 118-sector erase-only
   rejection path instead of planning zero write faults.
+- Instruction-skip execute-mode sweeps in `scripts/run_runtime_fault_sweep.py`
+  now scale Phase-1 wall-clock budgets from `run_duration`
+  (`min(90s, max(10s, 10 * run_duration))`, honoring explicit
+  `phase1_wall_timeout_s`), apply the same emulated-time progress-stall rule,
+  progress signals, and default `20` s stall timeout as other fault types, and
+  carry explicit stall-configuration provenance (`PROGRESS_STALL_TIMEOUT_CONFIGURED`)
+  from `scripts/audit_bootloader.py` through Robot/RESC so any configured
+  `progress_stall_timeout_s` (including `20` on a short-duration profile or `0`
+  to disable) is honored as given without deriving a separate default from
+  `run_duration`. Every `emulation RunFor` call (including post-VTOR settling
+  slices) is clamped to the remaining wall budget, and wall-deadline or
+  step-limit exhaustion stops immediately as `timeout` for instruction-skip
+  points without changing ordinary recovery classification. Instruction-skip
+  runs no longer stop early on `b .` or `wfi` loops (running to the emulated
+  stall period so delayed resets, interrupts, or long computations inside the
+  profile's period are observed), evaluate `no_boot_stall` app-slot halts from
+  the current PC rather than historic `sticky_pc`, guard halt and budget
+  emulator lookups against missing or `None` returns, and disarm the VTOR
+  watchpoint inside `finally:`.
 - `is_instruction_skip_nonsecurity_wrong_image()` in
   `scripts/fault_classification.py` no longer dismisses an instruction-skip boot
   into a forbidden slot as a non-security rollback when the booted slot's image
