@@ -301,6 +301,59 @@ def test_invariant_config_rejects_unknown_keys_without_providers_and_allows_with
     assert loaded.invariant_config["custom_provider_key"] == 42
 
 
+def test_reference_state_atomicity_listed_without_config_is_rejected(
+    tmp_path: Path,
+) -> None:
+    """The loader refuses reference_state_atomicity listed without its invariant_config mapping."""
+    listed_only = _write_profile(
+        tmp_path,
+        _deep_merge(_base_profile(), {"invariants": ["reference_state_atomicity"]}),
+        "listed_only.yaml",
+    )
+    with pytest.raises(
+        ProfileError,
+        match=(
+            "invariants includes reference_state_atomicity but "
+            "invariant_config.reference_state_atomicity is missing"
+        ),
+    ):
+        load_profile(listed_only, repo_root=ROOT)
+
+    # A sibling invariant's block does not stand in for the missing one.
+    other_block = _write_profile(
+        tmp_path,
+        _deep_merge(
+            _base_profile(),
+            {
+                "invariants": ["reference_state_atomicity"],
+                "invariant_config": {"persistent_state_fail_closed": {}},
+            },
+        ),
+        "other_block.yaml",
+    )
+    with pytest.raises(
+        ProfileError, match="invariant_config.reference_state_atomicity is missing"
+    ):
+        load_profile(other_block, repo_root=ROOT)
+
+    # An empty mapping is a complete configuration: every leaf is judged with
+    # the default rules, so the listing loads.
+    configured = _write_profile(
+        tmp_path,
+        _deep_merge(
+            _base_profile(),
+            {
+                "invariants": ["reference_state_atomicity"],
+                "invariant_config": {"reference_state_atomicity": {}},
+            },
+        ),
+        "configured.yaml",
+    )
+    loaded = load_profile(configured, repo_root=ROOT)
+    assert loaded.invariants == ["reference_state_atomicity"]
+    assert loaded.invariant_config["reference_state_atomicity"] == {}
+
+
 def test_atomic_state_groups_and_monotonic_state_fields_validation(
     tmp_path: Path,
 ) -> None:

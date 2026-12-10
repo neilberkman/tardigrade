@@ -1383,6 +1383,13 @@ or a `Changelog: none` line in the PR description or commit message).
   `write_corpus_atomic_if_unchanged` is exclusive between processes that run
   with different `TMPDIR` values or as different users. The lock still adds no
   file to the corpus directory.
+- The profile loader (`scripts/profile_loader.py`) now rejects
+  `invariants: [reference_state_atomicity]` when
+  `invariant_config.reference_state_atomicity` is absent, with the same
+  `invariants includes ... but invariant_config.... is missing` error as the
+  other configured invariants. Such a profile previously loaded and the
+  invariant returned without judging any state. An empty mapping (`{}`) remains
+  a valid configuration (`docs/writing-profiles.md`).
 - Corrected the `invariant_config.semantic_state_stage` entry in
   `scripts/profile_schema.py` (rendered in `docs/writing-profiles.md`): the
   reference listed `after_cut` and `after_repeat` with no default, while the
