@@ -12,7 +12,6 @@ import hashlib
 import os
 import re
 import secrets
-import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, MutableMapping, Sequence
@@ -702,25 +701,26 @@ def delta_payload_sha256(delta: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical(_plain(payload)).encode("ascii")).hexdigest()
 
 
-def _target_lock_path(target: Path) -> Path:
-    resolved = str(target.expanduser().resolve())
-    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:32]
-    uid = getattr(os, "getuid", lambda: 0)()
-    lock_dir = Path(tempfile.gettempdir()) / "tardigrade-corpus-locks-{}".format(uid)
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    return lock_dir / "{}.lock".format(digest)
-
-
 @contextmanager
 def _target_lock(target: Path):
-    target.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = _target_lock_path(target)
-    with lock_path.open("a+b") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    """Hold the exclusive lock that guards replacing ``target``.
+
+    The lock is an advisory ``flock`` on the directory that holds the target.
+    Every process that replaces the file opens that same directory, whatever
+    its temp directory or user, so a compare-then-replace is exclusive. It
+    adds no file to the directory.
+    """
+    directory = target.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
         try:
             yield
         finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
 
 
 def create_umask_temp_file(directory: Path, prefix: str, suffix: str) -> tuple[int, str]:

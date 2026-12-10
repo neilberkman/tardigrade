@@ -1324,6 +1324,13 @@ or a `Changelog: none` line in the PR description or commit message).
   profiles were refused with `slot ... lies outside every memory region` since
   the check was added. Slots beyond every registered peripheral are still
   refused.
+- Took the chain-corpus and shard-delta write lock (`_target_lock` in
+  `scripts/chain_corpus.py`) as an exclusive `flock` on the directory that
+  holds the file instead of on a file under the per-user temp lock directory,
+  so the compare-then-replace in `write_delta_atomic_if_unchanged` and
+  `write_corpus_atomic_if_unchanged` is exclusive between processes that run
+  with different `TMPDIR` values or as different users. The lock still adds no
+  file to the corpus directory.
 - Completed the claimed shard chain-corpus delta with empty rows and replay
   records before returning from `_finish_chain_corpus` in
   `scripts/audit_bootloader.py` when a sharded state search stops on
