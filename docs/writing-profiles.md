@@ -3051,7 +3051,7 @@ Explicit pairs replace the representative grid and are unchanged by
 `--quick`, `max_points`, and the main sweep's range options. The configured
 recovery fault types still apply to every listed pair.
 
-For an exact chain of three through eight cuts, use `chains`. Every cut is an
+For an exact chain of two through eight cuts, use `chains`. Every cut is an
 `[operation_index, fault_type]` entry, so write and erase indices can be mixed
 without a Cartesian expansion:
 
@@ -3070,7 +3070,7 @@ that cut's boot and operation domain: write indices restart at zero for a
 `--quick`, `max_points`, and the main sweep's range options. `chains` requires
 phase-two injection, cannot be combined with `pairs`, and cannot be combined
 with `state_search`. It also requires execute evaluation because each segment
-is a live boot. The profile loader rejects chains shorter than three or longer
+is a live boot. The profile loader rejects chains shorter than two or longer
 than eight and rejects negative indices or other fault types.
 
 Each cut boot starts from the preceding cut's persistent bytes and MRAM
@@ -3545,10 +3545,11 @@ deeper verdicts for a merge.
 
 ##### Live checks and preflight
 
-The first generation-two state and every `cross_check_every`th newly booted
-generation-two state thereafter is also reproduced through the established
-two-cut live injector (when `cross_check_every > 0`, ensuring searches with
-fewer than `cross_check_every` boots still run at least one live check). At
+The first generation-two state and every `cross_check_every`th boot thereafter
+(measured by the global search boot ordinal, including first-cut boots) is also
+reproduced through the established two-cut live injector (when
+`cross_check_every > 0`, ensuring searches with fewer than `cross_check_every`
+boots still run at least one live check). At
 generation three and later, the rate applies to candidate chains, including a
 chain whose computed state was already seen and therefore needs no additional
 recovery boot. Those chains use the explicit chain injector, including erase
@@ -3597,10 +3598,12 @@ search defaults to zero samples when `determinism_preflight` is omitted.
 Omitting `determinism_preflight` with `read_set_reuse` or `recovery_coverage`
 enabled automatically runs 1 preflight sample; explicitly setting
 `determinism_preflight: 0` alongside either feature is rejected at profile
-load. Under `plan_only: true` or `replay_only: true`, exploration-only
-determinism preflight boots are never run even when the base profile declares
-`read_set_reuse`, `workers`, or `recovery_coverage`. A plan checks at least one
-state, even if periodic cross-checking is disabled. The sample count is limited
+load. Under `replay_only: true`, determinism preflight boots are never run.
+Under `plan_only: true`, determinism preflight runs only when
+`determinism_preflight` is explicitly set to a positive integer (auto-preflight
+from `read_set_reuse`, `workers`, or `recovery_coverage` is skipped, so omitting
+`determinism_preflight` under `plan_only` records zero preflight samples). The
+sample count is limited
 by the number of distinct selected first cuts. Recovery coverage adds a fourth
 boot with no recorder on its preflight sample; see
 [Recording parity check](#recording-parity-check).
@@ -6944,7 +6947,7 @@ Renode emulation clock settings.
 | `fault_types` | list<string> | `[power_loss]` | always | Follow-up fault types injected during recovery. |
 | `max_points` | int (>= 0) | `0` (unlimited) | always | Maximum Phase 2 fault pairs/points to evaluate. |
 | `pairs` | list | `[]` | always | Explicit `[p1, p2]` pairs or typed cut-pair mappings (also accepts runner keys `fault_points_csv`/`FAULT_POINTS_CSV`, `fault_type_csv`/`FAULT_TYPE_CSV`). |
-| `chains` | list | `[]` | `evaluation_mode: execute` | Explicit multi-cut chains of length `>= 2`. |
+| `chains` | list | `[]` | `evaluation_mode: execute` | Explicit multi-cut chains of length `2..8` (`[operation_index, fault_type]`). |
 | `state_search` | mapping | disabled | `mode: runtime`, `evaluation_mode: execute`, `durability_model: direct` | Stateful multi-cut recovery explorer settings. |
 
 ### `fault_sweep.phase2_fault.state_search`
@@ -6958,8 +6961,8 @@ Renode emulation clock settings.
 | `max_cuts` | int (>= 2) | `2` | always | Maximum chain depth (number of cuts). |
 | `max_new_states` | int (>= 1) | `1000` | always | Maximum newly discovered persistent states before stopping. |
 | `max_wall_time_s` | float (> 0) | `900.0` | always | Wall-clock budget in seconds for the state search. |
-| `address_ranges` | list<mapping> \| `persistent_ranges` | derived from `memory.persistent_ranges` | always | Persistent address ranges hashed for state identity. |
-| `cross_check_every` | int (>= 0) | `100` | always | Live cross-check interval for generation-2+ state-search transitions (`0` disables; when `> 0`, the first generation-2+ state is also checked so small searches still run at least one live check). |
+| `address_ranges` | list<mapping> \| `persistent_ranges` | derived from `memory.persistent_ranges` | always | Address ranges restricting which recovery operations become candidate later cuts (operations outside these ranges still update the computed persistent state and full region hashes used for state identity). |
+| `cross_check_every` | int (>= 0) | `100` | always | Live cross-check interval for generation-2+ state-search transitions (`0` disables; when `> 0`, checks the first generation-2+ state and every Nth boot by global search boot ordinal, including first cuts). |
 | `determinism_preflight` | int (>= 0) | `0` (`1` with `read_set_reuse` or `recovery_coverage`) | always | Number of determinism preflight re-runs before exploration. |
 | `shard_count` | int (>= 1) | `1` | always | Total number of static search shards. |
 | `shard_index` | int (`0..shard_count-1`) | `0` | always | Zero-based index of this search shard. |
@@ -7000,8 +7003,8 @@ Renode emulation clock settings.
 | Key | Type | Default | Condition | Description |
 | --- | --- | --- | --- | --- |
 | `enabled` | bool | `true` when mapping present | always | Enable read-set memoization of recovery boots. |
-| `verify_every` | int (>= 0) | `0` | always | Re-execute every Nth cache hit live to verify soundness. |
-| `max_entries` | int (> 0) | default cap | always | Maximum cached read-set entries retained in memory. |
+| `verify_every` | int (>= 1) | `10` | always | Re-execute the first cache hit and every Nth cache hit live to verify soundness (`0` is refused). |
+| `max_entries` | int (> 0) | `4096` | always | Maximum cached read-set entries retained in memory. |
 
 ### `state_search.snapshot_start`
 
@@ -7009,7 +7012,7 @@ Renode emulation clock settings.
 | --- | --- | --- | --- | --- |
 | `enabled` | bool | `true` when mapping present | always | Enable VM snapshot restore before the first persistent read. |
 | `address` | int (address) | auto-detected | always | Explicit PC address at which to capture the snapshot. |
-| `verify_every` | int (>= 0) | `0` | always | Run every Nth boot cold to verify snapshot equivalence. |
+| `verify_every` | int (>= 1) | `10` | always | Run the first snapshot boot and every Nth boot cold to verify snapshot equivalence (`0` is refused). |
 | `followup_cycles` | bool | `true` | always | Allow snapshot restore on follow-up boot cycles. |
 
 ### `state_search.corpus`

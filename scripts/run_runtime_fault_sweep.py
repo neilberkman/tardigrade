@@ -26009,10 +26009,10 @@ def _phase2_chain_evaluated_result(
 
 
 def run_phase2_fault_chain(cuts, cross_check_expected=None, diagnostic=None):
-    """Run three through eight live write/erase cuts, then the final boot."""
+    """Run two through eight live write/erase cuts, then the final boot."""
     cuts = [(int(item[0]), str(item[1])) for item in cuts]
-    if not 3 <= len(cuts) <= 8:
-        raise RuntimeError('phase2 fault chain requires three through eight cuts')
+    if not 2 <= len(cuts) <= 8:
+        raise RuntimeError('phase2 fault chain requires two through eight cuts')
     for cut_index, (cut_at, cut_type) in enumerate(cuts):
         if cut_at < 0:
             raise RuntimeError('phase2 fault chain indices must be non-negative')
@@ -35425,7 +35425,7 @@ def _dispatch_fault_point(fp, ft, default_run_fn):
 
     if ft.startswith('pc:'):
         parts = ft.split(':')[1:]
-        if len(parts) < 6 or len(parts) % 2:
+        if len(parts) < 4 or len(parts) % 2:
             raise RuntimeError('invalid phase2 fault chain wire encoding')
         cuts = [
             (int(parts[index]), parts[index + 1])
@@ -35655,7 +35655,7 @@ def _debug_parse_cuts(fault_at, fault_type):
         return [(p1_at, p1_type), (p2_at, p2_type)]
     if ft.startswith('pc:'):
         parts = ft.split(':')[1:]
-        if len(parts) < 6 or len(parts) % 2:
+        if len(parts) < 4 or len(parts) % 2:
             raise RuntimeError('invalid phase2 fault chain wire encoding')
         return [
             (int(parts[idx]), parts[idx + 1])
