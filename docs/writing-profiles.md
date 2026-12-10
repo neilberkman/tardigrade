@@ -6962,7 +6962,7 @@ Renode emulation clock settings.
 | `order` | string | `breadth_first` | always | Frontier scheduling order (`breadth_first` or `best_first`). |
 | `max_boots_without_new_coverage` (alias: `plateau_boots`) | int (> 0) | none | `recovery_coverage` enabled | Stop search after this many boots without new recovery coverage. |
 | `recovery_coverage` | mapping | inherited from `fault_sweep.recovery_coverage` | always | State-search-scoped recovery coverage configuration. |
-| `corpus` | mapping | none | always | Persistent chain corpus input, output, replay limits, and regression gates. |
+| `corpus` | string (path) \| mapping | none | always | Persistent chain corpus input path or mapping (output, replay limits, and regression gates). |
 | `read_set_reuse` | bool \| mapping | disabled | always | Reuse cached boot results when a state's read bytes are unchanged. |
 | `snapshot_start` | bool \| mapping | disabled | always | Snapshot the VM at a pre-persistent-read PC to speed up recovery boots. |
 | `workers` | int \| `auto` \| mapping | `1` | always | Worker count for parallel state search. |
@@ -7013,17 +7013,17 @@ Renode emulation clock settings.
 | --- | --- | --- | --- | --- |
 | `path` | string (path) | none | always | Path to an input/output YAML chain corpus file. |
 | `output_path` | string (path) | `path` | always | Separate output path for writing updated corpus entries. |
-| `replay_max_entries` | int (> 0) | none | always | Maximum corpus entries replayed in one audit. |
+| `replay_max_entries` | int (>= 0) | `100` | always | Maximum corpus entries replayed in one audit (`0` disables live replay; ignored under `replay_only`). |
 | `replay_max_wall_time_s` | float (> 0) | none | always | Wall-clock budget in seconds for corpus replay. |
-| `retain_not_found_runs` | int (>= 0) | `3` | always | Consecutive misses before a corpus entry is retired. |
-| `max_entries` | int (> 0) | none | always | Cap on total active entries stored in the corpus. |
+| `retain_not_found_runs` | int (>= 0) | `3` | always | Consecutive misses before an unprotected corpus entry is retired. |
+| `max_entries` | int (> 0) | `1000` | always | Cap on total active entries stored in the corpus. |
 | `error_on_regression` | bool | `false` | always | Fail if a previously passing corpus entry now fails. |
 | `error_on_different_failure` | bool | `false` | always | Fail if a corpus entry fails with a different signature. |
 | `error_on_not_found` | bool | `false` | always | Fail if a corpus entry's chain cannot be resolved. |
-| `error_on_deferred` | bool | `false` | always | Fail if replay budget defers active corpus entries. |
+| `error_on_deferred` | bool | `false` (`true` under `replay_only`) | always | Fail if replay budget defers active corpus entries. |
 | `error_on_approximate` | bool | `false` | always | Fail if a keyed cut resolves only approximately. |
-| `seed_chains` | list<string \| mapping> | `[]` | always | Fixed chains imported into a new or existing corpus on startup. |
-| `replay_shard` | string (`index/count`) | none | always | Shard slice for parallel corpus replay. |
+| `seed_chains` | list<string> | `[]` | always | Fixed point-ID chains imported into a new or existing corpus on startup. |
+| `replay_shard` | int (>= 0) \| `all` | `0` | always | Shard index (or `all`) that performs live corpus replay. |
 
 ### `fault_sweep.hook_fault`
 

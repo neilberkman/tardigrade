@@ -1301,6 +1301,32 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Capped chain-corpus replay windows now rotate least-recently-replayed entries
+  first across runs (`replay_generation` / `last_replayed_generation`), warn on
+  stderr when `entries_deferred > 0`, and fail `--require-complete-state-search`
+  unless `entries_deferred == 0` or `--allow-deferred-corpus-replay` is passed.
+- Protected `seed` and `boundary` corpus entries that remain `not_found` past
+  `retain_not_found_runs` now stay active (counting `not_found_runs` and
+  reporting `protected: true`) rather than producing a guaranteed
+  `protected_purpose_history` refusal, and rediscovering a retired chain kept
+  active now merges its retired history (including `ever_passed`) and classifies
+  it via `replay_classification` (`fails_again_after_passing`, `now_passes`,
+  etc.).
+- Exported `CORPUS_PROTECTED_BREAKDOWN_KEYS` (`boundaries`, `seeds`,
+  `failure_owners`, `history`) in `scripts/chain_corpus.py` and documented
+  `ever_passed`, current-run new signature owners, and all four breakdown
+  buckets in `docs/chain-corpus.md`.
+- Shards failing strictly on findings (not control, infrastructure, timeout,
+  expected-points, or policy errors) now record signed `failed_findings` delta
+  provenance so `corpus merge`, `publish_deltas`, and `publish-shard --siblings`
+  publish their exploration discoveries without applying replay updates while
+  keeping plain `failed` deltas refused.
+- Aligned the `state_search.corpus` schema reference in
+  `scripts/profile_schema.py` (`docs/writing-profiles.md`) with
+  `ChainCorpusConfig` defaults and types (`replay_max_entries` `>= 0` default
+  `100`, `max_entries` default `1000`, `replay_shard` `int (>= 0) | all`
+  default `0`, `error_on_deferred` default `false` / `true` under
+  `replay_only`, `seed_chains` `list<string>`).
 - Updated `docs/performance-tuning.md`, `docs/how-it-works.md`, and
   `scripts/profile_schema.py` (`docs/writing-profiles.md`) to separate exact
   or self-verified speed knobs from fidelity/coverage-trading knobs, document
