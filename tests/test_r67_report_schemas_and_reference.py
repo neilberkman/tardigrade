@@ -34,6 +34,12 @@ from clause_evidence import clause_evidence  # noqa: E402
 from renode_runner import CalibrationResult  # noqa: E402
 from report_security_status import attach_security_aggregate  # noqa: E402
 from tardigrade import cli  # noqa: E402
+from tests.test_chain_corpus import (  # noqa: E402
+    _shard_delta_provenance,
+    key_chain,
+    make_delta as make_signed_delta,
+    row,
+)
 from tests.test_state_search_shards import model  # noqa: E402
 
 
@@ -440,90 +446,265 @@ def test_corpus_audit_reports_validate_against_schema(
         assert chk.returncode == 0, name + ": " + chk.stderr + chk.stdout
 
 
-def test_corpus_and_corpus_summary_validate_against_schemas(tmp_path: Path) -> None:
-    corpus = chain_corpus.empty_corpus()
-    check_report_formats.validate_corpus_data(corpus)
+def _assert_corpus_file_validates(path: Path) -> None:
+    """The file is valid for the schema, loads, and is the loader's own rendering."""
+    text = path.read_text(encoding="utf-8")
+    check_report_formats.validate_corpus_data(yaml.safe_load(text))
+    assert chain_corpus.corpus_text(chain_corpus.load_corpus(path)) == text
 
-    # Corpus with active and retired entries
-    populated = {
-        "schema_version": 1,
-        "entries": [
-            {
-                "id": "chain-00112233445566778899aabb",
-                "keys": [{"operation": "write", "address": 0x08020000}],
-                "purposes": ["failure"],
-                "not_found_runs": 0,
-                "ever_passed": False,
-                "last_classification": "fails_the_same_way",
-            }
-        ],
-        "retired": [
-            {
-                "id": "chain-ffeeddccbbaa998877665544",
-                "keys": [{"operation": "write", "address": 0x08020004}],
-                "purposes": ["seed"],
-                "not_found_runs": 3,
-                "ever_passed": True,
-                "retired_reason": "superseded",
-                "superseded_by": "chain-00112233445566778899aabb",
-                "supersession_reason": "renumbered write",
-            }
-        ],
-    }
-    check_report_formats.validate_corpus_data(populated)
 
-    # Corpus summaries (published, refused, exploration-only)
-    published_summary = {
-        "status": "published",
-        "added": ["chain-00112233445566778899aabb"],
-        "discoveries": ["chain-00112233445566778899aabb"],
-        "rekeyed": [],
-        "rekeyed_seeds": [],
-        "retired": [
-            {
-                "entry_id": "chain-ffeeddccbbaa998877665544",
-                "reason": "superseded",
-                "purposes": ["seed"],
-            }
-        ],
-        "retired_ids": ["chain-ffeeddccbbaa998877665544"],
-        "kept": [],
-        "refused": [],
-        "skipped_siblings": [
-            {"path": "shard-0.delta.yaml", "reason": "invalid_delta"}
-        ],
-    }
-    check_report_formats.validate_corpus_summary_json(published_summary)
-
-    refused_summary = {
-        "status": "refused",
-        "added": [],
-        "retired": [],
-        "retired_ids": [],
-        "kept": [],
-        "refused": [{"rule": "invalid_delta", "reason": "cannot read delta"}],
-    }
-    check_report_formats.validate_corpus_summary_json(refused_summary)
-
-    # Validate via CLI flags --corpus and --corpus-summary
-    corpus_yaml = tmp_path / "corpus.yaml"
-    summary_json = tmp_path / "summary.json"
-    corpus_yaml.write_text(yaml.safe_dump(populated, sort_keys=False), encoding="utf-8")
-    summary_json.write_text(json.dumps(published_summary, indent=2), encoding="utf-8")
+def _assert_format_check_accepts(*arguments: str) -> None:
     proc = subprocess.run(
-        [
-            sys.executable,
-            str(SCRIPTS / "check_report_formats.py"),
-            "--corpus",
-            str(corpus_yaml),
-            "--corpus-summary",
-            str(summary_json),
-        ],
+        [sys.executable, str(SCRIPTS / "check_report_formats.py"), *arguments],
         capture_output=True,
         text=True,
         check=False,
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
+
+
+def test_fresh_and_audit_written_corpora_validate_against_schema(
+    corpus_audit: SimpleNamespace, tmp_path: Path
+) -> None:
+    empty = tmp_path / "empty.yaml"
+    chain_corpus.write_corpus_atomic(empty, chain_corpus.empty_corpus())
+    _assert_corpus_file_validates(empty)
+
+    seeded = tmp_path / "seeded.yaml"
+    chain_corpus.write_corpus_atomic(
+        seeded,
+        chain_corpus.load_corpus(tmp_path / "absent.yaml", seeds=["w[9] -> e[2]", "w[3]"]),
+    )
+    assert {
+        tuple(entry["point_ids"])
+        for entry in chain_corpus.load_corpus(seeded)["entries"]
+    } == {("w[9]", "e[2]"), ("w[3]",)}
+    _assert_corpus_file_validates(seeded)
+
+    # The corpus the audits wrote: the resolved seed and a discovered boundary,
+    # each with keys, resolution, signature and replay history.
+    written = chain_corpus.load_corpus(corpus_audit.corpus_path)
+    assert {purpose for entry in written["entries"] for purpose in entry["purposes"]} == {
+        "boundary", "seed",
+    }
+    assert all(entry["last_resolution"] for entry in written["entries"])
+    _assert_corpus_file_validates(corpus_audit.corpus_path)
+    _assert_format_check_accepts("--corpus", str(corpus_audit.corpus_path))
+
+
+def test_corpus_after_capped_replay_validates_against_schema(
+    corpus_audit: SimpleNamespace, tmp_path: Path
+) -> None:
+    base = chain_corpus.load_corpus(corpus_audit.corpus_path)
+    assert len(base["entries"]) == 2
+    explorer = model(
+        None,
+        corpus_entries=chain_corpus.replay_schedule_order(base["entries"]),
+        explorer_only=True,
+    )
+    explorer.corpus_replay_max_entries = 1
+    rows, summary = explorer.run()
+    records = summary["corpus"]["records"]
+    assert sorted(record["status"] for record in records) == ["deferred", "replayed"]
+
+    updated, _ = chain_corpus.update_corpus(base, rows, records)
+
+    assert updated["replay_generation"] == 1
+    assert sorted(
+        entry.get("last_replayed_generation", 0) for entry in updated["entries"]
+    ) == [0, 1]
+    capped = tmp_path / "capped.yaml"
+    chain_corpus.write_corpus_atomic(capped, updated)
+    _assert_corpus_file_validates(capped)
+    _assert_format_check_accepts("--corpus", str(capped))
+
+
+def test_retirement_corpora_and_summaries_validate_against_schemas(
+    tmp_path: Path,
+) -> None:
+    # Three failing cuts in a row: the ends of the band are boundaries, the
+    # middle one is kept for its failure only, so not-found replays retire it.
+    chains = [key_chain(function="copy_image", indices=(index,)) for index in (5, 6, 7)]
+    discovered, _ = chain_corpus.update_corpus(
+        chain_corpus.empty_corpus(),
+        [
+            row(keys, outcome="wrong_image", state=str(keys[0]["index_hint"]) * 64)
+            for keys in chains
+        ],
+        [],
+    )
+    by_index = {entry["keys"][0]["index_hint"]: entry for entry in discovered["entries"]}
+    first, middle, last = (by_index[index] for index in (5, 6, 7))
+    assert middle["purposes"] == ["failure"]
+    working = tmp_path / "working.yaml"
+    chain_corpus.write_corpus_atomic(working, discovered)
+    _assert_corpus_file_validates(working)
+
+    rows = []
+    records = []
+    for entry in (first, last):
+        resolutions = [
+            {"status": "exact", "observed_key": key} for key in entry["keys"]
+        ]
+        replay = row(
+            entry["keys"],
+            outcome="wrong_image",
+            state=entry["state_identity"],
+            entry=entry["id"],
+        )
+        replay["corpus_replay"]["resolutions"] = resolutions
+        rows.append(replay)
+        records.append({
+            "entry_id": entry["id"],
+            "status": "replayed",
+            "previous_outcome": entry["last_outcome"],
+            "resolutions": resolutions,
+            "resolved_keys": entry["keys"],
+        })
+    records.append({
+        "entry_id": middle["id"],
+        "status": "not_found",
+        "previous_outcome": middle["last_outcome"],
+        "resolutions": [{"status": "not_found"}],
+        "resolved_keys": [],
+        "key": middle["keys"][0],
+    })
+    delta = tmp_path / "working.yaml.shard-0.delta.yaml"
+    chain_corpus.write_delta_atomic(delta, make_signed_delta(
+        discovered, rows, records, provenance=_shard_delta_provenance(0, shard_count=2)
+    ))
+    published = tmp_path / "published.yaml"
+    published_summary = tmp_path / "published.json"
+
+    assert cli.main([
+        "corpus", "merge", str(delta), "--working", str(working),
+        "--retain-not-found-runs", "0",
+        "--output", str(published), "--summary", str(published_summary),
+    ]) == 0
+
+    summary = json.loads(published_summary.read_text(encoding="utf-8"))
+    assert summary["status"] == "published"
+    assert summary["retired"] == [{
+        "entry_id": middle["id"],
+        "reason": "not_found_for_1_runs",
+        "purposes": ["failure"],
+    }]
+    assert summary["group_size_refreshed"] == []
+    check_report_formats.validate_corpus_summary_json(summary)
+    retired_corpus = yaml.safe_load(published.read_text(encoding="utf-8"))
+    assert [entry["retired_reason"] for entry in retired_corpus["retired"]] == [
+        "not_found_for_1_runs"
+    ]
+    _assert_corpus_file_validates(published)
+
+    # A reason the tool never writes is not accepted in either file.
+    summary["retired"][0]["reason"] = "not_found"
+    with pytest.raises(Exception):
+        check_report_formats.validate_corpus_summary_json(summary)
+    retired_corpus["retired"][0]["retired_reason"] = "not_found"
+    with pytest.raises(Exception):
+        check_report_formats.validate_corpus_data(retired_corpus)
+
+    # Supersede a boundary entry: the retired source names its successor.
+    superseded = tmp_path / "superseded.yaml"
+    superseded_summary = tmp_path / "superseded.json"
+    successor = key_chain(function="copy_image_v2", indices=(5,))
+    assert cli.main([
+        "corpus", "supersede", "--working", str(published),
+        "--entry", first["id"], "--by-keys", json.dumps(successor),
+        "--reason", "copy_image was renamed", "--force",
+        "--output", str(superseded), "--summary", str(superseded_summary),
+    ]) == 0
+    supersession = json.loads(superseded_summary.read_text(encoding="utf-8"))
+    assert [item["entry_id"] for item in supersession["superseded"]] == [first["id"]]
+    check_report_formats.validate_corpus_summary_json(supersession)
+    assert {
+        entry["retired_reason"]
+        for entry in chain_corpus.load_corpus(superseded)["retired"]
+    } == {"not_found_for_1_runs", "superseded"}
+    _assert_corpus_file_validates(superseded)
+    _assert_format_check_accepts(
+        "--corpus", str(superseded), "--corpus-summary", str(published_summary)
+    )
+
+
+def test_publication_summaries_of_audited_shards_validate_against_schema(
+    corpus_audit: SimpleNamespace, tmp_path: Path
+) -> None:
+    deltas = [
+        str(corpus_audit.corpus_path.with_name(f"chains.yaml.shard-{index}.delta.yaml"))
+        for index in (0, 1)
+    ]
+    profile = [
+        "--profile", str(corpus_audit.tmp_path / "shard-0.yaml"),
+        "--repo-root", str(ROOT),
+    ]
+
+    def run(name: str, *arguments: str) -> tuple[int, dict]:
+        summary_path = tmp_path / f"{name}.json"
+        rc = cli.main(["corpus", *arguments, *profile, "--summary", str(summary_path)])
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        check_report_formats.validate_corpus_summary_json(summary)
+        _assert_format_check_accepts("--corpus-summary", str(summary_path))
+        return rc, summary
+
+    rc, merged = run("merged", "merge", *deltas, "--output", str(tmp_path / "merged.yaml"))
+    assert (rc, merged["status"]) == (0, "published")
+    assert merged["group_size_refreshed"] == []
+    assert merged["kept"] and merged["merge_summary"]["classifications"]
+    _assert_corpus_file_validates(tmp_path / "merged.yaml")
+
+    rc, shard = run(
+        "siblings", "publish-shard", deltas[0], "--siblings",
+        "--output", str(tmp_path / "published.yaml"),
+    )
+    assert (rc, shard["status"]) == (0, "published")
+    assert [item["shard_index"] for item in shard["siblings"]] == [0, 1]
+    assert shard["skipped_siblings"] == []
+    _assert_corpus_file_validates(tmp_path / "published.yaml")
+
+    rc, exploration = run("exploration", "publish-shard", deltas[1])
+    assert (rc, exploration["status"]) == (0, "validated_exploration_shard")
+
+    # Without the replaying shard's delta the publication is refused.
+    rc, refused = run(
+        "refused", "merge", deltas[1], "--output", str(tmp_path / "refused.yaml")
+    )
+    assert (rc, refused["status"]) == (1, "refused")
+    assert [item["rule"] for item in refused["refused"]] == ["missing_replay_shard"]
+    assert not (tmp_path / "refused.yaml").exists()
+
+
+def test_corpus_schema_declares_exactly_the_fields_the_loader_accepts(
+    corpus_audit: SimpleNamespace,
+) -> None:
+    # A field the loader refuses is refused by the schema as well.
+    corpus = yaml.safe_load(corpus_audit.corpus_path.read_text(encoding="utf-8"))
+    for add_unknown_field in (
+        lambda data: data.update(metadata={}),
+        lambda data: data["entries"][0].update(history=[]),
+        lambda data: data["entries"][0].update(last_seen="2026-01-01"),
+        lambda data: data["entries"][0]["keys"][0].update(operation="write"),
+    ):
+        changed = copy.deepcopy(corpus)
+        add_unknown_field(changed)
+        with pytest.raises(chain_corpus.ChainCorpusError, match="unknown"):
+            chain_corpus.normalize_corpus(changed)
+        with pytest.raises(Exception):
+            check_report_formats.validate_corpus_data(changed)
+
+    schema = json.loads((ROOT / "schemas/corpus.schema.json").read_text(encoding="utf-8"))
+    assert schema["additionalProperties"] is False
+    assert set(schema["properties"]) == set(chain_corpus.CORPUS_FIELDS)
+    for section in ("entries", "retired"):
+        entry_schema = schema["properties"][section]["items"]
+        assert entry_schema["additionalProperties"] is False
+        assert set(entry_schema["properties"]) == set(chain_corpus.ENTRY_FIELDS)
+        key_schema = entry_schema["properties"]["keys"]["items"]
+        assert key_schema["additionalProperties"] is False
+        assert set(key_schema["properties"]) == {
+            *chain_corpus.KEY_IDENTITY_FIELDS, *chain_corpus.KEY_HINT_FIELDS,
+        }
 
 
 def test_schema_rejects_unknown_keys_and_invalid_enums() -> None:

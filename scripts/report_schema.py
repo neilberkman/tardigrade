@@ -89,6 +89,23 @@ def _nonneg_int(description: str, *, stability: str = "diagnostic", nullable: bo
     return _prop("integer", description, stability=stability, nullable=nullable, minimum=0)
 
 
+def _retirement_reason_prop(description: str, *, nullable: bool = False) -> Dict[str, Any]:
+    """A retirement reason: a fixed code, or a not-found reason naming its run count."""
+    fixed: List[Any] = list(chain_corpus.RETIREMENT_REASONS)
+    if nullable:
+        fixed.append(None)
+    return _prop(
+        "string",
+        description,
+        stability="stable",
+        nullable=nullable,
+        anyOf=[
+            {"enum": fixed},
+            {"type": "string", "pattern": chain_corpus.NOT_FOUND_RETIREMENT_REASON_PATTERN},
+        ],
+    )
+
+
 def _point_count_counters_props(*, stability: str = "stable") -> Dict[str, Any]:
     return {
         "requested": _nonneg_int(
@@ -1081,10 +1098,8 @@ def build_corpus_summary_schema() -> Dict[str, Any]:
         "required": ["entry_id", "reason"],
         "properties": {
             "entry_id": _prop("string", "Retired corpus entry ID.", stability="stable"),
-            "reason": _enum_prop(
-                chain_corpus.RETIREMENT_REASONS,
-                "Canonical retirement reason.",
-                stability="stable",
+            "reason": _retirement_reason_prop(
+                "Canonical retirement reason, or not_found_for_N_runs where N counts the consecutive not-found replays.",
             ),
             "purposes": _str_list("Purposes recorded on the retired entry.", stability="stable"),
             "superseded_by": _prop("string", "Successor entry ID when retired by supersession.", stability="stable", nullable=True),
@@ -1145,6 +1160,7 @@ def build_corpus_summary_schema() -> Dict[str, Any]:
             "added": _str_list("Entry IDs newly added to the corpus.", stability="stable"),
             "discoveries": _str_list("Entry IDs discovered by the published delta(s).", stability="stable"),
             "rekeyed": _prop("array", "Entries whose canonical IDs changed upon rekeying.", stability="stable", items={"type": "object", "additionalProperties": True}),
+            "group_size_refreshed": _prop("array", "Entries whose group_size_hint was refreshed by a group_size-only replay ({entry_id, cuts: [{cut_index, old_group_size, new_group_size}]}).", stability="stable", items={"type": "object", "additionalProperties": True}),
             "rekeyed_seeds": _prop("array", "Seed entries resolved to firmware-keyed chains.", stability="stable", items={"type": ["string", "object"]}),
             "retired": _prop("array", "Structured objects describing entries retired during this operation.", stability="stable", items=retired_item),
             "retired_ids": _str_list("Sorted list of retired entry ID strings.", stability="stable"),
@@ -1156,21 +1172,55 @@ def build_corpus_summary_schema() -> Dict[str, Any]:
             "new_in_output": _str_list("Discovered entry IDs not already present in --output before publication.", stability="stable"),
             "siblings": _prop("array", "Per-sibling discovery breakdown emitted by publish-shard --siblings.", stability="diagnostic", items={"type": "object", "additionalProperties": True}),
             "merge_summary": _prop("object", "Detailed inner merge update counters and per-entry classifications.", stability="diagnostic", nullable=True, additionalProperties=True),
-            "working_path": _prop("string", "Working corpus path when recorded.", stability="diagnostic", nullable=True),
-            "output_path": _prop("string", "Published corpus output path when recorded.", stability="diagnostic", nullable=True),
         },
     }
 
 
 def build_corpus_schema() -> Dict[str, Any]:
-    """Build the Draft-07 JSON Schema for recovery-chain corpus YAML/JSON files."""
+    """Build the Draft-07 JSON Schema for recovery-chain corpus YAML/JSON files.
+
+    The schema declares the fields ``chain_corpus.normalize_corpus`` accepts
+    (``CORPUS_FIELDS``, ``ENTRY_FIELDS``, and the cut-key fields) and no
+    others, so a file the schema accepts has no key the loader refuses.
+    """
+    key_props: Dict[str, Any] = {
+        "kind": _enum_prop(["write", "erase"], "Persistent operation kind.", stability="stable"),
+        "function": _prop("string", "DWARF function that performed the operation.", stability="stable", minLength=1),
+        "call_chain": _prop("array", "Functions calling that function, nearest caller first.", stability="stable", items={"type": "string", "minLength": 1}),
+        "target": _prop(
+            "object",
+            "Operation target: an absolute address, or a named range and the offset within it.",
+            stability="stable",
+            oneOf=[
+                {
+                    "required": ["address"],
+                    "properties": {"address": {"type": "integer", "minimum": 0}},
+                    "additionalProperties": False,
+                },
+                {
+                    "required": ["range", "offset"],
+                    "properties": {
+                        "range": {"type": "string", "minLength": 1},
+                        "offset": {"type": "integer", "minimum": 0},
+                    },
+                    "additionalProperties": False,
+                },
+            ],
+        ),
+        "occurrence": _prop("integer", "1-based occurrence among the boot trace's operations with the same kind, function, and target.", stability="stable", minimum=1),
+        "index_hint": _nonneg_int("Operation index when the key was recorded (a hint, not part of the chain ID).", stability="stable"),
+        "group_size_hint": _prop("integer", "Number of operations with the same kind, function, and target when the key was recorded (a hint, not part of the chain ID).", stability="stable", minimum=1),
+        "call_chain_occurrence_hint": _prop("integer", "1-based occurrence among those operations that also share the call chain, when the key was recorded (a hint, not part of the chain ID).", stability="stable", minimum=1),
+    }
     key_item: Dict[str, Any] = {
         "type": "object",
         "description": "Firmware-anchored cut key identifying one persistent operation in a recovery chain.",
         "x-stability": "stable",
-        "additionalProperties": True,
+        "additionalProperties": False,
+        "required": [*chain_corpus.KEY_IDENTITY_FIELDS, "index_hint"],
+        "properties": key_props,
     }
-    entry_common_props: Dict[str, Any] = {
+    entry_props: Dict[str, Any] = {
         "id": _prop("string", "Canonical deterministic chain ID (chain-... or seed-...).", stability="stable"),
         "keys": _prop("array", "Ordered list of firmware-anchored cut keys.", stability="stable", items=key_item),
         "point_ids": _str_list("Ordinal point IDs (for example ['w[1]', 'e[2]']) for unresolved seed entries.", stability="stable"),
@@ -1178,8 +1228,12 @@ def build_corpus_schema() -> Dict[str, Any]:
         "seed_ids": _str_list("Original seed IDs resolved into this keyed entry.", stability="stable"),
         "not_found_runs": _nonneg_int("Consecutive runs where this chain's keys were not found.", stability="stable"),
         "ever_passed": _prop("boolean", "True once this chain has passed on a replay (monotonically protected).", stability="stable"),
+        "pass_streak": _nonneg_int("Consecutive replays that passed.", stability="stable"),
+        "failure_streak": _nonneg_int("Consecutive replays that failed.", stability="stable"),
         "signature": _prop("object", "Recorded failure signature (fault_class, boot_outcome, failed_checks, affected_paths).", stability="stable", nullable=True, additionalProperties=True),
-        "signature_version": _prop("integer", "Signature derivation version used when recording signature (omitted on legacy v1 entries).", stability="stable", minimum=1, nullable=True),
+        "signature_version": _prop("integer", "Signature derivation version used when recording signature (omitted on legacy v1 entries).", stability="stable", minimum=1),
+        "state_identity": _prop("string", "Identity of the persistent state the chain reached when its signature was recorded.", stability="stable", nullable=True),
+        "coverage_signature": _prop("string", "Digest of the recovery coverage the chain first reached.", stability="diagnostic", nullable=True),
         "last_outcome": _prop("string", "Last observed effective outcome.", stability="stable", nullable=True),
         "last_classification": _enum_prop(
             chain_corpus.ENTRY_CLASSIFICATIONS,
@@ -1188,40 +1242,23 @@ def build_corpus_schema() -> Dict[str, Any]:
             nullable=True,
         ),
         "last_resolution": _prop("array", "Key resolution details from the latest replay.", stability="diagnostic", items={"type": "object", "additionalProperties": True}),
-        "last_seen": _prop(["string", "integer", "null"], "Timestamp or revision marker when last observed.", stability="diagnostic"),
-        "first_seen": _prop(["string", "integer", "null"], "Timestamp or revision marker when first observed.", stability="diagnostic"),
-        "last_replay_status": _prop("string", "Status of the latest replay attempt.", stability="diagnostic", nullable=True),
-        "last_point_ids": _str_list("Point IDs resolved during the latest replay.", stability="diagnostic"),
-        "history": _prop("array", "Historical replay/update notes.", stability="diagnostic", items={"type": "object", "additionalProperties": True}),
-        "metadata": _prop("object", "Optional user/tool metadata.", stability="diagnostic", additionalProperties=True),
+        "last_replayed_generation": _nonneg_int("Corpus replay_generation in which this entry was last replayed (absent until a capped replay).", stability="diagnostic"),
+        "retired_reason": _retirement_reason_prop(
+            "Reason this entry was moved to retired: a canonical reason, or not_found_for_N_runs where N counts the consecutive not-found replays.",
+            nullable=True,
+        ),
+        "superseded_by": _prop("string", "Successor entry ID when retired_reason is superseded.", stability="stable"),
+        "supersession_reason": _prop("string", "Auditable reason given to corpus supersede.", stability="stable"),
+        "supersession_forced": _prop("boolean", "True when corpus supersede --force was used.", stability="stable"),
+        "displaced_by": _prop("string", "Entry ID that displaced this entry.", stability="diagnostic"),
     }
-    active_entry: Dict[str, Any] = {
+    entry_item: Dict[str, Any] = {
         "type": "object",
-        "description": "Active recovery-chain corpus entry.",
+        "description": "Recovery-chain corpus entry (active under entries, retired history under retired).",
         "x-stability": "stable",
-        "additionalProperties": True,
+        "additionalProperties": False,
         "required": ["id"],
-        "properties": entry_common_props,
-    }
-    retired_entry: Dict[str, Any] = {
-        "type": "object",
-        "description": "Retired recovery-chain corpus entry preserved for audit history.",
-        "x-stability": "stable",
-        "additionalProperties": True,
-        "required": ["id"],
-        "properties": {
-            **entry_common_props,
-            "retired_reason": _enum_prop(
-                chain_corpus.RETIREMENT_REASONS,
-                "Canonical reason this entry was moved to retired.",
-                stability="stable",
-                nullable=True,
-            ),
-            "superseded_by": _prop("string", "Successor entry ID when retired_reason is superseded.", stability="stable", nullable=True),
-            "supersession_reason": _prop("string", "Auditable reason given to corpus supersede.", stability="stable", nullable=True),
-            "supersession_forced": _prop("boolean", "True when corpus supersede --force was used.", stability="stable"),
-            "displaced_by": _prop("string", "Entry ID that displaced this entry.", stability="diagnostic", nullable=True),
-        },
+        "properties": entry_props,
     }
     return {
         "$schema": SCHEMA_DRAFT,
@@ -1238,8 +1275,9 @@ def build_corpus_schema() -> Dict[str, Any]:
                 stability="stable",
                 value_type="integer",
             ),
-            "entries": _prop("array", "Active corpus entries replayed by state searches.", stability="stable", items=active_entry),
-            "retired": _prop("array", "Retired corpus entries retained for history protection.", stability="stable", items=retired_entry),
+            "entries": _prop("array", "Active corpus entries replayed by state searches.", stability="stable", items=entry_item),
+            "retired": _prop("array", "Retired corpus entries retained for history protection.", stability="stable", items=entry_item),
+            "replay_generation": _nonneg_int("Number of replay runs counted since a replay limit first deferred entries; entries record the generation they were last replayed in.", stability="diagnostic"),
         },
     }
 
