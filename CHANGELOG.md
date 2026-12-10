@@ -1483,6 +1483,18 @@ or a `Changelog: none` line in the PR description or commit message).
   `interrupted_erase` (and erase-to-erase `phase2_fault` with `max_points: 1`
   for the phase-2 profile) so campaigns exercise the 118-sector erase-only
   rejection path instead of planning zero write faults.
+- Set explicit `fault_sweep.progress_stall_timeout_s` stall thresholds (each
+  at least `run_duration` and well above the clean boot time) on tracked
+  instruction-skip profiles that classify stalled non-booting runs as `no_boot`
+  (`0.5` s on the nxboot-style profiles and
+  `profiles/examples/instruction_skip_symbols.yaml`, `2.0` s on
+  `profiles/esp_idf_ota_upgrade_instruction_skip.yaml`, and `20.0` s on the
+  MCUboot nRF52 instruction-skip profiles), alongside explicit
+  `fault_sweep.phase1_wall_timeout_s` host budgets on slow instruction-skip
+  profiles (`profiles/nxboot_style_instruction_skip.yaml` `90.0` s for
+  `i:0x1000017E`, `profiles/nxboot_style_instruction_skip_boot_logic.yaml`
+  `150.0` s for `i:0x100001D6`, and
+  `profiles/esp_idf_ota_upgrade_instruction_skip.yaml` `120.0` s for `i:0x7E`).
 - Fixed two broken instruction-skip profiles:
   - `profiles/examples/instruction_skip_symbols.yaml` now uses the
     `platforms/cortex_m0_mapped_faultctrl.repl` / `examples/nxboot_style/`

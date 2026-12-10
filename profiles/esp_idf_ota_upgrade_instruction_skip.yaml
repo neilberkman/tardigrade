@@ -50,6 +50,10 @@ fault_sweep:
   mode: runtime
   evaluation_mode: execute
   run_duration: "2.0"
+  # Treat 2.0s emulated with no boot progress after a skipped instruction as no-boot (>= run_duration 2.0s, 100x the 0.02s clean boot).
+  progress_stall_timeout_s: 2.0
+  # Slow CRC loop i:0x7E (~0.030 emu s/host s) needs ~68s to reach the 2.0s stall period.
+  phase1_wall_timeout_s: 120.0
   fault_types: [instruction_skip]
   instruction_skip_config:
     target_addresses:

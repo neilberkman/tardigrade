@@ -117,15 +117,6 @@
       ],
       "observed": "multi_fault campaign: some fault points are skipped"
     },
-    "profiles/examples/instruction_skip_symbols.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
-      "verdict_causes": [
-        "clean_control"
-      ],
-      "observed": "clean control ends in hard_fault where success is expected"
-    },
     "profiles/fault_residual_image_naive.yaml": {
       "mode": "quick",
       "exit_status": 3,
@@ -500,42 +491,6 @@
         "coverage_incomplete:skipped_points"
       ],
       "observed": "some fault points are skipped"
-    },
-    "profiles/nxboot_style_instruction_skip.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "fail",
-      "verdict_causes": [
-        "infrastructure:timeouts"
-      ],
-      "observed": "some fault points time out"
-    },
-    "profiles/nxboot_style_instruction_skip_bad_image.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "fail",
-      "verdict_causes": [
-        "infrastructure:timeouts"
-      ],
-      "observed": "some fault points time out"
-    },
-    "profiles/nxboot_style_instruction_skip_boot_logic.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "fail",
-      "verdict_causes": [
-        "infrastructure:timeouts"
-      ],
-      "observed": "some fault points time out"
-    },
-    "profiles/nxboot_style_instruction_skip_probe.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "fail",
-      "verdict_causes": [
-        "infrastructure:timeouts"
-      ],
-      "observed": "some fault points time out"
     },
     "profiles/nxboot_style_instruction_skip_severity.yaml": {
       "mode": "quick",

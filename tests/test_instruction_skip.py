@@ -1351,6 +1351,54 @@ class TrackedInstructionSkipProfileTest(unittest.TestCase):
             ]
             self.assertEqual(literal_pool_points, [])
 
+    def test_slow_instruction_skip_profiles_declare_explicit_phase1_wall_budgets(self) -> None:
+        expected_budgets = {
+            "nxboot_style_instruction_skip.yaml": 90.0,
+            "nxboot_style_instruction_skip_boot_logic.yaml": 150.0,
+            "esp_idf_ota_upgrade_instruction_skip.yaml": 120.0,
+        }
+        for filename, expected_wall_s in expected_budgets.items():
+            with self.subTest(profile=filename):
+                profile = load_profile(
+                    ROOT / "profiles" / filename, strict=True, validate_runtime=True
+                )
+                self.assertEqual(
+                    profile.fault_sweep.phase1_wall_timeout_s, expected_wall_s
+                )
+                rvars = profile.robot_vars(ROOT)
+                self.assertIn(f"PHASE1_WALL_TIMEOUT_S:{expected_wall_s}", rvars)
+
+    def test_tracked_instruction_skip_profiles_declare_explicit_stall_timeouts(self) -> None:
+        expected_stalls = {
+            "nxboot_style_instruction_skip.yaml": 0.5,
+            "nxboot_style_instruction_skip_bad_image.yaml": 0.5,
+            "nxboot_style_instruction_skip_boot_logic.yaml": 0.5,
+            "nxboot_style_instruction_skip_probe.yaml": 0.5,
+            "nxboot_style_instruction_skip_severity.yaml": 0.5,
+            "examples/instruction_skip_symbols.yaml": 0.5,
+            "esp_idf_ota_upgrade_instruction_skip.yaml": 2.0,
+            "mcuboot_head_move_nrf52_revert_instruction_skip.yaml": 20.0,
+            "mcuboot_head_move_nrf52_verify_instruction_skip.yaml": 20.0,
+            "mcuboot_head_move_nrf52_verify_instruction_skip_probe.yaml": 20.0,
+            "resilient_instruction_skip_severity.yaml": 20.0,
+            "mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_critical.yaml": 20.0,
+            "mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_full.yaml": 20.0,
+        }
+        for rel_path, expected_stall_s in expected_stalls.items():
+            with self.subTest(profile=rel_path):
+                profile = load_profile(
+                    ROOT / "profiles" / rel_path, strict=True, validate_runtime=True
+                )
+                self.assertEqual(
+                    profile.fault_sweep.progress_stall_timeout_s, expected_stall_s
+                )
+                self.assertGreaterEqual(
+                    expected_stall_s, float(profile.fault_sweep.run_duration)
+                )
+                rvars = profile.robot_vars(ROOT)
+                self.assertIn(f"PROGRESS_STALL_TIMEOUT_S:{expected_stall_s}", rvars)
+                self.assertIn("PROGRESS_STALL_TIMEOUT_CONFIGURED:true", rvars)
+
 
 if __name__ == "__main__":
     unittest.main()
