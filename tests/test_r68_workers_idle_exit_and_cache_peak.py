@@ -31,7 +31,7 @@ from renode_runner import CalibrationResult  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
-# Item 239: Idle & shutdown peer exit status and cgroup OOM classification
+# Idle & shutdown peer exit status and cgroup OOM classification
 # ---------------------------------------------------------------------------
 
 
@@ -40,17 +40,24 @@ def _make_fake_ipc_worker_script(
     *,
     crash_after_boots: Optional[int] = None,
     crash_signal: int = 9,
-    boot_delay_s: float = 0.0,
+    exit_code_after_boots: Optional[int] = None,
+    hold_boots: bool = False,
     oom_events_file: Optional[Path] = None,
     clean_exit_on_shutdown: bool = True,
 ) -> Path:
-    """Create a real subprocess IPC worker speaking RenodeStateSearchWorker's protocol."""
+    """Create a real subprocess IPC worker speaking RenodeStateSearchWorker's protocol.
+
+    After ``crash_after_boots`` answered boots, and once the host has taken
+    the last response, the worker kills itself with ``crash_signal``, or exits
+    with ``exit_code_after_boots`` when that is set. With ``hold_boots`` it
+    takes a boot request and never answers it.
+    """
     oom_file_repr = repr(str(oom_events_file)) if oom_events_file is not None else "None"
     script_path.write_text(
         textwrap.dedent(
             f"""\
             #!{sys.executable}
-            import json, os, pathlib, signal, sys, time
+            import json, os, pathlib, signal, sys, threading, time
 
             def publish(path, text):
                 tmp = path.with_name(f".{{path.name}}.{{os.getpid()}}.tmp")
@@ -72,7 +79,8 @@ def _make_fake_ipc_worker_script(
             boots_served = 0
             crash_after = {crash_after_boots!r}
             crash_sig = {int(crash_signal)}
-            boot_delay = {float(boot_delay_s)}
+            exit_code = {exit_code_after_boots!r}
+            hold_boots = {bool(hold_boots)}
             oom_events = {oom_file_repr}
             clean_shutdown = {bool(clean_exit_on_shutdown)}
 
@@ -94,23 +102,34 @@ def _make_fake_ipc_worker_script(
                     publish(resp_path, json.dumps({{"seq": seq, "ok": True}}))
                     raise SystemExit(0 if clean_shutdown else 17)
                 if cmd == "boot":
-                    if boot_delay > 0:
-                        time.sleep(boot_delay)
+                    if hold_boots:
+                        # The boot stays in flight until the host ends this process.
+                        threading.Event().wait()
                     boots_served += 1
                     resp = {{
-                        "seq": seq,
                         "ok": True,
-                        "boot_wall_s": 0.01,
+                        "seq": seq,
                         "result": {{
                             "boot_outcome": "success",
                             "effective_outcome": "success",
                             "fault_class": "recoverable",
                             "signals": {{"vtor_ok": True, "vector_valid": True}},
                         }},
-                        "operations": [],
+                        "recovery_operations": [],
+                        "trace_base_same_as_input": True,
+                        "trace_base_file": None,
+                        "trace_base_uncorrectable_words": [],
+                        "read_set_observation": None,
+                        "worker_boot_s": 0.01,
                     }}
                     publish(resp_path, json.dumps(resp))
                     if crash_after is not None and boots_served >= crash_after:
+                        # The host removes the response once it has read it.
+                        # From then on it sees this worker as idle.
+                        while resp_path.exists():
+                            time.sleep(0.005)
+                        if exit_code is not None:
+                            os._exit(exit_code)
                         if oom_events is not None:
                             publish(pathlib.Path(oom_events), "oom 1\\noom_kill 1\\n")
                         os.kill(os.getpid(), crash_sig)
@@ -177,79 +196,214 @@ def _spawn_real_worker_wrapper(
     return w
 
 
-def test_item239_idle_peer_sigkill_records_exit_status_and_oom_kill(
-    tmp_path: Path, monkeypatch
-) -> None:
+def _fake_cgroup(tmp_path: Path, monkeypatch) -> Tuple[Path, Path]:
+    """Point OOM-kill classification at a cgroup directory with no OOM kills yet."""
     cgroup_dir = tmp_path / "cgroup"
     cgroup_dir.mkdir()
     events_file = cgroup_dir / "memory.events"
     events_file.write_text("oom 0\noom_kill 0\n", encoding="utf-8")
     monkeypatch.setenv("TARDIGRADE_CGROUP_DIR", str(cgroup_dir))
+    return cgroup_dir, events_file
 
-    # Worker 0 stays alive and takes 0.25s on its final boot; worker 1 writes its
-    # final response and immediately dies with SIGKILL (-9) while incrementing cgroup oom_kill.
-    s0 = _make_fake_ipc_worker_script(tmp_path / "w0.py", boot_delay_s=0.25)
+
+def _start_and_wait_ready(*workers: css.RenodeStateSearchWorker) -> None:
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.wait_ready(timeout_s=30.0)
+
+
+def _state(fill: int) -> PersistentState:
+    return PersistentState.from_bytes(
+        bytearray([fill] * 64), name="nvm", base_address=0x08000000
+    )
+
+
+def test_idle_worker_oom_kill_fails_the_search_while_a_peer_boot_is_in_flight(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cgroup_dir, events_file = _fake_cgroup(tmp_path, monkeypatch)
+
+    # Worker 0 never answers its boot. Worker 1 answers its boot, then is
+    # SIGKILLed with the cgroup oom_kill counter raised.
+    s0 = _make_fake_ipc_worker_script(tmp_path / "w0.py", hold_boots=True)
     s1 = _make_fake_ipc_worker_script(
         tmp_path / "w1.py",
         crash_after_boots=1,
         crash_signal=9,
-        boot_delay_s=0.0,
         oom_events_file=events_file,
     )
     w0 = _spawn_real_worker_wrapper(tmp_path, worker_id=0, script=s0, cgroup_dir=cgroup_dir)
     w1 = _spawn_real_worker_wrapper(tmp_path, worker_id=1, script=s1, cgroup_dir=cgroup_dir)
 
     try:
-        w0.start()
-        w1.start()
-        deadline = time.monotonic() + 5.0
-        while w0.poll_ready(deadline=deadline) is None or w1.poll_ready(deadline=deadline) is None:
-            time.sleep(0.01)
-
+        _start_and_wait_ready(w0, w1)
         coord = css.ConcurrentBootCoordinator([w0, w1])
         coord.start_window()
-        base_state = PersistentState.from_bytes(
-            bytearray(b"\xff" * 64), name="nvm", base_address=0x08000000
-        )
-
-        # Submit one boot to worker 0 (slow) and one boot to worker 1 (fast then SIGKILL while idle).
         coord._submit_to_worker(
             w0,
             ("state", 0),
-            state=base_state,
+            state=_state(0xFF),
             chain=[{"operation": "write", "operation_index": 0}],
             generation=1,
         )
         coord._submit_to_worker(
             w1,
             ("state", 1),
-            state=base_state,
+            state=_state(0xFF),
             chain=[{"operation": "write", "operation_index": 1}],
             generation=1,
         )
-        # Wait for both boots to finish (worker 1 exits while idle during worker 0's boot).
-        coord.wait_all_idle()
-        util = coord.drain_and_summarize()
-        w0.shutdown()
-        w1.shutdown()
 
-        # Sync post-shutdown exit info (mirrors run_concurrent_state_search)
+        # Worker 0's boot can never finish, so the wait ends only when the
+        # coordinator sees worker 1's exit. It fails then, not at shutdown.
+        with pytest.raises(css.WorkerInfrastructureError) as exc_info:
+            coord.wait_all_idle()
+
+        err = exc_info.value
+        assert err is w1.exit_error()
+        assert err.error_kind == "worker_oom_kill"
+        assert err.worker_id == 1
+        assert err.exit_status == -9
+        assert err.exited_while_idle is True
+        util = err.worker_utilization
         by_id = {entry["worker_id"]: entry for entry in util["per_worker"]}
-        for w in (w0, w1):
-            einfo = w.exit_info()
-            assert einfo is not None
-            by_id[w.worker_id].update(einfo)
-
-        assert by_id[0]["exit_status"] == 0
-        assert by_id[0]["exited_while_idle"] is False
-        assert by_id[0]["oom_killed"] is False
-
+        assert by_id[1]["boots_completed"] == 1
         assert by_id[1]["exit_status"] == -9
         assert by_id[1]["exited_while_idle"] is True
         assert by_id[1]["oom_killed"] is True
         assert by_id[1]["error_kind"] == "worker_oom_kill"
-        assert w1.exit_error() is not None
-        assert w1.exit_error().error_kind == "worker_oom_kill"
+        assert by_id[0]["boots_completed"] == 0
+        assert "exit_status" not in by_id[0]
+        assert util["unexpected_worker_exits"] == [{
+            "worker_id": 1,
+            "exit_status": -9,
+            "exited_while_idle": True,
+            "oom_killed": True,
+            "oom_kill_delta": 1,
+            "error_kind": "worker_oom_kill",
+        }]
+        # Every worker was stopped, and later calls keep raising the same error.
+        assert w0._proc.poll() is not None
+        with pytest.raises(css.WorkerInfrastructureError) as again:
+            coord.boot_state(_state(0x00), [{"operation": "write", "operation_index": 2}], 1)
+        assert again.value is err
+    finally:
+        w0.terminate()
+        w1.terminate()
+
+
+@pytest.mark.parametrize("death", ["sigkill", "exit_0"])
+@pytest.mark.parametrize("wait", ["boot_state", "submit_cross_check", "run_on_idle_worker"])
+def test_exit_of_the_last_live_worker_while_idle_raises_instead_of_waiting(
+    tmp_path: Path, monkeypatch, death: str, wait: str
+) -> None:
+    cgroup_dir, _events_file = _fake_cgroup(tmp_path, monkeypatch)
+    script = _make_fake_ipc_worker_script(
+        tmp_path / "only.py",
+        crash_after_boots=1,
+        exit_code_after_boots=0 if death == "exit_0" else None,
+    )
+    worker = _spawn_real_worker_wrapper(
+        tmp_path, worker_id=0, script=script, cgroup_dir=cgroup_dir
+    )
+    polls_after_exit = []
+
+    def count_polls_after_exit() -> None:
+        # A coordinator that keeps waiting for an idle worker polls without end.
+        if worker._proc is not None and worker._proc.returncode is not None:
+            polls_after_exit.append(1)
+            assert len(polls_after_exit) <= 20, "still waiting for a worker; none is alive"
+
+    try:
+        _start_and_wait_ready(worker)
+        coord = css.ConcurrentBootCoordinator([worker], on_poll=count_polls_after_exit)
+        first, _ops, _base = coord.boot_state(
+            _state(0xFF), [{"operation": "write", "operation_index": 0}], 1
+        )
+        assert first["boot_outcome"] == "success"
+        # The worker has answered and is idle. Wait for its process to end.
+        expected_status = 0 if death == "exit_0" else -9
+        assert worker._proc.wait(timeout=30.0) == expected_status
+
+        with pytest.raises(css.WorkerInfrastructureError) as exc_info:
+            if wait == "boot_state":
+                coord.boot_state(
+                    _state(0x00), [{"operation": "write", "operation_index": 1}], 1
+                )
+            elif wait == "submit_cross_check":
+                coord.submit_cross_check(
+                    state=_state(0x00),
+                    chain=[{"operation": "write", "operation_index": 1}],
+                    generation=2,
+                    operation={"kind": "write", "operation_index": 1},
+                )
+            else:
+                coord.run_on_idle_worker(lambda _worker: None)
+
+        err = exc_info.value
+        assert len(polls_after_exit) == 1
+        assert err.error_kind == "worker_crash"
+        assert err.worker_id == 0
+        assert err.exit_status == expected_status
+        assert err.exited_while_idle is True
+        util = err.worker_utilization
+        assert util["per_worker"][0]["boots_completed"] == 1
+        assert util["per_worker"][0]["exit_status"] == expected_status
+        assert util["per_worker"][0]["exited_while_idle"] is True
+        if death == "sigkill":
+            assert err is worker.exit_error()
+            assert util["unexpected_worker_exits"] == [{
+                "worker_id": 0,
+                "exit_status": -9,
+                "exited_while_idle": True,
+                "oom_killed": False,
+                "error_kind": "worker_crash",
+            }]
+        else:
+            assert "unexpected_worker_exits" not in util
+    finally:
+        worker.terminate()
+
+
+def test_idle_worker_that_exits_with_status_zero_leaves_the_search_to_its_peer(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cgroup_dir, _events_file = _fake_cgroup(tmp_path, monkeypatch)
+    s0 = _make_fake_ipc_worker_script(tmp_path / "w0.py")
+    s1 = _make_fake_ipc_worker_script(
+        tmp_path / "w1.py", crash_after_boots=1, exit_code_after_boots=0
+    )
+    w0 = _spawn_real_worker_wrapper(tmp_path, worker_id=0, script=s0, cgroup_dir=cgroup_dir)
+    w1 = _spawn_real_worker_wrapper(tmp_path, worker_id=1, script=s1, cgroup_dir=cgroup_dir)
+    try:
+        _start_and_wait_ready(w0, w1)
+        coord = css.ConcurrentBootCoordinator([w0, w1])
+        coord._submit_to_worker(
+            w1,
+            ("state", 1),
+            state=_state(0xFF),
+            chain=[{"operation": "write", "operation_index": 1}],
+            generation=1,
+        )
+        coord.wait_all_idle()
+        assert w1._proc.wait(timeout=30.0) == 0
+
+        # An exit with status 0 is not a failure at shutdown either: the
+        # search goes on with worker 0.
+        result, _ops, _base = coord.boot_state(
+            _state(0x00), [{"operation": "write", "operation_index": 2}], 1
+        )
+        assert result["boot_outcome"] == "success"
+        assert coord.workers == [w0]
+        util = coord.drain_and_summarize()
+        by_id = {entry["worker_id"]: entry for entry in util["per_worker"]}
+        assert by_id[0]["boots_completed"] == 1
+        assert by_id[1]["boots_completed"] == 1
+        assert by_id[1]["exit_status"] == 0
+        assert by_id[1]["exited_while_idle"] is True
+        assert by_id[1]["oom_killed"] is False
+        assert "exit_status" not in by_id[0]
     finally:
         w0.terminate()
         w1.terminate()
@@ -330,18 +484,14 @@ def test_item239_inflight_sigkill_still_raises_oom_infrastructure_error(
         w.terminate()
 
 
-def test_item239_run_concurrent_state_search_fails_and_preserves_per_worker_on_idle_oom(
+def test_search_fails_at_once_when_an_idle_worker_is_oom_killed_and_keeps_worker_statistics(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """End-to-end 2-worker reproduction: peer 1 SIGKILL+OOM while idle after final boot."""
+    """Two-worker search: worker 1 is OOM-killed while idle; worker 0's boot is still in flight."""
     import base64
     from unittest import mock
 
-    cgroup_dir = tmp_path / "cgroup_e2e"
-    cgroup_dir.mkdir()
-    events_file = cgroup_dir / "memory.events"
-    events_file.write_text("oom 0\noom_kill 0\n", encoding="utf-8")
-    monkeypatch.setenv("TARDIGRADE_CGROUP_DIR", str(cgroup_dir))
+    cgroup_dir, events_file = _fake_cgroup(tmp_path, monkeypatch)
 
     initial = PersistentState.from_bytes(
         bytearray([0xFF] * 256), name="nvm", base_address=0x08000000
@@ -356,13 +506,13 @@ def test_item239_run_concurrent_state_search_fails_and_preserves_per_worker_on_i
     cal_json.write_text(json.dumps({"operations": cal_ops}), encoding="utf-8")
 
     # Build worker scripts that return full ready_info matching run_concurrent_state_search
-    def _make_e2e_worker_script(path: Path, *, boot_delay_s: float, crash_after: Optional[int]) -> Path:
+    def _make_e2e_worker_script(path: Path, *, hold_boots: bool, crash_after: Optional[int]) -> Path:
         oom_repr = repr(str(events_file)) if crash_after is not None else "None"
         path.write_text(
             textwrap.dedent(
                 f"""\
                 #!{sys.executable}
-                import json, os, pathlib, sys, time
+                import json, os, pathlib, sys, threading, time
                 def publish(path, text):
                     tmp = path.with_name(f".{{path.name}}.{{os.getpid()}}.tmp")
                     tmp.write_text(text, encoding="utf-8")
@@ -403,6 +553,8 @@ def test_item239_run_concurrent_state_search_fails_and_preserves_per_worker_on_i
                 }}
                 publish(ipc_dir / "ready.json", json.dumps(ready))
                 boots = 0
+                hold_boots = {hold_boots!r}
+                crash_after = {crash_after!r}
                 while True:
                     reqs = sorted(ipc_dir.glob("req_*.json"))
                     if not reqs:
@@ -421,8 +573,9 @@ def test_item239_run_concurrent_state_search_fails_and_preserves_per_worker_on_i
                         publish(resp_path, json.dumps({{"seq": seq, "ok": True}}))
                         raise SystemExit(0)
                     if cmd == "boot":
-                        if {boot_delay_s} > 0:
-                            time.sleep({boot_delay_s})
+                        if hold_boots:
+                            # The boot stays in flight until the host ends this process.
+                            threading.Event().wait()
                         boots += 1
                         resp = {{
                             "seq": seq,
@@ -438,7 +591,11 @@ def test_item239_run_concurrent_state_search_fails_and_preserves_per_worker_on_i
                             "trace_base_same_as_input": True,
                         }}
                         publish(resp_path, json.dumps(resp))
-                        if {crash_after!r} is not None and boots >= {crash_after or 0}:
+                        if crash_after is not None and boots >= crash_after:
+                            # The host removes the response once it has read it.
+                            # From then on it sees this worker as idle.
+                            while resp_path.exists():
+                                time.sleep(0.005)
                             publish(pathlib.Path({oom_repr}), "oom 1\\noom_kill 1\\n")
                             os.kill(os.getpid(), 9)
                 """
@@ -448,8 +605,10 @@ def test_item239_run_concurrent_state_search_fails_and_preserves_per_worker_on_i
         path.chmod(0o755)
         return path
 
-    s0 = _make_e2e_worker_script(tmp_path / "e2e_w0.py", boot_delay_s=0.25, crash_after=None)
-    s1 = _make_e2e_worker_script(tmp_path / "e2e_w1.py", boot_delay_s=0.0, crash_after=1)
+    # Worker 0 never answers its boot. Worker 1 answers its boot, then is
+    # SIGKILLed with the cgroup oom_kill counter raised.
+    s0 = _make_e2e_worker_script(tmp_path / "e2e_w0.py", hold_boots=True, crash_after=None)
+    s1 = _make_e2e_worker_script(tmp_path / "e2e_w1.py", hold_boots=False, crash_after=1)
 
     ss_cfg = {
         "enabled": True,
@@ -468,17 +627,35 @@ def test_item239_run_concurrent_state_search_fails_and_preserves_per_worker_on_i
     )
 
     real_worker_cls = css.RenodeStateSearchWorker
+    made: Dict[int, css.RenodeStateSearchWorker] = {}
+
+    class _ReadyOncePeerIsReady(real_worker_cls):
+        """Worker 0 as the host sees it: ready only once worker 1 is seen ready too.
+
+        Both workers are then admitted before the first state is dispatched,
+        whichever process starts faster, so each gets one of the two states.
+        """
+
+        def wait_ready(self, timeout_s: float = 180.0):
+            info = super().wait_ready(timeout_s)
+            deadline = time.monotonic() + float(timeout_s)
+            while made[1].poll_ready(deadline=deadline, timeout_s=timeout_s) is None:
+                time.sleep(0.01)
+            return info
 
     def _factory(**kw):
         wid = int(kw["worker_id"])
-        return _spawn_real_worker_wrapper(
+        made[wid] = _spawn_real_worker_wrapper(
             tmp_path / "e2e_run",
             worker_id=wid,
             script=s0 if wid == 0 else s1,
             cgroup_dir=cgroup_dir,
-            worker_cls=real_worker_cls,
+            worker_cls=_ReadyOncePeerIsReady if wid == 0 else real_worker_cls,
         )
+        return made[wid]
 
+    # Worker 0's boot can never finish, so the search ends only when the
+    # coordinator sees worker 1's exit. It fails then, not at shutdown.
     with mock.patch.object(css, "RenodeStateSearchWorker", side_effect=_factory):
         with pytest.raises(css.WorkerInfrastructureError) as exc_info:
             css.run_concurrent_state_search(
@@ -494,14 +671,21 @@ def test_item239_run_concurrent_state_search_fails_and_preserves_per_worker_on_i
 
     err = exc_info.value
     assert err.error_kind == "worker_oom_kill"
+    assert err.worker_id == 1
+    assert err.exited_while_idle is True
     assert isinstance(err.worker_utilization, dict)
     by_id = {entry["worker_id"]: entry for entry in err.worker_utilization["per_worker"]}
-    assert by_id[0]["exit_status"] == 0
-    assert by_id[0]["exited_while_idle"] is False
+    assert by_id[1]["boots_completed"] == 1
     assert by_id[1]["exit_status"] == -9
     assert by_id[1]["exited_while_idle"] is True
     assert by_id[1]["oom_killed"] is True
     assert by_id[1]["error_kind"] == "worker_oom_kill"
+    assert by_id[0]["boots_completed"] == 0
+    assert "exit_status" not in by_id[0]
+    assert [
+        record["worker_id"] for record in err.worker_utilization["unexpected_worker_exits"]
+    ] == [1]
+    assert made[0]._proc.poll() is not None
 
 
 # ---------------------------------------------------------------------------

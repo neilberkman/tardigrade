@@ -4166,7 +4166,12 @@ fault_sweep:
   boot failure without dropping or duplicating any state. If a worker dies from
   `SIGKILL` while cgroup v2 `memory.events` `oom_kill` increments, the failure
   is classified explicitly as `worker_oom_kill` naming the OOM kill and worker
-  count.
+  count. A worker that exits with a failure status while idle between boots
+  fails the search as soon as the exit is seen, with its `exit_status`,
+  `exited_while_idle`, and OOM classification kept in
+  `worker_utilization.per_worker[]`; the search does not continue on the
+  remaining workers. A search left without any live worker fails the same way
+  instead of waiting for one.
 - **CLI precedence**: Passing an explicit integer `--workers N` on the CLI
   overrides `state_search.workers` from the profile (including `--workers 1` to
   force a serial run). Omitting `--workers` or passing `--workers=profile`

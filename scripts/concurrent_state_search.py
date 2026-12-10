@@ -509,6 +509,7 @@ class ConcurrentBootCoordinator:
         }
         self._started_at: Optional[float] = None
         self._first_error: Optional[BaseException] = None
+        self._idle_exits: List[Tuple[StateSearchWorkerInterface, Dict[str, Any]]] = []
 
     def admit_worker(self, worker: StateSearchWorkerInterface) -> None:
         """Admit a newly ready peer worker so it can begin taking work."""
@@ -558,6 +559,56 @@ class ConcurrentBootCoordinator:
         if info.get("error_kind"):
             st["error_kind"] = str(info["error_kind"])
 
+    def _fail_on_idle_worker_exit(self) -> None:
+        """Fail the search when an idle worker's exit leaves it without a usable result.
+
+        A worker that exited with a failure status while idle fails the search
+        as soon as the exit is seen: the run is refused at shutdown for that
+        exit anyway, so booting on with the surviving workers only produces a
+        result that is thrown away. A search with no live worker left fails
+        whatever the exit status was, because nothing can serve another boot.
+        The error is the worker's own exit error when it has one (which keeps
+        an OOM kill apart from a crash) and carries the per-worker statistics.
+        """
+        failed = [
+            (worker, info)
+            for worker, info in self._idle_exits
+            if info.get("exit_status", 0) != 0
+        ]
+        if not failed and self.workers:
+            return
+        candidates = failed or self._idle_exits
+        if candidates:
+            # Prefer reporting an OOM kill over a generic crash when several exited.
+            worker, info = next(
+                (item for item in candidates if item[1].get("oom_killed")),
+                candidates[0],
+            )
+            get_err = getattr(worker, "exit_error", None)
+            err = (get_err() if callable(get_err) else None) or WorkerInfrastructureError(
+                "worker {} exited unexpectedly while idle (rc={})".format(
+                    worker.worker_id, info.get("exit_status")
+                ),
+                worker_id=worker.worker_id,
+                error_kind=str(info.get("error_kind") or "worker_crash"),
+                exit_status=info.get("exit_status"),
+                exited_while_idle=True,
+            )
+        else:
+            err = WorkerInfrastructureError(
+                "no live state-search worker remains", error_kind="worker_crash"
+            )
+        worker_util = self.utilization_summary()
+        if failed:
+            worker_util["unexpected_worker_exits"] = [
+                dict(item_info, worker_id=int(item_worker.worker_id))
+                for item_worker, item_info in failed
+            ]
+        err.worker_utilization = worker_util
+        self._first_error = err
+        self._abort_all_workers()
+        raise err
+
     def _poll_all(self) -> None:
         if self._first_error is not None:
             raise self._first_error
@@ -568,16 +619,16 @@ class ConcurrentBootCoordinator:
                 self._first_error = exc
                 self._abort_all_workers()
                 raise
-        dead_idle_workers: List[StateSearchWorkerInterface] = []
         for worker in list(self.workers):
             wid = worker.worker_id
             if wid not in self._in_flight:
-                if wid not in self._in_flight_cc:
+                if wid not in self._in_flight_cc and wid not in self._external_busy:
                     poll_idle = getattr(worker, "poll_idle_exit", None)
                     idle_exit = poll_idle() if callable(poll_idle) else None
                     if idle_exit is not None:
                         self.record_worker_exit(wid, idle_exit)
-                        dead_idle_workers.append(worker)
+                        self._idle_exits.append((worker, dict(idle_exit)))
+                        self.workers.remove(worker)
                 continue
             try:
                 done = worker.poll_boot()
@@ -611,20 +662,7 @@ class ConcurrentBootCoordinator:
             stats["active_s"] += active_add
             self._completed[key] = (wid, result, ops, trace_base)
             self._completed_boot_s[key] = active_add
-        for dead in dead_idle_workers:
-            if dead in self.workers:
-                self.workers.remove(dead)
-        if dead_idle_workers and not self.workers and (self._in_flight or self._in_flight_cc):
-            get_err = getattr(dead_idle_workers[0], "exit_error", None)
-            err = (get_err() if callable(get_err) else None) or WorkerInfrastructureError(
-                "worker {} exited unexpectedly while idle".format(dead_idle_workers[0].worker_id),
-                worker_id=dead_idle_workers[0].worker_id,
-                error_kind="worker_crash",
-                exited_while_idle=True,
-            )
-            self._first_error = err
-            self._abort_all_workers()
-            raise err
+        self._fail_on_idle_worker_exit()
         for worker in self.workers:
             wid = worker.worker_id
             if wid not in self._in_flight_cc:
@@ -1446,6 +1484,10 @@ class ConcurrentBootCoordinator:
         for key in list(self._completed.keys()):
             wid, _, _, _ = self._completed.pop(key)
             self._per_worker[wid]["speculative_boots_discarded"] += 1
+        return self.utilization_summary(wall_time_s)
+
+    def utilization_summary(self, wall_time_s: Optional[float] = None) -> Dict[str, Any]:
+        """Compute utilization metrics from the boots completed so far."""
         if wall_time_s is None:
             wall_time_s = (
                 max(0.0, self.clock() - self._started_at)
