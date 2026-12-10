@@ -10,6 +10,7 @@ import os
 import signal
 import stat
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,6 +26,7 @@ if str(SCRIPTS) not in sys.path:
 
 import audit_bootloader  # noqa: E402
 import audit_session as audit_session_mod  # noqa: E402
+import concurrent_state_search  # noqa: E402
 import memory_telemetry  # noqa: E402
 import renode_runner  # noqa: E402
 from audit_session import PersistentAuditSession  # noqa: E402
@@ -47,11 +49,9 @@ def _write_killable_fake_renode(
     *,
     cgroup_dir: Path,
     increment_oom_kill: bool,
-    peer_ready_marker: Path | None = None,
 ) -> Path:
     """Create a fake renode-test where worker 1 (or batch child) dies via real SIGKILL."""
     inc_flag = "True" if increment_oom_kill else "False"
-    peer_marker_str = str(peer_ready_marker) if peer_ready_marker is not None else ""
     code = f"""#!{sys.executable}
 import fcntl
 import hashlib
@@ -64,7 +64,6 @@ from pathlib import Path
 
 CGROUP_DIR = Path({str(cgroup_dir)!r})
 INCREMENT_OOM = {inc_flag}
-PEER_READY_MARKER = Path({peer_marker_str!r}) if {bool(peer_marker_str)!r} else None
 
 
 def parse_robot_vars(argv):
@@ -151,12 +150,6 @@ def run_rs_worker_loop(ipc_dir: Path, *, die_on_boot: bool):
         }}),
         encoding="utf-8",
     )
-    if not die_on_boot and PEER_READY_MARKER is not None:
-        # Ensure worker 1 has written ready.json before worker 0 signals ready,
-        # so the coordinator admits worker 1 before dispatching the 2-state frontier.
-        wait_deadline = time.monotonic() + 10.0
-        while not PEER_READY_MARKER.is_file() and time.monotonic() < wait_deadline:
-            time.sleep(0.01)
     publish(
         ipc_dir / "ready.json",
         json.dumps({{
@@ -186,8 +179,6 @@ def run_rs_worker_loop(ipc_dir: Path, *, die_on_boot: bool):
             "backend_kind": "mram",
         }}),
     )
-    if die_on_boot and PEER_READY_MARKER is not None:
-        publish(PEER_READY_MARKER, "ready")
     seq = 0
     while True:
         seq += 1
@@ -203,10 +194,7 @@ def run_rs_worker_loop(ipc_dir: Path, *, die_on_boot: bool):
         if cmd == "boot":
             if die_on_boot:
                 simulate_sigkill()
-            if PEER_READY_MARKER is not None:
-                time.sleep(0.08)
-            else:
-                time.sleep(0.05)
+            time.sleep(0.05)
             publish(
                 resp_path,
                 json.dumps({{
@@ -332,12 +320,40 @@ def test_oom_kill_detection_helpers(tmp_path: Path) -> None:
     assert memory_telemetry.detect_cgroup_oom_kill(1, 0, cgroup_dir=cg) == (False, 0)
 
 
+def _report_worker_0_ready_only_once_worker_1_is_seen_ready(monkeypatch) -> None:
+    """Have the host admit both workers before it dispatches the first state.
+
+    Worker 0 is reported ready only after the host has seen worker 1 ready,
+    whichever process starts faster, so each worker gets one of the two states.
+    """
+    real_worker_cls = concurrent_state_search.RenodeStateSearchWorker
+    made: dict[int, RenodeStateSearchWorker] = {}
+
+    class _ReadyOncePeerIsReady(real_worker_cls):
+        def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
+            made[self.worker_id] = self
+
+        def wait_ready(self, timeout_s: float = 180.0):
+            info = super().wait_ready(timeout_s)
+            if self.worker_id == 0:
+                deadline = time.monotonic() + float(timeout_s)
+                while made[1].poll_ready(deadline=deadline, timeout_s=timeout_s) is None:
+                    time.sleep(0.01)
+            return info
+
+    monkeypatch.setattr(
+        concurrent_state_search, "RenodeStateSearchWorker", _ReadyOncePeerIsReady
+    )
+
+
 def test_state_search_worker_oom_kill_vs_plain_sigkill_end_to_end(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
     """Acceptance Test 4: SIGKILL + oom_kill rise -> OOM infrastructure failure; SIGKILL alone -> existing classification."""
     profile_path = ROOT / "examples/phase2_mram_parity/profile_state_search.yaml"
+    _report_worker_0_ready_only_once_worker_1_is_seen_ready(monkeypatch)
 
     # --- Case 1: SIGKILL with cgroup oom_kill increment ---
     cg_oom = tmp_path / "cg_oom"
@@ -348,7 +364,6 @@ def test_state_search_worker_oom_kill_vs_plain_sigkill_end_to_end(
         tmp_path / "fake-renode-oom",
         cgroup_dir=cg_oom,
         increment_oom_kill=True,
-        peer_ready_marker=tmp_path / "peer_ready_oom.flag",
     )
     report_oom_path = tmp_path / "report_oom.json"
     monkeypatch.setattr(
@@ -402,7 +417,6 @@ def test_state_search_worker_oom_kill_vs_plain_sigkill_end_to_end(
         tmp_path / "fake-renode-plain-sigkill",
         cgroup_dir=cg_plain,
         increment_oom_kill=False,
-        peer_ready_marker=tmp_path / "peer_ready_plain.flag",
     )
     report_plain_path = tmp_path / "report_plain.json"
     monkeypatch.setattr(
