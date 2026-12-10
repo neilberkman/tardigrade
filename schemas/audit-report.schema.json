@@ -2435,6 +2435,7 @@
                   "required_issue_reason_missing",
                   "sweep_findings",
                   "unclassified_findings",
+                  "complete_search_unclassified_findings",
                   "complete_state_search_policy",
                   "geometry_preflight",
                   "auxiliary_infrastructure",
@@ -2452,7 +2453,7 @@
               },
               "reason": {
                 "type": "string",
-                "description": "Text this source contributes to the verdict (for complete_state_search_policy, the policy's own reason).",
+                "description": "Text this source contributes to the verdict (for complete_state_search_policy and complete_search_unclassified_findings, the policy's own reason).",
                 "x-stability": "stable"
               },
               "kind": {

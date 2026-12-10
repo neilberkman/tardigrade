@@ -642,6 +642,7 @@ def test_state_fuzz_infrastructure_error_cannot_satisfy_expected_findings() -> N
         "auxiliary_infrastructure",
     ]
     assert causes[1]["campaign"] == "state_fuzz"
+    assert causes[1]["kind"] == "infrastructure_errors"
 
 
 def test_fuzz_crash_requires_at_least_one_generated_regression() -> None:

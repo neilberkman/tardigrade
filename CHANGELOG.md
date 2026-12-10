@@ -625,6 +625,24 @@ or a `Changelog: none` line in the PR description or commit message).
   `status: "refused"` summary with rule `write_failed`, prints the refusal,
   and exits `1`. A `--summary` write that fails still exits `2`, now after the
   corpus has been replaced.
+- `summary.verdict_causes` records a failed `--require-complete-state-search`
+  policy as `complete_search_unclassified_findings` when the search met every
+  requirement except zero unclassified findings, and as
+  `complete_state_search_policy` otherwise
+  (`complete_state_search_policy_cause` in `scripts/audit_report.py`,
+  `scripts/report_enums.py`). One identifier covered both a finding and a
+  failed check before. The verdict text is unchanged. State-fuzz
+  `auxiliary_infrastructure` causes carry `kind` (`infrastructure_errors` or
+  `timeouts`) when scenarios ran without a result.
+- The audit exit status for a non-`PASS` verdict (`scripts/audit_bootloader.py`)
+  is chosen from `summary.verdict_status` and `summary.verdict_causes` instead
+  of substrings of the verdict: `3` for an `ERROR` or `INCONCLUSIVE` verdict
+  and for a cause that reports an incomplete or unusable campaign (missing,
+  malformed, timed-out or errored results, skipped or unfired points, a
+  stopped state search, no requested fault points, a state-fuzz or
+  terminal-error campaign without results), `1` otherwise. A verdict whose
+  head another source replaced, such as a chain corpus refusal on a campaign
+  that is also incomplete, now exits `3` where it exited `1`.
 - Sweep warnings stay in an audit verdict when a policy, an auxiliary check or
   the chain corpus replaces its head (`scripts/audit_report.py`). For example
   a passing sweep with a `max_writes_cap` warning that fails
@@ -1366,6 +1384,25 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- A shard's chain-corpus delta is marked `failed_findings` only when findings
+  are all its verdict rests on (`_chain_corpus_delta_audit_status` in
+  `scripts/audit_bootloader.py`). The decision matched substrings of the
+  rendered verdict against a list that no expected-points verdict contains, so
+  a shard whose verdict was `FAIL — w[5] field result is missing`,
+  `FAIL — required issue reason <reason> not found`,
+  `FAIL — control checks failed`, an unmet per-mode expectation or a
+  multi-fault or partial-staging campaign failure, and that had one finding
+  row, was signed `failed_findings` and published by
+  `tardigrade corpus publish-shard`. The status is now read from
+  `summary.verdict_causes`: every cause must be `sweep_findings`,
+  `unclassified_findings` or `complete_search_unclassified_findings`, and any
+  other cause, an unrecognized cause, or a missing or empty cause list gives
+  `failed`.
+- A complete state search that fails `--require-complete-state-search` only
+  because it has unclassified findings now records `failed_findings` on its
+  shard delta, so the finding's chain reaches the merged corpus with purpose
+  `failure`. The policy text in the verdict was on the list of non-finding
+  markers, the delta stayed `failed`, and the discovery was never published.
 - A sharded audit that writes its verdict report without completing the sweep
   now marks its claimed chain-corpus delta `failed`
   (`_fail_unfinished_chain_corpus_delta` in `scripts/audit_bootloader.py`). A

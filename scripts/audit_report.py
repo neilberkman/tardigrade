@@ -166,6 +166,26 @@ def complete_state_search_policy_reason(
     caller opting into this gate is asking for evidence that the entire search
     frontier was exhausted and checked.
     """
+    return _complete_state_search_policy_check(
+        sweep_summary,
+        allow_empty_corpus=allow_empty_corpus,
+        allow_deferred_corpus_replay=allow_deferred_corpus_replay,
+    )
+
+
+def _complete_state_search_policy_check(
+    sweep_summary: Dict[str, Any],
+    *,
+    allow_empty_corpus: bool,
+    allow_deferred_corpus_replay: bool,
+    waive_unclassified_findings: bool = False,
+) -> Optional[str]:
+    """Check the complete-state-search requirements in order.
+
+    With *waive_unclassified_findings*, a nonzero unclassified-finding count
+    is not a failure, which tells a search that failed on those findings
+    alone from one that also misses another requirement.
+    """
     search = sweep_summary.get("recovery_state_search")
     if not isinstance(search, dict):
         return "recovery_state_search is missing"
@@ -472,7 +492,7 @@ def complete_state_search_policy_reason(
         or unclassified < 0
     ):
         return "unclassified_findings must be a non-negative integer"
-    if unclassified:
+    if unclassified and not waive_unclassified_findings:
         return "unclassified_findings must be zero, got {}".format(unclassified)
 
     preflight = search.get("determinism_preflight")
@@ -517,6 +537,46 @@ def complete_state_search_policy_reason(
             "(or a passing determinism_preflight must run)"
         )
     return None
+
+
+def complete_state_search_policy_cause(
+    sweep_summary: Dict[str, Any],
+    *,
+    allow_empty_corpus: bool = False,
+    allow_deferred_corpus_replay: bool = False,
+    **details: Any
+) -> Optional[Dict[str, Any]]:
+    """Return the verdict cause of a failed complete-state-search policy.
+
+    A search that meets every requirement except zero unclassified findings
+    failed on those findings, and its cause is
+    ``complete_search_unclassified_findings``.  Any other failure is a
+    ``complete_state_search_policy`` cause.  ``reason`` is the policy's own
+    reason in both.
+    """
+    reason = complete_state_search_policy_reason(
+        sweep_summary,
+        allow_empty_corpus=allow_empty_corpus,
+        allow_deferred_corpus_replay=allow_deferred_corpus_replay,
+    )
+    if reason is None:
+        return None
+    met_except_unclassified = (
+        _complete_state_search_policy_check(
+            sweep_summary,
+            allow_empty_corpus=allow_empty_corpus,
+            allow_deferred_corpus_replay=allow_deferred_corpus_replay,
+            waive_unclassified_findings=True,
+        )
+        is None
+    )
+    return _verdict_cause(
+        "complete_search_unclassified_findings"
+        if met_except_unclassified
+        else "complete_state_search_policy",
+        reason,
+        **details
+    )
 
 
 def apply_complete_state_search_policy(
@@ -4239,6 +4299,17 @@ def _aggregate_read_fault_summaries(
     return aggregate
 
 
+# Verdict causes raised by findings of the sweep itself, with or without a
+# command-line policy that fails the audit on them.  A sharded state search
+# whose verdict has no other cause failed on what the firmware did, and still
+# publishes what it discovered.
+SWEEP_FINDING_VERDICT_CAUSES = frozenset({
+    "sweep_findings",
+    "unclassified_findings",
+    "complete_search_unclassified_findings",
+})
+
+
 def _verdict_cause(cause_id: str, reason: Any, **details: Any) -> Dict[str, Any]:
     """Return one ``summary.verdict_causes`` entry.
 
@@ -5457,13 +5528,18 @@ def _auxiliary_campaign_steps(
     """
     steps: List[Dict[str, Any]] = []
 
-    def _incomplete(campaign: str, reason: str, fail_note: Optional[str] = None) -> None:
+    def _incomplete(
+        campaign: str,
+        reason: str,
+        fail_note: Optional[str] = None,
+        kind: Optional[str] = None,
+    ) -> None:
         steps.append({
             "kind": "inconclusive",
             "reason": reason,
             "fail_note": fail_note or reason,
             "cause": _verdict_cause(
-                "auxiliary_infrastructure", reason, campaign=campaign
+                "auxiliary_infrastructure", reason, campaign=campaign, kind=kind
             ),
         })
 
@@ -5481,24 +5557,29 @@ def _auxiliary_campaign_steps(
     if state_fuzz_summary is not None:
         requested = int(state_fuzz_summary.get("iterations_requested", 0) or 0)
         completed = int(state_fuzz_summary.get("iterations_completed", 0) or 0)
-        sf_incomplete: Optional[Tuple[str, str]] = None
+        # (reason, note on a kept FAIL, kind).  ``kind`` is set when scenarios
+        # ran without producing a result.
+        sf_incomplete: Optional[Tuple[str, str, Optional[str]]] = None
         if requested <= 0:
             sf_incomplete = (
                 "state-fuzz campaign planned no scenarios",
                 "state-fuzz campaign planned no scenarios",
+                None,
             )
         elif completed != requested:
             msg = "state-fuzz completed {}/{} scenarios".format(completed, requested)
-            sf_incomplete = (msg, msg)
+            sf_incomplete = (msg, msg, None)
         elif int(state_fuzz_summary.get("infrastructure_errors", 0) or 0):
             sf_incomplete = (
                 "state-fuzz produced infrastructure errors",
                 "state-fuzz campaign incomplete",
+                "infrastructure_errors",
             )
         elif int(state_fuzz_summary.get("timeouts", 0) or 0):
             sf_incomplete = (
                 "state-fuzz produced timeouts",
                 "state-fuzz campaign incomplete (timeouts)",
+                "timeouts",
             )
         else:
             for entry in state_fuzz_results or []:
@@ -5507,22 +5588,25 @@ def _auxiliary_campaign_steps(
                     sf_incomplete = (
                         "state-fuzz produced an infrastructure error",
                         "state-fuzz campaign incomplete",
+                        "infrastructure_errors",
                     )
                     break
                 if entry.get("timeout"):
                     sf_incomplete = (
                         "state-fuzz produced a timeout",
                         "state-fuzz campaign incomplete (timeout)",
+                        "timeouts",
                     )
                     break
                 if outcome in {"infra_error", "timeout", "unknown"}:
                     sf_incomplete = (
                         "state-fuzz produced {}".format(outcome),
                         "state-fuzz campaign incomplete ({})".format(outcome),
+                        "timeouts" if outcome == "timeout" else "infrastructure_errors",
                     )
                     break
         if sf_incomplete is not None:
-            _incomplete("state_fuzz", sf_incomplete[0], sf_incomplete[1])
+            _incomplete("state_fuzz", *sf_incomplete)
         else:
             reported_findings = int(state_fuzz_summary.get("findings", 0) or 0)
             observed_findings = sum(
@@ -5699,14 +5783,13 @@ def assemble_audit_verdict(
         )
 
     if require_complete_state_search:
-        policy_reason = complete_state_search_policy_reason(
+        cause = complete_state_search_policy_cause(
             sweep_summary,
             allow_empty_corpus=allow_empty_corpus,
             allow_deferred_corpus_replay=allow_deferred_corpus_replay,
         )
-        if policy_reason is not None:
-            detail = "complete state-search policy: {}".format(policy_reason)
-            cause = _verdict_cause("complete_state_search_policy", policy_reason)
+        if cause is not None:
+            detail = "complete state-search policy: {}".format(cause["reason"])
             if state.status == "PASS":
                 state.replace("FAIL", detail, cause)
             elif state.status == "FAIL":

@@ -5502,10 +5502,11 @@ covers both a finding and an incomplete or failed check:
 | `trace_replay_cross_check` | A trace-replay cross-check failed |
 | `snapshot_verification` | A sampled `snapshot_start` verification disagreed |
 | `unclassified_findings` | `--fail-on-unclassified-findings` with unclassified finding states (`count`) |
-| `complete_state_search_policy` | `--require-complete-state-search` failed; `reason` is the policy's own reason |
+| `complete_search_unclassified_findings` | `--require-complete-state-search` on a search that met every other requirement and has unclassified finding states; `reason` is the policy's own reason |
+| `complete_state_search_policy` | `--require-complete-state-search` failed on any other requirement; `reason` is the policy's own reason |
 | `geometry_preflight` | The compiled flash map disagrees with the profile |
 | `auxiliary_findings` | State-fuzz or fuzz-crash findings when none were expected (`count`, `campaigns`) |
-| `auxiliary_infrastructure` | A state-fuzz or fuzz-crash campaign was incomplete or inconsistent (`campaign`) |
+| `auxiliary_infrastructure` | A state-fuzz or fuzz-crash campaign was incomplete or inconsistent (`campaign`; `kind` is `infrastructure_errors` or `timeouts` when state-fuzz scenarios ran without a result) |
 | `fuzz_crash_regression` | A fuzz-crash regression audit did not pass |
 | `terminal_error` | A terminal-error path escaped |
 | `terminal_error_infrastructure` | The terminal-error campaign had infrastructure errors or unresolved candidates |
