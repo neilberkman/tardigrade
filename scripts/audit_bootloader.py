@@ -4101,6 +4101,38 @@ def _record_chain_corpus_delta_audit(context, report_path, status):
     )
 
 
+def _fail_unfinished_chain_corpus_delta(context, report_path):
+    """Record a failed audit on a shard delta the audit ended without completing.
+
+    An audit that stops before the sweep, or on an infrastructure error,
+    still writes a verdict report.  The claimed delta is bound to that report
+    as failed, so publication refuses it as a failed audit and not as one
+    that never finished.  A delta that already carries a result is left as
+    it is.
+    """
+    if context is None or context.get("delta_path") is None:
+        return
+    phase = context.get("delta_phase")
+    if phase == "completed_pending":
+        _record_chain_corpus_delta_audit(context, report_path, "failed")
+        return
+    if phase not in ("pending_claimed", "campaign_bound"):
+        return
+    delta = copy.deepcopy(context["delta"])
+    provenance = copy.deepcopy(delta.get("provenance") or {})
+    provenance["audit"] = {
+        "status": "failed",
+        "report_sha256": hashlib.sha256(Path(report_path).read_bytes()).hexdigest(),
+    }
+    delta["provenance"] = provenance
+    _write_owned_chain_corpus_delta(
+        context,
+        delta,
+        expected_phases=("pending_claimed", "campaign_bound"),
+        next_phase="failed",
+    )
+
+
 def _bind_chain_corpus_delta_campaign(context, profile, shard_inputs):
     """Bind a pending delta to the effective inputs shared by all shards."""
     if context is None or context.get("delta_path") is None:
@@ -5175,6 +5207,7 @@ def _main_single(
                     report_artifacts_dir=report_artifacts_dir,
                     discovery=discovery,
                 )
+                _fail_unfinished_chain_corpus_delta(chain_corpus_context, args.output)
                 if args.no_assert_verdict:
                     return 0
                 return EXIT_INFRA_FAILURE if is_infra_error else EXIT_ASSERTION_FAILURE
@@ -5206,6 +5239,7 @@ def _main_single(
                     repo_root=repo_root,
                     geometry=geometry_preflight,
                 )
+                _fail_unfinished_chain_corpus_delta(chain_corpus_context, args.output)
                 return 0 if args.no_assert_verdict else EXIT_ASSERTION_FAILURE
 
             robot_vars, timing_budget = calibrate_flash_timing(
@@ -7363,6 +7397,18 @@ def _main_single(
                     "WARNING: could not write error report: {}".format(report_exc),
                     file=sys.stderr,
                 )
+            else:
+                try:
+                    _fail_unfinished_chain_corpus_delta(
+                        locals().get("chain_corpus_context"), args.output
+                    )
+                except (ChainCorpusError, OSError, ValueError) as delta_exc:
+                    # The delta stays unpublishable in the phase it reached.
+                    print(
+                        "WARNING: could not record the failed audit on the "
+                        "chain corpus shard delta: {}".format(delta_exc),
+                        file=sys.stderr,
+                    )
         return EXIT_INFRA_FAILURE
     finally:
         set_debug_diagnostics(prev_debug_diagnostics)

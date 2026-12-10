@@ -1366,6 +1366,16 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- A sharded audit that writes its verdict report without completing the sweep
+  now marks its claimed chain-corpus delta `failed`
+  (`_fail_unfinished_chain_corpus_delta` in `scripts/audit_bootloader.py`). A
+  geometry preflight mismatch, a failed trigger discovery and an
+  infrastructure error each left the delta `pending`, so
+  `tardigrade corpus publish-shard` and `corpus merge` refused it as
+  `audit_incomplete` although the audit had finished with a verdict; they now
+  refuse it as `audit_failed`, bound to that report. An interrupted audit and
+  one stopped by a profile error write no report and still leave the delta
+  `pending`.
 - `tardigrade corpus merge` and `corpus publish-shard` (`publish_deltas` in
   `scripts/chain_corpus.py`) now check what a `failed_findings` shard replayed
   although its replay updates are not applied. With `replay_shard: all`, a
