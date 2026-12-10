@@ -1536,6 +1536,23 @@ or a `Changelog: none` line in the PR description or commit message).
   atomically renamed over the cache file (logged as `cache=replaced`), and a
   cached assembly is now written and fsynced under a temporary name before it
   becomes visible under the cache name.
+- `interrupted_erase` trace replay and the computed `multi_sector_atomicity`
+  cross-check state (`_build_trace_replay_erase_snapshot` and
+  `_computed_erase_cross_check_state` in `scripts/run_runtime_fault_sweep.py`)
+  now take the program unit from `ProgramUnitSize`, then `WordSize`, then four
+  bytes, as recovery state search already did. On an `NVMemory` backend
+  (`WordSize: 8`, no `ProgramUnitSize`) `uncorrectable` erase cuts marked a
+  word every four bytes and `corrupted` erase cuts flipped bits per four-byte
+  unit, unlike `NVMemory` itself.
+- The same two paths now treat `CFIFlash` as the recovery-state `cfi` backend
+  and use the flash `torn_word` for it even when the profile sets none, so a
+  cut erase in the default `fixed` mode retains the complete sector as
+  `CFIFlash` does instead of erasing its first half. For `cfi`,
+  `apply_interrupted_operation` (`scripts/recovery_state.py`) now changes
+  bytes only in `programmed`, `erased`, and `partial_bits` modes and never
+  marks words. The backend kind, program unit, and erase torn-word selection
+  come from `_recovery_model_backend_kind`, `_recovery_model_program_unit`,
+  and `_recovery_model_erase_torn_word`, shared with recovery state search.
 - An `mram_torn_word: untouched` program cut now keeps an uncorrectable mark the
   cut unit already carried in MRAM trace replay
   (`_build_trace_replay_power_loss_snapshot` in

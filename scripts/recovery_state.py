@@ -909,6 +909,12 @@ def _apply_erase_fault(
     mode = str(torn_word_mode or "half").strip().lower()
     if mode not in _TORN_WORD_MODES:
         raise RecoveryStateError("unknown MRAM torn-word mode {!r}".format(mode))
+    if str(backend_kind).lower() == "cfi" and mode not in (
+        "erased", "programmed", "partial_bits"
+    ):
+        # CFIFlash completes or partially applies the erase only for these
+        # modes; in every other mode, fixed included, the sector is unchanged.
+        return state
     if mode == "untouched":
         return state
     if mode in ("erased", "programmed"):
@@ -975,10 +981,6 @@ def _apply_erase_fault(
         return state.write(
             region_name, offset, bytes(previous), clear_uncorrectable=True
         )
-    if mode == "fixed":
-        if str(backend_kind).lower() == "cfi":
-            return state
-        mode = "half"
     half = size // 2
     if half <= 0 and size > 0:
         half = size

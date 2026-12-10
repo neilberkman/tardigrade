@@ -306,7 +306,12 @@ def test_flash_list_erase_cross_check_computes_the_selected_partial_bits_state(t
     cut, seed = _partial_bits_cut(profile)
     baseline = b"\x00" * ((cut + 1) * 4)
     erases = [(index * 4, 0, 4) for index in range(cut + 1)]
-    namespace = _runtime_functions("_computed_erase_cross_check_state")
+    namespace = _runtime_functions(
+        "_recovery_model_backend_kind",
+        "_recovery_model_program_unit",
+        "_recovery_model_erase_torn_word",
+        "_computed_erase_cross_check_state",
+    )
     namespace.update(
         {
             "_replay_cross_check_expected_traces": lambda: ([], erases),
