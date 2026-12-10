@@ -303,16 +303,20 @@ def test_empty_purpose_point_seed_cannot_age_out_of_published_history():
             corpus, [make_delta(corpus, [], [record])],
             retain_not_found_runs=3,
         )
-    before = corpus_text(corpus)
+    corpus, report = publish_deltas(
+        corpus, [make_delta(corpus, [], [record])],
+        retain_not_found_runs=3,
+    )
 
-    with pytest.raises(CorpusPublishRefused) as refused:
-        publish_deltas(
-            corpus, [make_delta(corpus, [], [record])],
-            retain_not_found_runs=3,
-        )
+    assert report["refused"] == []
+    assert corpus["retired"] == []
+    assert corpus["entries"][0]["id"] == seed_id
+    assert corpus["entries"][0]["purposes"] == ["seed"]
+    assert corpus["entries"][0]["not_found_runs"] == 4
+    assert report["merge_summary"]["entries"][0]["protected"] is True
 
-    assert corpus_text(corpus) == before
-    assert refused.value.report["refused"] == [{
+    dropped = dict(empty_corpus(), retired=[dict(corpus["entries"][0], retired_reason="not_found_for_4_runs")])
+    assert corpus_history_refusals(corpus, dropped, [record]) == [{
         "rule": "protected_purpose_history",
         "entry_id": seed_id,
         "purposes": ["seed"],
@@ -425,10 +429,21 @@ def test_publish_refuses_to_retire_protected_purpose(purpose):
         base, [], [{"entry_id": protected["id"], "status": "not_found"}]
     )
 
-    with pytest.raises(CorpusPublishRefused) as refused:
-        publish_deltas(base, [delta], retain_not_found_runs=0)
+    published, report = publish_deltas(base, [delta], retain_not_found_runs=0)
 
-    assert refused.value.report["refused"] == [{
+    assert report["refused"] == []
+    assert published["retired"] == []
+    assert published["entries"][0]["id"] == protected["id"]
+    assert published["entries"][0]["not_found_runs"] == 1
+    assert report["merge_summary"]["entries"][0]["protected"] is True
+
+    retired_candidate = dict(
+        empty_corpus(),
+        retired=[dict(protected, retired_reason="not_found_for_1_runs")],
+    )
+    assert corpus_history_refusals(
+        base, retired_candidate, [{"entry_id": protected["id"], "status": "not_found"}]
+    ) == [{
         "rule": "protected_purpose_history",
         "entry_id": protected["id"],
         "purposes": [purpose],
@@ -485,11 +500,16 @@ def test_boundary_seed_disappearance_without_completed_import_is_refused():
     base = dict(empty_corpus(), entries=[seed])
     record = {"entry_id": seed["id"], "status": "not_found"}
 
-    updated, _ = update_corpus(
+    updated, summary = update_corpus(
         base, [], [record], retain_not_found_runs=3,
     )
 
-    assert corpus_history_refusals(base, updated, [record]) == [{
+    assert updated["entries"][0]["id"] == seed["id"]
+    assert updated["entries"][0]["not_found_runs"] == 4
+    assert summary["entries"][0]["protected"] is True
+
+    dropped = dict(empty_corpus(), retired=[dict(seed, retired_reason="not_found_for_4_runs")])
+    assert corpus_history_refusals(base, dropped, [record]) == [{
         "rule": "protected_purpose_history",
         "entry_id": seed["id"],
         "purposes": ["boundary", "seed"],
@@ -1130,10 +1150,20 @@ def test_publish_preserves_ever_passed_history_from_retired_entries():
     base = dict(empty_corpus(), retired=[retired])
     rediscovery = row(keys, outcome="wrong_image", state="a" * 64)
 
-    with pytest.raises(CorpusPublishRefused) as refused:
-        publish_deltas(base, [make_delta(base, [rediscovery], [])])
+    published, report = publish_deltas(base, [make_delta(base, [rediscovery], [])])
 
-    assert refused.value.report["refused"] == [{
+    assert report["refused"] == []
+    assert published["retired"] == []
+    revived = published["entries"][0]
+    assert revived["id"] == retired["id"]
+    assert revived["ever_passed"] is True
+    assert revived["last_outcome"] == "fail"
+    assert revived["last_classification"] == "fails_again_after_passing"
+    assert report["merge_summary"]["regressed"] == 1
+    assert report["merge_summary"]["classifications"]["fails_again_after_passing"] == 1
+
+    stripped = dict(published, entries=[dict(revived, ever_passed=False)])
+    assert corpus_history_refusals(base, stripped, []) == [{
         "rule": "ever_passed_history",
         "entry_id": retired["id"],
         "reason": "merge would drop or re-key a chain that passed before",
@@ -1791,7 +1821,14 @@ def test_rediscovered_chain_kept_active_is_revived():
 
     updated, summary = update_corpus(corpus, rows, [], max_entries=1)
 
-    assert updated["entries"] == discovery_candidates(rows)
+    assert len(updated["entries"]) == 1
+    revived = updated["entries"][0]
+    assert revived["id"] == retired["id"]
+    assert revived["purposes"] == ["boundary", "failure"]
+    assert revived["last_outcome"] == "pass"
+    assert revived["ever_passed"] is True
+    assert revived["last_classification"] == "now_passes"
+    assert summary["fixed"] == 1
     assert updated["retired"] == []
     assert "retired" not in summary
     assert yaml.safe_load(corpus_text(updated)) == updated
@@ -3197,13 +3234,16 @@ def test_update_replaces_prior_retirement(retirement):
     base, rows = size_limit_fixture(candidates=2)
     rediscovered = discovery_candidates(rows)[-1]
     chain_id = rediscovered["id"]
-    active = dict(rediscovered, not_found_runs=1)
-    base["retired"] = [dict(active, retired_reason="not_found_for_1_runs")]
-    records = []
     if retirement in ("not_found", "both"):
+        active = dict(rediscovered, purposes=["failure"], not_found_runs=1)
+        base["retired"] = [dict(active, retired_reason="not_found_for_1_runs")]
         # Older corpora could keep an active and retired record for the same ID.
         base["entries"].append(active)
         records = [{"entry_id": chain_id, "status": "not_found"}]
+    else:
+        active = dict(rediscovered, not_found_runs=1)
+        base["retired"] = [dict(active, retired_reason="not_found_for_1_runs")]
+        records = []
 
     updated, summary = update_corpus(
         base, [] if retirement == "not_found" else rows, records,
@@ -3213,6 +3253,12 @@ def test_update_replaces_prior_retirement(retirement):
     if retirement == "not_found":
         expected = dict(active, not_found_runs=2, last_resolution=[],
                         retired_reason="not_found_for_2_runs")
+    elif retirement == "both":
+        expected = dict(
+            rediscovered,
+            purposes=["boundary", "failure"],
+            retired_reason="corpus_size_limit",
+        )
     else:
         expected = dict(rediscovered, retired_reason="corpus_size_limit")
     assert yaml.safe_load(corpus_text(updated))["retired"] == [expected]
@@ -4062,16 +4108,22 @@ def test_corpus_publish_refusal_prints_rule_entry_and_reason(tmp_path, capsys):
     boundary = corpus_entry(
         key_chain(function="boundary", indices=(3,)), purposes=["boundary"]
     )
-    boundary["not_found_runs"] = 3
+    moved_keys = key_chain(function="moved_boundary", indices=(3,))
     base = dict(empty_corpus(), entries=[boundary])
-    record = {"entry_id": boundary["id"], "status": "not_found"}
+    replay_row = row(moved_keys, entry=boundary["id"], outcome="success")
+    record = {
+        "entry_id": boundary["id"],
+        "status": "replayed",
+        "resolved_keys": moved_keys,
+        "resolutions": [{"status": "exact", "observed_key": moved_keys[0]}],
+    }
     working = tmp_path / "working.yaml"
     delta = tmp_path / "one.delta.yaml"
     output = tmp_path / "output.yaml"
     write_corpus_atomic(working, base)
     write_delta_atomic(delta, make_delta(
         base,
-        [],
+        [replay_row],
         [record],
         provenance=_shard_delta_provenance(0, shard_count=2),
     ))
@@ -4213,10 +4265,16 @@ def test_unsharded_audit_uses_publish_history_guard_for_boundary(tmp_path) -> No
     )
     boundary["not_found_runs"] = 3
     base = dict(empty_corpus(), entries=[boundary])
-    records = [{"entry_id": boundary["id"], "status": "not_found"}]
-    rows = [{
-        "recovery_state_search_summary": {"corpus": {"records": records}}
+    moved_keys = key_chain(function="moved_boundary", indices=(3,))
+    replay_row = row(moved_keys, entry=boundary["id"], outcome="success")
+    records = [{
+        "entry_id": boundary["id"],
+        "status": "replayed",
+        "resolved_keys": moved_keys,
+        "resolutions": [{"status": "exact", "observed_key": moved_keys[0]}],
     }]
+    replay_row["recovery_state_search_summary"] = {"corpus": {"records": records}}
+    rows = [replay_row]
     path = tmp_path / "boundary.yaml"
     write_corpus_atomic(path, base)
     original = path.read_bytes()
@@ -4249,6 +4307,7 @@ def test_unsharded_audit_preserves_empty_purpose_point_seed(tmp_path) -> None:
     profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
     search = profile.fault_sweep.phase2_fault.state_search
     search.corpus.retain_not_found_runs = 3
+    search.corpus.error_on_not_found = False
     base = normalize_corpus(dict(empty_corpus(), entries=[{
         "point_ids": ["w[3]"], "purposes": [], "not_found_runs": 3,
     }]))
@@ -4267,15 +4326,14 @@ def test_unsharded_audit_preserves_empty_purpose_point_seed(tmp_path) -> None:
 
     report, error = _finish_chain_corpus(context, profile, rows)
 
-    assert error is not None
-    assert "corpus update refused" in error
-    assert path.read_bytes() == original
-    assert report["refused"] == [{
-        "rule": "protected_purpose_history",
-        "entry_id": seed["id"],
-        "purposes": ["seed"],
-        "reason": "merge would retire or remove a protected corpus chain",
-    }]
+    assert error is None
+    assert report.get("refused") in (None, [])
+    updated = load_corpus(path)
+    assert updated["retired"] == []
+    assert updated["entries"][0]["id"] == seed["id"]
+    assert updated["entries"][0]["purposes"] == ["seed"]
+    assert updated["entries"][0]["not_found_runs"] == 4
+    assert report["summary"]["entries"][0]["protected"] is True
 
 
 def test_unsharded_audit_preserves_passing_history_on_seed_collision(tmp_path) -> None:

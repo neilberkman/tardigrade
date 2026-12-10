@@ -1404,17 +1404,28 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
             entry["not_found_runs"] = int(entry.get("not_found_runs", 0)) + 1
             if stamp_replay_gen > 0:
                 entry["last_replayed_generation"] = stamp_replay_gen
+            is_protected = bool(
+                _SIZE_PROTECTED_PURPOSES.intersection(entry.get("purposes") or ())
+            )
             classification = "not_found"
-            if entry["not_found_runs"] > retain_not_found_runs:
+            detail: Dict[str, Any] = {
+                "entry_id": entry_id_value,
+                "classification": classification,
+                "resolutions": resolutions,
+                "key": record.get("key"),
+            }
+            if is_protected:
+                detail["protected"] = True
+            elif entry["not_found_runs"] > retain_not_found_runs:
                 entry["retired_reason"] = "not_found_for_{}_runs".format(entry["not_found_runs"])
                 entry.pop(_SIZE_PROTECTED, None)
                 entry.pop("last_replayed_generation", None)
                 newly_retired[entry_id_value] = entry
                 del active[entry_id_value]
                 classification = "retired_not_found"
+                detail["classification"] = classification
             classifications[classification] = classifications.get(classification, 0) + 1
-            details.append({"entry_id": entry_id_value, "classification": classification,
-                            "resolutions": resolutions, "key": record.get("key")})
+            details.append(detail)
             continue
         resolved_keys = _completed_replay_keys(
             record, _entry_cut_count(committed_entry)
@@ -1643,10 +1654,40 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
     discovery_rows = [
         row for row in rows if id(row) not in retained_replay_row_ids
     ]
+    revived_from_retired: Dict[str, tuple[Dict[str, Any], str, str]] = {}
     for candidate in discovery_candidates(discovery_rows, expected_outcome):
         previous = active.get(candidate["id"])
         if previous is None:
-            active[candidate["id"]] = candidate
+            retired_prev = retired_history.get(candidate["id"])
+            if retired_prev is not None:
+                revived = copy.deepcopy(candidate)
+                _merge_candidate(revived, retired_prev)
+                for field in _RETIREMENT_FIELDS:
+                    revived.pop(field, None)
+                revived["not_found_runs"] = 0
+                prev_ever_passed = bool(retired_prev.get("ever_passed"))
+                cand_outcome = str(candidate.get("last_outcome") or "")
+                cand_signature = candidate.get("signature")
+                revived["ever_passed"] = prev_ever_passed or (cand_outcome == "pass")
+                if cand_outcome == "fail":
+                    revived["pass_streak"] = 0
+                    revived["failure_streak"] = int(retired_prev.get("failure_streak", 0)) + 1
+                elif cand_outcome == "pass":
+                    revived["failure_streak"] = 0
+                    revived["pass_streak"] = max(int(retired_prev.get("pass_streak", 0)), 1)
+                classification = replay_classification(
+                    retired_prev, cand_outcome, cand_signature
+                )
+                if prev_ever_passed and cand_outcome == "fail":
+                    revived[_SIZE_PROTECTED] = True
+                revived_from_retired[revived["id"]] = (
+                    retired_prev,
+                    classification,
+                    cand_outcome,
+                )
+                active[revived["id"]] = revived
+            else:
+                active[candidate["id"]] = candidate
         else:
             _merge_candidate(previous, candidate)
 
@@ -1730,6 +1771,19 @@ def update_corpus(corpus: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
             break
         keep.append(entry)
     kept_ids = {entry["id"] for entry in keep}
+    for entry in keep:
+        revived_info = revived_from_retired.get(entry["id"])
+        if revived_info is not None:
+            retired_prev, classification, cand_outcome = revived_info
+            entry["last_classification"] = classification
+            classifications[classification] = classifications.get(classification, 0) + 1
+            details.append({
+                "entry_id": entry["id"],
+                "classification": classification,
+                "previous_outcome": retired_prev.get("last_outcome"),
+                "current_outcome": cand_outcome,
+                "revived_from_retired": True,
+            })
     for entry in values:
         if entry["id"] not in kept_ids:
             dropped = copy.deepcopy(entry)
