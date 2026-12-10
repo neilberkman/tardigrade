@@ -45,6 +45,15 @@
         "additionalProperties": true
       }
     },
+    "group_size_refreshed": {
+      "type": "array",
+      "description": "Entries whose group_size_hint was refreshed by a group_size-only replay ({entry_id, cuts: [{cut_index, old_group_size, new_group_size}]}).",
+      "x-stability": "stable",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
     "rekeyed_seeds": {
       "type": "array",
       "description": "Seed entries resolved to firmware-keyed chains.",
@@ -77,13 +86,21 @@
           },
           "reason": {
             "type": "string",
-            "description": "Canonical retirement reason.",
+            "description": "Canonical retirement reason, or not_found_for_N_runs where N counts the consecutive not-found replays.",
             "x-stability": "stable",
-            "enum": [
-              "corpus_size_limit",
-              "displaced_by_failure",
-              "superseded",
-              "removed_by_merge"
+            "anyOf": [
+              {
+                "enum": [
+                  "corpus_size_limit",
+                  "displaced_by_failure",
+                  "superseded",
+                  "removed_by_merge"
+                ]
+              },
+              {
+                "type": "string",
+                "pattern": "^not_found_for_[0-9]+_runs$"
+              }
             ]
           },
           "purposes": {
@@ -311,22 +328,6 @@
       "description": "Detailed inner merge update counters and per-entry classifications.",
       "x-stability": "diagnostic",
       "additionalProperties": true
-    },
-    "working_path": {
-      "type": [
-        "string",
-        "null"
-      ],
-      "description": "Working corpus path when recorded.",
-      "x-stability": "diagnostic"
-    },
-    "output_path": {
-      "type": [
-        "string",
-        "null"
-      ],
-      "description": "Published corpus output path when recorded.",
-      "x-stability": "diagnostic"
     }
   }
 }

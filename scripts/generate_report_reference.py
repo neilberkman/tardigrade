@@ -45,9 +45,16 @@ def _format_type(prop: Mapping[str, Any]) -> str:
 
 def _format_enum(prop: Mapping[str, Any]) -> str:
     enum_vals = prop.get("enum")
+    patterns: List[str] = []
     if not isinstance(enum_vals, list):
-        return "—"
+        # A value may instead be one of several alternatives: fixed codes or a pattern.
+        alternatives = [alt for alt in prop.get("anyOf") or () if isinstance(alt, Mapping)]
+        enum_vals = [value for alt in alternatives for value in alt.get("enum") or ()]
+        patterns = [str(alt["pattern"]) for alt in alternatives if alt.get("pattern")]
+        if not enum_vals and not patterns:
+            return "—"
     rendered = [f"`{json.dumps(v)}`" if v is None or isinstance(v, bool) else f"`{v}`" for v in enum_vals]
+    rendered.extend(f"pattern `{pattern}`" for pattern in patterns)
     return ", ".join(rendered)
 
 
@@ -312,8 +319,15 @@ def render_report_reference(schemas: Mapping[str, Mapping[str, Any]]) -> str:
     lines.extend(
         _render_properties_table(
             "Corpus `entries[]` and `retired[]` item",
-            "Fields stored on active entries and retired history entries (`retired_reason` and `superseded_by` apply to `retired[]`).",
+            "Fields stored on active entries and retired history entries (`retired_reason`, `superseded_by`, `supersession_reason`, `supersession_forced`, and `displaced_by` are written on `retired[]` entries). The loader refuses any other field.",
             corpus["properties"]["retired"]["items"],
+        )
+    )
+    lines.extend(
+        _render_properties_table(
+            "Corpus entry `keys[]` item",
+            "Cut key for one persistent operation of a chain. The loader refuses any other field.",
+            corpus["properties"]["retired"]["items"]["properties"]["keys"]["items"],
         )
     )
 

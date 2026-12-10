@@ -105,6 +105,26 @@ RETIREMENT_REASONS = (
     "removed_by_merge",
 )
 
+# A not-found retirement names the entry's consecutive not-found run count in
+# its reason, so it is matched by this pattern instead of being enumerated.
+NOT_FOUND_RETIREMENT_REASON_PATTERN = r"^not_found_for_[0-9]+_runs$"
+
+# Fields the loader accepts at the top level of a corpus file, on an active or
+# retired entry, and on a cut key. The corpus JSON Schema declares the same
+# fields.
+CORPUS_FIELDS = ("schema_version", "entries", "retired", "replay_generation")
+ENTRY_FIELDS = (
+    "id", "keys", "point_ids", "signature", "signature_version",
+    "state_identity", "purposes",
+    "last_outcome", "last_classification", "last_resolution", "not_found_runs",
+    "ever_passed", "pass_streak", "failure_streak", "retired_reason",
+    "coverage_signature", "seed_ids", "superseded_by",
+    "supersession_reason", "supersession_forced", "displaced_by",
+    "last_replayed_generation",
+)
+KEY_IDENTITY_FIELDS = ("kind", "function", "call_chain", "target", "occurrence")
+KEY_HINT_FIELDS = ("index_hint", "group_size_hint", "call_chain_occurrence_hint")
+
 CORPUS_PROTECTED_BREAKDOWN_KEYS = (
     "boundaries",
     "seeds",
@@ -313,12 +333,11 @@ def _validate_key(
 ) -> Dict[str, Any]:
     if not isinstance(key, dict):
         raise ChainCorpusError(context + " must be a mapping")
-    required = {"kind", "function", "call_chain", "target", "occurrence"}
-    optional = {"group_size_hint", "call_chain_occurrence_hint"}
+    required = set(KEY_IDENTITY_FIELDS)
+    optional = set(KEY_HINT_FIELDS)
     if require_index_hint:
         required.add("index_hint")
-    else:
-        optional.add("index_hint")
+        optional.discard("index_hint")
     missing = sorted(required - set(key))
     unknown = sorted(set(key) - required - optional)
     if missing or unknown:
@@ -360,16 +379,7 @@ def _validate_key(
 def _normalize_entry(raw: Any, context: str) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         raise ChainCorpusError(context + " must be a mapping")
-    allowed = {
-        "id", "keys", "point_ids", "signature", "signature_version",
-        "state_identity", "purposes",
-        "last_outcome", "last_classification", "last_resolution", "not_found_runs",
-        "ever_passed", "pass_streak", "failure_streak", "retired_reason",
-        "coverage_signature", "seed_ids", "superseded_by",
-        "supersession_reason", "supersession_forced", "displaced_by",
-        "last_replayed_generation",
-    }
-    unknown = sorted(set(raw) - allowed)
+    unknown = sorted(set(raw) - set(ENTRY_FIELDS))
     if unknown:
         raise ChainCorpusError(context + " has unknown keys: " + ", ".join(unknown))
     keys = raw.get("keys")
@@ -588,9 +598,7 @@ def normalize_corpus(raw: Any) -> Dict[str, Any]:
         return empty_corpus()
     if not isinstance(raw, dict):
         raise ChainCorpusError("chain corpus must be a mapping")
-    unknown = sorted(
-        set(raw) - {"schema_version", "entries", "retired", "replay_generation"}
-    )
+    unknown = sorted(set(raw) - set(CORPUS_FIELDS))
     if unknown:
         raise ChainCorpusError("chain corpus has unknown keys: " + ", ".join(unknown))
     if raw.get("schema_version") != SCHEMA_VERSION:

@@ -440,9 +440,13 @@ and its `reason` (`SKIPPED_SIBLING_REASONS`: `audit_not_passed`,
 `shard_count_mismatch`, `filename_shard_mismatch`, `invalid_delta`, or
 `duplicate_shard_index`).
 
-Retirement reasons (`RETIREMENT_REASONS`) reported in `retired[].reason` and
-stdout lines are `corpus_size_limit`, `displaced_by_failure`, `superseded`,
-`not_found_for_<N>_runs`, and `removed_by_merge`.
+Retirement reasons reported in `retired[].reason`, in a retired entry's
+`retired_reason`, and in stdout lines are the fixed codes in
+`RETIREMENT_REASONS` (`corpus_size_limit`, `displaced_by_failure`,
+`superseded`, and `removed_by_merge`) and `not_found_for_<N>_runs`, where
+`<N>` is the entry's count of consecutive not-found replays
+(`NOT_FOUND_RETIREMENT_REASON_PATTERN`). The corpus and corpus-summary schemas
+accept no other reason.
 
 Refusal rules (`CORPUS_REFUSAL_RULES` in `scripts/chain_corpus.py`) recorded in
 `refused[].rule` across `corpus merge`, `corpus publish-shard`, `corpus supersede`,

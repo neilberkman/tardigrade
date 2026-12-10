@@ -25,9 +25,9 @@
       "x-stability": "stable",
       "items": {
         "type": "object",
-        "description": "Active recovery-chain corpus entry.",
+        "description": "Recovery-chain corpus entry (active under entries, retired history under retired).",
         "x-stability": "stable",
-        "additionalProperties": true,
+        "additionalProperties": false,
         "required": [
           "id"
         ],
@@ -45,7 +45,101 @@
               "type": "object",
               "description": "Firmware-anchored cut key identifying one persistent operation in a recovery chain.",
               "x-stability": "stable",
-              "additionalProperties": true
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "function",
+                "call_chain",
+                "target",
+                "occurrence",
+                "index_hint"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "description": "Persistent operation kind.",
+                  "x-stability": "stable",
+                  "enum": [
+                    "write",
+                    "erase"
+                  ]
+                },
+                "function": {
+                  "type": "string",
+                  "description": "DWARF function that performed the operation.",
+                  "x-stability": "stable",
+                  "minLength": 1
+                },
+                "call_chain": {
+                  "type": "array",
+                  "description": "Functions calling that function, nearest caller first.",
+                  "x-stability": "stable",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "target": {
+                  "type": "object",
+                  "description": "Operation target: an absolute address, or a named range and the offset within it.",
+                  "x-stability": "stable",
+                  "oneOf": [
+                    {
+                      "required": [
+                        "address"
+                      ],
+                      "properties": {
+                        "address": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      },
+                      "additionalProperties": false
+                    },
+                    {
+                      "required": [
+                        "range",
+                        "offset"
+                      ],
+                      "properties": {
+                        "range": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "offset": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  ]
+                },
+                "occurrence": {
+                  "type": "integer",
+                  "description": "1-based occurrence among the boot trace's operations with the same kind, function, and target.",
+                  "x-stability": "stable",
+                  "minimum": 1
+                },
+                "index_hint": {
+                  "type": "integer",
+                  "description": "Operation index when the key was recorded (a hint, not part of the chain ID).",
+                  "x-stability": "stable",
+                  "minimum": 0
+                },
+                "group_size_hint": {
+                  "type": "integer",
+                  "description": "Number of operations with the same kind, function, and target when the key was recorded (a hint, not part of the chain ID).",
+                  "x-stability": "stable",
+                  "minimum": 1
+                },
+                "call_chain_occurrence_hint": {
+                  "type": "integer",
+                  "description": "1-based occurrence among those operations that also share the call chain, when the key was recorded (a hint, not part of the chain ID).",
+                  "x-stability": "stable",
+                  "minimum": 1
+                }
+              }
             }
           },
           "point_ids": {
@@ -83,6 +177,18 @@
             "description": "True once this chain has passed on a replay (monotonically protected).",
             "x-stability": "stable"
           },
+          "pass_streak": {
+            "type": "integer",
+            "description": "Consecutive replays that passed.",
+            "x-stability": "stable",
+            "minimum": 0
+          },
+          "failure_streak": {
+            "type": "integer",
+            "description": "Consecutive replays that failed.",
+            "x-stability": "stable",
+            "minimum": 0
+          },
           "signature": {
             "type": [
               "object",
@@ -93,13 +199,26 @@
             "additionalProperties": true
           },
           "signature_version": {
-            "type": [
-              "integer",
-              "null"
-            ],
+            "type": "integer",
             "description": "Signature derivation version used when recording signature (omitted on legacy v1 entries).",
             "x-stability": "stable",
             "minimum": 1
+          },
+          "state_identity": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Identity of the persistent state the chain reached when its signature was recorded.",
+            "x-stability": "stable"
+          },
+          "coverage_signature": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Digest of the recovery coverage the chain first reached.",
+            "x-stability": "diagnostic"
           },
           "last_outcome": {
             "type": [
@@ -140,54 +259,54 @@
               "additionalProperties": true
             }
           },
-          "last_seen": {
-            "type": [
-              "string",
-              "integer",
-              "null"
-            ],
-            "description": "Timestamp or revision marker when last observed.",
-            "x-stability": "diagnostic"
+          "last_replayed_generation": {
+            "type": "integer",
+            "description": "Corpus replay_generation in which this entry was last replayed (absent until a capped replay).",
+            "x-stability": "diagnostic",
+            "minimum": 0
           },
-          "first_seen": {
-            "type": [
-              "string",
-              "integer",
-              "null"
-            ],
-            "description": "Timestamp or revision marker when first observed.",
-            "x-stability": "diagnostic"
-          },
-          "last_replay_status": {
+          "retired_reason": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Status of the latest replay attempt.",
+            "description": "Reason this entry was moved to retired: a canonical reason, or not_found_for_N_runs where N counts the consecutive not-found replays.",
+            "x-stability": "stable",
+            "anyOf": [
+              {
+                "enum": [
+                  "corpus_size_limit",
+                  "displaced_by_failure",
+                  "superseded",
+                  "removed_by_merge",
+                  null
+                ]
+              },
+              {
+                "type": "string",
+                "pattern": "^not_found_for_[0-9]+_runs$"
+              }
+            ]
+          },
+          "superseded_by": {
+            "type": "string",
+            "description": "Successor entry ID when retired_reason is superseded.",
+            "x-stability": "stable"
+          },
+          "supersession_reason": {
+            "type": "string",
+            "description": "Auditable reason given to corpus supersede.",
+            "x-stability": "stable"
+          },
+          "supersession_forced": {
+            "type": "boolean",
+            "description": "True when corpus supersede --force was used.",
+            "x-stability": "stable"
+          },
+          "displaced_by": {
+            "type": "string",
+            "description": "Entry ID that displaced this entry.",
             "x-stability": "diagnostic"
-          },
-          "last_point_ids": {
-            "type": "array",
-            "description": "Point IDs resolved during the latest replay.",
-            "x-stability": "diagnostic",
-            "items": {
-              "type": "string"
-            }
-          },
-          "history": {
-            "type": "array",
-            "description": "Historical replay/update notes.",
-            "x-stability": "diagnostic",
-            "items": {
-              "type": "object",
-              "additionalProperties": true
-            }
-          },
-          "metadata": {
-            "type": "object",
-            "description": "Optional user/tool metadata.",
-            "x-stability": "diagnostic",
-            "additionalProperties": true
           }
         }
       }
@@ -198,9 +317,9 @@
       "x-stability": "stable",
       "items": {
         "type": "object",
-        "description": "Retired recovery-chain corpus entry preserved for audit history.",
+        "description": "Recovery-chain corpus entry (active under entries, retired history under retired).",
         "x-stability": "stable",
-        "additionalProperties": true,
+        "additionalProperties": false,
         "required": [
           "id"
         ],
@@ -218,7 +337,101 @@
               "type": "object",
               "description": "Firmware-anchored cut key identifying one persistent operation in a recovery chain.",
               "x-stability": "stable",
-              "additionalProperties": true
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "function",
+                "call_chain",
+                "target",
+                "occurrence",
+                "index_hint"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "description": "Persistent operation kind.",
+                  "x-stability": "stable",
+                  "enum": [
+                    "write",
+                    "erase"
+                  ]
+                },
+                "function": {
+                  "type": "string",
+                  "description": "DWARF function that performed the operation.",
+                  "x-stability": "stable",
+                  "minLength": 1
+                },
+                "call_chain": {
+                  "type": "array",
+                  "description": "Functions calling that function, nearest caller first.",
+                  "x-stability": "stable",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "target": {
+                  "type": "object",
+                  "description": "Operation target: an absolute address, or a named range and the offset within it.",
+                  "x-stability": "stable",
+                  "oneOf": [
+                    {
+                      "required": [
+                        "address"
+                      ],
+                      "properties": {
+                        "address": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      },
+                      "additionalProperties": false
+                    },
+                    {
+                      "required": [
+                        "range",
+                        "offset"
+                      ],
+                      "properties": {
+                        "range": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "offset": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  ]
+                },
+                "occurrence": {
+                  "type": "integer",
+                  "description": "1-based occurrence among the boot trace's operations with the same kind, function, and target.",
+                  "x-stability": "stable",
+                  "minimum": 1
+                },
+                "index_hint": {
+                  "type": "integer",
+                  "description": "Operation index when the key was recorded (a hint, not part of the chain ID).",
+                  "x-stability": "stable",
+                  "minimum": 0
+                },
+                "group_size_hint": {
+                  "type": "integer",
+                  "description": "Number of operations with the same kind, function, and target when the key was recorded (a hint, not part of the chain ID).",
+                  "x-stability": "stable",
+                  "minimum": 1
+                },
+                "call_chain_occurrence_hint": {
+                  "type": "integer",
+                  "description": "1-based occurrence among those operations that also share the call chain, when the key was recorded (a hint, not part of the chain ID).",
+                  "x-stability": "stable",
+                  "minimum": 1
+                }
+              }
             }
           },
           "point_ids": {
@@ -256,6 +469,18 @@
             "description": "True once this chain has passed on a replay (monotonically protected).",
             "x-stability": "stable"
           },
+          "pass_streak": {
+            "type": "integer",
+            "description": "Consecutive replays that passed.",
+            "x-stability": "stable",
+            "minimum": 0
+          },
+          "failure_streak": {
+            "type": "integer",
+            "description": "Consecutive replays that failed.",
+            "x-stability": "stable",
+            "minimum": 0
+          },
           "signature": {
             "type": [
               "object",
@@ -266,13 +491,26 @@
             "additionalProperties": true
           },
           "signature_version": {
-            "type": [
-              "integer",
-              "null"
-            ],
+            "type": "integer",
             "description": "Signature derivation version used when recording signature (omitted on legacy v1 entries).",
             "x-stability": "stable",
             "minimum": 1
+          },
+          "state_identity": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Identity of the persistent state the chain reached when its signature was recorded.",
+            "x-stability": "stable"
+          },
+          "coverage_signature": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Digest of the recovery coverage the chain first reached.",
+            "x-stability": "diagnostic"
           },
           "last_outcome": {
             "type": [
@@ -313,83 +551,42 @@
               "additionalProperties": true
             }
           },
-          "last_seen": {
-            "type": [
-              "string",
-              "integer",
-              "null"
-            ],
-            "description": "Timestamp or revision marker when last observed.",
-            "x-stability": "diagnostic"
-          },
-          "first_seen": {
-            "type": [
-              "string",
-              "integer",
-              "null"
-            ],
-            "description": "Timestamp or revision marker when first observed.",
-            "x-stability": "diagnostic"
-          },
-          "last_replay_status": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Status of the latest replay attempt.",
-            "x-stability": "diagnostic"
-          },
-          "last_point_ids": {
-            "type": "array",
-            "description": "Point IDs resolved during the latest replay.",
+          "last_replayed_generation": {
+            "type": "integer",
+            "description": "Corpus replay_generation in which this entry was last replayed (absent until a capped replay).",
             "x-stability": "diagnostic",
-            "items": {
-              "type": "string"
-            }
-          },
-          "history": {
-            "type": "array",
-            "description": "Historical replay/update notes.",
-            "x-stability": "diagnostic",
-            "items": {
-              "type": "object",
-              "additionalProperties": true
-            }
-          },
-          "metadata": {
-            "type": "object",
-            "description": "Optional user/tool metadata.",
-            "x-stability": "diagnostic",
-            "additionalProperties": true
+            "minimum": 0
           },
           "retired_reason": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Canonical reason this entry was moved to retired.",
+            "description": "Reason this entry was moved to retired: a canonical reason, or not_found_for_N_runs where N counts the consecutive not-found replays.",
             "x-stability": "stable",
-            "enum": [
-              "corpus_size_limit",
-              "displaced_by_failure",
-              "superseded",
-              "removed_by_merge",
-              null
+            "anyOf": [
+              {
+                "enum": [
+                  "corpus_size_limit",
+                  "displaced_by_failure",
+                  "superseded",
+                  "removed_by_merge",
+                  null
+                ]
+              },
+              {
+                "type": "string",
+                "pattern": "^not_found_for_[0-9]+_runs$"
+              }
             ]
           },
           "superseded_by": {
-            "type": [
-              "string",
-              "null"
-            ],
+            "type": "string",
             "description": "Successor entry ID when retired_reason is superseded.",
             "x-stability": "stable"
           },
           "supersession_reason": {
-            "type": [
-              "string",
-              "null"
-            ],
+            "type": "string",
             "description": "Auditable reason given to corpus supersede.",
             "x-stability": "stable"
           },
@@ -399,15 +596,18 @@
             "x-stability": "stable"
           },
           "displaced_by": {
-            "type": [
-              "string",
-              "null"
-            ],
+            "type": "string",
             "description": "Entry ID that displaced this entry.",
             "x-stability": "diagnostic"
           }
         }
       }
+    },
+    "replay_generation": {
+      "type": "integer",
+      "description": "Number of replay runs counted since a replay limit first deferred entries; entries record the generation they were last replayed in.",
+      "x-stability": "diagnostic",
+      "minimum": 0
     }
   }
 }

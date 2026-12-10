@@ -511,6 +511,7 @@ Written by `tardigrade corpus merge`, `tardigrade corpus publish-shard`, and `ta
 | `added` | array | `stable` | no | — | Entry IDs newly added to the corpus. |
 | `discoveries` | array | `stable` | no | — | Entry IDs discovered by the published delta(s). |
 | `rekeyed` | array | `stable` | no | — | Entries whose canonical IDs changed upon rekeying. |
+| `group_size_refreshed` | array | `stable` | no | — | Entries whose group_size_hint was refreshed by a group_size-only replay ({entry_id, cuts: [{cut_index, old_group_size, new_group_size}]}). |
 | `rekeyed_seeds` | array | `stable` | no | — | Seed entries resolved to firmware-keyed chains. |
 | `retired` | array | `stable` | no | — | Structured objects describing entries retired during this operation. |
 | `retired_ids` | array | `stable` | no | — | Sorted list of retired entry ID strings. |
@@ -522,8 +523,6 @@ Written by `tardigrade corpus merge`, `tardigrade corpus publish-shard`, and `ta
 | `new_in_output` | array | `stable` | no | — | Discovered entry IDs not already present in --output before publication. |
 | `siblings` | array | `diagnostic` | no | — | Per-sibling discovery breakdown emitted by publish-shard --siblings. |
 | `merge_summary` | object \\| null | `diagnostic` | no | — | Detailed inner merge update counters and per-entry classifications. |
-| `working_path` | string \\| null | `diagnostic` | no | — | Working corpus path when recorded. |
-| `output_path` | string \\| null | `diagnostic` | no | — | Published corpus output path when recorded. |
 
 ### Corpus summary `retired[]` item
 
@@ -532,7 +531,7 @@ Structured retirement descriptor in `retired` (corresponding ID strings are in `
 | Field | Type | Stability | Required | Allowed values | Description |
 | --- | --- | --- | :---: | --- | --- |
 | `entry_id` | string | `stable` | yes | — | Retired corpus entry ID. |
-| `reason` | string | `stable` | yes | `corpus_size_limit`, `displaced_by_failure`, `superseded`, `removed_by_merge` | Canonical retirement reason. |
+| `reason` | string | `stable` | yes | `corpus_size_limit`, `displaced_by_failure`, `superseded`, `removed_by_merge`, pattern `^not_found_for_[0-9]+_runs$` | Canonical retirement reason, or not_found_for_N_runs where N counts the consecutive not-found replays. |
 | `purposes` | array | `stable` | no | — | Purposes recorded on the retired entry. |
 | `superseded_by` | string \\| null | `stable` | no | — | Successor entry ID when retired by supersession. |
 | `supersession_reason` | string \\| null | `stable` | no | — | Audit reason supplied to corpus supersede. |
@@ -570,10 +569,11 @@ Top-level structure of a recovery-chain corpus file.
 | `schema_version` | integer | `stable` | yes | `1` | Chain-corpus file format version (currently 1). |
 | `entries` | array | `stable` | yes | — | Active corpus entries replayed by state searches. |
 | `retired` | array | `stable` | yes | — | Retired corpus entries retained for history protection. |
+| `replay_generation` | integer | `diagnostic` | no | — | Number of replay runs counted since a replay limit first deferred entries; entries record the generation they were last replayed in. |
 
 ### Corpus `entries[]` and `retired[]` item
 
-Fields stored on active entries and retired history entries (`retired_reason` and `superseded_by` apply to `retired[]`).
+Fields stored on active entries and retired history entries (`retired_reason`, `superseded_by`, `supersession_reason`, `supersession_forced`, and `displaced_by` are written on `retired[]` entries). The loader refuses any other field.
 
 | Field | Type | Stability | Required | Allowed values | Description |
 | --- | --- | --- | :---: | --- | --- |
@@ -584,19 +584,33 @@ Fields stored on active entries and retired history entries (`retired_reason` an
 | `seed_ids` | array | `stable` | no | — | Original seed IDs resolved into this keyed entry. |
 | `not_found_runs` | integer | `stable` | no | — | Consecutive runs where this chain's keys were not found. |
 | `ever_passed` | boolean | `stable` | no | — | True once this chain has passed on a replay (monotonically protected). |
+| `pass_streak` | integer | `stable` | no | — | Consecutive replays that passed. |
+| `failure_streak` | integer | `stable` | no | — | Consecutive replays that failed. |
 | `signature` | object \\| null | `stable` | no | — | Recorded failure signature (fault_class, boot_outcome, failed_checks, affected_paths). |
-| `signature_version` | integer \\| null | `stable` | no | — | Signature derivation version used when recording signature (omitted on legacy v1 entries). |
+| `signature_version` | integer | `stable` | no | — | Signature derivation version used when recording signature (omitted on legacy v1 entries). |
+| `state_identity` | string \\| null | `stable` | no | — | Identity of the persistent state the chain reached when its signature was recorded. |
+| `coverage_signature` | string \\| null | `diagnostic` | no | — | Digest of the recovery coverage the chain first reached. |
 | `last_outcome` | string \\| null | `stable` | no | — | Last observed effective outcome. |
 | `last_classification` | string \\| null | `stable` | no | `first_replay`, `fails_the_same_way`, `fails_differently`, `now_passes`, `fails_again_after_passing`, `still_passes`, `not_found`, `retired_not_found`, `approximate_replay`, `incomplete_replay`, `new`, `null` | Last corpus classification assigned to this entry. |
 | `last_resolution` | array | `diagnostic` | no | — | Key resolution details from the latest replay. |
-| `last_seen` | string \\| integer \\| null | `diagnostic` | no | — | Timestamp or revision marker when last observed. |
-| `first_seen` | string \\| integer \\| null | `diagnostic` | no | — | Timestamp or revision marker when first observed. |
-| `last_replay_status` | string \\| null | `diagnostic` | no | — | Status of the latest replay attempt. |
-| `last_point_ids` | array | `diagnostic` | no | — | Point IDs resolved during the latest replay. |
-| `history` | array | `diagnostic` | no | — | Historical replay/update notes. |
-| `metadata` | object | `diagnostic` | no | — | Optional user/tool metadata. |
-| `retired_reason` | string \\| null | `stable` | no | `corpus_size_limit`, `displaced_by_failure`, `superseded`, `removed_by_merge`, `null` | Canonical reason this entry was moved to retired. |
-| `superseded_by` | string \\| null | `stable` | no | — | Successor entry ID when retired_reason is superseded. |
-| `supersession_reason` | string \\| null | `stable` | no | — | Auditable reason given to corpus supersede. |
+| `last_replayed_generation` | integer | `diagnostic` | no | — | Corpus replay_generation in which this entry was last replayed (absent until a capped replay). |
+| `retired_reason` | string \\| null | `stable` | no | `corpus_size_limit`, `displaced_by_failure`, `superseded`, `removed_by_merge`, `null`, pattern `^not_found_for_[0-9]+_runs$` | Reason this entry was moved to retired: a canonical reason, or not_found_for_N_runs where N counts the consecutive not-found replays. |
+| `superseded_by` | string | `stable` | no | — | Successor entry ID when retired_reason is superseded. |
+| `supersession_reason` | string | `stable` | no | — | Auditable reason given to corpus supersede. |
 | `supersession_forced` | boolean | `stable` | no | — | True when corpus supersede --force was used. |
-| `displaced_by` | string \\| null | `diagnostic` | no | — | Entry ID that displaced this entry. |
+| `displaced_by` | string | `diagnostic` | no | — | Entry ID that displaced this entry. |
+
+### Corpus entry `keys[]` item
+
+Cut key for one persistent operation of a chain. The loader refuses any other field.
+
+| Field | Type | Stability | Required | Allowed values | Description |
+| --- | --- | --- | :---: | --- | --- |
+| `kind` | string | `stable` | yes | `write`, `erase` | Persistent operation kind. |
+| `function` | string | `stable` | yes | — | DWARF function that performed the operation. |
+| `call_chain` | array | `stable` | yes | — | Functions calling that function, nearest caller first. |
+| `target` | object | `stable` | yes | — | Operation target: an absolute address, or a named range and the offset within it. |
+| `occurrence` | integer | `stable` | yes | — | 1-based occurrence among the boot trace's operations with the same kind, function, and target. |
+| `index_hint` | integer | `stable` | yes | — | Operation index when the key was recorded (a hint, not part of the chain ID). |
+| `group_size_hint` | integer | `stable` | no | — | Number of operations with the same kind, function, and target when the key was recorded (a hint, not part of the chain ID). |
+| `call_chain_occurrence_hint` | integer | `stable` | no | — | 1-based occurrence among those operations that also share the call chain, when the key was recorded (a hint, not part of the chain ID). |

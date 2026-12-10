@@ -580,6 +580,15 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- `schemas/corpus.schema.json` now accepts on corpus entries and cut keys only
+  the fields the loader accepts (`ENTRY_FIELDS`, `KEY_IDENTITY_FIELDS`, and
+  `KEY_HINT_FIELDS` in `scripts/chain_corpus.py`). It no longer declares the
+  entry fields `history`, `metadata`, `first_seen`, `last_seen`,
+  `last_point_ids`, and `last_replay_status`, which the loader refuses as
+  unknown keys, and it declares `state_identity`, `coverage_signature`,
+  `pass_streak`, `failure_streak`, and `last_replayed_generation`, which the
+  tool writes. `schemas/corpus-summary.schema.json` no longer declares
+  top-level `working_path` and `output_path`, which no command writes.
 - `tardigrade corpus merge` (`tardigrade/cli.py`) now replaces the output
   corpus before it writes `--summary`, matching `corpus publish-shard`. A
   failed output write used to leave a `status: "published"` summary that
@@ -1331,6 +1340,16 @@ or a `Changelog: none` line in the PR description or commit message).
   profiles were refused with `slot ... lies outside every memory region` since
   the check was added. Slots beyond every registered peripheral are still
   refused.
+- Aligned `schemas/corpus.schema.json` and `schemas/corpus-summary.schema.json`
+  (`scripts/report_schema.py`, `docs/report-fields.md`) with what
+  `scripts/chain_corpus.py` writes and loads. The corpus schema now declares
+  top-level `replay_generation` (written after a capped replay) and accepts
+  the `not_found_for_<N>_runs` retirement reason
+  (`NOT_FOUND_RETIREMENT_REASON_PATTERN`); the summary schema declares
+  `group_size_refreshed`, which every `publish-shard` / `corpus merge` summary
+  carries, and accepts the same retirement reason. Corpora and summaries the
+  tool wrote in those cases were rejected by
+  `scripts/check_report_formats.py --corpus` / `--corpus-summary`.
 - Declared every field the audit writes under `summary.chain_corpus` in
   `schemas/audit-report.schema.json` (`scripts/report_schema.py`,
   `docs/report-fields.md`): `configured`, `plan_only`, `replay_boots`,
