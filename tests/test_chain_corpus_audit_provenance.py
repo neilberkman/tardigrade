@@ -396,14 +396,20 @@ def test_new_shard_run_owns_all_later_delta_transitions(tmp_path):
 
 _MODEL_FRAMES = ("write_image", "boot_go")
 _MODEL_CALIBRATION_WRITES = ((0, 1), (0, 2))
-# The state the model device reaches two recovery cuts after its first cut.
-# Both shards of a two-shard search boot it.
-_MODEL_DEEP_STATE = 20
-# A state one recovery cut after the first, which only shard 1 of two boots.
-_MODEL_SHARD_1_STATE = 5
 # The state left by a cut at the first calibration write, which
 # _model_corpus_entry(0) records.
 _MODEL_ENTRY_STATE = 1
+# The state left by a cut at the second calibration write.  Both shards of a
+# two-shard search boot it, also under _BOUNDED_SEARCH.
+_MODEL_SECOND_CUT_STATE = 2
+# A state one recovery cut after the first, which only shard 1 of two boots.
+_MODEL_SHARD_1_STATE = 5
+# The state the model device reaches two recovery cuts after its first cut.
+# Both shards boot it.
+_MODEL_DEEP_STATE = 20
+# A new-state bound the model's search reaches before it has explored
+# every state.
+_BOUNDED_SEARCH = {"max_new_states": 3}
 
 
 def _model_trace(values):
@@ -576,6 +582,7 @@ def _run_model_audit(
     failing_states=(),
     wall_time_after_boots=None,
     sweep_error=None,
+    control_signals=None,
 ):
     """Run one audit of the model and return its exit status."""
     trace_csv = tmp_path / "trace.csv"
@@ -619,7 +626,11 @@ def _run_model_audit(
                     "boot_outcome": "success",
                     "boot_slot": "exec",
                     "fault_class": "recovered",
-                    "signals": {},
+                    "signals": (
+                        {"expectations_met": True}
+                        if control_signals is None
+                        else dict(control_signals)
+                    ),
                 }
             )
         return rows
@@ -1288,3 +1299,286 @@ def test_delta_status_is_failed_unless_every_cause_is_a_sweep_finding(
         "unclassified_findings",
         "complete_search_unclassified_findings",
     }
+
+
+def _bound_cause_fields(report):
+    return [
+        (cause["id"], cause.get("kind"), cause.get("stopped_reason"))
+        for cause in report["summary"]["verdict_causes"]
+    ]
+
+
+def _run_bounded_shards(tmp_path, monkeypatch, profile_for, *, flags=(), **model):
+    """Audit both shards of a search that stops at its new-state bound."""
+    reports = []
+    for shard_index in range(2):
+        report_path = tmp_path / f"shard-{shard_index}.json"
+        assert _run_model_audit(
+            tmp_path,
+            monkeypatch,
+            profile_for(shard_index),
+            report_path,
+            flags=("--no-assert-verdict", *flags),
+            **model,
+        ) == 0
+        reports.append(_read_json(report_path))
+    return reports
+
+
+def test_search_stopped_at_its_new_state_bound_publishes_only_when_allowed(
+    tmp_path, monkeypatch
+):
+    entry = _model_corpus_entry()
+    output_path, profile_for = _model_campaign(
+        tmp_path, entries=[entry], search=_BOUNDED_SEARCH
+    )
+    reports = _run_bounded_shards(
+        tmp_path, monkeypatch, profile_for, flags=("--fail-on-unclassified-findings",)
+    )
+
+    delta_paths = [_shard_delta_path(output_path, index) for index in range(2)]
+    for shard_index, report in enumerate(reports):
+        assert _bound_cause_fields(report) == [
+            ("coverage_incomplete", "stopped", "max_new_states")
+        ]
+        delta = load_delta(delta_paths[shard_index])
+        assert delta["provenance"]["audit"] == {
+            "status": "failed_search_bound",
+            "report_sha256": hashlib.sha256(
+                (tmp_path / f"shard-{shard_index}.json").read_bytes()
+            ).hexdigest(),
+            "delta_sha256": delta_payload_sha256(delta),
+        }
+    profile_path = profile_for(0)
+
+    status, summary = _publish(tmp_path, "merge", delta_paths, profile_path)
+    assert status == 1
+    assert [
+        (item["rule"], item["delta"], item["audit_status"])
+        for item in summary["refused"]
+    ] == [
+        ("audit_search_bound", 0, "failed_search_bound"),
+        ("audit_search_bound", 1, "failed_search_bound"),
+    ]
+    assert not output_path.exists()
+
+    status, summary = _publish(
+        tmp_path, "merge", delta_paths, profile_path, "--allow-bounded-search"
+    )
+    assert status == 0
+    assert summary["status"] == "published"
+    published = {item["id"]: item for item in load_corpus(output_path)["entries"]}
+    assert summary["discoveries"] and set(summary["discoveries"]) < set(published)
+    # As for a failed_findings shard, the replay update is not applied.
+    assert published[entry["id"]]["pass_streak"] == 1
+    output_path.unlink()
+
+    # The replay shard alone, and with its sibling gathered.
+    status, summary = _publish(tmp_path, "publish-shard", delta_paths[:1], profile_path)
+    assert status == 1
+    assert [item["rule"] for item in summary["refused"]] == ["audit_search_bound"]
+    status, summary = _publish(
+        tmp_path, "publish-shard", delta_paths[:1], profile_path, "--siblings"
+    )
+    assert status == 1
+    assert [item["rule"] for item in summary["refused"]] == ["audit_search_bound"]
+    assert [item["reason"] for item in summary["skipped_siblings"]] == [
+        "audit_not_passed"
+    ]
+    assert not output_path.exists()
+    status, summary = _publish(
+        tmp_path,
+        "publish-shard",
+        delta_paths[:1],
+        profile_path,
+        "--siblings",
+        "--allow-bounded-search",
+    )
+    assert status == 0
+    assert summary["skipped_siblings"] == []
+    assert [item["shard_index"] for item in summary["siblings"]] == [0, 1]
+    assert output_path.exists()
+
+    # The exploration-only shard is validated under the same rule.
+    status, summary = _publish(tmp_path, "publish-shard", delta_paths[1:], profile_path)
+    assert status == 1
+    assert [item["rule"] for item in summary["refused"]] == ["audit_search_bound"]
+    status, summary = _publish(
+        tmp_path,
+        "publish-shard",
+        delta_paths[1:],
+        profile_path,
+        "--allow-bounded-search",
+    )
+    assert status == 0
+    assert summary["status"] == "validated_exploration_shard"
+
+
+@pytest.mark.parametrize(
+    "flags, accompanying",
+    [
+        ((), ["sweep_findings"]),
+        (
+            ("--fail-on-unclassified-findings",),
+            ["sweep_findings", "unclassified_findings"],
+        ),
+    ],
+    ids=["findings", "unclassified_findings_policy"],
+)
+def test_bounded_search_with_findings_records_the_bound_and_publishes_them(
+    tmp_path, monkeypatch, flags, accompanying
+):
+    output_path, profile_for = _model_campaign(
+        tmp_path, entries=[_model_corpus_entry()], search=_BOUNDED_SEARCH
+    )
+    reports = _run_bounded_shards(
+        tmp_path,
+        monkeypatch,
+        profile_for,
+        flags=flags,
+        failing_states={_MODEL_SECOND_CUT_STATE},
+    )
+
+    for shard_index, report in enumerate(reports):
+        # The bound decides the verdict; the findings are listed after it.
+        assert _cause_ids(report) == ["coverage_incomplete", *accompanying]
+        assert report["verdict"].startswith(
+            "FAIL \u2014 campaign result coverage is incomplete"
+        )
+        assert _delta_audit(output_path, shard_index)["status"] == (
+            "failed_search_bound"
+        )
+
+    delta_paths = [_shard_delta_path(output_path, index) for index in range(2)]
+    status, summary = _publish(
+        tmp_path, "merge", delta_paths, profile_for(0), "--allow-bounded-search"
+    )
+
+    assert status == 0
+    failures = _failure_entries(output_path)
+    assert len(failures) == 1 and failures[0]["last_outcome"] == "fail"
+    assert failures[0]["id"] in summary["discoveries"]
+
+
+@pytest.mark.parametrize(
+    "campaign, flags, model, cause_ids, stderr_note",
+    [
+        pytest.param(
+            {},
+            ("--require-complete-state-search",),
+            {},
+            ["coverage_incomplete", "complete_state_search_policy"],
+            None,
+            id="complete_search_required",
+        ),
+        pytest.param(
+            {"expect": {"should_find_issues": True}},
+            (),
+            {},
+            ["coverage_incomplete", "expected_findings_missing"],
+            None,
+            id="expected_findings_missing",
+        ),
+        pytest.param(
+            {},
+            (),
+            {"control_signals": {}},
+            ["coverage_incomplete"],
+            "runtime_sweep.control.signals must be an object",
+            id="control_expectations_not_reported",
+        ),
+    ],
+)
+def test_bounded_search_with_another_failing_source_stays_failed(
+    tmp_path, monkeypatch, capsys, campaign, flags, model, cause_ids, stderr_note
+):
+    output_path, profile_for = _model_campaign(
+        tmp_path,
+        entries=[_model_corpus_entry()],
+        search=_BOUNDED_SEARCH,
+        **campaign,
+    )
+    reports = _run_bounded_shards(
+        tmp_path, monkeypatch, profile_for, flags=flags, **model
+    )
+    stderr = capsys.readouterr().err
+
+    for shard_index, report in enumerate(reports):
+        assert _cause_ids(report) == cause_ids
+        assert _delta_audit(output_path, shard_index) == {
+            "status": "failed",
+            "report_sha256": hashlib.sha256(
+                (tmp_path / f"shard-{shard_index}.json").read_bytes()
+            ).hexdigest(),
+        }
+    if stderr_note is None:
+        assert "Chain corpus shard delta stays failed" not in stderr
+    else:
+        assert (
+            "Chain corpus shard delta stays failed: the state search stopped at "
+            "max_new_states, and " + stderr_note
+        ) in stderr
+
+    delta_paths = [_shard_delta_path(output_path, index) for index in range(2)]
+    status, summary = _publish(
+        tmp_path, "merge", delta_paths, profile_for(0), "--allow-bounded-search"
+    )
+
+    assert status == 1
+    assert [item["rule"] for item in summary["refused"]] == [
+        "audit_failed",
+        "audit_failed",
+    ]
+    assert not output_path.exists()
+
+
+def test_bounded_search_status_needs_evidence_that_is_incomplete_only_by_the_bound(
+    tmp_path, monkeypatch
+):
+    from audit_bootloader import _chain_corpus_delta_audit_status
+    from audit_report import require_clean_bounded_state_search_evidence
+
+    _output_path, profile_for = _model_campaign(
+        tmp_path, entries=[_model_corpus_entry()], search=_BOUNDED_SEARCH
+    )
+    report_path = tmp_path / "shard-0.json"
+    _run_model_audit(
+        tmp_path,
+        monkeypatch,
+        profile_for(0),
+        report_path,
+        flags=("--no-assert-verdict",),
+    )
+    assert _chain_corpus_delta_audit_status(_read_json(report_path)["summary"]) == (
+        "failed_search_bound"
+    )
+
+    def spoil_cross_check(runtime):
+        runtime["recovery_state_search"]["cross_checks_passed"] -= 1
+
+    def spoil_result(runtime):
+        runtime["campaign_integrity"]["incomplete"] = 1
+
+    def spoil_skip_reason(runtime):
+        kinds = runtime["point_counts"]["kinds"]
+        skipped = next(item for item in kinds.values() if item["skipped"])
+        skipped["skip_reasons"] = {"max_wall_time_s": skipped["skipped"]}
+
+    def spoil_wall_time(runtime):
+        runtime["recovery_state_search"]["states_excluded_by_wall_time"] = 1
+
+    def spoil_control(runtime):
+        runtime["control"]["effective_outcome"] = "hard_fault"
+
+    for spoil, message in (
+        (spoil_cross_check, "cross-checks must pass"),
+        (spoil_result, "campaign_integrity.incomplete must be zero"),
+        (spoil_skip_reason, "must skip only max_new_states"),
+        (spoil_wall_time, "states_excluded_by_wall_time must be zero"),
+        (spoil_control, "control.effective_outcome must be success"),
+    ):
+        summary = _read_json(report_path)["summary"]
+        spoil(summary["runtime_sweep"])
+        with pytest.raises(ValueError, match=message):
+            require_clean_bounded_state_search_evidence(summary["runtime_sweep"])
+        assert _chain_corpus_delta_audit_status(summary) == "failed", message

@@ -91,6 +91,23 @@ DEFERRED_REPLAY_REASONS = (
 # entry's last cut was cut off by the per-boot point budget.
 POINT_BUDGET_REPLAY_REASON = "point_budget_exceeded"
 
+# ``provenance.audit.status`` of a shard delta.  ``pending`` is the marker an
+# audit writes when it claims the delta; the others are the result it records.
+DELTA_AUDIT_STATUSES = (
+    "pending",
+    "failed",
+    "failed_findings",
+    "failed_search_bound",
+    "passed",
+)
+# Results recorded with ``delta_sha256`` over the completed delta.
+SIGNED_DELTA_AUDIT_STATUSES = ("passed", "failed_findings", "failed_search_bound")
+# Results whose delta contributes its exploration discoveries and no replay
+# update: the shard's verdict was not a PASS.
+DISCOVERIES_ONLY_DELTA_AUDIT_STATUSES = ("failed_findings", "failed_search_bound")
+# Published only when the caller allows bounded searches.
+BOUNDED_SEARCH_DELTA_AUDIT_STATUS = "failed_search_bound"
+
 SKIPPED_SIBLING_REASONS = (
     "audit_not_passed",
     "firmware_mismatch",
@@ -147,6 +164,7 @@ CORPUS_REFUSAL_RULES = (
     "audit_failed",
     "audit_incomplete",
     "audit_report_identity_missing",
+    "audit_search_bound",
     "campaign_identity_missing",
     "complete_replay_listing",
     "conflicting_final_replay_rows",
@@ -2354,12 +2372,19 @@ def _filename_shard_index(path: Path | str | None) -> int | None:
 
 
 def _delta_is_discoveries_only(delta: Mapping[str, Any]) -> bool:
-    """Return True when a shard delta failed strictly on findings (discoveries only)."""
+    """Return True when a shard delta contributes discoveries and no replay update.
+
+    That is a delta whose audit failed strictly on findings, or whose search
+    stopped at its configured new-state bound.
+    """
     prov = delta.get("provenance")
     if not isinstance(prov, Mapping):
         return False
     audit = prov.get("audit")
-    return isinstance(audit, Mapping) and audit.get("status") == "failed_findings"
+    return (
+        isinstance(audit, Mapping)
+        and audit.get("status") in DISCOVERIES_ONLY_DELTA_AUDIT_STATUSES
+    )
 
 
 def _delta_provenance_refusals(
@@ -2369,8 +2394,13 @@ def _delta_provenance_refusals(
     expected_shard_count: int | None = None,
     expected_replay_shard: int | str | None = None,
     delta_paths: Sequence[Path | str | None] | None = None,
+    allow_bounded_search: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Return fail-closed audit and firmware provenance refusals."""
+    """Return fail-closed audit and firmware provenance refusals.
+
+    A ``failed_search_bound`` delta is refused ``audit_search_bound`` unless
+    *allow_bounded_search* is set.
+    """
     refusals: List[Dict[str, Any]] = []
     images: Dict[str, List[int]] = {}
     campaigns: Dict[str, List[int]] = {}
@@ -2414,7 +2444,17 @@ def _delta_provenance_refusals(
 
         audit = provenance.get("audit")
         status = audit.get("status") if isinstance(audit, Mapping) else None
-        if status not in ("passed", "failed_findings"):
+        if status == BOUNDED_SEARCH_DELTA_AUDIT_STATUS and not allow_bounded_search:
+            refusals.append({
+                "rule": "audit_search_bound",
+                "delta": index,
+                "audit_status": status,
+                "reason": (
+                    "shard state search stopped at its configured max_new_states "
+                    "bound; pass --allow-bounded-search to publish its discoveries"
+                ),
+            })
+        elif status not in SIGNED_DELTA_AUDIT_STATUSES:
             rule = "audit_failed" if status == "failed" else "audit_incomplete"
             refusals.append({
                 "rule": rule,
@@ -2565,6 +2605,7 @@ def delta_provenance_refusals(
     expected_shard_count: int | None = None,
     expected_replay_shard: int | str | None = None,
     delta_paths: Sequence[Path | str | None] | None = None,
+    allow_bounded_search: bool = False,
 ) -> List[Dict[str, Any]]:
     """Validate publishable shard identity without mutating corpus state."""
     _validate_delta_schema(deltas)
@@ -2574,6 +2615,7 @@ def delta_provenance_refusals(
         expected_shard_count=expected_shard_count,
         expected_replay_shard=expected_replay_shard,
         delta_paths=delta_paths,
+        allow_bounded_search=allow_bounded_search,
     )
 
 
@@ -2699,6 +2741,7 @@ def merge_deltas(
     expected_shard_count: int | None = None,
     expected_replay_shard: int | str | None = None,
     delta_paths: Sequence[Path | str | None] | None = None,
+    allow_bounded_search: bool = False,
 ) -> tuple[Dict[str, Any], Dict[str, Any]]:
     _validate_delta_schema(deltas)
     refusals = _delta_provenance_refusals(
@@ -2707,6 +2750,7 @@ def merge_deltas(
         expected_shard_count=expected_shard_count,
         expected_replay_shard=expected_replay_shard,
         delta_paths=delta_paths,
+        allow_bounded_search=allow_bounded_search,
     )
     if refusals:
         base = (
@@ -3046,6 +3090,7 @@ def publish_deltas(
     delta_paths: Sequence[Path | str | None] | None = None,
     working_path: Path | str | None = None,
     allow_incomplete_replay: bool = False,
+    allow_bounded_search: bool = False,
 ) -> tuple[Dict[str, Any], Dict[str, Any]]:
     """Merge shard deltas after enforcing working-corpus history invariants."""
     _validate_delta_schema(deltas)
@@ -3056,6 +3101,7 @@ def publish_deltas(
         expected_shard_count=expected_shard_count,
         expected_replay_shard=expected_replay_shard,
         delta_paths=delta_paths,
+        allow_bounded_search=allow_bounded_search,
     )
     for index, delta in enumerate(deltas):
         delta_base = normalize_corpus(dict(delta.get("base") or {}))
@@ -3474,6 +3520,7 @@ def validate_exploration_deltas(
     expected_shard_count: int | None = None,
     delta_paths: Sequence[Path | str | None] | None = None,
     working_path: Path | str | None = None,
+    allow_bounded_search: bool = False,
 ) -> Dict[str, Any]:
     """Validate exploration-only shard deltas against working corpus and provenance."""
     _validate_delta_schema(deltas)
@@ -3484,6 +3531,7 @@ def validate_exploration_deltas(
         expected_shard_count=expected_shard_count,
         expected_replay_shard=None,
         delta_paths=delta_paths,
+        allow_bounded_search=allow_bounded_search,
     )
     for index, delta in enumerate(deltas):
         delta_base = normalize_corpus(dict(delta.get("base") or {}))
@@ -3736,13 +3784,17 @@ _HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 def gather_compatible_sibling_deltas(
     delta_path: Path | str,
     delta: Mapping[str, Any],
+    *,
+    allow_bounded_search: bool = False,
 ) -> Tuple[List[Path], List[Dict[str, Any]], List[Dict[str, str]]]:
     """Discover compatible passed sibling shard deltas beside ``delta_path``.
 
     Returns ``(delta_paths, deltas, skipped_siblings)`` where ``delta_paths``
     and ``deltas`` contain the given delta plus every compatible sibling in
     deterministic shard-index order, and ``skipped_siblings`` lists excluded
-    sibling files with ``{"path": str, "reason": str}``.
+    sibling files with ``{"path": str, "reason": str}``.  A
+    ``failed_search_bound`` sibling is gathered only with
+    *allow_bounded_search*.
     """
     source_path = Path(delta_path)
     match = _SHARD_DELTA_FULL_RE.match(source_path.name)
@@ -3811,7 +3863,10 @@ def gather_compatible_sibling_deltas(
 
         audit = sib_prov.get("audit")
         audit_status = audit.get("status") if isinstance(audit, Mapping) else None
-        if audit_status not in ("passed", "failed_findings"):
+        if audit_status not in SIGNED_DELTA_AUDIT_STATUSES or (
+            audit_status == BOUNDED_SEARCH_DELTA_AUDIT_STATUS
+            and not allow_bounded_search
+        ):
             skipped.append({"path": str(candidate), "reason": "audit_not_passed"})
             continue
         report_sha256 = audit.get("report_sha256")

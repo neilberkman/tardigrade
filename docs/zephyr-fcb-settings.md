@@ -117,10 +117,14 @@ Each shard intentionally stops after 192 new states, with a 25-minute wall
 ceiling for slower partitions. A dedicated policy gate accepts that incomplete
 verdict only when every distinct first-cut state was tested, all cross-checks
 and the clean control passed, no result or corpus evidence is missing, and
-every finding belongs to a reviewed class. A guarded chain-corpus merge
-publishes useful recovery paths as a
-90-day artifact; the next successful run restores the newest published corpus
-before exploring the new revision.
+every finding belongs to a reviewed class. Each shard's chain-corpus delta is
+therefore `failed_search_bound`, the status the audit records for a search
+stopped only by its configured new-state bound, and the guarded chain-corpus
+merge passes `--allow-bounded-search` to accept it. The merge publishes the
+recovery paths the shards discovered as a 90-day artifact; as for any shard
+whose verdict is not a `PASS`, the shards' replay updates are not applied. The
+next successful run restores the newest published corpus before exploring the
+new revision.
 
 The profile uses exact primary finding-code sets and exact current calibration
 first-cut positions for the two documented failures:

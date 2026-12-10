@@ -311,6 +311,7 @@ jobs:
             --seed-chain "w[61]" \
             --retain-not-found-runs 3 \
             --max-entries 256 \
+            --allow-bounded-search \
             --summary results/zephyr-fcb-corpus-publish.json \
             --output results/corpus/zephyr-fcb-head-chains.yaml
 

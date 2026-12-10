@@ -354,6 +354,50 @@ def test_complete_search_policy_cause_separates_findings_from_other_requirements
     ]
 
 
+def test_new_state_bound_stop_lists_the_cause_its_evidence_raises() -> None:
+    """Only exploration is truncated by the bound, so the next source is not hidden."""
+    bound = {
+        "id": "coverage_incomplete",
+        "reason": (
+            "campaign result coverage is incomplete (stopped_reason="
+            "max_new_states; raise "
+            "fault_sweep.phase2_fault.state_search.max_new_states)"
+        ),
+        "kind": "stopped",
+        "stopped_reason": "max_new_states",
+    }
+    stopped = {"expected_fault_points": 1, "planned_fault_types": ["rs"]}
+
+    rows = [_control()] + _state_search_rows(1)
+    rows[1]["boot_outcome"] = "no_boot"
+    verdict, causes = _assemble(rows, **stopped)
+    assert verdict == "FAIL \u2014 " + bound["reason"]
+    assert causes == [
+        bound,
+        {"id": "sweep_findings", "reason": "found 1 issue points", "issue_points": 1},
+    ]
+
+    verdict, causes = _assemble(
+        [_control()] + _state_search_rows(1),
+        expect=ExpectConfig(should_find_issues=True),
+        **stopped
+    )
+    assert verdict == "FAIL \u2014 " + bound["reason"]
+    assert causes == [
+        bound,
+        {
+            "id": "expected_findings_missing",
+            "reason": "expected to find issues but found none",
+        },
+    ]
+
+    verdict, causes = _assemble(
+        [_control("no_boot")] + _state_search_rows(1), **stopped
+    )
+    assert verdict == "FAIL \u2014 " + bound["reason"]
+    assert [cause["id"] for cause in causes] == ["coverage_incomplete", "control_checks"]
+
+
 def test_policy_causes_are_listed_beside_the_cause_of_a_failing_sweep() -> None:
     """A policy that leaves a failing verdict's text alone is still a cause."""
     verdict, causes = _assemble(

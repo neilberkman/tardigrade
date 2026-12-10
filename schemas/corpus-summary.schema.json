@@ -178,6 +178,7 @@
               "audit_failed",
               "audit_incomplete",
               "audit_report_identity_missing",
+              "audit_search_bound",
               "campaign_identity_missing",
               "complete_replay_listing",
               "conflicting_final_replay_rows",

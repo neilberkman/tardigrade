@@ -531,6 +531,11 @@ class TestZephyrFcbSettingsProfilesAndOracle(unittest.TestCase):
         gate_index = workflow.index("- name: Require all shards to pass novelty policy")
         merge_index = workflow.index("- name: Merge reports and publish guarded corpus deltas")
         self.assertLess(gate_index, merge_index)
+        # Every shard stops at max_new_states, so its delta is
+        # failed_search_bound and the merge has to allow it.
+        merge_section = workflow[merge_index:].split("- name:", 2)[1]
+        self.assertIn("corpus merge", merge_section)
+        self.assertIn("--allow-bounded-search", merge_section)
         publish_section = workflow.split(
             "- name: Publish corpus for the next scheduled run", 1
         )[1].split("- name:", 1)[0]

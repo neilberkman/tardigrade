@@ -5483,7 +5483,14 @@ multi-component audit reports, the geometry preflight failure report and
 `tardigrade report --rejudge` output carry the list; a report written because
 trigger discovery or the runner failed before the sweep, a merged state-search
 report and an initial-state wrapper report do not. An identifier never
-covers both a finding and an incomplete or failed check:
+covers both a finding and an incomplete or failed check. The sweep,
+multi-fault and partial-staging campaigns contribute the one cause that decided
+their verdict. The exception is a state search that stopped at its configured
+`max_new_states` bound: only exploration was cut short, so the cause the
+gathered evidence raises on its own (for example `sweep_findings`,
+`control_checks` or `expected_findings_missing`) is listed after the
+`coverage_incomplete` entry, while the verdict text still names the bound. The
+identifiers are:
 
 | `id` | Source |
 | --- | --- |

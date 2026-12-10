@@ -25,29 +25,20 @@ from report_security_status import (
     build_security_aggregate,
     validate_security_aggregate,
 )
-from audit_report import complete_state_search_policy_reason
+from audit_report import (
+    RUNTIME_INTEGRITY_COUNT_FIELDS,
+    _require_zero,
+    _required_int,
+    _required_object,
+    classify_failed_verdict_causes,
+    complete_state_search_policy_reason,
+    require_clean_bounded_state_search_evidence,
+)
 
 
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 GITHUB_REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$")
-RUNTIME_INTEGRITY_COUNT_FIELDS = (
-    "incomplete",
-    "missing_results",
-    "extra_results",
-    "protocol_errors",
-    "runner_errors",
-    "malformed_results",
-    "malformed_controls",
-    "infrastructure_errors",
-    "control_infrastructure_errors",
-    "timeouts",
-    "control_timeouts",
-    "skipped_results",
-    "control_skipped",
-    "not_injected",
-    "faulted_controls",
-)
 
 
 def validate_https_url(value: str) -> str:
@@ -560,30 +551,6 @@ def require_no_skipped_tests(junit_path: Path) -> int:
     return len(cases)
 
 
-def _required_object(parent: Mapping[str, Any], key: str, path: str) -> Mapping[str, Any]:
-    value = parent.get(key)
-    if not isinstance(value, dict):
-        raise ValueError("{}.{} must be an object".format(path, key))
-    return value
-
-
-def _required_int(
-    parent: Mapping[str, Any], key: str, path: str, *, minimum: int = 0
-) -> int:
-    value = parent.get(key)
-    if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
-        raise ValueError(
-            "{}.{} must be an integer >= {}".format(path, key, minimum)
-        )
-    return value
-
-
-def _require_zero(parent: Mapping[str, Any], key: str, path: str) -> None:
-    value = _required_int(parent, key, path)
-    if value != 0:
-        raise ValueError("{}.{} must be zero, got {}".format(path, key, value))
-
-
 def _require_corpus_replay_accounting(
     corpus: Mapping[str, Any],
     path: str,
@@ -666,9 +633,9 @@ def require_bounded_state_search_report(
         if reason is not None:
             raise ValueError(reason)
         return
-    if not str(payload.get("verdict") or "").startswith(
-        "FAIL — campaign result coverage is incomplete"
-    ):
+    summary = _required_object(payload, "summary", "report")
+    # The verdict rests on the new-state bound, with or without findings.
+    if classify_failed_verdict_causes(summary.get("verdict_causes")) != "search_bound":
         raise ValueError("report must have the bounded incomplete-coverage verdict")
 
     if evidence_policy == "complete-first-cuts":
@@ -681,63 +648,19 @@ def require_bounded_state_search_report(
     else:
         shard_limit = expected_max_new_states
 
-    summary = _required_object(payload, "summary", "report")
     runtime = _required_object(summary, "runtime_sweep", "summary")
-    if runtime.get("campaign_complete") is not False:
-        raise ValueError("runtime_sweep.campaign_complete must be false")
-    total_fault_points = _required_int(
-        runtime, "total_fault_points", "runtime_sweep", minimum=1
-    )
-
-    integrity = _required_object(runtime, "campaign_integrity", "runtime_sweep")
-    if integrity.get("complete") is not False:
-        raise ValueError("campaign_integrity.complete must be false")
-    if integrity.get("planner_count_supplied") is not True:
-        raise ValueError("campaign_integrity.planner_count_supplied must be true")
-    if integrity.get("intentional_control_only") is not False:
-        raise ValueError("campaign_integrity.intentional_control_only must be false")
-    requested = _required_int(integrity, "requested", "campaign_integrity", minimum=1)
-    returned = _required_int(integrity, "returned", "campaign_integrity", minimum=1)
-    injected = _required_int(integrity, "injected", "campaign_integrity", minimum=1)
-    if requested != returned or returned != injected or injected != total_fault_points:
-        raise ValueError("campaign integrity counts must equal total_fault_points")
-    for field in ("control_points", "expected_control_points"):
-        if _required_int(integrity, field, "campaign_integrity") != 1:
-            raise ValueError("campaign_integrity.{} must equal one".format(field))
-    for field in RUNTIME_INTEGRITY_COUNT_FIELDS + ("intentionally_skipped",):
-        _require_zero(integrity, field, "campaign_integrity")
-
-    runtime_zero_fields = (
-        "infrastructure_error_points", "timeout_points", "protocol_error_points",
-        "runner_error_points", "malformed_result_points", "malformed_control_points",
-        "missing_result_points", "extra_result_points", "incomplete_fault_points",
-        "skipped_fault_points", "control_infrastructure_error_points",
-        "control_timeout_points", "control_skipped_points", "faulted_control_points",
-        "intentionally_skipped_fault_points", "discarded_no_fault_fired",
-    )
-    for field in runtime_zero_fields:
-        _require_zero(runtime, field, "runtime_sweep")
+    # The conditions the audit also applies before it records a bounded
+    # search on a shard delta.  The rest of this function is this gate's own
+    # policy: the configured bound, first-cut coverage, replay accounting and
+    # the findings the evidence policy allows.
+    require_clean_bounded_state_search_evidence(runtime)
 
     search = _required_object(runtime, "recovery_state_search", "runtime_sweep")
     if evidence_policy == "best-first-zero-issue" and search.get("order") != "best_first":
         raise ValueError("recovery_state_search.order must be best_first")
-    if search.get("complete") is not False:
-        raise ValueError("recovery_state_search.complete must be false")
-    if search.get("stopped_reason") != "max_new_states":
-        raise ValueError("recovery_state_search must stop at max_new_states")
     if _required_int(search, "states_booted", "recovery_state_search", minimum=1) != shard_limit:
         raise ValueError("recovery_state_search.states_booted must equal max_new_states")
     _required_int(search, "deeper_cut_states_booted", "recovery_state_search", minimum=1)
-    _required_int(
-        search, "states_excluded_by_max_new_states", "recovery_state_search", minimum=1
-    )
-    for field in (
-        "states_excluded_by_wall_time", "states_excluded_by_coverage_plateau",
-        "unexpanded_states_at_wall_time", "unexpanded_states_at_coverage_plateau",
-        "first_cuts_out_of_range", "first_cut_programs_out_of_range",
-        "first_cut_erases_out_of_range",
-    ):
-        _require_zero(search, field, "recovery_state_search")
     if evidence_policy == "complete-first-cuts":
         for field in (
             "recovery_operations_excluded_by_address",
@@ -763,13 +686,7 @@ def require_bounded_state_search_report(
         )
         if operations_considered + excluded_by_address + excluded_by_fault_type != operations_seen:
             raise ValueError("recovery operation filter accounting does not balance")
-    if "cross_checks_skipped_by_budget" in search:
-        _require_zero(search, "cross_checks_skipped_by_budget", "recovery_state_search")
-    cross_checks = _required_int(
-        search, "cross_checks_run", "recovery_state_search", minimum=1
-    )
-    if _required_int(search, "cross_checks_passed", "recovery_state_search") != cross_checks:
-        raise ValueError("all recovery state-search cross-checks must pass")
+    _required_int(search, "cross_checks_run", "recovery_state_search", minimum=1)
     search_corpus = _required_object(search, "corpus", "recovery_state_search")
     _require_corpus_replay_accounting(
         search_corpus,
@@ -801,60 +718,20 @@ def require_bounded_state_search_report(
 
     kinds = _required_object(point_counts, "kinds", "point_counts")
     two_cut_skipped = None
-    bounded_skipped = 0
     for name, raw_counts in kinds.items():
-        if not isinstance(name, str) or not isinstance(raw_counts, dict):
-            raise ValueError("point_counts.kinds entries must be objects")
         path = "point_counts.kinds." + name
-        for field in ("infrastructure_error", "timeout", "missing"):
-            _require_zero(raw_counts, field, path)
         skipped = _required_int(raw_counts, "skipped", path)
-        reasons = _required_object(raw_counts, "skip_reasons", path)
         if evidence_policy == "best-first-zero-issue":
             _require_zero(raw_counts, "issues", path)
-            if skipped:
-                if set(reasons) != {"max_new_states"}:
-                    raise ValueError("{} must skip only max_new_states".format(path))
-                if _required_int(reasons, "max_new_states", path + ".skip_reasons") != skipped:
-                    raise ValueError("{} max_new_states count must match skipped".format(path))
-            elif reasons:
-                raise ValueError("{} has skip reasons without skipped points".format(path))
-            bounded_skipped += skipped
         elif name == "two_cut_state_search":
-            if skipped < 1 or set(reasons) != {"max_new_states"}:
+            if skipped < 1:
                 raise ValueError("two_cut_state_search must skip only max_new_states")
-            if _required_int(reasons, "max_new_states", path + ".skip_reasons") != skipped:
-                raise ValueError("two-cut skip reason count must match skipped")
             two_cut_skipped = skipped
-        elif skipped != 0 or reasons:
+        elif skipped != 0:
             raise ValueError("{} must not contain skipped points".format(path))
     totals = _required_object(point_counts, "totals", "point_counts")
     if evidence_policy == "complete-first-cuts" and two_cut_skipped is None:
         raise ValueError("point_counts.kinds.two_cut_state_search is required")
-    expected_skipped = (
-        two_cut_skipped
-        if evidence_policy == "complete-first-cuts"
-        else bounded_skipped
-    )
-    if _required_int(totals, "skipped", "point_counts.totals") != expected_skipped:
-        raise ValueError("point_counts skipped totals do not match")
-    for field in ("infrastructure_error", "timeout", "missing"):
-        _require_zero(totals, field, "point_counts.totals")
-    control = _required_object(kinds, "control", "point_counts.kinds")
-    for field in ("requested", "run", "evaluated"):
-        if _required_int(control, field, "point_counts.kinds.control") != 1:
-            raise ValueError("clean control {} must equal one".format(field))
-    for field in ("issues", "infrastructure_error", "timeout", "missing", "skipped"):
-        _require_zero(control, field, "point_counts.kinds.control")
-
-    control_result = _required_object(runtime, "control", "runtime_sweep")
-    for field in ("boot_outcome", "effective_outcome"):
-        if control_result.get(field) != "success":
-            raise ValueError("runtime_sweep.control.{} must be success".format(field))
-    _require_zero(control_result, "issue_count", "runtime_sweep.control")
-    control_signals = _required_object(control_result, "signals", "runtime_sweep.control")
-    if control_signals.get("expectations_met") is not True:
-        raise ValueError("runtime_sweep.control.signals.expectations_met must be true")
 
     if evidence_policy == "best-first-zero-issue":
         for field in ("issue_points", "bricks"):
