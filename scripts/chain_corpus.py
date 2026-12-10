@@ -3269,15 +3269,31 @@ def build_merge_publication_summary(
     """Wrap a standalone ``merge_deltas`` result in the canonical publication summary shape."""
     norm_base = normalize_corpus(dict(base))
     norm_merged = normalize_corpus(dict(merged))
-    before = {entry["id"] for entry in norm_base["entries"]}
+    before = {entry["id"]: entry for entry in norm_base["entries"]}
     after = {entry["id"] for entry in norm_merged["entries"]}
     rekeyed = [
         dict(item)
         for item in (merge_summary.get("rekeyed") or ())
         if isinstance(item, Mapping)
     ]
-    rekeyed_source_ids = {str(item.get("from_id") or "") for item in rekeyed if item.get("from_id")}
-    rekeyed_target_ids = {str(item.get("to_id") or "") for item in rekeyed if item.get("to_id")}
+    # update_corpus lists each re-key as {"from_entry_id", "entry_id"}. As in
+    # publish_deltas, only an ordinal seed resolved to its keyed chain is
+    # neither a retirement nor an addition.
+    rekeyed_pairs = {
+        str(item["from_entry_id"]): str(item["entry_id"])
+        for item in rekeyed
+        if item.get("from_entry_id") and item.get("entry_id")
+    }
+    rekeyed_seeds = {
+        source_id: target_id
+        for source_id, target_id in rekeyed_pairs.items()
+        if target_id in after and before.get(source_id, {}).get("point_ids")
+    }
+    rekeyed_source_ids = set(rekeyed_seeds)
+    rekeyed_target_ids = set(rekeyed_seeds.values())
+    all_rekeyed_target_ids = {
+        target_id for target_id in rekeyed_pairs.values() if target_id in after
+    }
     retired_from_summary = [
         dict(item)
         for item in (merge_summary.get("retired") or ())
@@ -3302,11 +3318,10 @@ def build_merge_publication_summary(
         }
         for entry_id in retired_ids
     ]
-    added = sorted(set(after) - set(before) - rekeyed_target_ids)
     return {
         "status": "published",
-        "added": added,
-        "discoveries": added,
+        "added": sorted(after - set(before) - rekeyed_target_ids),
+        "discoveries": sorted(after - set(before) - all_rekeyed_target_ids),
         "rekeyed": rekeyed,
         "group_size_refreshed": [
             dict(item)
@@ -3316,8 +3331,11 @@ def build_merge_publication_summary(
         "retired": retired_objects,
         "retired_ids": retired_ids,
         "superseded": [],
-        "kept": sorted(set(before) & set(after)),
-        "rekeyed_seeds": [],
+        "kept": sorted(set(before) & after),
+        "rekeyed_seeds": [
+            {"seed_id": seed_id, "entry_id": target_id}
+            for seed_id, target_id in sorted(rekeyed_seeds.items())
+        ],
         "refused": [],
         "merge_summary": copy.deepcopy(dict(merge_summary)),
     }
