@@ -48,7 +48,7 @@ def _load_runtime_symbols(names: set[str], extra_globals: Dict[str, Any]) -> Dic
         node
         for node in tree.body
         if (
-            (isinstance(node, ast.FunctionDef) and node.name in names)
+            (isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names)
             or (
                 isinstance(node, ast.Assign)
                 and any(isinstance(t, ast.Name) and t.id in names for t in node.targets)
@@ -136,6 +136,8 @@ def _replay_builder_namespace(
             "_recovery_model_backend_kind",
             "_recovery_model_program_unit",
             "_recovery_model_erase_torn_word",
+            "EraseCutWriteTraceError",
+            "_erase_cut_write_trace_shortfall",
             "_build_trace_replay_erase_snapshot",
             "_build_trace_replay_power_loss_snapshot",
         },

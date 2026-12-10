@@ -23854,6 +23854,9 @@ def _run_replay_cross_check_live_cut(
 
 def _computed_erase_cross_check_state(fault_at, fault_type):
     writes, erases = _replay_cross_check_expected_traces()
+    write_shortfall = _erase_cut_write_trace_shortfall(erases, writes, fault_at)
+    if write_shortfall is not None:
+        raise EraseCutWriteTraceError(fault_at, write_shortfall)
     write_operations = [
         {
             'write_index': int(index),
@@ -23917,6 +23920,13 @@ def _computed_erase_cross_check_state(fault_at, fault_type):
 def _run_execute_erase_with_replay_cross_check(fault_at, fault_type):
     try:
         expected_state = _computed_erase_cross_check_state(fault_at, fault_type)
+    except EraseCutWriteTraceError as exc:
+        # No state to compare against: the cut still runs live, as it does
+        # when trace replay is off.
+        log('fp={} trace_replay_cross_check not computed: {}'.format(fault_at, exc))
+        return _note_erase_cut_ran_live(
+            run_execute_fault(fault_at, fault_type=fault_type), exc.shortfall
+        )
     except Exception as exc:
         status = {
             'checked': True,
@@ -29417,6 +29427,60 @@ def _build_trace_replay_write_fault_snapshot(fault_at, fault_type, flash_base_ad
 
     return to_clr_bytes(flash_bytes), fault_injected, fault_address, writes_applied, fault_snapshot_word
 
+class EraseCutWriteTraceError(ValueError):
+    """The write trace does not hold every write an erase cut is rebuilt from."""
+
+    def __init__(self, erase_index, shortfall):
+        self.erase_index = int(erase_index)
+        self.shortfall = (int(shortfall[0]), int(shortfall[1]))
+        ValueError.__init__(
+            self,
+            'erase cut {} follows {} write(s) but the calibration write trace '
+            'holds only the first {}; the cut cannot be rebuilt from '
+            'traces'.format(self.erase_index, self.shortfall[0], self.shortfall[1])
+        )
+
+
+def _erase_cut_write_trace_shortfall(erases, trace_events, erase_index):
+    """Return None when the write trace covers an erase cut, else (needed, held).
+
+    An erase record carries writes_at_this_point, the number of writes that
+    completed before the erase began.  A cut rebuilt from traces is exact
+    only when the write trace holds writes 1..N for that number.  An erase
+    index past the end of the trace replays every erase and so needs the
+    writes before the last one.  ``held`` counts the leading writes the trace
+    does hold.
+    """
+    erases = list(erases or ())
+    if not erases:
+        return None
+    erase_index = int(erase_index)
+    if 0 <= erase_index < len(erases):
+        needed = int(erases[erase_index][1])
+    else:
+        needed = int(erases[-1][1])
+    held = 0
+    for event in trace_events or ():
+        if held >= needed or int(event[0]) != held + 1:
+            break
+        held += 1
+    if held >= needed:
+        return None
+    return needed, held
+
+
+def _note_erase_cut_ran_live(result, shortfall):
+    """Record on a live row why its erase cut was not rebuilt from traces."""
+    signals = result.get('signals') if isinstance(result, dict) else None
+    if isinstance(signals, dict):
+        signals['trace_replay_fallback'] = {
+            'reason': 'write_trace_does_not_cover_erase_cut',
+            'writes_before_erase': int(shortfall[0]),
+            'writes_in_trace': int(shortfall[1]),
+        }
+    return result
+
+
 def _load_erase_trace_bin_data(path):
     import struct as _struct
     entries = []
@@ -29517,6 +29581,12 @@ def _build_trace_replay_erase_snapshot(
     target_erase_idx = int(fault_at)
     writes_applied = 0
     erase_cursor = 0
+
+    write_shortfall = _erase_cut_write_trace_shortfall(
+        erases, trace_events, target_erase_idx
+    )
+    if write_shortfall is not None:
+        raise EraseCutWriteTraceError(target_erase_idx, write_shortfall)
 
     if 0 <= target_erase_idx < len(erases):
         target_off, target_wap, target_raw_sz = erases[target_erase_idx]
@@ -30315,6 +30385,25 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
             erase_trace_loaded = []
     if fault_base == 'e' and not erase_trace_loaded:
         return run_execute_fault(fault_at, fault_type=fault_type)
+    if fault_base == 'e':
+        # An erase trace can exist without a write trace that reaches this
+        # erase (calibration that stopped after its coarse pass exports only
+        # the former).  Rebuilding such a cut would drop every write before
+        # it, so it runs live instead.
+        _write_shortfall = _erase_cut_write_trace_shortfall(
+            erase_trace_loaded, trace_data_loaded, fault_at
+        )
+        if _write_shortfall is not None:
+            log(
+                'fp={} trace_replay_fallback erase cut follows {} write(s) but '
+                'the calibration write trace holds only the first {}'.format(
+                    fault_at, _write_shortfall[0], _write_shortfall[1]
+                )
+            )
+            return _note_erase_cut_ran_live(
+                run_execute_fault(fault_at, fault_type=fault_type),
+                _write_shortfall,
+            )
 
     fp_t0 = _time.time()
     cpu_ref = monitor.Machine['sysbus.cpu']
