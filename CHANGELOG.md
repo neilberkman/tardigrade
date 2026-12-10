@@ -1383,6 +1383,19 @@ or a `Changelog: none` line in the PR description or commit message).
   `write_corpus_atomic_if_unchanged` is exclusive between processes that run
   with different `TMPDIR` values or as different users. The lock still adds no
   file to the corpus directory.
+- `reference_state_atomicity` `append_once` rules (`scripts/invariants.py`)
+  now judge faulted rows with the boot cycle count of their clean control. The
+  per-boot delta was split by the control's real cycle count only on the
+  control row and by `2` on every faulted row, so `fault_sweep.boot_cycles: 3`
+  turned every faulted row into `invariant_evaluation_error`, and with `4`
+  correct rows were reported as violations while a cut boot that appended twice
+  passed the cut stage. `scripts/result_checks.py` passes the control row's
+  cycle count to the invariant and reproducer bundles carry it as
+  `control_cycle_count` (`scripts/repro_bundle_export.py`,
+  `scripts/repro_bundle_checks.py`). A faulted row judged without its
+  control's cycle count is an `invariant_evaluation_error`.
+  `docs/writing-profiles.md` no longer describes `append_once` as a two-cycle
+  rule.
 - The profile loader (`scripts/profile_loader.py`, `scripts/partial_staging.py`)
   now raises `ProfileError` naming the key for wrong-typed or out-of-range
   values it previously accepted: booleans, floats, non-finite numbers, lists,

@@ -2638,11 +2638,16 @@ either the string `"append_once"` or a structured mapping supporting:
   already-persisted prefix elements** (so bit flips in ignored raw fields of
   earlier persisted entries still raise rewritten violations).
 
-`append_once` requires the clean two-cycle `after` list to equal
-`before + delta + delta`, derives `delta`, and accepts either `before` or
-`before + delta` on the cut boot. The first repeat must then contain
-respectively one or two copies of `delta`; later repeats must add exactly one
-more copy each. When the cut boot itself produces an unexpected list (rather
+`append_once` derives `delta` from the clean control. The control's `after`
+list must equal `before` followed by one copy of `delta` for each boot cycle
+the control ran (`before + delta * N`), and `delta` is the appended items
+split by that cycle count. Unless `expected_delta` or `expected_cycle_deltas`
+states the delta, the control must run at least two boot cycles
+(`fault_sweep.boot_cycles: 2` or more). Faulted rows are judged with the cycle
+count of their control, also when a faulted row itself ran fewer cycles. The
+cut boot may leave either `before` or `before + delta`. The first
+repeat must then contain respectively one or two copies of `delta`; later
+repeats must add exactly one more copy each. When the cut boot itself produces an unexpected list (rather
 than an unreadable non-list state), repeat cycles are judged against the actual
 list left at the cut: if the repeat preserves every cut-stage prefix item
 (whole-element exact) and appends the expected delta, only the cut-stage

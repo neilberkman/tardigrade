@@ -2620,6 +2620,7 @@ def check_reference_state_atomicity(
     boot_cycles: Optional[List[Dict[str, Any]]] = None,
     control_state: Optional[Dict[str, Any]] = None,
     pre_state: Optional[Dict[str, Any]] = None,
+    control_cycle_count: Optional[int] = None,
     **_: Any,
 ) -> None:
     """Judge cut and repeat states against observed before/after references.
@@ -2628,6 +2629,10 @@ def check_reference_state_atomicity(
     reference.  The clean control's final probe state is the ``after``
     reference.  Profiles therefore name paths and exceptions without copying
     build- or run-dependent values into YAML.
+
+    ``control_cycle_count`` is the number of boot cycles the clean control
+    ran to reach ``after``.  On a faulted row it is the divisor that splits
+    an ``append_once`` path's appended items into one delta per control boot.
     """
     raw_config = (invariant_config or {}).get("reference_state_atomicity")
     if raw_config is None:
@@ -3404,9 +3409,31 @@ def check_reference_state_atomicity(
         return "untouched"
 
     append_once_specs: Dict[str, Dict[str, Any]] = {}
+    # The control appended once per boot cycle, so the number of cycles it ran
+    # is what splits ``after - before`` into one per-boot delta.  The control
+    # row counts its own cycle records.  A faulted row takes the count from
+    # its control: its own cycle list can be shorter than the control's.
+    reference_cycles = (
+        len(outcome_cycles) if (is_control and isinstance(outcome_cycles, list)) else 0
+    )
     for path in tracked_paths:
         if _reference_atomicity_repeat_rule(path, repeat_rules) != "append_once":
             continue
+        if not is_control:
+            if (
+                isinstance(control_cycle_count, bool)
+                or not isinstance(control_cycle_count, int)
+                or control_cycle_count < 1
+            ):
+                raise ValueError(
+                    "reference_state_atomicity append_once path {!r} cannot be judged "
+                    "on a faulted row without the control's boot cycle count, got {!r}".format(
+                        path, control_cycle_count
+                    )
+                )
+            # A single-boot control keeps the rules below for a control
+            # without cycle records.
+            reference_cycles = control_cycle_count if control_cycle_count >= 2 else 0
         before_value = before_flat[path]
         after_value = after_flat[path]
         if not isinstance(before_value, list) or not isinstance(after_value, list):
@@ -3439,8 +3466,8 @@ def check_reference_state_atomicity(
         )
         if expected_cycle_deltas is not None:
             cycle_count = (
-                len(outcome_cycles)
-                if (is_control and isinstance(outcome_cycles, list) and outcome_cycles)
+                reference_cycles
+                if reference_cycles >= 1
                 else (max(expected_cycle_deltas) + 1)
             )
             missing_cycles = [
@@ -3494,18 +3521,14 @@ def check_reference_state_atomicity(
             }
             continue
         if expected_delta is not None:
-            if is_control and isinstance(outcome_cycles, list) and len(outcome_cycles) >= 1:
-                cycle_divisor = len(outcome_cycles)
+            if reference_cycles >= 1:
+                cycle_divisor = reference_cycles
             elif len(appended) == len(expected_delta):
                 cycle_divisor = 1
             else:
                 cycle_divisor = 2
         else:
-            cycle_divisor = (
-                len(outcome_cycles)
-                if (is_control and isinstance(outcome_cycles, list) and len(outcome_cycles) >= 2)
-                else 2
-            )
+            cycle_divisor = reference_cycles if reference_cycles >= 2 else 2
         if not appended or len(appended) % cycle_divisor:
             if expected_delta is not None:
                 raise ValueError(

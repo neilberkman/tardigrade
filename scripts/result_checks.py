@@ -737,6 +737,14 @@ def _serialize_value(value: Any) -> Any:
     return value
 
 
+def _result_cycle_count(result: Dict[str, Any]) -> int:
+    """Boot cycles a row ran: its cycle records, or one boot without them."""
+    boot_cycles = result.get("boot_cycles")
+    if isinstance(boot_cycles, list) and boot_cycles:
+        return len(boot_cycles)
+    return 1
+
+
 def _result_state_payload(result: Dict[str, Any]) -> Any:
     # Prefer the final boot cycle's semantic state when multi-boot cycles exist.
     boot_cycles = result.get("boot_cycles")
@@ -1435,6 +1443,7 @@ def _evaluate_invariants(
     repo_root: Optional[Path] = None,
     write_spans: Optional[List[Tuple[int, int]]] = None,
     control_state: Optional[Dict[str, Any]] = None,
+    control_cycle_count: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     if not profile.invariants:
         return []
@@ -1508,6 +1517,7 @@ def _evaluate_invariants(
         invariant_fns,
         pre_state=pre_state,
         control_state=control_state,
+        control_cycle_count=control_cycle_count,
         write_log=result.get("write_log"),
         write_spans=write_spans,
         partition_ranges=_profile_partition_ranges(profile),
@@ -1745,6 +1755,11 @@ def annotate_result_checks(
             pre_state=pre_state,
             control_state=(
                 _result_state_payload(control_result)
+                if isinstance(control_result, dict)
+                else None
+            ),
+            control_cycle_count=(
+                _result_cycle_count(control_result)
                 if isinstance(control_result, dict)
                 else None
             ),
