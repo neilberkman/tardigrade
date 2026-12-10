@@ -13,6 +13,16 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- `skip_echo` option on `stimulus.queue_exchange()` with a session default on
+  `UartSession` / `stimulus.uart_session(..., skip_echo=True)`
+  (`scripts/stimulus.py`, default off): for every frame an exchange sends, the
+  first response equal to that frame (without one trailing session delimiter,
+  as the session reports response lines) is recorded as an `echo_skipped` event
+  and is not offered to the matcher, so a device that echoes each command
+  before answering `OK` completes an exchange whose matcher is `b"OK"`, `"OK"`,
+  or `lambda r: r == b"OK"`. Without the option such an echo is still
+  `response_rejected`, as documented for a predicate that returns false.
+  Exported reproducers embed the same `scripts/stimulus.py`.
 - `fault_sweep.phase2_fault.state_search.corpus.accept_group_size_change`
   (default `false`) and `summary.chain_corpus.summary.group_size_refreshed`
   (`scripts/chain_corpus.py`, `scripts/profile_loader.py`,

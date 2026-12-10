@@ -126,6 +126,10 @@ class UartSession:
     Owns ``CharReceived`` delegate registration, generation-guarded delivery,
     RX buffer clearing across resets, and automatic re-attachment after
     machine resets or ``snapshot_start`` restores.
+
+    ``skip_echo`` is the session default for exchanges queued on it: when
+    true, the first response line that repeats a frame just sent is dropped
+    as the device's echo instead of being offered to that frame's matcher.
     """
 
     def __init__(
@@ -137,6 +141,7 @@ class UartSession:
         name=None,
         delimiter=b"\n",
         on_response=None,
+        skip_echo=False,
     ):
         self._stimulus = stimulus_api
         self._peripheral_spec = peripheral_spec
@@ -155,6 +160,7 @@ class UartSession:
         if on_response is not None and not callable(on_response):
             raise StimulusError("on_response must be callable or None")
         self._on_response = on_response
+        self._skip_echo = bool(skip_echo)
         self._attached_target = None
         self._delegate = None
         self._generation = 0
@@ -195,7 +201,10 @@ class UartSession:
         delimiter=None,
         on_response=None,
         update_delimiter=False,
+        skip_echo=None,
     ):
+        if skip_echo is not None:
+            self._skip_echo = bool(skip_echo)
         if rx_parser is not None:
             self._rx_parser = rx_parser
         if paced is not None:
@@ -323,6 +332,18 @@ class UartSession:
             del self._rx_buf[: idx + delim_len]
             parsed.append(chunk)
         return parsed
+
+    def echo_response(self, frame):
+        """Return the response this session reports when ``frame`` is echoed back.
+
+        A delimited session reports each line without its delimiter, so the
+        echo of a sent frame is that frame without one trailing delimiter.
+        """
+        raw = _frame_bytes(frame)
+        delim = self._delimiter
+        if self._rx_parser is None and delim and raw.endswith(delim):
+            return raw[: len(raw) - len(delim)]
+        return raw
 
     def _on_char_received(self, gen, byte_val):
         if gen != self._generation:
@@ -726,6 +747,7 @@ class StimulusAPI:
         response_timeout_s=None,
         skip_empty=False,
         owner=None,
+        skip_echo=False,
     ):
         self._enter_timing()
         try:
@@ -747,6 +769,7 @@ class StimulusAPI:
                 response_timeout_s=response_timeout_s,
                 skip_empty=skip_empty,
                 owner=owner,
+                skip_echo=skip_echo,
             )
         finally:
             self._exit_timing()
@@ -770,6 +793,7 @@ class StimulusAPI:
         response_timeout_s=None,
         skip_empty=False,
         owner=None,
+        skip_echo=False,
     ):
         target_boot = self.boot_index if boot_index is None else int(boot_index)
         if target_boot < 0:
@@ -843,6 +867,10 @@ class StimulusAPI:
             "response_timeout_s": validated_timeout,
             "timeout_at_s": None,
             "skip_empty": bool(skip_empty),
+            "skip_echo": bool(skip_echo),
+            # The echo still expected for the sent frame; set at delivery and
+            # cleared once one matching response has been dropped.
+            "echo_response": None,
             "require_previous_reset_kind": required_reset,
             "handoff": normalized_handoff,
         }
@@ -876,13 +904,20 @@ class StimulusAPI:
         name=None,
         delimiter=b"\n",
         on_response=None,
+        skip_echo=None,
     ):
-        """Return a managed :class:`UartSession`, attaching ``CharReceived`` once."""
+        """Return a managed :class:`UartSession`, attaching ``CharReceived`` once.
+
+        ``skip_echo`` sets the session default that :meth:`queue_exchange`
+        uses when its own ``skip_echo`` is left unset; ``None`` keeps the
+        session's current default (off for a new session).
+        """
         if isinstance(uart, UartSession):
             uart.configure(
                 rx_parser=rx_parser,
                 paced=paced,
                 on_response=on_response,
+                skip_echo=skip_echo,
             )
             uart.attach()
             return uart
@@ -895,6 +930,7 @@ class StimulusAPI:
                 delimiter=delimiter,
                 on_response=on_response,
                 update_delimiter=(delimiter != b"\n"),
+                skip_echo=skip_echo,
             )
             existing.attach()
             return existing
@@ -906,6 +942,7 @@ class StimulusAPI:
             name=name,
             delimiter=delimiter,
             on_response=on_response,
+            skip_echo=bool(skip_echo),
         )
         self._uart_sessions[key] = session
         session.attach()
@@ -934,6 +971,7 @@ class StimulusAPI:
         response_timeout_s=None,
         skip_empty=False,
         owner=None,
+        skip_echo=None,
     ):
         """Queue a declarative sequential request/response UART exchange.
 
@@ -942,6 +980,15 @@ class StimulusAPI:
         When ``owner`` is set (any hashable value), every frame in the exchange
         and the exchange entry in :meth:`status` record it so
         :meth:`cancel_pending` can withdraw only that owner's pending frames.
+
+        With ``skip_echo=True`` a device that echoes each command before it
+        answers does not fail the exchange: for every sent frame, the first
+        response equal to that frame (without the session's trailing
+        delimiter, as the session reports response lines) is recorded as an
+        ``echo_skipped`` event and is not offered to the step's matcher. At
+        most one response is dropped per sent frame. ``skip_echo=None`` (the
+        default) uses the session default set on :class:`UartSession`, which
+        is off; a request given as a mapping may set its own ``skip_echo``.
         """
         if owner is not None:
             try:
@@ -967,6 +1014,9 @@ class StimulusAPI:
                 delimiter=delimiter,
                 on_response=on_response,
             )
+        exchange_skip_echo = (
+            bool(session._skip_echo) if skip_echo is None else bool(skip_echo)
+        )
         per_step_matchers = None
         default_matcher = None
         if isinstance(match_response, (list, tuple)):
@@ -1011,6 +1061,7 @@ class StimulusAPI:
                 step_handoff = None if idx == 0 else handoff
                 step_timeout_s = response_timeout_s
                 step_skip_empty = skip_empty
+                step_skip_echo = exchange_skip_echo
                 step_matcher = (
                     per_step_matchers[idx]
                     if per_step_matchers is not None
@@ -1042,6 +1093,8 @@ class StimulusAPI:
                         step_timeout_s = step["response_timeout_s"]
                     if "skip_empty" in step:
                         step_skip_empty = bool(step["skip_empty"])
+                    if "skip_echo" in step:
+                        step_skip_echo = bool(step["skip_echo"])
                 elif (
                     isinstance(step, tuple)
                     and len(step) == 2
@@ -1073,6 +1126,7 @@ class StimulusAPI:
                     response_timeout_s=step_timeout_s,
                     skip_empty=step_skip_empty,
                     owner=owner,
+                    skip_echo=step_skip_echo,
                 )
                 frame_ids.append(fid)
         finally:
@@ -1703,6 +1757,13 @@ class StimulusAPI:
             event["handoff"] = str(handoff)
         item["delivered"] = True
         item["delivered_at_s"] = self._current_time_s()
+        if item.get("skip_echo"):
+            # Set before the write: an echoing device may answer during it.
+            item["echo_response"] = (
+                raw_peripheral.echo_response(frame)
+                if is_uart_session
+                else bytes(frame)
+            )
         self._record_queue_progress(item)
         event_index = len(self._events)
         self._events.append(event)
@@ -1716,8 +1777,34 @@ class StimulusAPI:
                     writer(value)
         except Exception:
             item["delivered"] = False
+            item["echo_response"] = None
             del self._events[event_index:]
             raise
+
+    def _skip_echo_response(self, item, response):
+        """Drop one response that repeats the frame ``item`` just sent."""
+        expected = item.get("echo_response")
+        if expected is None:
+            return False
+        if isinstance(response, (bytes, bytearray)):
+            observed = bytes(response)
+        elif isinstance(response, str):
+            observed = response.encode("utf-8")
+        else:
+            return False
+        if observed != expected:
+            return False
+        item["echo_response"] = None
+        self._events.append(
+            {
+                "id": int(item["id"]),
+                "label": item.get("label"),
+                "status": "echo_skipped",
+                "boot_index": int(item["boot_index"]),
+                "response": str(response),
+            }
+        )
+        return True
 
     def _response_handoff(self, completed_item):
         """Deliver the next eligible response-handoff frame in this FIFO."""
@@ -1802,6 +1889,8 @@ class StimulusAPI:
                 or predicate is None
                 or not self._item_matches_response_source(item, source)
             ):
+                continue
+            if self._skip_echo_response(item, response):
                 continue
             verdict = predicate(response)
             if verdict is None:
