@@ -946,6 +946,12 @@ An MCUboot image file may be longer than its hashed extent: the bytes after the 
 
 The extent is resolved once on the host by `ProfileConfig.image_hash_extents` and handed to every evaluator: the in-emulator sweep (`IMAGE_HASH_EXTENTS`), the offline MCUboot state evaluator and the standalone reproducer written by `tardigrade export-repro` (`success_criteria.image_hash_extents` in its config). Each of them only decides for itself whether the slot currently holds an MCUboot header. The control result and every point that evaluated a hash record `image_hash_actual`, `image_hash_slot`, `image_hash_extent` and `image_hash_extent_source` in `signals`; the report repeats them in the control summary and in each failure record, and the reproducer writes them to `result.json`.
 
+In execute mode, use `image_hash_slot: any` to check the digest of the slot
+that booted. The same `expected_image` or `allowed_images` applies in every
+permitted slot. To require a specific slot in the clean control and allow
+fallback after a fault, set `vtor_in_slot` to that slot and override it to
+`any` for the relevant fault types.
+
 When an image binary is shorter than the slot's hash extent, image digests (in the loader, `sweep.py`, `trigger_discovery.py`, and writeback reconstruction) pad the tail with the erased-memory byte:
 
 1. If `memory.erase_fill` (`0x00`–`0xFF`) is set in the profile, that byte is used.
