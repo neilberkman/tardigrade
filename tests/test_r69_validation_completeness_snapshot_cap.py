@@ -17,6 +17,7 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 from audit_report import (
+    assemble_audit_verdict,
     complete_state_search_policy_reason,
     compute_verdict,
     summarize_runtime_sweep,
@@ -420,6 +421,12 @@ def test_item426_snapshot_start_eleventh_boot_mismatch_fails_verdict_and_gate() 
     assert not verdict.startswith("PASS")
     assert verdict.startswith("INCONCLUSIVE")
     assert "snapshot_start.verifications_failed" in verdict
+    assembled, causes = assemble_audit_verdict(
+        sweep_summary, ExpectConfig(should_find_issues=False)
+    )
+    assert assembled == verdict
+    assert [cause["id"] for cause in causes] == ["snapshot_verification"]
+    assert "INCONCLUSIVE \u2014 " + causes[0]["reason"] == verdict
 
     gate_err = complete_state_search_policy_reason(sweep_summary, allow_empty_corpus=True)
     assert gate_err is not None

@@ -4758,3 +4758,251 @@ def test_resume_after_point_budget_stopped_a_replay_reports_point_budget_exceede
     assert (summary["complete"], summary["stopped_reason"]) == (False, "point_budget_exceeded")
     if flag_saved:
         assert checkpoint["point_budget_truncated"] is True
+
+
+# ---------------------------------------------------------------------------
+# The audit verdict for a corpus refusal or policy failure comes from the
+# stored summary.chain_corpus block
+# ---------------------------------------------------------------------------
+
+
+def _regressed_replay_rows(tmp_path, profile):
+    """One seed replay that fails where a passing entry is recorded."""
+    seed = seed_entry("w[3] -> w[15]")
+    keys = key_chain(function="resolved", indices=(3, 15))
+    passing = corpus_entry(keys, outcome="pass", ever_passed=True)
+    base = dict(empty_corpus(), entries=[seed, passing])
+    resolutions = [{"status": "exact", "observed_key": key} for key in keys]
+    replay = row(keys, entry=seed["id"], outcome="wrong_image")
+    replay["corpus_replay"].update(final=True, resolutions=resolutions)
+    records = [{
+        "entry_id": seed["id"], "status": "replayed",
+        "resolved_keys": keys, "resolutions": resolutions,
+    }, {
+        "entry_id": passing["id"], "status": "deferred",
+        "reason": "replay_entry_limit",
+    }]
+    replay["recovery_state_search_summary"] = {"corpus": {"records": records}}
+    path = tmp_path / "passing.yaml"
+    write_corpus_atomic(path, base)
+    context = {
+        "path": path, "base": base,
+        "config": profile.fault_sweep.phase2_fault.state_search.corpus,
+        "file_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
+    return context, [replay]
+
+
+def _corpus_refusal_block(tmp_path):
+    from audit_bootloader import _chain_corpus_context, _finish_chain_corpus
+
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile.fault_sweep.phase2_fault.state_search.corpus.max_entries = 2
+    base, rows = size_limit_fixture()
+    path = tmp_path / "corpus.yaml"
+    write_corpus_atomic(path, base)
+    rows[0]["recovery_state_search_summary"] = {"corpus": {"records": []}}
+    variables = []
+    context = _chain_corpus_context(SimpleNamespace(corpus=path), profile, ROOT, variables)
+    try:
+        return _finish_chain_corpus(context, profile, rows)
+    finally:
+        Path(dict(item.split(":", 1) for item in variables)["CHAIN_CORPUS_FILE"]).unlink(
+            missing_ok=True
+        )
+
+
+def _corpus_policy_block(tmp_path, *, sharded):
+    from audit_bootloader import _finish_chain_corpus
+
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    search = profile.fault_sweep.phase2_fault.state_search
+    if sharded:
+        search.shard_count = 2
+        search.shard_index = 0
+    context, rows = _regressed_replay_rows(tmp_path, profile)
+    return _finish_chain_corpus(context, profile, rows)
+
+
+def _rejudged_with_corpus_block(tmp_path, block, *, saved_by_current_audit=True):
+    """Rejudge a clean saved audit report carrying *block* as its corpus summary.
+
+    The block is stored and read back as JSON, so only what an audit report
+    persists reaches the verdict.
+    """
+    from audit_report import summarize_runtime_sweep
+    from rejudge_report import rejudge_report
+    from result_checks import annotate_result_checks
+
+    profile_path = tmp_path / "rejudge_profile.yaml"
+    profile_path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "name": "corpus_verdict",
+                "platform": "platforms/cortex_m0_mram_tracked.repl",
+                "flash_backend": "mramTracker",
+                "bootloader": {
+                    "elf": "examples/phase2_mram_parity/firmware.elf",
+                    "entry": 0x10000000,
+                },
+                "memory": {
+                    "sram": {"start": 0x20000000, "end": 0x20002000},
+                    "write_granularity": 8,
+                    "page_size": 0x1000,
+                    "slots": {
+                        "exec": {"base": 0x10100000, "size": 0x2000},
+                        "staging": {"base": 0x10102000, "size": 0x2000},
+                    },
+                },
+                "images": {"exec": "examples/phase2_mram_parity/slot.bin"},
+                "success_criteria": {"vtor_in_slot": "exec"},
+                "fault_sweep": {
+                    "mode": "runtime",
+                    "evaluation_mode": "execute",
+                    "fault_types": ["power_loss"],
+                    "max_writes": 4,
+                },
+                "expect": {"should_find_issues": False},
+                "skip_self_test": True,
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    profile = load_profile(profile_path, repo_root=ROOT)
+
+    def _signals():
+        return {"vtor": "0x10100000", "vtor_ok": True, "expectations_met": True}
+
+    rows = [{
+        "is_control": True, "fault_at": -1, "fault_requested": -1,
+        "fault_type": "control", "fault_injected": False,
+        "boot_outcome": "success", "boot_slot": "exec", "signals": _signals(),
+    }, {
+        "is_control": False, "fault_at": 0, "fault_requested": 0,
+        "fault_type": "w", "fault_injected": True,
+        "boot_outcome": "success", "boot_slot": "exec", "signals": _signals(),
+    }]
+    annotate_result_checks(rows, profile, repo_root=ROOT)
+    summary = {
+        "runtime_sweep": summarize_runtime_sweep(
+            rows, total_writes=4, profile=profile, expected_fault_points=1,
+            expected_control_points=1, planned_fault_types=["w"], repo_root=ROOT,
+        ),
+        "chain_corpus": block,
+    }
+    if saved_by_current_audit:
+        # Every audit that persists all verdict inputs writes this list.
+        summary["verdict_causes"] = []
+    saved = json.loads(json.dumps({
+        "engine": "renode-test",
+        "profile": profile.name,
+        "profile_path": str(profile_path),
+        "schema_version": 1,
+        "calibrated_writes": 4,
+        "fault_points_tested": 1,
+        "runtime_sweep_plan": [
+            {"fault_at": 0, "fault_type": "w", "torn_word_mode": None},
+        ],
+        "runtime_sweep_results": rows,
+        "summary": summary,
+    }))
+    return rejudge_report(saved, profile, repo_root=ROOT)
+
+
+def test_shard_audit_records_corpus_policy_failure_in_its_report(tmp_path) -> None:
+    report, error = _corpus_policy_block(tmp_path, sharded=True)
+
+    assert error == "fails again after passing"
+    assert report["delta"] == "passing.yaml.shard-0.delta.yaml"
+    assert report["replayed_here"] is True
+    assert report["policy_failure"] == error
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_rejudge_reproduces_a_corpus_policy_failure_verdict(tmp_path, sharded) -> None:
+    report, error = _corpus_policy_block(tmp_path, sharded=sharded)
+
+    rejudged = _rejudged_with_corpus_block(tmp_path, report)
+
+    assert rejudged["verdict"] == "FAIL \u2014 chain corpus " + error
+    assert rejudged["summary"]["verdict_causes"] == [
+        {"id": "chain_corpus_policy", "reason": error}
+    ]
+
+
+def test_rejudge_reproduces_a_corpus_refusal_verdict(tmp_path) -> None:
+    report, error = _corpus_refusal_block(tmp_path)
+    assert error.startswith("merge refused: 3 protected entries exceed max_entries 2")
+    assert "policy_failure" not in report
+
+    rejudged = _rejudged_with_corpus_block(tmp_path, report)
+
+    assert rejudged["verdict"] == "FAIL \u2014 chain corpus " + error
+    assert rejudged["summary"]["verdict_causes"] == [
+        {
+            "id": "chain_corpus_refusal",
+            "reason": error,
+            "rules": ["protected_entries_exceed_max_entries"],
+        }
+    ]
+
+
+def test_rejudge_names_a_corpus_policy_outcome_an_older_report_did_not_record(
+    tmp_path,
+) -> None:
+    """A shard report written before the policy failure was stored is not a PASS."""
+    report, _error = _corpus_policy_block(tmp_path, sharded=True)
+    older = {key: value for key, value in report.items() if key != "policy_failure"}
+
+    rejudged = _rejudged_with_corpus_block(
+        tmp_path, older, saved_by_current_audit=False
+    )
+
+    assert rejudged["verdict"].startswith(
+        "INCONCLUSIVE \u2014 cannot re-evaluate summary.chain_corpus.policy_failure"
+    )
+    assert rejudged["summary"]["verdict_status"] == "error"
+    causes = rejudged["summary"]["verdict_causes"]
+    assert [cause["id"] for cause in causes] == ["verdict_input_missing"]
+    assert causes[0]["inputs"] == ["summary.chain_corpus.policy_failure"]
+
+    # Rejudging the rejudged report cannot turn the unknown into a PASS.
+    from rejudge_report import rejudge_report
+
+    profile = load_profile(Path(rejudged["profile_path"]), repo_root=ROOT)
+    again = rejudge_report(json.loads(json.dumps(rejudged)), profile, repo_root=ROOT)
+    assert again["verdict"] == rejudged["verdict"]
+    assert again["summary"]["verdict_causes"] == causes
+
+
+def test_rejudge_accepts_an_older_unsharded_report_whose_policy_passed(tmp_path) -> None:
+    """The unsharded update with replay records always stored a policy failure."""
+    from audit_bootloader import _finish_chain_corpus
+
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    search = profile.fault_sweep.phase2_fault.state_search
+    failure = corpus_entry(
+        key_chain(function="failure", indices=(3,)), purposes=["failure"]
+    )
+    failure["not_found_runs"] = 3
+    base = dict(empty_corpus(), entries=[failure])
+    records = [{"entry_id": failure["id"], "status": "not_found"}]
+    rows = [{"recovery_state_search_summary": {"corpus": {"records": records}}}]
+    path = tmp_path / "failure.yaml"
+    write_corpus_atomic(path, base)
+    context = {
+        "path": path, "base": base, "config": search.corpus,
+        "file_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
+    report, error = _finish_chain_corpus(context, profile, rows)
+    assert error is None
+    assert "delta" not in report and "records" in report
+
+    rejudged = _rejudged_with_corpus_block(
+        tmp_path, report, saved_by_current_audit=False
+    )
+
+    assert rejudged["verdict"] == "PASS \u2014 whole-device layout not assessed"
+    assert rejudged["summary"]["verdict_causes"] == []

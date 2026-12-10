@@ -17,7 +17,11 @@ from audit_bootloader import (  # noqa: E402
     _fault_plan_exact_point_ids,
     _multi_component_verdict,
 )
-from audit_report import compute_verdict, summarize_runtime_sweep  # noqa: E402
+from audit_report import (  # noqa: E402
+    assemble_audit_verdict,
+    compute_verdict,
+    summarize_runtime_sweep,
+)
 from fault_plan import CalibrationInputs, build_fault_plan  # noqa: E402
 from profile_loader import ExpectConfig, ProfileError, _parse_expect, load_profile  # noqa: E402
 from sweep import _not_requested_expected_points_for_plans  # noqa: E402
@@ -171,6 +175,13 @@ def test_missing_expected_cut_names_cut_and_result_field() -> None:
     verdict = compute_verdict(summary, profile.expect)
     assert "e[0]" in verdict
     assert "field result is missing" in verdict
+    _assembled, causes = assemble_audit_verdict(summary, profile.expect)
+    assert causes == [
+        {
+            "id": "expected_points_mismatch",
+            "reason": summary["expected_points_error"],
+        }
+    ]
 
 
 def test_expected_cut_outside_cli_range_is_reported_and_optionally_required() -> None:

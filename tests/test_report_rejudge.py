@@ -6,6 +6,7 @@ import copy
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -17,6 +18,7 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 from tardigrade import cli
+import audit_bootloader
 from audit_report import (
     apply_unclassified_finding_policy,
     compute_verdict,
@@ -516,3 +518,583 @@ def test_rejudge_fails_a_report_whose_control_assertion_path_is_absent(tmp_path:
     assert rejudged["verdict"] == "FAIL \u2014 control checks failed"
     assert rejudged["summary"]["runtime_sweep"]["control"]["issue_count"] == 1
     assert rejudged["security_aggregate"]["status"] != "CLEAN"
+
+
+# ---------------------------------------------------------------------------
+# A saved report yields the verdict its audit printed
+# ---------------------------------------------------------------------------
+
+
+def _live_profile_dict(expect: dict | None = None) -> dict:
+    return {
+        "schema_version": 1,
+        "name": "live_verdict_parity",
+        "description": "stubbed audit used to compare live and rejudged verdicts",
+        "platform": "platforms/cortex_m0_nvm.repl",
+        "flash_backend": "nvm_ctrl",
+        "bootloader": {
+            "elf": "examples/vulnerable_ota/firmware.elf",
+            "entry": 0x10000000,
+        },
+        "memory": {
+            "sram": {"start": 0x20000000, "end": 0x20020000},
+            "write_granularity": 8,
+            "slots": {
+                "exec": {"base": 0x10000000, "size": 0x38000},
+                "staging": {"base": 0x10038000, "size": 0x38000},
+            },
+        },
+        "images": {"staging": "examples/vulnerable_ota/firmware.bin"},
+        "success_criteria": {"vtor_in_slot": "exec"},
+        "fault_sweep": {
+            "mode": "runtime",
+            "max_writes": 2,
+            "max_writes_cap": 2,
+            "run_duration": "0.01",
+        },
+        "expect": expect or {"should_find_issues": False},
+    }
+
+
+def _live_rows(outcomes: tuple = ("success", "success")) -> list:
+    def _row(**fields) -> dict:
+        booted = fields["boot_outcome"] == "success"
+        return {
+            "boot_slot": "exec" if booted else None,
+            "signals": {
+                "vtor": "0x10000000" if booted else "0x00000000",
+                "vtor_ok": booted,
+                "expectations_met": booted,
+            },
+            **fields,
+        }
+
+    rows = [
+        _row(
+            is_control=True,
+            fault_at=-1,
+            fault_requested=-1,
+            fault_type="control",
+            fault_injected=False,
+            boot_outcome="success",
+        )
+    ]
+    for index, outcome in enumerate(outcomes):
+        rows.append(
+            _row(
+                is_control=False,
+                fault_at=index,
+                fault_requested=index,
+                fault_type="w",
+                fault_injected=True,
+                boot_outcome=outcome,
+            )
+        )
+    return rows
+
+
+@pytest.fixture
+def run_stubbed_audit(monkeypatch, tmp_path):
+    """Run ``audit_bootloader.main`` with only the emulator-facing stages stubbed.
+
+    Planning and the sweep return fixed rows.  Result annotation, the sweep
+    summary, verdict assembly and report writing are the audit's own code, so
+    the saved report is the one a live audit writes.
+    """
+
+    def _run(profile_dict: dict, rows: list, *extra_argv: str, geometry=None):
+        profile_path = tmp_path / "profile.yaml"
+        profile_path.write_text(
+            yaml.safe_dump(profile_dict, sort_keys=False), encoding="utf-8"
+        )
+        fault_rows = [row for row in rows if not row.get("is_control")]
+        monkeypatch.setattr(audit_bootloader, "ensure_tool", lambda value: value)
+        monkeypatch.setattr(audit_bootloader, "_common_robot_vars", lambda *a, **k: [])
+        monkeypatch.setattr(
+            audit_bootloader, "validate_runtime_fault_mode_compat", lambda *a, **k: None
+        )
+        monkeypatch.setattr(
+            audit_bootloader,
+            "validate_compiled_flash_map",
+            lambda *a, **k: dict(geometry or {"status": "ok"}),
+        )
+        monkeypatch.setattr(
+            audit_bootloader,
+            "build_fault_plan",
+            lambda **k: SimpleNamespace(
+                fault_points=[row["fault_at"] for row in fault_rows],
+                fault_types_list=[row["fault_type"] for row in fault_rows],
+                heuristic_summary={},
+                swap_progress_summary=None,
+                security_state_erase_summary=None,
+                clustered_bit_count=0,
+            ),
+        )
+        monkeypatch.setattr(
+            audit_bootloader, "run_runtime_sweep", lambda **k: copy.deepcopy(rows)
+        )
+        monkeypatch.setattr(audit_bootloader, "annotate_clean_trace", lambda *a, **k: None)
+        monkeypatch.setattr(
+            audit_bootloader, "summarize_calibration_coverage", lambda *a, **k: {}
+        )
+        monkeypatch.setattr(
+            audit_bootloader, "validate_runtime_findings", lambda *a, **k: None
+        )
+        monkeypatch.setattr(
+            audit_bootloader,
+            "run_multi_fault_phase",
+            lambda **k: audit_bootloader.MultiFaultPhaseResult(),
+        )
+        monkeypatch.setattr(audit_bootloader, "git_metadata", lambda *a, **k: {})
+        # Each state-fuzz scenario boots once; every such boot fails here.
+        monkeypatch.setattr(
+            audit_bootloader,
+            "run_single_point",
+            lambda **k: {
+                "fault_at": 0,
+                "fault_type": "control",
+                "fault_injected": False,
+                "boot_outcome": "no_boot",
+                "boot_slot": None,
+                "signals": {
+                    "vtor": "0x00000000",
+                    "vtor_ok": False,
+                    "expectations_met": False,
+                },
+            },
+        )
+        report_path = tmp_path / "report.json"
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "audit_bootloader.py",
+                "--profile",
+                str(profile_path),
+                "--output",
+                str(report_path),
+                *extra_argv,
+            ],
+        )
+        exit_status = audit_bootloader.main()
+        return exit_status, profile_path, report_path
+
+    return _run
+
+
+def _rejudge_saved_report(profile_path: Path, report_path: Path, *extra_argv: str):
+    rejudged_path = report_path.with_name("rejudged-" + report_path.name)
+    exit_status = cli.main([
+        "report",
+        "--rejudge",
+        "--profile",
+        str(profile_path),
+        "--repo-root",
+        str(ROOT),
+        str(report_path),
+        "--output",
+        str(rejudged_path),
+        *extra_argv,
+    ])
+    return exit_status, json.loads(rejudged_path.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    ("expect", "outcomes", "audit_flags", "live_exit", "verdict", "cause_ids"),
+    [
+        (
+            {"should_find_issues": False},
+            ("success", "success"),
+            (),
+            0,
+            "PASS \u2014 whole-device layout not assessed",
+            [],
+        ),
+        (
+            {"should_find_issues": False},
+            ("success", "success"),
+            ("--require-complete-state-search",),
+            audit_bootloader.EXIT_ASSERTION_FAILURE,
+            "FAIL \u2014 complete state-search policy: recovery_state_search is missing",
+            ["complete_state_search_policy"],
+        ),
+        (
+            {"should_find_issues": True},
+            ("no_boot", "success"),
+            ("--fail-on-unclassified-findings",),
+            audit_bootloader.EXIT_ASSERTION_FAILURE,
+            "FAIL \u2014 1 unclassified finding state(s)",
+            ["unclassified_findings"],
+        ),
+        (
+            {"should_find_issues": False},
+            ("no_boot", "success"),
+            (),
+            audit_bootloader.EXIT_ASSERTION_FAILURE,
+            "FAIL \u2014 found 1 issue points (1 boot mismatches, 0 semantic, 0 invariant)",
+            ["sweep_findings"],
+        ),
+    ],
+)
+def test_rejudge_reproduces_the_live_audit_verdict_without_repeating_its_flags(
+    run_stubbed_audit, expect, outcomes, audit_flags, live_exit, verdict, cause_ids
+):
+    exit_status, profile_path, report_path = run_stubbed_audit(
+        _live_profile_dict(expect), _live_rows(outcomes), *audit_flags
+    )
+    saved = json.loads(report_path.read_text(encoding="utf-8"))
+    assert exit_status == live_exit
+    assert saved["verdict"] == verdict
+
+    rejudge_exit, rejudged = _rejudge_saved_report(profile_path, report_path)
+    assert rejudged["verdict"] == saved["verdict"]
+    assert rejudged["summary"]["verdict_status"] == saved["summary"]["verdict_status"]
+    assert rejudge_exit == (0 if not cause_ids else 1)
+
+    assert [cause["id"] for cause in saved["summary"]["verdict_causes"]] == cause_ids
+    assert rejudged["summary"]["verdict_causes"] == saved["summary"]["verdict_causes"]
+    assert saved["execution"]["require_complete_state_search"] is (
+        "--require-complete-state-search" in audit_flags
+    )
+    assert saved["execution"]["fail_on_unclassified_findings"] is (
+        "--fail-on-unclassified-findings" in audit_flags
+    )
+
+
+def test_rejudge_can_add_a_policy_the_audit_did_not_run(run_stubbed_audit):
+    _exit, profile_path, report_path = run_stubbed_audit(
+        _live_profile_dict(), _live_rows()
+    )
+    rejudge_exit, rejudged = _rejudge_saved_report(
+        profile_path, report_path, "--require-complete-state-search"
+    )
+    assert rejudge_exit == 1
+    assert rejudged["verdict"] == (
+        "FAIL \u2014 complete state-search policy: recovery_state_search is missing"
+    )
+    assert rejudged["summary"]["verdict_causes"] == [
+        {
+            "id": "complete_state_search_policy",
+            "reason": "recovery_state_search is missing",
+        }
+    ]
+
+    # The rejudged report records the added policy, so it stays in force.
+    assert rejudged["execution"]["require_complete_state_search"] is True
+    rejudged_path = report_path.with_name("rejudged-" + report_path.name)
+    again_exit, again = _rejudge_saved_report(profile_path, rejudged_path)
+    assert again_exit == 1
+    assert again["verdict"] == rejudged["verdict"]
+
+
+_STATE_FUZZER = {
+    "enabled": True,
+    "iterations": 4,
+    "seed": 0,
+    "metadata_model": "ab_replica",
+}
+
+
+def _state_fuzz_profile(expect: dict, *, capped_writes: bool = False) -> dict:
+    profile = _live_profile_dict(expect)
+    profile["state_fuzzer"] = dict(_STATE_FUZZER)
+    if capped_writes:
+        # More writes than the cap allows leaves the tail uncut and warns.
+        profile["fault_sweep"]["max_writes"] = 10
+    return profile
+
+
+def test_state_fuzz_findings_fail_a_clean_profile_and_rejudge_agrees(run_stubbed_audit):
+    exit_status, profile_path, report_path = run_stubbed_audit(
+        _state_fuzz_profile({"should_find_issues": False}), _live_rows()
+    )
+    saved = json.loads(report_path.read_text(encoding="utf-8"))
+    findings = saved["summary"]["state_fuzz"]["findings"]
+    assert findings > 0
+    assert len(saved["state_fuzz_results"]) == _STATE_FUZZER["iterations"]
+    assert exit_status == audit_bootloader.EXIT_ASSERTION_FAILURE
+    assert saved["verdict"] == (
+        "FAIL \u2014 auxiliary campaigns found {} issues".format(findings)
+    )
+
+    rejudge_exit, rejudged = _rejudge_saved_report(profile_path, report_path)
+    assert rejudge_exit == 1
+    assert rejudged["verdict"] == saved["verdict"]
+
+    assert saved["summary"]["verdict_causes"] == [
+        {
+            "id": "auxiliary_findings",
+            "reason": "auxiliary campaigns found {} issues".format(findings),
+            "count": findings,
+            "campaigns": {"state_fuzz": findings},
+        }
+    ]
+    assert rejudged["summary"]["verdict_causes"] == saved["summary"]["verdict_causes"]
+
+
+def test_state_fuzz_findings_satisfy_only_the_expectation_of_findings(run_stubbed_audit):
+    """Auxiliary findings stand in for "found none"; a warning stays in the verdict."""
+    exit_status, profile_path, report_path = run_stubbed_audit(
+        _state_fuzz_profile({"should_find_issues": True}, capped_writes=True),
+        _live_rows(),
+    )
+    saved = json.loads(report_path.read_text(encoding="utf-8"))
+    assert saved["summary"]["runtime_sweep"]["issue_points"] == 0
+    assert saved["summary"]["state_fuzz"]["findings"] > 0
+    assert exit_status == 0
+    assert saved["verdict"] == (
+        "PASS (WARNING: writes 2..9 not cut: max_writes_cap)"
+        " \u2014 whole-device layout not assessed"
+    )
+    assert saved["summary"]["verdict_causes"] == []
+    assert saved["summary"]["has_warnings"] is True
+
+    rejudge_exit, rejudged = _rejudge_saved_report(profile_path, report_path)
+    assert rejudge_exit == 0
+    assert rejudged["verdict"] == saved["verdict"]
+
+
+def test_state_fuzz_findings_do_not_clear_a_failed_policy(run_stubbed_audit):
+    """Another failing source keeps the verdict failing, with its reason and the warning."""
+    exit_status, profile_path, report_path = run_stubbed_audit(
+        _state_fuzz_profile({"should_find_issues": True}, capped_writes=True),
+        _live_rows(),
+        "--require-complete-state-search",
+    )
+    saved = json.loads(report_path.read_text(encoding="utf-8"))
+    assert saved["summary"]["state_fuzz"]["findings"] > 0
+    assert exit_status == audit_bootloader.EXIT_ASSERTION_FAILURE
+    assert saved["verdict"] == (
+        "FAIL \u2014 complete state-search policy: recovery_state_search is missing"
+        " (WARNING: writes 2..9 not cut: max_writes_cap)"
+    )
+    assert saved["summary"]["verdict_causes"] == [
+        {
+            "id": "complete_state_search_policy",
+            "reason": "recovery_state_search is missing",
+        }
+    ]
+
+    rejudge_exit, rejudged = _rejudge_saved_report(profile_path, report_path)
+    assert rejudge_exit == 1
+    assert rejudged["verdict"] == saved["verdict"]
+    assert rejudged["summary"]["verdict_causes"] == saved["summary"]["verdict_causes"]
+
+
+def test_state_fuzz_findings_do_not_supply_a_required_issue_reason(run_stubbed_audit):
+    exit_status, _profile_path, report_path = run_stubbed_audit(
+        _state_fuzz_profile(
+            {"should_find_issues": True, "required_issue_reasons": ["boot_outcome"]}
+        ),
+        _live_rows(),
+    )
+    saved = json.loads(report_path.read_text(encoding="utf-8"))
+    assert saved["summary"]["state_fuzz"]["findings"] > 0
+    assert exit_status == audit_bootloader.EXIT_ASSERTION_FAILURE
+    assert saved["verdict"] == "FAIL \u2014 required issue reason boot_outcome not found"
+    assert [cause["id"] for cause in saved["summary"]["verdict_causes"]] == [
+        "required_issue_reason_missing"
+    ]
+
+
+def _clean_live_report(run_stubbed_audit, profile_dict: dict | None = None):
+    exit_status, profile_path, report_path = run_stubbed_audit(
+        profile_dict or _live_profile_dict(), _live_rows()
+    )
+    saved = json.loads(report_path.read_text(encoding="utf-8"))
+    assert exit_status == 0
+    assert saved["verdict"] == "PASS \u2014 whole-device layout not assessed"
+    return profile_path, report_path, saved
+
+
+def _terminal_error_campaign(*, escaped: bool, control_terminal: bool = True):
+    """Evaluate one terminal-error candidate with the audit's own evaluator."""
+    from terminal_error_escape import (
+        TerminalCallsite,
+        TerminalDiscovery,
+        evaluate_terminal_error_differential,
+    )
+
+    identity = "a" * 64
+    discovery = TerminalDiscovery(
+        candidates=[
+            TerminalCallsite(
+                "reject", "process_candidate", "reject_request", 0x1000,
+                b"\x00\xf0\x00\xf8", "bl #0x1004", "direct_call",
+            )
+        ]
+    )
+    control = {
+        "is_control": True,
+        "fault_at": -1,
+        "fault_type": "control",
+        "fault_injected": False,
+        "boot_outcome": "success",
+        "boot_slot": "exec",
+        "signals": {
+            "terminal_error_snapshot_hash": identity,
+            "terminal_error_artifact_hash": identity,
+            "terminal_error_paths": {
+                "reject": {
+                    "callsite_reached": True,
+                    "control_terminal": control_terminal,
+                },
+            },
+        },
+    }
+    fault = {
+        "is_control": False,
+        "fault_at": 0x1000,
+        "fault_address": "0x1000",
+        "fault_type": "i:0x1000",
+        "fault_injected": True,
+        "boot_outcome": "success",
+        "boot_slot": "exec",
+        "signals": {
+            "terminal_error_snapshot_hash": identity,
+            "terminal_error_artifact_hash": identity,
+            "terminal_error_escaped": escaped,
+            "terminal_error_paths": {
+                "reject": {"fault_applied": True, "forbidden_sink_reached": escaped},
+            },
+        },
+    }
+    summary = evaluate_terminal_error_differential(discovery, control, [fault])
+    return summary, [control, fault]
+
+
+@pytest.mark.parametrize(
+    ("campaign_kwargs", "verdict", "cause_id"),
+    [
+        (
+            {"escaped": True},
+            "FAIL \u2014 terminal-error path escaped",
+            "terminal_error",
+        ),
+        (
+            {"escaped": False, "control_terminal": False},
+            "INCONCLUSIVE \u2014 terminal-error campaign infrastructure failure",
+            "terminal_error_infrastructure",
+        ),
+    ],
+)
+def test_rejudge_evaluates_the_saved_terminal_error_campaign(
+    run_stubbed_audit, campaign_kwargs, verdict, cause_id
+):
+    profile_path, report_path, saved = _clean_live_report(run_stubbed_audit)
+    summary, rows = _terminal_error_campaign(**campaign_kwargs)
+    assert bool(summary["findings"]) is (cause_id == "terminal_error")
+    saved["summary"]["terminal_error_campaign"] = summary
+    saved["terminal_error_results"] = rows
+    report_path.write_text(json.dumps(saved), encoding="utf-8")
+
+    rejudge_exit, rejudged = _rejudge_saved_report(profile_path, report_path)
+    assert rejudge_exit == 1
+    assert rejudged["verdict"] == verdict
+    assert [cause["id"] for cause in rejudged["summary"]["verdict_causes"]] == [cause_id]
+
+
+def test_rejudge_evaluates_saved_fuzz_crash_regressions(run_stubbed_audit):
+    profile_path, report_path, saved = _clean_live_report(run_stubbed_audit)
+    # The rows and summary carry the fields run_fuzz_crash_campaign records
+    # for one converted crash whose regression audit did not pass.
+    saved["fuzz_crash_results"] = [
+        {
+            "crash_file": "crash-0001",
+            "sha256": "c" * 64,
+            "generated_profile": "fuzz_regression_cccccccccccc.yaml",
+            "returncode": 0,
+            "verdict": "FAIL \u2014 found 1 issue points (1 boot mismatches, 0 semantic, 0 invariant)",
+            "security_finding": False,
+            "summary": {},
+        }
+    ]
+    saved["summary"]["fuzz_crash"] = {
+        "status": "completed",
+        "crash_dir": "crashes",
+        "generated_profiles": 1,
+        "security_findings": 0,
+        "results": 1,
+    }
+    report_path.write_text(json.dumps(saved), encoding="utf-8")
+
+    rejudge_exit, rejudged = _rejudge_saved_report(profile_path, report_path)
+    assert rejudge_exit == 1
+    assert rejudged["verdict"] == (
+        "FAIL \u2014 fuzz-crash regression failed: FAIL \u2014 found 1 issue points "
+        "(1 boot mismatches, 0 semantic, 0 invariant)"
+    )
+    assert [cause["id"] for cause in rejudged["summary"]["verdict_causes"]] == [
+        "fuzz_crash_regression"
+    ]
+
+
+def test_rejudge_names_state_fuzz_rows_missing_from_the_report(run_stubbed_audit):
+    _exit, profile_path, report_path = run_stubbed_audit(
+        _state_fuzz_profile({"should_find_issues": True}), _live_rows()
+    )
+    saved = json.loads(report_path.read_text(encoding="utf-8"))
+    assert saved["verdict"].startswith("PASS")
+    del saved["state_fuzz_results"]
+    report_path.write_text(json.dumps(saved), encoding="utf-8")
+
+    rejudge_exit, rejudged = _rejudge_saved_report(profile_path, report_path)
+    assert rejudge_exit == 1
+    assert rejudged["verdict"].startswith(
+        "INCONCLUSIVE \u2014 cannot re-evaluate state_fuzz_results"
+    )
+    missing = [
+        cause
+        for cause in rejudged["summary"]["verdict_causes"]
+        if cause["id"] == "verdict_input_missing"
+    ]
+    assert [cause["inputs"] for cause in missing] == [["state_fuzz_results"]]
+
+
+def test_rejudge_names_a_terminal_error_campaign_the_report_does_not_hold(
+    run_stubbed_audit, tmp_path
+):
+    """A profile that declares terminal error paths needs the campaign's summary."""
+    _profile_path, report_path, _saved = _clean_live_report(run_stubbed_audit)
+    declared = _live_profile_dict()
+    declared["terminal_error_paths"] = [
+        {
+            "name": "reject",
+            "handler_symbols": ["reject_request"],
+            "containing_symbols": ["process_candidate"],
+            "forbidden_sink_symbols": ["accept_request"],
+        }
+    ]
+    declared_path = tmp_path / "declares_terminal_paths.yaml"
+    declared_path.write_text(yaml.safe_dump(declared, sort_keys=False), encoding="utf-8")
+
+    rejudge_exit, rejudged = _rejudge_saved_report(declared_path, report_path)
+    assert rejudge_exit == 1
+    assert rejudged["verdict"].startswith(
+        "INCONCLUSIVE \u2014 cannot re-evaluate summary.terminal_error_campaign"
+    )
+    assert rejudged["summary"]["verdict_causes"][0]["id"] == "verdict_input_missing"
+    assert rejudged["summary"]["verdict_causes"][0]["inputs"] == [
+        "summary.terminal_error_campaign"
+    ]
+
+
+def test_geometry_preflight_failure_report_names_its_cause(run_stubbed_audit):
+    """The audit stops at a flash-map mismatch; its report still says why."""
+    exit_status, _profile_path, report_path = run_stubbed_audit(
+        _live_profile_dict(),
+        _live_rows(),
+        geometry={"status": "mismatch", "reason": "slot size differs"},
+    )
+    saved = json.loads(report_path.read_text(encoding="utf-8"))
+    assert exit_status == audit_bootloader.EXIT_ASSERTION_FAILURE
+    assert saved["verdict"] == (
+        "INCONCLUSIVE \u2014 geometry preflight mismatch: slot size differs"
+    )
+    assert saved["summary"]["verdict_causes"] == [
+        {
+            "id": "geometry_preflight",
+            "reason": "geometry preflight mismatch: slot size differs",
+        }
+    ]
+    assert "runtime_sweep_results" not in saved

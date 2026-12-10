@@ -10,12 +10,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from audit_report import (
-    apply_complete_state_search_policy,
-    apply_unclassified_finding_policy,
-    compute_verdict,
+    assemble_audit_verdict,
     finalize_runtime_sweep_summary,
     ownership_plan_for_report,
-    qualify_ownership_verdict,
     summarize_runtime_sweep,
 )
 from fault_classification import (
@@ -653,6 +650,108 @@ def _clear_stale_row_annotations(row: Dict[str, Any], *, outcome_changed: bool =
     return False
 
 
+def _saved_mapping(container: Any, key: str) -> Optional[Dict[str, Any]]:
+    value = container.get(key) if isinstance(container, Mapping) else None
+    return dict(value) if isinstance(value, Mapping) else None
+
+
+def _saved_rows(container: Any, key: str) -> Optional[List[Dict[str, Any]]]:
+    value = container.get(key) if isinstance(container, Mapping) else None
+    if not isinstance(value, list):
+        return None
+    return [dict(item) for item in value if isinstance(item, Mapping)]
+
+
+def _unavailable_verdict_inputs(
+    report_data: Mapping[str, Any],
+    summary: Mapping[str, Any],
+    profile: ProfileConfig,
+) -> List[Dict[str, str]]:
+    """Name the verdict inputs this saved report cannot supply.
+
+    An audit stores every input of ``assemble_audit_verdict``.  A report
+    written before an input was recorded, or stripped of one, leaves the
+    matching check unknown; it is reported, never assumed to have passed.
+    """
+    unavailable: List[Dict[str, str]] = []
+
+    def _missing(name: str, reason: str) -> None:
+        unavailable.append({"input": name, "reason": reason})
+
+    # A rejudged report keeps the inputs its source could not supply.
+    saved_causes = summary.get("verdict_causes")
+    carried = set()
+    if isinstance(saved_causes, list):
+        for cause in saved_causes:
+            if isinstance(cause, Mapping) and cause.get("id") == "verdict_input_missing":
+                carried.update(str(item) for item in cause.get("inputs") or ())
+
+    for name, rows_key in (
+        ("state_fuzz", "state_fuzz_results"),
+        ("fuzz_crash", "fuzz_crash_results"),
+    ):
+        has_summary = isinstance(summary.get(name), Mapping)
+        has_rows = isinstance(report_data.get(rows_key), list)
+        if has_summary and not has_rows:
+            _missing(rows_key, "summary.{} is present without its result rows".format(name))
+        elif has_rows and not has_summary:
+            _missing(
+                "summary.{}".format(name),
+                "{} is present without its summary".format(rows_key),
+            )
+
+    if getattr(profile, "terminal_error_paths", None) and not isinstance(
+        summary.get("terminal_error_campaign"), Mapping
+    ):
+        _missing(
+            "summary.terminal_error_campaign",
+            "the profile declares terminal_error_paths and the report has no "
+            "terminal-error campaign summary",
+        )
+
+    if getattr(profile, "authorization_review", None) is not None and not isinstance(
+        report_data.get("authorization_review_analysis"), Mapping
+    ):
+        _missing(
+            "authorization_review_analysis",
+            "the profile declares authorization_review and the report has no analysis",
+        )
+
+    corpus = summary.get("chain_corpus")
+    if isinstance(corpus, Mapping):
+        policy_input = "summary.chain_corpus.policy_failure"
+        recorded = bool(corpus.get("policy_failure") or corpus.get("refused"))
+        # ``summary.verdict_causes`` is written by every audit that records a
+        # corpus policy failure wherever it is detected.  Before that, only
+        # an unsharded update with replay records recorded it; a shard's
+        # replay, and an update without records, evaluated the policy
+        # without storing the result.  A merged shard report has always
+        # recorded the failure the merge computed.
+        policy_was_evaluated = bool(
+            not corpus.get("plan_only")
+            and not corpus.get("skipped_reason")
+            and corpus.get("replayed_here", True) is not False
+        )
+        always_recorded = bool(
+            isinstance(report_data.get("state_search_merge"), Mapping)
+            or ("delta" not in corpus and "records" in corpus)
+        )
+        if policy_input in carried or (
+            not isinstance(saved_causes, list)
+            and not recorded
+            and policy_was_evaluated
+            and not always_recorded
+        ):
+            _missing(
+                policy_input,
+                "the report does not record the outcome of the corpus replay policy",
+            )
+    for name in sorted(carried):
+        if not any(item["input"] == name for item in unavailable):
+            _missing(name, "not recorded in the report this one was rejudged from")
+    return unavailable
+
+
 def rejudge_report(
     report_data: Mapping[str, Any],
     profile: ProfileConfig,
@@ -921,35 +1020,51 @@ def rejudge_report(
         profile=profile,
     )
 
-    verdict = compute_verdict(
+    # The verdict is assembled by the function the audit uses, from the inputs
+    # the audit stored.  A policy the audit ran with stays in force; the
+    # command line can add one.
+    policy_options = {
+        "fail_on_unclassified_findings": bool(
+            fail_on_unclassified_findings
+            or execution.get("fail_on_unclassified_findings", False)
+        ),
+        "require_complete_state_search": bool(
+            require_complete_state_search
+            or execution.get("require_complete_state_search", False)
+        ),
+        "allow_empty_corpus": bool(
+            allow_empty_corpus or execution.get("allow_empty_corpus", False)
+        ),
+        "allow_deferred_corpus_replay": bool(
+            allow_deferred_corpus_replay
+            or execution.get("allow_deferred_corpus_replay", False)
+        ),
+    }
+    ownership_plan = ownership_plan_for_report(getattr(profile, "ownership_plan", None))
+    verdict, verdict_causes = assemble_audit_verdict(
         sweep_summary,
         profile.expect,
         multi_fault_summary=dict(multi_fault_summary) if multi_fault_summary else None,
         partial_staging_summary=dict(partial_staging_summary) if partial_staging_summary else None,
+        **policy_options,
+        state_fuzz_summary=_saved_mapping(orig_summary, "state_fuzz"),
+        state_fuzz_results=_saved_rows(rejudged, "state_fuzz_results"),
+        fuzz_crash_summary=_saved_mapping(orig_summary, "fuzz_crash"),
+        fuzz_crash_results=_saved_rows(rejudged, "fuzz_crash_results"),
+        geometry_preflight=_saved_mapping(orig_summary, "geometry_preflight"),
+        terminal_error_summary=_saved_mapping(orig_summary, "terminal_error_campaign"),
+        authorization_review_analysis=_saved_mapping(
+            rejudged, "authorization_review_analysis"
+        ),
+        chain_corpus=_saved_mapping(orig_summary, "chain_corpus"),
+        unavailable_inputs=_unavailable_verdict_inputs(
+            report_data, orig_summary, profile
+        ),
+        ownership_plan=ownership_plan,
     )
-    if fail_on_unclassified_findings:
-        unclassified = int(
-            sweep_summary.get(
-                "unclassified_findings",
-                sweep_summary.get("issue_points", 0),
-            )
-            or 0
-        )
-        verdict = apply_unclassified_finding_policy(verdict, unclassified)
-    if require_complete_state_search:
-        verdict = apply_complete_state_search_policy(
-            verdict,
-            sweep_summary,
-            allow_empty_corpus=bool(allow_empty_corpus),
-            allow_deferred_corpus_replay=bool(allow_deferred_corpus_replay),
-        )
-    chain_corpus_block = orig_summary.get("chain_corpus")
-    if isinstance(chain_corpus_block, Mapping) and chain_corpus_block.get("policy_failure"):
-        verdict = "FAIL \u2014 chain corpus " + str(chain_corpus_block["policy_failure"])
-    ownership_plan = ownership_plan_for_report(getattr(profile, "ownership_plan", None))
-    verdict = qualify_ownership_verdict(verdict, ownership_plan)
 
     new_summary = copy.deepcopy(dict(orig_summary))
+    new_summary["verdict_causes"] = verdict_causes
     new_summary["runtime_sweep"] = sweep_summary
     if rejudged_mf_summary is not None:
         new_summary["multi_fault_runtime_sweep"] = rejudged_mf_summary
@@ -966,6 +1081,8 @@ def rejudge_report(
     elif isinstance(report_data.get("project_root"), str) and report_data["project_root"].strip():
         rejudged["project_root"] = report_data["project_root"]
     rejudged["verdict"] = verdict
+    # The rejudged report records the policies its verdict was assembled with.
+    rejudged["execution"] = {**dict(execution), **policy_options}
     rejudged["expect"] = {
         "should_find_issues": profile.expect.should_find_issues,
         "mode": profile.expect.mode,

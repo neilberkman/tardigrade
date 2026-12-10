@@ -127,6 +127,7 @@ Structured verdict status and per-campaign summary sections.
 | Field | Type | Stability | Required | Allowed values | Description |
 | --- | --- | --- | :---: | --- | --- |
 | `verdict_status` | string | `stable` | no | `pass`, `fail`, `error` | Structured verdict status (pass, fail, or error). |
+| `verdict_causes` | array | `stable` | no | — | Independent sources that keep the verdict from being PASS, each recorded where it is decided; empty for a PASS. A source is listed even when another source's text heads the verdict. |
 | `has_warnings` | boolean | `stable` | no | — | True when timeouts, read-fault warnings, or verdict warnings occurred. |
 | `unclassified_findings` | integer | `stable` | no | — | Total findings not matched by configured known_findings. |
 | `unknown_profile_keys` | array | `diagnostic` | no | — | Unknown profile keys accepted via --allow-unknown-keys. |
@@ -384,7 +385,7 @@ Recovery chain-corpus replay, policy, and update summary.
 | `replay_elapsed_s` | number \\| null | `diagnostic` | no | — | Wall-clock seconds spent replaying corpus entries. |
 | `records` | array | `stable` | no | — | Per-entry replay records produced during corpus replay. |
 | `policy` | object | `stable` | no | — | Active corpus policy gates (error_on_regression, error_on_different_failure, error_on_not_found, error_on_deferred, error_on_approximate, accept_group_size_change). |
-| `policy_failure` | boolean | `stable` | no | — | True when a configured corpus policy gate failed. |
+| `policy_failure` | string | `stable` | no | — | Joined reasons of the configured corpus policy gates that failed; absent when every gate passed. |
 | `policy_refusals` | array | `stable` | no | — | Structured policy refusal objects. |
 | `refused` | array | `stable` | no | — | List of structured {rule, reason, ...} refusal objects when corpus update or policy failed. |
 | `rejected_update` | string \\| null | `stable` | no | — | Path to .rejected.yaml snapshot written when an unsharded corpus update was refused. |

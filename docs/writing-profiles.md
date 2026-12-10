@@ -5457,7 +5457,7 @@ The fuzzer generates a mix of fully valid states, single-field boundary violatio
 
 ### Verdicts
 
-Every top-level `verdict` string uses ` — ` (U+2014 em dash flanked by single spaces) between its prefix and reason, and begins with one of four prefixes (`PASS`, `FAIL`, `INCONCLUSIVE`, or `ERROR`). CI must treat only `PASS` as passing. When combining a runtime sweep verdict with auxiliary, preflight, terminal-error, or authorization-review checks, precedence is `FAIL` with findings, then `INCONCLUSIVE`, then `PASS`: an auxiliary or preflight incompleteness downgrades `PASS` (or a zero-finding `FAIL — expected to find issues but found none`) to `INCONCLUSIVE`, whereas an existing `FAIL` that already reports issues keeps `FAIL` and appends the auxiliary incompleteness reason.
+Every top-level `verdict` string uses ` — ` (U+2014 em dash flanked by single spaces) between its prefix and reason, and begins with one of four prefixes (`PASS`, `FAIL`, `INCONCLUSIVE`, or `ERROR`). CI must treat only `PASS` as passing. When combining a runtime sweep verdict with auxiliary, preflight, terminal-error, or authorization-review checks, precedence is `FAIL` with findings, then `INCONCLUSIVE`, then `PASS`: an auxiliary or preflight incompleteness downgrades `PASS` (or a zero-finding `FAIL — expected to find issues but found none`) to `INCONCLUSIVE`, whereas an existing `FAIL` that already reports issues keeps `FAIL` and appends the auxiliary incompleteness reason. A `FAIL — expected to find issues but found none` that also carries another failing reason, such as a failed complete state-search policy, is kept as well. Findings from an auxiliary campaign (state fuzzing, fuzz-crash regressions) satisfy only the expectation that issues are found: with `should_find_issues: true` and no sweep issue points they turn that one failure into a `PASS`, while a failed policy, a missing `required_issue_reasons` entry or any other failing source keeps the verdict failing with its reason. Sweep warnings (`(WARNING: ...)`) stay in the verdict whichever source ends up heading it.
 
 | Prefix | Meaning |
 | --- | --- |
@@ -5472,6 +5472,49 @@ Structured status fields derived from `verdict` and campaign summaries:
 | --- | --- | --- |
 | `summary.verdict_status` | `pass`, `fail`, `error` | `pass` when `verdict` begins with `PASS`; `error` when `verdict` begins with `ERROR`, `INCONCLUSIVE`, or `INFRASTRUCTURE`, mentions infrastructure/runner/protocol errors, or the sweep recorded any `infrastructure_error_points` / `runner_error_points` / `protocol_error_points`; `fail` otherwise. (Incomplete runtime campaigns emit a `FAIL — ...` verdict paired with `summary.verdict_status: "error"` when infrastructure errors occurred.) |
 | `security_aggregate.status` | `CLEAN`, `FINDINGS`, `INCONCLUSIVE` | `FINDINGS` whenever `issue_points > 0` or `security_bypass_points > 0` (even if auxiliary scope diagnostics exist); otherwise `INCONCLUSIVE` when `inconclusive_reasons` is non-empty (for example unassessed whole-device ownership or incomplete coverage); otherwise `CLEAN`. When `expect.should_find_issues: true` and `expect.allow_control_only_issues: true` produces a `PASS` on a matching control outcome, `security_aggregate` stays consistent with `PASS` instead of reporting missing findings. |
+
+`summary.verdict_causes` lists, for a non-`PASS` verdict, every independent
+source that keeps it from passing. It is empty for a `PASS`. Each entry has a
+stable `id`, the `reason` text that source contributes, and details where they
+apply (`kind`, `campaign`, `stopped_reason`, `count`, `component`). A source is
+listed even when the text of another source heads the verdict, so the list,
+not the verdict wording, is what a script should read. Single-component and
+multi-component audit reports, the geometry preflight failure report and
+`tardigrade report --rejudge` output carry the list; a report written because
+trigger discovery or the runner failed before the sweep, a merged state-search
+report and an initial-state wrapper report do not. An identifier never
+covers both a finding and an incomplete or failed check:
+
+| `id` | Source |
+| --- | --- |
+| `sweep_findings` | Issue points in the sweep, multi-fault or partial-staging campaigns when none were expected (`issue_points`, non-ignored) |
+| `expected_findings_missing` | `should_find_issues: true` and no finding in the sweep or an auxiliary campaign |
+| `required_issue_reason_missing` | An `expect.required_issue_reasons` entry absent from the non-ignored issue points (`reasons`) |
+| `expected_points_mismatch` | An `expect.points` assertion did not hold |
+| `per_mode_expectations` | `expect.findings_per_mode` was not met |
+| `control_checks` | The clean control (or a partial-staging complete-image control) failed its checks |
+| `clean_control` | The clean control failed before fault dispatch (`ERROR` verdict) |
+| `infrastructure` | Timeouts, infrastructure or protocol errors, malformed or missing results, worker OOM kills, an unusable control run (`kind`) |
+| `coverage_incomplete` | The campaign did not evaluate what it planned: skipped or unfired points, or a state search that stopped early (`stopped_reason`) |
+| `no_points_executed` | The campaign requested or injected no fault points |
+| `fault_kind_coverage` | A requested fault kind or torn-word mode has no planned or judged points |
+| `calibration_coverage` | Calibration never exercised the declared slots |
+| `trace_replay_cross_check` | A trace-replay cross-check failed |
+| `snapshot_verification` | A sampled `snapshot_start` verification disagreed |
+| `unclassified_findings` | `--fail-on-unclassified-findings` with unclassified finding states (`count`) |
+| `complete_state_search_policy` | `--require-complete-state-search` failed; `reason` is the policy's own reason |
+| `geometry_preflight` | The compiled flash map disagrees with the profile |
+| `auxiliary_findings` | State-fuzz or fuzz-crash findings when none were expected (`count`, `campaigns`) |
+| `auxiliary_infrastructure` | A state-fuzz or fuzz-crash campaign was incomplete or inconsistent (`campaign`) |
+| `fuzz_crash_regression` | A fuzz-crash regression audit did not pass |
+| `terminal_error` | A terminal-error path escaped |
+| `terminal_error_infrastructure` | The terminal-error campaign had infrastructure errors or unresolved candidates |
+| `authorization_review` | The authorization review analysis found a mismatch |
+| `authorization_review_incomplete` | The authorization review evidence was incomplete |
+| `chain_corpus_refusal` | The chain corpus update was refused (`rules`) |
+| `chain_corpus_policy` | A chain corpus replay policy gate failed |
+| `component_results` | Multi-component results were missing or malformed |
+| `verdict_input_missing` | `tardigrade report --rejudge` could not re-evaluate an input the saved report does not record (`inputs`) |
 
 An unavailable calibration trace or `swap_progress` inference is reported as a
 coverage diagnostic. It makes `security_aggregate.status` `INCONCLUSIVE` only

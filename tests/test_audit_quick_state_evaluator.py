@@ -202,8 +202,8 @@ class AuditQuickStateEvaluatorTests(unittest.TestCase):
                                                         ),
                                                     ):
                                                         with mock.patch(
-                                                            "audit_bootloader.compute_verdict",
-                                                            return_value="PASS",
+                                                            "audit_bootloader.assemble_audit_verdict",
+                                                            return_value=("PASS", []),
                                                         ):
                                                             with mock.patch(
                                                                 "audit_bootloader.git_metadata",

@@ -314,6 +314,7 @@
     "tests/test_update_protocol_analyzer.py": 0.1,
     "tests/test_update_sequence.py": 1.7,
     "tests/test_verdict_bisect.py": 16.21,
+    "tests/test_verdict_causes.py": 0.1,
     "tests/test_verdict_read_fault_warning.py": 0.1,
     "tests/test_verdicts_rejudge_and_diagnostics.py": 0.1,
     "tests/test_volatile_recovery_isolation.py": 4.02,

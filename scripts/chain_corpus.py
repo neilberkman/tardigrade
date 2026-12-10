@@ -2926,6 +2926,32 @@ def _corpus_history_guard(
     }
 
 
+# Refusal rules whose ``reason`` is already the complete refusal message.
+_SELF_DESCRIBING_REFUSAL_RULES = frozenset(
+    {"corpus_refused", "protected_entries_exceed_max_entries"}
+)
+
+
+def corpus_refusal_message(refused: Sequence[Any]) -> str:
+    """Return the message for a corpus update refusal list.
+
+    *refused* is the structured ``{rule, reason, ...}`` list an audit stores
+    as ``summary.chain_corpus.refused``.  The audit verdict and
+    ``tardigrade report --rejudge`` both render it through this function.
+    """
+    reasons = [
+        str(item.get("reason") or item) if isinstance(item, Mapping) else str(item)
+        for item in refused
+    ]
+    if refused and all(
+        isinstance(item, Mapping)
+        and item.get("rule") in _SELF_DESCRIBING_REFUSAL_RULES
+        for item in refused
+    ):
+        return "; ".join(reasons)
+    return "corpus update refused: " + "; ".join(reasons)
+
+
 def corpus_history_refusals(
     base: Mapping[str, Any], updated: Mapping[str, Any],
     replay_records: Sequence[Mapping[str, Any]],

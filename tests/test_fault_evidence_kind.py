@@ -19,7 +19,12 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from audit_report import categorize_failure, compute_verdict, summarize_runtime_sweep  # noqa: E402
+from audit_report import (  # noqa: E402
+    assemble_audit_verdict,
+    categorize_failure,
+    compute_verdict,
+    summarize_runtime_sweep,
+)
 from compare_heuristic_vs_exhaustive import compare_results  # noqa: E402
 from debug_point import (  # noqa: E402
     _lookup_pre_recovery_state,
@@ -961,6 +966,14 @@ def test_zero_point_requested_kind_reported_in_summary_and_fails_under_strict_op
     strict_verdict = compute_verdict(strict_summary, prof_strict.expect)
     assert strict_verdict.startswith("FAIL")
     assert "zero planned points" in strict_verdict
+    _assembled, causes = assemble_audit_verdict(strict_summary, prof_strict.expect)
+    assert causes == [
+        {
+            "id": "fault_kind_coverage",
+            "reason": strict_summary["zero_point_fault_kind_error"],
+            "kind": "zero_planned_points",
+        }
+    ]
 
 
 def test_profile_without_erase_cuts_keeps_program_only_evidence(tmp_path: Path) -> None:
