@@ -110,6 +110,9 @@ class ParsedPlatformRepl:
     peripherals: Mapping[str, ReplPeripheral]
     memory_regions: Tuple[Tuple[int, int], ...]
     unresolved_usings: Tuple[str, ...] = ()
+    # Bus addresses of peripherals whose extent this parser cannot read: a
+    # model it has no entry for, registered at one address with no size.
+    unsized_registration_bases: Tuple[int, ...] = ()
 
     @property
     def has_unresolved_using(self) -> bool:
@@ -130,7 +133,16 @@ class ParsedPlatformRepl:
         for reg_start, reg_end in self.memory_regions:
             if reg_start <= base and end <= reg_end:
                 return True
-        return False
+        # The nearest peripheral registered at or below the range may contain
+        # it when its extent cannot be read. A sized region that starts between
+        # the two rules that out.
+        below = [addr for addr in self.unsized_registration_bases if addr <= base]
+        if not below:
+            return False
+        nearest = max(below)
+        return not any(
+            nearest < reg_start <= base for reg_start, _reg_end in self.memory_regions
+        )
 
 
 def _parse_int_literal(text: Optional[str]) -> Optional[int]:
@@ -452,13 +464,19 @@ def parse_platform_repl(
         return None
 
     intervals: List[Tuple[int, int]] = []
+    unsized_bases: List[int] = []
     for p in peripherals.values():
         prop_size = _resolved_size(p)
-        if p.short_type in MEMORY_PERIPHERAL_TYPES:
-            for base, reg_size in p.registrations:
-                sz = reg_size if reg_size is not None else prop_size
-                if sz is not None and sz > 0:
-                    intervals.append((base, base + sz))
+        for base, reg_size in p.registrations:
+            sz = reg_size if reg_size is not None else prop_size
+            if sz is not None and sz > 0:
+                # Any registered peripheral with a readable extent backs its
+                # range, whether it is a model listed in
+                # MEMORY_PERIPHERAL_TYPES, another Renode model, or one
+                # compiled from extra_peripherals.
+                intervals.append((base, base + sz))
+            elif p.short_type not in MEMORY_PERIPHERAL_TYPES:
+                unsized_bases.append(base)
         fb = _parse_int_literal(p.properties.get("flashbaseaddress"))
         fsz = _parse_int_literal(p.properties.get("flashsize"))
         if fb is not None and fsz is not None and fsz > 0:
@@ -475,6 +493,7 @@ def parse_platform_repl(
         peripherals=peripherals,
         memory_regions=_merge_intervals(intervals),
         unresolved_usings=tuple(unresolved),
+        unsized_registration_bases=tuple(sorted(set(unsized_bases))),
     )
 
 

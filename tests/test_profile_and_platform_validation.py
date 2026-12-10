@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import audit_bootloader
 from audit_report import compute_verdict
+from platform_repl import parse_platform_repl
 from profile_loader import (
     ExpectConfig,
     ProfileError,
@@ -315,6 +316,104 @@ def test_slot_outside_platform_memory_refused_before_renode(
     assert "memory.slots.staging" in err
     assert "0x30000000" in err
     assert "outside every memory region" in err
+
+
+def _storage_model_platform(tmp_path: Path, declaration: str) -> Path:
+    """Write the tracked MRAM platform with its storage declared as *declaration*.
+
+    The storage keeps its bus address; only the model type and properties
+    change, the way a platform built around a model from ``extra_peripherals``
+    differs from a tracked one.
+    """
+    tracked = (ROOT / "platforms" / "cortex_m0_mram.repl").read_text(encoding="utf-8")
+    head, storage_and_rest = tracked.split("mram: Memory.NVMemory @ sysbus 0x10100000\n", 1)
+    rest = storage_and_rest.split("\n\n", 1)[1]
+    platform = tmp_path / "platform.repl"
+    platform.write_text(
+        head + textwrap.dedent(declaration).strip("\n") + "\n\n" + rest,
+        encoding="utf-8",
+    )
+    return platform
+
+
+def _write_storage_model_profile(tmp_path: Path, platform: Path, *, exec_base: int) -> Path:
+    (tmp_path / "ExternalStorage.cs").write_text(
+        "namespace Antmicro.Renode.Peripherals.Memory\n"
+        "{\n"
+        "    public class ExternalStorage : ITardigradeFaultInjectable\n"
+        "    {\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    return _write_minimal_working_profile(
+        tmp_path,
+        platform=str(platform),
+        flash_backend="mram",
+        elf=str(ROOT / "examples/heuristic_mram_trace/firmware.elf"),
+        staging_img=str(ROOT / "examples/heuristic_mram_trace/firmware.bin"),
+        exec_slot="{{ base: 0x{:X}, size: 0x2000 }}".format(exec_base),
+        staging_slot="{{ base: 0x{:X}, size: 0x2000 }}".format(exec_base + 0x2000),
+        extra_top="extra_peripherals: [ExternalStorage.cs]",
+    )
+
+
+def test_slots_in_a_sized_storage_model_from_extra_peripherals_pass_preflight(
+    tmp_path: Path,
+) -> None:
+    platform = _storage_model_platform(
+        tmp_path,
+        """
+        mram: Memory.ExternalStorage @ sysbus 0x10100000
+            Size: 0x4000
+            WordSize: 8
+        """,
+    )
+    parsed = parse_platform_repl(platform, ROOT)
+    assert (0x10100000, 0x10104000) in parsed.memory_regions
+    assert parsed.covers_range(0x10100000, 0x4000)
+    assert not parsed.covers_range(0x10100000, 0x4001)
+
+    profile = _write_storage_model_profile(tmp_path, platform, exec_base=0x10100000)
+    loaded = audit_bootloader.check_profile(profile, repo_root=tmp_path)
+    assert loaded.memory.slots["exec"].base == 0x10100000
+
+
+def test_slots_past_a_sized_storage_model_are_still_refused(tmp_path: Path) -> None:
+    platform = _storage_model_platform(
+        tmp_path,
+        """
+        mram: Memory.ExternalStorage @ sysbus 0x10100000
+            Size: 0x2000
+        """,
+    )
+    profile = _write_storage_model_profile(tmp_path, platform, exec_base=0x10100000)
+    with pytest.raises(ProfileError, match="memory.slots.staging.*outside every memory region"):
+        audit_bootloader.check_profile(profile, repo_root=tmp_path)
+
+
+def test_slots_at_a_storage_model_with_no_readable_size_pass_preflight(
+    tmp_path: Path,
+) -> None:
+    platform = _storage_model_platform(
+        tmp_path,
+        """
+        mram: Memory.ExternalStorage @ sysbus 0x10100000
+            WordSize: 8
+        """,
+    )
+    parsed = parse_platform_repl(platform, ROOT)
+    assert 0x10100000 in parsed.unsized_registration_bases
+    assert all(start != 0x10100000 for start, _end in parsed.memory_regions)
+
+    profile = _write_storage_model_profile(tmp_path, platform, exec_base=0x10100000)
+    audit_bootloader.check_profile(profile, repo_root=tmp_path)
+
+    # The SRAM at 0x20000000 is a sized region between that model and these
+    # slots, so the model cannot contain them.
+    beyond = _write_storage_model_profile(tmp_path, platform, exec_base=0x30000000)
+    with pytest.raises(ProfileError, match="memory.slots.exec.*outside every memory region"):
+        audit_bootloader.check_profile(beyond, repo_root=tmp_path)
 
 
 def test_unknown_success_criteria_slot_name_refused_at_load_and_before_renode(
