@@ -1366,6 +1366,18 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- `--require-complete-state-search` no longer fails a chain-corpus replay whose
+  only difference is `group_size` when the profile sets
+  `corpus.accept_group_size_change: true` (`count_approximate_records` in
+  `scripts/chain_corpus.py`, `_finish_chain_corpus` in
+  `scripts/audit_bootloader.py`, `scripts/merge_state_search.py`).
+  `entries_approximate` counted that replay although the corpus update and
+  `error_on_approximate` treat it as exact, so the audit failed on
+  `recovery_state_search.corpus.entries_approximate must be zero`; a shard's
+  delta was then `failed`, `publish-shard` refused it, the refreshed
+  `group_size_hint` never reached the corpus and every later run failed the
+  same way. The count now leaves such a replay out in the audit report and in
+  the `merge-state-search` report. Without the option the count is unchanged.
 - The pre-Renode slot check (`scripts/platform_repl.py`) no longer refuses a
   profile whose slots sit in a storage model it has no entry for, such as one
   compiled from `extra_peripherals`: any peripheral registered on the system

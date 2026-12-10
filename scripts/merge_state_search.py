@@ -923,7 +923,12 @@ def merge_corpus_reports(reports, exploration_boots):
                     )
     merged = {key: copy.deepcopy(value) for key, value in first.items() if key != "delta"}
     merged["exploration_boots"] = exploration_boots
-    merged_approx = count_approximate_records(merged.get("records") or ())
+    merged_approx = count_approximate_records(
+        merged.get("records") or (),
+        policy=merged.get("policy"),
+        summary=merged.get("summary"),
+        entry_cut_counts=merged.get("entry_cut_counts"),
+    )
     merged["entries_approximate"] = merged_approx
     merged["entries_not_found"] = int(merged.get("entries_not_found", 0) or 0)
     if isinstance(merged.get("summary"), dict):

@@ -676,7 +676,7 @@ def _chain_corpus_report_summary_schema() -> Dict[str, Any]:
             "entries_available": _nonneg_int("Active corpus and seed entries available to replay.", stability="stable"),
             "entries_replayed": _nonneg_int("Active corpus entries replayed in this run.", stability="stable"),
             "entries_deferred": _nonneg_int("Active corpus entries without a complete replay in this run: deferred by replay limits, or stopped by the point budget before their last cut.", stability="stable"),
-            "entries_approximate": _nonneg_int("Replayed entries resolved via approximate key matching.", stability="stable"),
+            "entries_approximate": _nonneg_int("Replayed entries resolved via approximate key matching, without the group_size-only replays that corpus.accept_group_size_change accepts as exact.", stability="stable"),
             "entries_not_found": _nonneg_int("Replayed entries whose keys were not found.", stability="stable"),
             "entries_recorded": _nonneg_int("Entries recorded in merged shard corpus output.", stability="diagnostic"),
             "replay_boots": _nonneg_int("Recovery boots performed to replay corpus entries.", stability="stable"),

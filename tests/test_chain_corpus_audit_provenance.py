@@ -8,11 +8,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import audit_bootloader  # noqa: E402
 from audit_bootloader import (  # noqa: E402
     _bind_chain_corpus_delta_campaign,
     _chain_corpus_context,
@@ -25,14 +27,21 @@ from chain_corpus import (  # noqa: E402
     delta_payload_sha256,
     delta_provenance_refusals,
     empty_corpus,
+    load_corpus,
     load_delta,
     make_delta,
     seed_entry,
     write_corpus_atomic,
     write_delta_atomic,
 )
+from chain_keys import cut_keys, entry_id  # noqa: E402
 from profile_loader import load_profile  # noqa: E402
 from recovery_checkpoint import json_digest  # noqa: E402
+from recovery_search import RecoveryStateExplorer  # noqa: E402
+from recovery_search_shard import ShardedRecoveryStateExplorer  # noqa: E402
+from recovery_state import PersistentState, merge_operation_traces  # noqa: E402
+from renode_runner import CalibrationResult  # noqa: E402
+from verdicts import is_pass_verdict  # noqa: E402
 
 
 def _completed_provenance(shard_index, shard_count):
@@ -373,3 +382,434 @@ def test_new_shard_run_owns_all_later_delta_transitions(tmp_path):
     finally:
         for envelope in envelopes:
             envelope.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Audits run through _main_single.
+#
+# Calibration and the runtime sweep are stubbed.  The sweep stub runs the real
+# state explorer over a small model of a device, with the corpus entries the
+# audit handed to the runtime, so the rows, the replay records and the search
+# summary are the ones a search returns.
+# ---------------------------------------------------------------------------
+
+_MODEL_FRAMES = ("write_image", "boot_go")
+_MODEL_CALIBRATION_WRITES = ((0, 1), (0, 2))
+# The state the model device reaches two recovery cuts after its first cut.
+_MODEL_DEEP_STATE = 20
+# The state left by a cut at the first calibration write, which
+# _model_corpus_entry() records.
+_MODEL_ENTRY_STATE = 1
+
+
+def _model_trace(values):
+    writes = [
+        {"write_index": index + 1, "offset": offset, "value": value, "width": 1}
+        for index, (offset, value) in enumerate(values)
+    ]
+    trace = merge_operation_traces(writes, [])
+    keys = cut_keys(trace, [_MODEL_FRAMES] * len(trace), 0, ())
+    return tuple(
+        dict(operation, corpus_key=key) for operation, key in zip(trace, keys)
+    )
+
+
+def _model_corpus_entry(*, group_size_hint=None):
+    """A passing corpus entry for the cut at the model's first calibration write."""
+    key = dict(_model_trace(_MODEL_CALIBRATION_WRITES)[0]["corpus_key"])
+    if group_size_hint is not None:
+        key["group_size_hint"] = group_size_hint
+    return {
+        "id": entry_id([key]),
+        "keys": [key],
+        "purposes": ["boundary"],
+        "last_outcome": "pass",
+        "ever_passed": True,
+        "pass_streak": 1,
+    }
+
+
+def _model_sweep_rows(profile, robot_vars, *, failing_states, wall_time_after_boots):
+    """Explore the model as the runtime would for this profile and shard."""
+    search = profile.fault_sweep.phase2_fault.state_search
+    variables = dict(item.split(":", 1) for item in robot_vars if ":" in item)
+    entries = json.loads(
+        Path(variables["CHAIN_CORPUS_FILE"]).read_text(encoding="utf-8")
+    )["entries"]
+    boots = []
+
+    def boot(state, _chain, _generation):
+        value = state.materialize()["nvm"][0]
+        boots.append(value)
+        if value in (1, 2):
+            values = range(3, 8) if value == 1 else range(6, 10)
+        elif value < 10:
+            values = (_MODEL_DEEP_STATE, 21, 1)
+        else:
+            values = (42,)
+        return (
+            {
+                "fault_injected": True,
+                "boot_outcome": "no_boot" if value in failing_states else "success",
+                "boot_slot": "exec",
+                "signals": {},
+            },
+            _model_trace([(1, 0xFF), *((0, item) for item in values)]),
+        )
+
+    options = dict(
+        initial_state=PersistentState.from_bytes(b"\xff\xff"),
+        calibration_operations=_model_trace(_MODEL_CALIBRATION_WRITES),
+        first_cuts=[0, 1],
+        max_cuts=search.max_cuts,
+        max_new_states=search.max_new_states,
+        max_wall_time_s=1,
+        clock=lambda: int(
+            wall_time_after_boots is not None and len(boots) >= wall_time_after_boots
+        ),
+        boot_state=boot,
+        backend_kind="mram",
+        torn_word_mode="programmed",
+        address_ranges=[{"start": 0, "end": 0}],
+        cross_check_every=1,
+        cross_check=lambda *_: {"matched": True},
+        order=search.order,
+        corpus_entries=entries,
+        corpus_configured=True,
+        corpus_replay_max_entries=search.corpus.replay_max_entries,
+    )
+    if search.shard_count > 1:
+        explorer = ShardedRecoveryStateExplorer(
+            shard_index=search.shard_index,
+            shard_count=search.shard_count,
+            shard_partition=search.shard_partition,
+            **options,
+        )
+    else:
+        explorer = RecoveryStateExplorer(**options)
+    rows, _summary = explorer.run()
+    # The Renode batch script completes the explorer's summary with the
+    # first-cut selection it made and attaches the shard partition.
+    summary = next(
+        row["recovery_state_search_summary"]
+        for row in rows
+        if "recovery_state_search_summary" in row
+    )
+    summary["first_cut_mode"] = search.first_cut_mode
+    summary["first_cut_programs_out_of_range"] = 0
+    summary["first_cut_erases_out_of_range"] = 0
+    summary["first_cuts_out_of_range"] = 0
+    if search.shard_count > 1:
+        rows[0]["state_search_shard"] = dict(
+            explorer.partition, renode_version="1.17.0"
+        )
+    return rows
+
+
+def _write_model_profile(
+    path,
+    *,
+    corpus_path,
+    output_path,
+    shard_index=None,
+    shard_count=2,
+    search=None,
+    corpus=None,
+    expect=None,
+):
+    state_search = {
+        "enabled": True,
+        "max_cuts": 4,
+        "first_cuts": {"mode": "all"},
+        **(search or {}),
+    }
+    if shard_index is not None:
+        state_search.update(
+            shard_count=shard_count,
+            shard_index=shard_index,
+            shard_partition="call_context",
+        )
+    state_search["corpus"] = {
+        "path": str(corpus_path),
+        "output_path": str(output_path),
+        **(corpus or {}),
+    }
+    profile = {
+        "schema_version": 1,
+        "name": "model_state_search",
+        "description": "State search over a model device with a chain corpus.",
+        "platform": "platforms/stm32f4_fast.repl",
+        "flash_backend": "faultFlash",
+        "bootloader": {
+            "elf": "examples/vulnerable_ota/firmware.elf",
+            "entry": 0x08000000,
+        },
+        "memory": {
+            "sram": {"start": 0x20000000, "end": 0x20020000},
+            "slots": {
+                "exec": {"base": 0x08020000, "size": 0x20000},
+                "staging": {"base": 0x08040000, "size": 0x20000},
+            },
+        },
+        "fault_sweep": {
+            "fault_types": ["power_loss"],
+            "phase2_fault": {"enabled": True, "state_search": state_search},
+        },
+    }
+    if expect is not None:
+        profile["expect"] = expect
+    path.write_text(yaml.safe_dump(profile, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def _run_model_audit(
+    tmp_path,
+    monkeypatch,
+    profile_path,
+    report_path,
+    *,
+    flags=(),
+    failing_states=(),
+    wall_time_after_boots=None,
+):
+    """Run one audit of the model and return its exit status."""
+    trace_csv = tmp_path / "trace.csv"
+    trace_csv.write_text(
+        "write_index,flash_offset,value,width,pc\n"
+        "1,0x21000,0x11223344,4,0x08000100\n",
+        encoding="utf-8",
+    )
+    erase_csv = tmp_path / "erase.csv"
+    erase_csv.write_text(
+        "erase_index,flash_offset,writes_at_this_point,erase_size,pc\n",
+        encoding="utf-8",
+    )
+    calibration = CalibrationResult(
+        total_writes=1,
+        total_erases=0,
+        setup_writes=0,
+        trace_file=str(trace_csv),
+        erase_trace_file=str(erase_csv),
+        trace_file_bin=None,
+        erase_trace_file_bin=None,
+    )
+
+    def fake_run_runtime_sweep(*_args, **kwargs):
+        rows = _model_sweep_rows(
+            kwargs["profile"],
+            kwargs["robot_vars"],
+            failing_states=failing_states,
+            wall_time_after_boots=wall_time_after_boots,
+        )
+        if kwargs.get("include_control"):
+            rows.append(
+                {
+                    "fault_at": 1000000,
+                    "fault_requested": 1000000,
+                    "fault_type": "control",
+                    "fault_injected": False,
+                    "is_control": True,
+                    "boot_outcome": "success",
+                    "boot_slot": "exec",
+                    "fault_class": "recovered",
+                    "signals": {},
+                }
+            )
+        return rows
+
+    monkeypatch.setattr(audit_bootloader, "ensure_tool", lambda _arg: "renode-test")
+    monkeypatch.setattr(
+        audit_bootloader, "run_calibration", lambda **_kwargs: calibration
+    )
+    monkeypatch.setattr(audit_bootloader, "run_runtime_sweep", fake_run_runtime_sweep)
+    monkeypatch.setattr(
+        audit_bootloader,
+        "_should_reuse_single_worker_audit_session",
+        lambda *_args, **_kwargs: False,
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "audit_bootloader.py",
+            "--profile",
+            str(profile_path),
+            "--repo-root",
+            str(ROOT),
+            "--output",
+            str(report_path),
+            "--workers",
+            "1",
+            *flags,
+        ],
+    )
+    return audit_bootloader._main_single()
+
+
+def _model_campaign(tmp_path, *, entries, **profile_options):
+    """Write the base corpus and return a function that writes a shard's profile."""
+    corpus_path = tmp_path / "chains.yaml"
+    write_corpus_atomic(corpus_path, dict(empty_corpus(), entries=list(entries)))
+    output_path = tmp_path / "out" / "chains.yaml"
+
+    def profile_for(shard_index=None, **overrides):
+        name = "profile.yaml" if shard_index is None else f"shard-{shard_index}.yaml"
+        return _write_model_profile(
+            tmp_path / name,
+            corpus_path=corpus_path,
+            output_path=output_path,
+            shard_index=shard_index,
+            **{**profile_options, **overrides},
+        )
+
+    return output_path, profile_for
+
+
+def _shard_delta_path(output_path, shard_index):
+    return output_path.with_name(
+        "{}.shard-{}.delta.yaml".format(output_path.name, shard_index)
+    )
+
+
+def _read_json(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+_GROUP_SIZE_REFRESH_POLICY = {
+    "error_on_approximate": True,
+    "accept_group_size_change": True,
+}
+
+
+@pytest.mark.parametrize("shard_index", [None, 0])
+def test_complete_search_audit_passes_an_accepted_group_size_refresh(
+    tmp_path, monkeypatch, shard_index
+):
+    from tardigrade import cli
+
+    # The committed key records a group of three writes; the model has two.
+    entry = _model_corpus_entry(group_size_hint=3)
+    output_path, profile_for = _model_campaign(
+        tmp_path, entries=[entry], corpus=_GROUP_SIZE_REFRESH_POLICY
+    )
+    profile_path = profile_for(shard_index)
+    report_path = tmp_path / "report.json"
+
+    assert _run_model_audit(
+        tmp_path,
+        monkeypatch,
+        profile_path,
+        report_path,
+        flags=("--require-complete-state-search",),
+    ) == 0
+
+    report = _read_json(report_path)
+    assert is_pass_verdict(report["verdict"])
+    assert report["summary"]["verdict_causes"] == []
+    corpus_report = report["summary"]["chain_corpus"]
+    assert corpus_report["summary"]["group_size_refreshed"] == [
+        {
+            "entry_id": entry["id"],
+            "cuts": [{"cut_index": 0, "old_group_size": 3, "new_group_size": 2}],
+        }
+    ]
+    assert corpus_report["entries_approximate"] == 0
+    assert (
+        report["summary"]["runtime_sweep"]["recovery_state_search"]["corpus"][
+            "entries_approximate"
+        ]
+        == 0
+    )
+
+    if shard_index is not None:
+        delta_path = _shard_delta_path(output_path, shard_index)
+        assert load_delta(delta_path)["provenance"]["audit"]["status"] == "passed"
+        summary_path = tmp_path / "publish.json"
+        assert cli.main([
+            "corpus", "publish-shard", str(delta_path),
+            "--profile", str(profile_path),
+            "--summary", str(summary_path),
+        ]) == 0
+        assert _read_json(summary_path)["status"] == "published"
+
+    published = {item["id"]: item for item in load_corpus(output_path)["entries"]}
+    assert published[entry["id"]]["keys"][0]["group_size_hint"] == 2
+    assert published[entry["id"]]["pass_streak"] == 2
+
+
+def test_complete_search_audit_counts_a_group_size_change_without_the_option(
+    tmp_path, monkeypatch
+):
+    entry = _model_corpus_entry(group_size_hint=3)
+    output_path, profile_for = _model_campaign(tmp_path, entries=[entry])
+    report_path = tmp_path / "report.json"
+
+    assert _run_model_audit(
+        tmp_path,
+        monkeypatch,
+        profile_for(0),
+        report_path,
+        flags=("--require-complete-state-search",),
+    ) == audit_bootloader.EXIT_ASSERTION_FAILURE
+
+    report = _read_json(report_path)
+    assert report["summary"]["chain_corpus"]["entries_approximate"] == 1
+    assert [cause["id"] for cause in report["summary"]["verdict_causes"]] == [
+        "complete_state_search_policy"
+    ]
+    delta = load_delta(_shard_delta_path(output_path, 0))
+    assert delta["provenance"]["audit"]["status"] == "failed"
+
+
+def test_merged_shard_reports_pass_an_accepted_group_size_refresh(
+    tmp_path, monkeypatch
+):
+    from tardigrade import cli
+
+    entry = _model_corpus_entry(group_size_hint=3)
+    output_path, profile_for = _model_campaign(
+        tmp_path, entries=[entry], corpus=_GROUP_SIZE_REFRESH_POLICY
+    )
+    report_paths = []
+    for shard_index in range(2):
+        report_path = tmp_path / f"shard-{shard_index}.json"
+        assert _run_model_audit(
+            tmp_path,
+            monkeypatch,
+            profile_for(shard_index),
+            report_path,
+            flags=("--require-complete-state-search",),
+        ) == 0
+        report_paths.append(report_path)
+
+    merged_path = tmp_path / "merged.json"
+    assert cli.main([
+        "merge-state-search", "--output", str(merged_path),
+        *(str(path) for path in report_paths),
+    ]) == 0
+
+    merged = _read_json(merged_path)
+    assert is_pass_verdict(merged["verdict"])
+    assert merged["summary"]["chain_corpus"]["entries_approximate"] == 0
+    assert (
+        merged["summary"]["runtime_sweep"]["recovery_state_search"]["corpus"][
+            "entries_approximate"
+        ]
+        == 0
+    )
+
+    summary_path = tmp_path / "publish.json"
+    assert cli.main([
+        "corpus", "merge",
+        *(str(_shard_delta_path(output_path, index)) for index in range(2)),
+        "--profile", str(profile_for(0)),
+        "--summary", str(summary_path),
+    ]) == 0
+    assert _read_json(summary_path)["group_size_refreshed"] == [
+        {
+            "entry_id": entry["id"],
+            "cuts": [{"cut_index": 0, "old_group_size": 3, "new_group_size": 2}],
+        }
+    ]
+    published = {item["id"]: item for item in load_corpus(output_path)["entries"]}
+    assert published[entry["id"]]["keys"][0]["group_size_hint"] == 2

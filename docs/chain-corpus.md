@@ -171,7 +171,9 @@ sizes under `summary.group_size_refreshed` so reviewers can audit each refresh
 and subsequent runs resolve `exact` again. `error_on_approximate: true` still
 fails that refreshing run by default; set `corpus.accept_group_size_change:
 true` to allow a deliberate group-size refresh to pass and publish while still
-refusing any other approximate difference. Any approximate replay with a
+refusing any other approximate difference. With the option set, the refresh is
+also left out of `entries_approximate`, so `--require-complete-state-search`
+passes it, per shard and after `merge-state-search`. Any approximate replay with a
 difference other than `group_size` (or `group_size` combined with another
 difference) keeps the committed keys and committed outcome history unchanged,
 grades the replay against that committed history with `approximate: true` (so

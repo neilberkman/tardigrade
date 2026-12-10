@@ -2147,20 +2147,13 @@ def corpus_policy_refusals(
                 or resolution.get("status") != "exact"
                 for resolution in (resolutions or ())
             ):
-                if accept_group_size:
-                    committed = entries_by_id.get(entry_id_value)
-                    if committed is not None:
-                        if _is_group_size_only_resolution(
-                            resolutions or (),
-                            committed.get("keys") or (),
-                            _completed_replay_keys(record, expected),
-                        ):
-                            continue
-                    elif (
-                        entry_id_value not in approximate_detail_ids
-                        and _resolutions_are_group_size_only(resolutions or ())
-                    ):
-                        continue
+                if accept_group_size and _is_accepted_group_size_change(
+                    record,
+                    entries_by_id.get(entry_id_value),
+                    expected,
+                    approximate_detail_ids,
+                ):
+                    continue
                 approximate_ids.append(entry_id_value)
         if incomplete:
             refusals.append({
@@ -2180,8 +2173,66 @@ def corpus_policy_refusals(
     return refusals
 
 
-def count_approximate_records(records) -> int:
-    """Count replayed corpus records whose resolutions include an approximate match."""
+def _is_accepted_group_size_change(
+    record: Mapping[str, Any],
+    committed: Mapping[str, Any] | None,
+    expected_cut_count: Optional[int],
+    approximate_detail_ids: Iterable[str],
+) -> bool:
+    """Return True when ``accept_group_size_change`` accepts this replay as exact.
+
+    With the committed entry, every non-exact cut must differ from its
+    committed key only in ``group_size``.  Without it (a merged shard report
+    carries no committed keys), the replay must not be one the update graded
+    as approximate, and its resolutions must name ``group_size`` alone.
+    """
+    resolutions = record.get("resolutions") or ()
+    if committed is not None:
+        return _is_group_size_only_resolution(
+            resolutions,
+            committed.get("keys") or (),
+            _completed_replay_keys(record, expected_cut_count),
+        )
+    return (
+        str(record.get("entry_id") or "") not in approximate_detail_ids
+        and _resolutions_are_group_size_only(resolutions)
+    )
+
+
+def count_approximate_records(
+    records,
+    *,
+    policy: Mapping[str, Any] | None = None,
+    entries: Sequence[Mapping[str, Any]] = (),
+    summary: Mapping[str, Any] | None = None,
+    entry_cut_counts: Mapping[str, Any] | None = None,
+) -> int:
+    """Count replayed corpus records whose resolutions include an approximate match.
+
+    When ``policy.accept_group_size_change`` is set, a replay that the option
+    accepts as exact (see :func:`corpus_policy_refusals`) is not counted.
+    *entries* are the committed corpus entries; *summary* is the update
+    summary, read when the committed entries are not available.
+    """
+    accept_group_size = bool((policy or {}).get("accept_group_size_change"))
+    entries_by_id: Dict[str, Mapping[str, Any]] = {}
+    approximate_detail_ids: set[str] = set()
+    expected_counts: Dict[str, Any] = {}
+    if accept_group_size:
+        entries_by_id = {
+            str(entry["id"]): entry
+            for entry in (entries or ())
+            if isinstance(entry, Mapping) and entry.get("id")
+        }
+        approximate_detail_ids = {
+            str(item["entry_id"])
+            for item in ((summary or {}).get("entries") or ())
+            if isinstance(item, Mapping)
+            and item.get("approximate") is True
+            and item.get("entry_id")
+        }
+        expected_counts = dict(entry_cut_counts or {})
+        expected_counts.update(_entry_cut_counts(entries))
     count = 0
     for record in records or ():
         if not isinstance(record, Mapping):
@@ -2189,11 +2240,20 @@ def count_approximate_records(records) -> int:
         if record.get("status") != "replayed" or record.get("replayed_here") is False:
             continue
         resolutions = record.get("resolutions") or ()
-        if any(
+        if not any(
             isinstance(res, Mapping) and res.get("status") == "approximate"
             for res in resolutions
         ):
-            count += 1
+            continue
+        entry_id_value = str(record.get("entry_id") or "")
+        if accept_group_size and _is_accepted_group_size_change(
+            record,
+            entries_by_id.get(entry_id_value),
+            expected_counts.get(entry_id_value),
+            approximate_detail_ids,
+        ):
+            continue
+        count += 1
     return count
 
 
