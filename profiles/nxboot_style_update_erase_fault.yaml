@@ -1,32 +1,16 @@
-schema_version: 1
+base_profile: nxboot_style_update.yaml
 name: nxboot_style_update_erase_fault
-skip_self_test: true
 description: >
-  nxboot-style update with interrupted erase fault injection.
-  Tests resilience when page erases are interrupted during the
-  update copy into the primary slot.
-platform: platforms/cortex_m0_mapped_faultctrl.repl
-flash_backend: faultFlash
-bootloader:
-  elf: examples/nxboot_style/bootloader_nxboot_none.elf
-  entry: 0x10000000
-memory:
-  sram: { start: 0x20000000, end: 0x20020000 }
-  write_granularity: 4
-  slots:
-    exec: { base: 0x10002000, size: 0x23000 }
-    staging: { base: 0x10025000, size: 0x23000 }
-images:
-  exec: examples/nxboot_style/nxboot_primary.bin
-  staging: examples/nxboot_style/nxboot_update.bin
-success_criteria:
-  vtor_in_slot: exec
-  vector_table_offset: 0x200
+  nxboot-style update with power cuts through recovery copy, update copy, and
+  the software erase that consumes the staging image. The firmware erases
+  the first staging sector with word writes, so the sweep cuts those writes.
 fault_sweep:
-  mode: runtime
-  evaluation_mode: state
-  run_duration: "0.5"
-  max_writes: 2048
-  fault_types: [power_loss, interrupted_erase]
-expect:
-  should_find_issues: false
+  fault_types: [power_loss]
+  sweep_strategy: heuristic
+  quick_use_heuristic: true
+  heuristic:
+    target_points: 12
+    preserve_critical_tiers: false
+    critical_regions:
+      # Prioritize the staging header writes that mark the update consumed.
+      - { start: 0x10025000, end: 0x10025010 }

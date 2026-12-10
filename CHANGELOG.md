@@ -1428,6 +1428,10 @@ or a `Changelog: none` line in the PR description or commit message).
 - Runtime NVS corruption points convert the faulted data to a CLR byte array
   before writing it to the emulator. Passing a length to IronPython's array
   constructor failed before any NVS variant could boot.
+- The nxboot erase and phase-2 update profiles use execute mode and the
+  three-slot tracked platform so cuts exercise the firmware's recovery
+  partition. The erase profile prioritizes the staging header stores in the
+  firmware's word-by-word erase of the consumed update.
 - A `SIGINT` or `SIGTERM` that arrives right after a Renode child is launched
   stops that child before the interrupt propagates. `run_renode_subprocess`
   (`scripts/renode_runner.py`) registered the child and took its first
