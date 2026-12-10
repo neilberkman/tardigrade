@@ -1292,7 +1292,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
         path="invariant_config",
         title="`invariant_config`",
         fields=(
-            _f("semantic_state_stage", "string", "none", "with `state_probe`", "Semantic state stage evaluated by invariants (e.g. `after_cut`, `after_repeat`)."),
+            _f("semantic_state_stage", "string", "`final`", "with `state_probe`", "Semantic state invariants evaluate: `final` (the state after recovery) or `fault_snapshot` (the state probed at the fault, before recovery)."),
             _f("stimulus_completion", "mapping", "`{}`", "with `stimulus_completion` invariant", "Stimulus completion gate configuration."),
             _f("success_implies_effect", "list<mapping>", "required when `success_implies_effect` listed", "always", "Contracts linking function return values to persistent effects."),
             _f("state_relations", "list<mapping>", "required when `state_relations` listed", "always", "Relational predicates across semantic state paths."),

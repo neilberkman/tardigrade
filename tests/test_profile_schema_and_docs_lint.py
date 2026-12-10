@@ -260,6 +260,23 @@ def test_every_strict_table_key_appears_in_generated_reference() -> None:
     assert "rc_injection_config_explicit" not in profile_loader._STRICT_FAULT_SWEEP_KEYS
 
 
+def test_semantic_state_stage_reference_names_the_stages_the_loader_accepts() -> None:
+    section = next(
+        s for s in profile_schema.PROFILE_SECTIONS if s.section_id == "invariant_config"
+    )
+    field = next(f for f in section.fields if f.name == "semantic_state_stage")
+    documented = _INLINE_CODE_RE.findall(field.description)
+    default = _INLINE_CODE_RE.findall(field.default)
+
+    assert sorted(documented) == ["fault_snapshot", "final"]
+    assert default == ["final"]
+    for stage in documented:
+        parsed = profile_loader._parse_invariant_config({"semantic_state_stage": stage})
+        assert parsed["semantic_state_stage"] == stage
+    with pytest.raises(profile_loader.ProfileError, match="semantic_state_stage"):
+        profile_loader._parse_invariant_config({"semantic_state_stage": "after_cut"})
+
+
 def test_export_repro_license_locations_load_by_default_and_strict(tmp_path: Path) -> None:
     license_paths = profile_schema.raw_reader_paths("export_repro_license")
     assert license_paths, "export_repro_license raw reader paths must be declared in profile_schema"

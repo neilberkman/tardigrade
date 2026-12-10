@@ -1383,6 +1383,10 @@ or a `Changelog: none` line in the PR description or commit message).
   `write_corpus_atomic_if_unchanged` is exclusive between processes that run
   with different `TMPDIR` values or as different users. The lock still adds no
   file to the corpus directory.
+- Corrected the `invariant_config.semantic_state_stage` entry in
+  `scripts/profile_schema.py` (rendered in `docs/writing-profiles.md`): the
+  reference listed `after_cut` and `after_repeat` with no default, while the
+  loader accepts only `final` and `fault_snapshot` and defaults to `final`.
 - Completed the claimed shard chain-corpus delta with empty rows and replay
   records before returning from `_finish_chain_corpus` in
   `scripts/audit_bootloader.py` when a sharded state search stops on
