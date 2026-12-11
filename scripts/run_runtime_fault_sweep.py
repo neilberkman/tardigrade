@@ -8280,8 +8280,23 @@ def _build_boot_role_cut(cut_info, cut_ordinal=1):
         (v, k) for k, v in name_map.items()
     )
     raw_op = cut_info.get('operation')
-    raw_ft = str(cut_info.get('fault_type') or 'power_loss').strip()
+    raw_ft = str(cut_info.get('fault_type') or '').strip()
     raw_code = str(cut_info.get('fault_code') or '').strip()
+    if not raw_ft:
+        if raw_code:
+            base_fn = globals().get('_base_fault_type_code')
+            base_c = (
+                base_fn(raw_code)
+                if callable(base_fn)
+                else str(raw_code).split(':', 1)[0]
+            )
+            raw_ft = (
+                code_map.get(raw_code)
+                or code_map.get(base_c)
+                or 'power_loss'
+            )
+        else:
+            raw_ft = 'power_loss'
     if not raw_code:
         if raw_ft in code_map:
             raw_code = raw_ft
@@ -25669,9 +25684,16 @@ def run_execute_fault(
                     )
                 _set_role_fn = globals().get('_set_boot_role')
                 if callable(_set_role_fn):
+                    _exec_code_map = globals().get('_FAULT_CODE_TO_NAME') or {}
+                    _exec_ft = (
+                        _exec_code_map.get(str(fault_type))
+                        or _exec_code_map.get(fault_base)
+                        or ('interrupted_erase' if is_erase_fault else 'power_loss')
+                    )
                     _exec_cut = {
                         'cut': 1,
                         'fault_at': int(fault_at),
+                        'fault_type': _exec_ft,
                         'fault_code': str(fault_type),
                         'address': int(fault_address),
                     }
@@ -25791,9 +25813,16 @@ def run_execute_fault(
             )
         _set_role_fn = globals().get('_set_boot_role')
         if callable(_set_role_fn):
+            _slow_code_map = globals().get('_FAULT_CODE_TO_NAME') or {}
+            _slow_ft = (
+                _slow_code_map.get(str(fault_type))
+                or _slow_code_map.get(fault_base)
+                or ('interrupted_erase' if is_erase_fault else 'power_loss')
+            )
             _slow_cut = {
                 'cut': 1,
                 'fault_at': int(fault_at),
+                'fault_type': _slow_ft,
                 'fault_code': str(fault_type),
                 'address': int(fault_address),
             }

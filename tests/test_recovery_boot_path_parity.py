@@ -19,7 +19,12 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from recovery_explanation import explain_recovery_failures  # noqa: E402
-from recovery_state import PersistentState, completed_writes_before_cut  # noqa: E402
+from recovery_state import (  # noqa: E402
+    PersistentState,
+    apply_interrupted_operation,
+    completed_writes_before_cut,
+)
+from report_points import annotate_point_ids, point_label  # noqa: E402
 
 SWEEP_PATH = SCRIPTS / "run_runtime_fault_sweep.py"
 POWER_RESET_CS_PATH = ROOT / "peripherals" / "PowerResetDomain.cs"
@@ -910,3 +915,654 @@ def test_recovery_explanation_records_describe_ranges_error() -> None:
         state_probe=BrokenProbe(), state_probe_config={},
     )
     assert "KeyError" in rows[0]["failure_explanation"]["probe_ranges_error"]
+
+
+def test_build_boot_role_cut_resolves_fault_type_from_fault_code() -> None:
+    from renode_runner import _validate_batch_results
+
+    ns: dict = {
+        "fmt_u32": lambda val: f"0x{int(val) & 0xFFFFFFFF:08X}",
+        "as_int": int,
+        "_I2C_WIRE_CODE_TO_FAULT_TYPE": {},
+        "_OTP_WIRE_CODES": frozenset(),
+    }
+    _load_sweep_defs(
+        {
+            "_FAULT_CODE_TO_NAME",
+            "_FAULT_NAME_TO_CODE",
+            "_base_fault_type_code",
+            "_build_boot_role_cut",
+        },
+        ns,
+    )
+    build_cut = ns["_build_boot_role_cut"]
+
+    for wire_code, expected_name, expected_op, expected_id in (
+        ("e", "interrupted_erase", "erase", "e[3]"),
+        ("a", "multi_sector_atomicity", "erase", "a[3]"),
+        ("w", "power_loss", "write", "w[3]"),
+        ("w:sp", "swap_progress", "write", "w:sp[3]"),
+    ):
+        cut = build_cut(
+            {"cut": 1, "fault_at": 3, "fault_code": wire_code, "address": 0x60000118}
+        )
+        assert cut["fault_type"] == expected_name
+        assert cut["fault_code"] == wire_code
+        assert cut["operation"] == expected_op
+        assert "point_id" not in cut
+        assert point_label(cut) == expected_id
+        annotated = dict(cut)
+        annotate_point_ids(annotated)
+        assert annotated["point_id"] == expected_id
+
+    # Direct helper behavior for seeded clustered bit-corruption codes: resolves
+    # fault_type via base code 'b' while keeping the supplied fault_code.
+    for seeded_code in ("b:7", "b:13"):
+        seeded_cut = build_cut(
+            {"cut": 1, "fault_at": 3, "fault_code": seeded_code, "address": 0x60000118}
+        )
+        assert seeded_cut["fault_type"] == "bit_corruption"
+        assert seeded_cut["fault_code"] == seeded_code
+        assert seeded_cut["operation"] == "write"
+        assert seeded_cut["fault_at"] == 3
+        assert "point_id" not in seeded_cut
+
+    # Planned seeded points routed through the real dispatcher, batch-result
+    # validator, and host point-id annotator keep their seed and stay distinct.
+    seen_seeds: list[int] = []
+    backend_data = SimpleNamespace(CorruptionSeed=0)
+    dispatch_ns: dict = {
+        "backend": {"kind": "fast", "data": backend_data},
+        "writeback_active": lambda: False,
+        "run_trace_replay_fault": object(),
+        "run_execute_fault": lambda fp, fault_type="w": (
+            seen_seeds.append(int(backend_data.CorruptionSeed))
+            or {
+                "fault_at": int(fp),
+                "fault_type": str(fault_type),
+                "fault_injected": True,
+                "boot_outcome": "success",
+                "signals": {},
+            }
+        ),
+    }
+    _load_sweep_defs(
+        {
+            "_base_fault_type_code",
+            "_is_clean_control_fault_point",
+            "_dispatch_fault_point",
+        },
+        dispatch_ns,
+    )
+    planned_codes = ["b:7", "b:13"]
+    dispatched_rows = [
+        dispatch_ns["_dispatch_fault_point"](
+            3, wire_code, dispatch_ns["run_execute_fault"]
+        )
+        for wire_code in planned_codes
+    ]
+    assert seen_seeds == [7, 13]
+    assert backend_data.CorruptionSeed == 0
+    validated_rows = _validate_batch_results(dispatched_rows, [3, 3], planned_codes)
+    annotate_point_ids(validated_rows)
+    assert [row["point_id"] for row in validated_rows] == ["b:7[3]", "b:13[3]"]
+    assert [row["signals"]["corruption_seed"] for row in validated_rows] == [7, 13]
+
+    replay_erase_cut = build_cut(
+        {
+            "cut": 1,
+            "operation": "erase",
+            "operation_index": 3,
+            "fault_at": 3,
+            "fault_type": "e",
+            "address": "0x60000118",
+        }
+    )
+    live_erase_cut = build_cut(
+        {"cut": 1, "fault_at": 3, "fault_code": "e", "address": 0x60000118}
+    )
+    assert live_erase_cut == replay_erase_cut
+
+    # Without either fault_type or fault_code, preserve baseline defaults even for erase ops.
+    op_only_erase = build_cut({"operation": "erase", "operation_index": 1})
+    assert op_only_erase == {
+        "cut": 1,
+        "cut_index": 0,
+        "operation": "erase",
+        "operation_index": 1,
+        "fault_at": 1,
+        "fault_type": "power_loss",
+        "fault_code": "w",
+        "address": "0x00000000",
+    }
+    named_erase = build_cut(
+        {"operation": "erase", "operation_index": 1, "fault_type": "interrupted_erase"}
+    )
+    assert named_erase["fault_type"] == "interrupted_erase"
+    assert named_erase["fault_code"] == "e"
+
+
+def test_live_and_replay_recovery_boot_role_cut_parity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import types
+
+    bus_base = 0x60000000
+    flash_size = 0x200
+    word_size = 8
+    initial_image = bytearray([0xAA] * flash_size)
+    erase_offsets = [0x100 + i * word_size for i in range(3)]
+    erase_trace = [(off, 0, word_size) for off in erase_offsets]
+    write_trace = [(i + 1, erase_offsets[i], 0x1122334455667700 + i, word_size) for i in range(3)]
+
+    class _FakeArray:
+        @staticmethod
+        def CreateInstance(_elem_type, length: int):
+            return bytearray(length)
+
+    fake_system = types.ModuleType("System")
+    fake_system.Byte = int
+    fake_system.Array = _FakeArray
+    monkeypatch.setitem(sys.modules, "System", fake_system)
+
+    def _run_mode(mode: str, cuts: list[tuple[str, int]]):
+        storage = bytearray(initial_image)
+        setup_roles: list[tuple[str, int, dict]] = []
+        active = {"ft": "w", "fp": 0}
+        cpu = SimpleNamespace(
+            IsHalted=False,
+            TimeHandle=SimpleNamespace(Enabled=True),
+            PC=0x08000100,
+            SP=SimpleNamespace(RawValue=0x20001000),
+            VectorTableOffset=0x08000000,
+            SetRegisterUnsafe=lambda _r, _v: None,
+            GetRegisterUnsafe=lambda r: 0x08000101 if r == 15 else 0x20001000,
+        )
+
+        class _ModelNvm:
+            Size = flash_size
+            FlashSize = flash_size
+            ProgramUnitSize = word_size
+            WordSize = word_size
+            EraseFill = 0xFF
+            TotalWordWrites = 0
+            TotalPageErases = 0
+            FaultEverFired = False
+            EraseFaultFired = False
+            FaultEvidenceExact = True
+            EraseFaultEvidenceExact = True
+            LastFaultInjected = False
+            LastFaultWriteIndex = 0
+            LastFaultEraseIndex = 0
+            LastFaultAddress = 0
+            LastFaultProgramAddress = 0
+            LastFaultOffset = 0
+            LastFaultProgramWidth = word_size
+            LastFaultEraseSize = word_size
+            LastFaultIntendedBytes = bytes([0xFF] * word_size)
+            LastFaultPreProgramBytes = bytes([0xAA] * word_size)
+            LastFaultPreEraseBytes = bytes([0xAA] * word_size)
+            LastFaultPostFaultBytes = bytes([0xAA] * word_size)
+            LastFaultPostEraseBytes = bytes([0xAA] * word_size)
+            LastFaultPC = 0x08001000
+            FaultFlashSnapshot = bytes(initial_image)
+            FaultMemorySnapshot = bytes(initial_image)
+            ProgramTraceCount = 0
+            EraseTraceCount = 0
+            _prog_trace = ""
+            _erase_trace = ""
+
+            def ProgramTraceToString(self) -> str:
+                return self._prog_trace
+
+            def EraseTraceToString(self) -> str:
+                return self._erase_trace
+
+            def RestoreSnapshotRaw(self, data: bytes) -> None:
+                storage[: len(data)] = data
+
+            def ReadBytes(self, offset: int, count: int) -> bytes:
+                return bytes(storage[offset : offset + count])
+
+            def WriteBytes(self, offset: int, data: bytes, start: int = 0, count=None) -> None:
+                length = len(data) if count is None else int(count)
+                storage[offset : offset + length] = data[start : start + length]
+
+        nvm = _ModelNvm()
+        armed = {"kind": None, "at": 0}
+
+        def _run_until_done(_cpu, *, label: str, **_kw):
+            if "_p1" not in label:
+                return {"reason": "vtor_captured", "iters": 1, "emulated_s": 0.01}
+            storage[:] = initial_image
+            idx = max(0, armed["at"] - 1)
+            off = erase_offsets[idx]
+            nvm.LastFaultInjected = True
+            nvm.FaultEverFired = True
+            nvm.LastFaultOffset = off
+            nvm.LastFaultAddress = bus_base + off
+            nvm.LastFaultProgramAddress = bus_base + off
+            nvm.LastFaultProgramWidth = word_size
+            nvm.LastFaultEraseSize = word_size
+            if armed["kind"] == "e":
+                e_lines = []
+                for step in range(idx + 1):
+                    step_off = erase_offsets[step]
+                    step_pc = 0x08002001 + step
+                    e_lines.append(
+                        f"{step + 1}:{step_off}:0:{word_size}:0x{step_pc:08X}"
+                    )
+                    if step < idx:
+                        storage[step_off : step_off + word_size] = bytes(
+                            [0xFF] * word_size
+                        )
+                    else:
+                        pre = bytes(storage[step_off : step_off + word_size])
+                        post = bytes([0xFF] * (word_size // 2)) + pre[word_size // 2 :]
+                        storage[step_off : step_off + word_size] = post
+                        nvm.LastFaultIntendedBytes = bytes([0xFF] * word_size)
+                        nvm.LastFaultPreEraseBytes = pre
+                        nvm.LastFaultPreProgramBytes = pre
+                        nvm.LastFaultPostEraseBytes = post
+                        nvm.LastFaultPostFaultBytes = post
+                nvm.TotalPageErases = armed["at"]
+                nvm.LastFaultEraseIndex = armed["at"]
+                nvm.LastFaultWriteIndex = 0
+                nvm.EraseFaultFired = True
+                nvm.LastFaultPC = 0x08002001 + idx
+                nvm.EraseTraceCount = armed["at"]
+                nvm._erase_trace = "\n".join(e_lines) + "\n"
+            else:
+                p_lines = []
+                for step in range(idx + 1):
+                    _w_idx, step_off, step_val, step_w = write_trace[step]
+                    step_pc = 0x08001001 + step
+                    intended = int(step_val).to_bytes(step_w, "little")
+                    pre = bytes(storage[step_off : step_off + step_w])
+                    if step < idx:
+                        storage[step_off : step_off + step_w] = intended
+                        p_lines.append(
+                            f"{step + 1}:{step_off}:{step_w}:{intended.hex()}:{pre.hex()}:{intended.hex()}:0:0x{step_pc:08X}"
+                        )
+                    else:
+                        post = intended[: step_w // 2] + pre[step_w // 2 :]
+                        storage[step_off : step_off + step_w] = post
+                        p_lines.append(
+                            f"{step + 1}:{step_off}:{step_w}:{intended.hex()}:{pre.hex()}:{post.hex()}:1:0x{step_pc:08X}"
+                        )
+                        nvm.LastFaultIntendedBytes = intended
+                        nvm.LastFaultPreProgramBytes = pre
+                        nvm.LastFaultPostFaultBytes = post
+                nvm.TotalWordWrites = armed["at"]
+                nvm.LastFaultWriteIndex = armed["at"]
+                nvm.LastFaultEraseIndex = 0
+                nvm.EraseFaultFired = False
+                nvm.LastFaultPC = 0x08001001 + idx
+                nvm.ProgramTraceCount = armed["at"]
+                nvm._prog_trace = "\n".join(p_lines) + "\n"
+            snap = bytes(storage)
+            nvm.FaultFlashSnapshot = snap
+            nvm.FaultMemorySnapshot = snap
+            backend_obj["data"].FaultFlashSnapshot = snap
+            return {"reason": "fault_fired", "iters": 1, "emulated_s": 0.01}
+
+        def _setup_hook(_path: str, _scope: str) -> None:
+            setup_roles.append((active["ft"], active["fp"], ns["get_boot_role"]()))
+
+        def _reset_nvmc_for_sweep(tracking_start=None) -> None:
+            nvm.TotalWordWrites = 0
+            nvm.TotalPageErases = 0
+            nvm.LastFaultWriteIndex = 0
+            nvm.LastFaultEraseIndex = 0
+            nvm.ProgramTraceCount = 0
+            nvm.EraseTraceCount = 0
+            nvm._prog_trace = ""
+            nvm._erase_trace = ""
+            nvm.FaultEverFired = False
+            nvm.EraseFaultFired = False
+            nvm.LastFaultInjected = False
+
+        if mode == "live_slow":
+            backend_obj = {
+                "kind": "slow",
+                "bus_base": bus_base,
+                "data": SimpleNamespace(
+                    Nvm=nvm,
+                    FlashSize=flash_size,
+                    FaultFlashSnapshot=bytes(initial_image),
+                ),
+            }
+        else:
+            backend_obj = {
+                "kind": "fast",
+                "bus_base": bus_base,
+                "data": SimpleNamespace(
+                    Flash=nvm,
+                    FlashSize=flash_size,
+                    PageSize=word_size,
+                    EraseFill=0xFF,
+                    FaultFlashSnapshot=bytes(initial_image),
+                ),
+            }
+
+        ns: dict = {
+            "os": __import__("os"),
+            "_time": time,
+            "backend": backend_obj,
+            "monitor": SimpleNamespace(Machine={"sysbus.cpu": cpu}, Parse=lambda _cmd: None),
+            "bus": SimpleNamespace(ReadDoubleWord=lambda _a: 0x08000000),
+            "as_int": int,
+            "fmt_u32": lambda v: f"0x{int(v) & 0xFFFFFFFF:08X}",
+            "to_py_bytes": lambda b: bytes(b) if b is not None else None,
+            "to_clr_bytes": lambda b: bytes(b),
+            "log": lambda _m: None,
+            "PersistentState": PersistentState,
+            "apply_interrupted_operation": apply_interrupted_operation,
+            "completed_writes_before_cut": completed_writes_before_cut,
+            "_I2C_WIRE_CODE_TO_FAULT_TYPE": {},
+            "_OTP_WIRE_CODES": frozenset(),
+            "_WRITE_FAULT_MODE": {"w": 0},
+            "_TRACE_REPLAY_SUPPORTED_FAULT_TYPES": frozenset(("w", "e")),
+            "_TRACE_REPLAY_WRITE_FAULT_TYPES": frozenset(("b", "s", "g", "x", "d", "l", "r")),
+            "slot_exec_base": 0x08000000,
+            "slot_exec_size": 0x1000,
+            "slot_staging_base": 0x08001000,
+            "slot_staging_size": 0x1000,
+            "slot_load_addresses": {},
+            "sram_start": 0x20000000,
+            "sram_end": 0x20010000,
+            "bootloader_elf": "boot.elf",
+            "image_exec_path": "",
+            "image_staging_path": "",
+            "setup_script": "setup.resc",
+            "enable_machine_snapshots": False,
+            "reset_mode": "cold",
+            "update_sequence_enabled": False,
+            "_hash_bypass_active": False,
+            "success_marker_addr": 0,
+            "boot_cycles": 2,
+            "max_writes_cap": 16,
+            "include_erase_fault_points": True,
+            "tracking_start_address_config": 0,
+            "program_trace_file_path": "",
+            "trace_file_path": "",
+            "erase_trace_file_path": "",
+            "trace_data_loaded": list(write_trace),
+            "erase_trace_loaded": list(erase_trace),
+            "_writeback_snapshot_reconstruction_status": None,
+            "writeback_active": lambda: False,
+            "run_trace_replay_fault_native": lambda *a, **k: None,
+            "_validated_writeback_trace": lambda rows: list(rows),
+            "mram_torn_word": "half",
+            "mram_torn_word_seed": 0,
+            "torn_word": "fixed",
+            "torn_word_explicit": False,
+            "torn_word_seed": 0,
+            "postmortem_dump_no_boot": False,
+            "resume_trace_no_boot": False,
+            "metadata_delta_enabled": False,
+            "durability_model": "direct",
+            "phase1_wall_timeout": lambda default_s=4.0: default_s,
+            "phase1_max_iters": lambda default_s=4.0: 10,
+            "phase2_wall_timeout_s": 5.0,
+            "phase2_time_slice": 0.01,
+            "_copy_on_boot_vtor_settle_iters": lambda: 0,
+            "_last_recovery_setup_detail": None,
+            "_last_phase1_setup_detail": None,
+            "_last_boot_cycle_records": None,
+            "_last_followup_boundary_summary": None,
+            "boot_cycle_hook": "",
+            "skip_followup_on_terminal_fault": False,
+            "power_domain": None,
+            "_current_boot_reset_kind": "power_on",
+            "_next_reset_kind": "power_loss",
+            "_trial_boot_reset_kinds": ["power_on"],
+            "_machine_reset": lambda apply_tracking_gate=True: None,
+            "_clear_volatile_memory": lambda: None,
+            "_capture_recovery_marker_precondition": lambda: None,
+            "_verify_recovery_marker_cleared": lambda: None,
+            "_bus_load_elf": lambda _p: None,
+            "_bus_load_binary": lambda *_a: None,
+            "restore_hw_init": lambda: None,
+            "prime_bootloader_entry": lambda: None,
+            "restore_phase1_baseline": lambda: storage.__setitem__(slice(None), initial_image),
+            "reload_images_cached": lambda: storage.__setitem__(slice(None), initial_image),
+            "_replay_storage_geometry": lambda: (bus_base, flash_size, word_size, 0xFF),
+            "_replay_storage_read_bytes": lambda off, n: bytes(storage[off : off + n]),
+            "_replay_storage_write_bytes": lambda off, d: storage.__setitem__(slice(off, off + len(d)), bytearray(d)),
+            "reset_nvmc_for_sweep": _reset_nvmc_for_sweep,
+            "reset_nvmc_for_recovery": lambda: None,
+            "reset_verification_probes": lambda: None,
+            "reset_rc_injection_state": lambda enabled=False: None,
+            "_fault_uses_rc_injection_return_hook": lambda _ft: False,
+            "arm_fault": lambda arm_at, write_fault_mode=0: armed.update(kind="w", at=int(arm_at)),
+            "arm_erase_fault": lambda arm_at, erase_fault_mode=0: armed.update(kind="e", at=int(arm_at)),
+            "disarm_fault": lambda: None,
+            "disarm_write_fault": lambda: None,
+            "disarm_erase_fault": lambda: None,
+            "was_fault_injected": lambda: bool(nvm.LastFaultInjected),
+            "get_last_write_address": lambda: int(nvm.LastFaultAddress),
+            "get_last_fault_pc": lambda: int(nvm.LastFaultPC),
+            "get_last_fault_call_context": lambda: None,
+            "get_total_writes": lambda: int(nvm.TotalWordWrites),
+            "get_total_erases": lambda: int(nvm.TotalPageErases),
+            "get_effective_criteria": lambda _ft: {},
+            "arm_vtor_watchpoint": lambda: None,
+            "disarm_vtor_watchpoint": lambda: None,
+            "run_until_done": _run_until_done,
+            "_include_phase_setup": _setup_hook,
+            "apply_boundary_setup_environment": lambda: None,
+            "collect_semantic_state": lambda _ctx: None,
+            "capture_metadata_delta_snapshot": lambda: None,
+            "annotate_result_metadata_delta": lambda *a, **k: None,
+            "_metadata_delta_marker_written": lambda _sig: False,
+            "analyze_fault_snapshot": lambda *a, **k: {"sha256": "00"},
+            "persist_fault_snapshot": lambda *a, **k: None,
+            "_select_point_mram_torn_word": lambda _i: None,
+            "_select_point_torn_word": lambda _i: None,
+            "_record_point_mram_torn_word": lambda _r, _t: None,
+            "_record_point_torn_word": lambda _r, _t: None,
+            "_snapshot_mram_uncorrectable_offsets": lambda: [],
+            "_snapshot_mram_fault_uncorrectable_offsets": lambda: [],
+            "_snapshot_mram_fault_uncorrectable_addresses": lambda: [],
+            "_restore_mram_uncorrectable_offsets": lambda _o: None,
+            "_clear_mram_uncorrectable_read_log": lambda: None,
+            "_mram_uncorrectable_target": lambda: None,
+            "_run_replay_cross_check_live_cut": lambda *a, **k: None,
+            "evaluate_boot_outcome": lambda *a, **k: ("success", "exec", {}),
+            "classify_fault_result": lambda *a, **k: "recoverable",
+            "analyze_boot_cycles": lambda recs: {"cycles": len(recs)},
+            "set_multiboot_cycles_run": lambda _s, _r: None,
+            "collect_verification_probe_telemetry": lambda: (None, None, None),
+            "collect_function_return_probe_telemetry": lambda: None,
+            "collect_terminal_error_telemetry": lambda *a, **k: None,
+            "merge_verification_probe_signals": lambda _s: None,
+            "merge_function_return_probe_signals": lambda _s: None,
+            "merge_terminal_error_signals": lambda _s, *a, **k: None,
+            "attach_verification_probe_fields": lambda _r: None,
+            "attach_function_return_probe_fields": lambda _r: None,
+            "attach_terminal_error_fields": lambda _r, *a, **k: None,
+            "attach_rc_injection_fields": lambda _r, _s: None,
+            "_apply_rc_injection_result_contract": lambda *a, **k: None,
+            "_attach_function_return_probe_result_fields": lambda *a, **k: None,
+            "_encode_pre_recovery_state": lambda *a, **k: None,
+            "_attach_result_recovery_coverage": lambda *a, **k: None,
+            "annotate_boot_span_result": lambda r: r,
+            "annotate_update_sequence_result": lambda r: r,
+            "_finalize_recovery_marker_precondition_result": lambda r: r,
+            "_attach_uncorrectable_read_signals": lambda *a, **k: None,
+            "merge_stop_status_signals": lambda *a, **k: None,
+            "prepare_cold_reset": lambda apply_tracking_gate=True: None,
+            "run_boot_cycle_hook": lambda *_a, **_k: None,
+            "_snapshot_current_flash": lambda: bytes(storage),
+        }
+        _load_sweep_defs(
+            {
+                "_FAULT_CODE_TO_NAME",
+                "_FAULT_NAME_TO_CODE",
+                "_base_fault_type_code",
+                "_decode_exact_program_bytes",
+                "_program_bytes_hex",
+                "parse_mram_program_trace",
+                "_current_boot_role",
+                "_set_monitor_hook_var",
+                "_build_boot_role_cut",
+                "_copy_boot_role",
+                "get_boot_role",
+                "_sync_boot_role_globals",
+                "_sync_boot_role_reset_kind",
+                "_set_boot_role",
+                "_export_boot_role_to_monitor",
+                "_trace_replay_erase_region",
+                "_trace_replay_write_value",
+                "_recovery_model_backend_kind",
+                "_recovery_model_program_unit",
+                "_recovery_model_erase_torn_word",
+                "EraseCutWriteTraceError",
+                "_erase_cut_write_trace_shortfall",
+                "_build_trace_replay_erase_snapshot",
+                "collect_mram_fault_evidence",
+                "collect_mram_erase_fault_evidence",
+                "prepare_recovery_shell_state",
+                "_restore_flash_and_boot_contents",
+                "restore_flash_and_boot",
+                "build_cycle_record",
+                "_boot_followup_cycle",
+                "_continue_followup_boot_cycles",
+                "run_followup_boot_cycles",
+                "_build_fault_result",
+                "run_execute_fault",
+                "run_trace_replay_fault",
+            },
+            ns,
+        )
+        rows = []
+        for ft, fp in cuts:
+            active["ft"] = ft
+            active["fp"] = fp
+            if mode == "replay":
+                rows.append(ns["run_trace_replay_fault"](fp, fault_type=ft))
+            else:
+                rows.append(ns["run_execute_fault"](fp, fault_type=ft))
+        annotate_point_ids(rows)
+        return rows, setup_roles
+
+    live_fast_rows, live_fast_setup = _run_mode(
+        "live_fast", [("e", 1), ("w", 1), ("w:sp", 1), ("a", 1)]
+    )
+    live_slow_rows, live_slow_setup = _run_mode(
+        "live_slow", [("e", 1), ("w", 1), ("w:sp", 1), ("a", 1)]
+    )
+    replay_rows, replay_setup = _run_mode(
+        "replay", [("e", 1), ("w", 1), ("w:sp", 1)]
+    )
+
+    expected_names = {
+        "e": "interrupted_erase",
+        "w": "power_loss",
+        "w:sp": "swap_progress",
+        "a": "multi_sector_atomicity",
+    }
+    for mode_label, rows in (
+        ("live_fast", live_fast_rows),
+        ("live_slow", live_slow_rows),
+        ("replay", replay_rows),
+    ):
+        expected_replay_mode = "python" if mode_label == "replay" else "execute"
+        expected_boot_source = (
+            "computed_source" if mode_label == "replay" else "live_injection"
+        )
+        for row in rows:
+            ft = row["fault_type"]
+            exp_id = f"{ft}[{row['fault_at']}]"
+            exp_name = expected_names[ft]
+            assert row["point_id"] == exp_id, f"{mode_label}: {row}"
+            assert (
+                row["boot_outcome"] == "success"
+            ), f"{mode_label} {exp_id}: boot_outcome={row.get('boot_outcome')} error={row.get('error')}"
+            assert not row.get(
+                "infrastructure_error"
+            ), f"{mode_label} {exp_id}: infra={row.get('error_kind')} {row.get('error')}"
+            assert (
+                row["signals"].get("trace_replay_mode") == expected_replay_mode
+            ), f"{mode_label} {exp_id}: signals={row['signals']}"
+            if mode_label == "live_slow":
+                ev = row.get("mram_fault_evidence") or {}
+                assert ev.get("exact") is True, f"{mode_label} {exp_id}: evidence={ev}"
+                expected_op_kind = "erase" if ft in ("e", "a") else "program"
+                assert (
+                    ev.get("operation_kind") == expected_op_kind
+                ), f"{mode_label} {exp_id}: evidence={ev}"
+            assert (
+                row["boot_role"]["source"] == expected_boot_source
+            ), f"{mode_label} {exp_id}: boot_role={row['boot_role']}"
+            assert (
+                len(row["boot_role"]["preceding_cuts"]) == 1
+            ), f"{mode_label} {exp_id}: preceding_cuts={row['boot_role']['preceding_cuts']}"
+            assert (
+                len(row["boot_cycles"]) == 2
+            ), f"{mode_label} {exp_id}: boot_cycles={row['boot_cycles']}"
+            assert [
+                c["boot_role"]["cycle"] for c in row["boot_cycles"]
+            ] == [0, 1], f"{mode_label} {exp_id}: boot_cycles={row['boot_cycles']}"
+            for cycle in row["boot_cycles"]:
+                assert (
+                    cycle["boot_role"]["source"] == expected_boot_source
+                ), f"{mode_label} {exp_id}: cycle boot_role={cycle['boot_role']}"
+                assert (
+                    len(cycle["boot_role"]["preceding_cuts"]) == 1
+                ), f"{mode_label} {exp_id}: cycle preceding_cuts={cycle['boot_role']['preceding_cuts']}"
+            for cut in (
+                row["boot_role"]["cut"],
+                row["boot_role"]["preceding_cut"],
+                row["boot_role"]["preceding_cuts"][0],
+                *[c["boot_role"]["cut"] for c in row["boot_cycles"]],
+                *[c["boot_role"]["preceding_cut"] for c in row["boot_cycles"]],
+                *[c["boot_role"]["preceding_cuts"][0] for c in row["boot_cycles"]],
+            ):
+                assert cut["fault_type"] == exp_name, f"{mode_label} {exp_id}: {cut}"
+                assert cut["fault_code"] == ft, f"{mode_label} {exp_id}: {cut}"
+                assert cut["point_id"] == exp_id, f"{mode_label} {exp_id}: {cut}"
+
+    slow_erase_row = next(r for r in live_slow_rows if r["fault_type"] == "e")
+    assert slow_erase_row["boot_outcome"] == "success"
+    assert slow_erase_row["mram_fault_evidence"]["exact"] is True
+    assert slow_erase_row["boot_role"]["cut"]["fault_type"] == "interrupted_erase"
+    assert slow_erase_row["boot_role"]["cut"]["point_id"] == "e[1]"
+
+    # At setup-script time, the cut carries the resolved runtime keys and no point_id.
+    required_runtime_keys = {
+        "cut",
+        "cut_index",
+        "operation",
+        "operation_index",
+        "fault_at",
+        "fault_type",
+        "fault_code",
+        "address",
+    }
+    for mode_label, setup_events in (
+        ("live_fast", live_fast_setup),
+        ("live_slow", live_slow_setup),
+        ("replay", replay_setup),
+    ):
+        e_roles = [
+            role
+            for ft, fp, role in setup_events
+            if ft == "e" and fp == 1 and role.get("phase") == "recovery"
+        ]
+        assert [
+            r["cycle"] for r in e_roles
+        ] == [0, 1], f"{mode_label}: setup script cycles on e[1] recovery={e_roles}"
+        for role in e_roles:
+            expected_boot_source = (
+                "computed_source" if mode_label == "replay" else "live_injection"
+            )
+            assert role["source"] == expected_boot_source
+            assert len(role["preceding_cuts"]) == 1
+            for cut in (role["cut"], role["preceding_cut"], role["preceding_cuts"][0]):
+                assert required_runtime_keys.issubset(cut.keys())
+                assert "point_id" not in cut
+                assert cut["fault_type"] == "interrupted_erase"
+                assert cut["fault_code"] == "e"
+                assert cut["operation"] == "erase"

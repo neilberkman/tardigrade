@@ -1460,6 +1460,24 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Live recovery boots after non-program cuts now carry the cut's resolved
+  `fault_type` name in `boot_role.cut`, `boot_role.preceding_cut`,
+  `boot_role.preceding_cuts[]`, and `boot_cycles[].boot_role`
+  (`scripts/run_runtime_fault_sweep.py`). `_build_boot_role_cut` resolves
+  `fault_type` from the wire-code table when a wire code is supplied and no
+  name is given instead of defaulting to `"power_loss"` first (leaving cut
+  records with neither field unchanged), and both live recovery call sites in
+  `run_execute_fault` (fast/MRAM and slow backends) pass `fault_type`
+  explicitly. When a `setup_script` or `state_probe` runs during recovery, the
+  cut dict provides `cut`, `cut_index`, `operation`, `operation_index`,
+  `fault_at`, `fault_type`, `fault_code`, and `address` (plus optional `pc`,
+  `call_context`, `torn_word`, `mram_torn_word`, and `text` when available);
+  `point_id` is not present at setup time and is attached later during host
+  report annotation. As a visible change on saved live rows and recovery
+  setup inputs, `interrupted_erase` (`e`), `swap_progress` (`w:sp`), and
+  `multi_sector_atomicity` (`a`) cuts now carry their own `fault_type` name
+  and annotated `point_id` (`e[N]`, `w:sp[N]`, `a[N]`) instead of
+  `power_loss` / `w[N]`.
 - A chain-corpus replay with an approximate resolution involving a difference
   other than `group_size` now keeps a keyed entry's committed ID, keys, and
   outcome history even when the entry has never passed and has neither `seed`
