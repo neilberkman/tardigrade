@@ -1443,6 +1443,12 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- A chain-corpus replay with an approximate resolution involving a difference
+  other than `group_size` now keeps a keyed entry's committed ID, keys, and
+  outcome history even when the entry has never passed and has neither `seed`
+  nor `boundary` purpose. The replay still receives a classification with
+  `approximate: true`, and `tardigrade corpus publish-shard` omits the retained
+  entry from `rekeyed`.
 - The NVS configuration example boots the checked-in MRAM fixture at its
   linked address and checks a seeded record after two simulated interrupted
   updates. Each truncation leaves required fields at the erased value.

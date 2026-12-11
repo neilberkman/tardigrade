@@ -2590,6 +2590,113 @@ def test_complete_matching_two_cut_replay_still_rekeys_and_publishes():
     assert updated["entries"][0]["ever_passed"] is True
 
 
+@pytest.mark.parametrize("path", ["update_corpus", "publish-shard"])
+def test_approximate_replay_keeps_unprotected_entry_keys_and_history(tmp_path, path):
+    from recovery_search import RecoveryStateExplorer
+    from recovery_search_shard import ShardedRecoveryStateExplorer
+    from recovery_state import PersistentState
+
+    flash_base = 0x1000
+    ranges = [("area", flash_base, flash_base + 4)]
+    first = dict(operation(0), write_index=1, value=1, width=1)
+    (first["corpus_key"],) = cut_keys(
+        [first], [("put_word", "store_range", "store_write")], flash_base, ranges
+    )
+
+    def search(middle_caller, entries=()):
+        # The middle failure in a contiguous band has only the failure purpose.
+        recovery = [
+            dict(operation(index, offset=index), write_index=index, value=2, width=1)
+            for index in range(1, 4)
+        ]
+        frames = [
+            ("put_word", "store_range", caller)
+            for caller in ("store_write", middle_caller, "store_write")
+        ]
+        for item, key in zip(recovery, cut_keys(recovery, frames, flash_base, ranges)):
+            item["corpus_key"] = key
+
+        def boot(_state, _chain, generation):
+            if generation == 1:
+                return {"boot_outcome": "success", "fault_injected": True}, recovery
+            return {"boot_outcome": "hard_fault", "fault_injected": True}, ()
+
+        options = dict(
+            initial_state=PersistentState.from_bytes(bytes(4), base_address=flash_base),
+            calibration_operations=[first],
+            first_cuts=() if entries else [("write", 0)],
+            max_cuts=2,
+            max_new_states=8,
+            max_wall_time_s=60,
+            clock=lambda: 0,
+            boot_state=boot,
+            flash_base=flash_base,
+            backend_kind="mram",
+            torn_word_mode="programmed",
+            corpus_entries=entries,
+            corpus_replay_max_entries=len(entries),
+        )
+        if entries:
+            return ShardedRecoveryStateExplorer(
+                **options, shard_count=3, shard_index=1,
+            ).run()
+        return RecoveryStateExplorer(**options).run()
+
+    discovered_rows, _ = search("store_write")
+    discovered, _ = update_corpus(empty_corpus(), discovered_rows, [])
+    (committed,) = (
+        entry for entry in discovered["entries"] if entry["purposes"] == ["failure"]
+    )
+    assert committed["ever_passed"] is False
+    assert committed["failure_streak"] == 1
+    assert committed["last_outcome"] == "fail"
+    base = normalize_corpus(dict(discovered, entries=[committed]))
+
+    rows, search_summary = search("store_compact", base["entries"])
+    (record,) = search_summary["corpus"]["records"]
+    assert record["status"] == "replayed"
+    assert [resolution["status"] for resolution in record["resolutions"]] == [
+        "exact", "approximate",
+    ]
+    assert record["resolutions"][1]["differences"] == ["call_chain"]
+    assert entry_id(record["resolved_keys"]) != committed["id"]
+
+    if path == "update_corpus":
+        updated, summary = update_corpus(base, rows, [record])
+        details = summary["entries"]
+    else:
+        from tardigrade import cli
+
+        working = tmp_path / "chains.yaml"
+        delta_path = tmp_path / "chains.yaml.shard-1.delta.yaml"
+        summary_path = tmp_path / "publication.json"
+        profile = _corpus_merge_profile(tmp_path / "campaign.yaml", working)
+        write_corpus_atomic(working, base)
+        delta = make_delta(
+            base, rows, [record], provenance=_shard_delta_provenance(1),
+        )
+        write_delta_atomic(delta_path, delta)
+        assert cli.main([
+            "corpus", "publish-shard", str(delta_path),
+            "--profile", str(profile), "--summary", str(summary_path),
+        ]) == 0
+        updated = load_corpus(working)
+        summary = json.loads(summary_path.read_text())
+        assert summary["status"] == "published"
+        details = summary["merge_summary"]["entries"]
+
+    (stored,) = updated["entries"]
+    assert stored["id"] == committed["id"]
+    assert stored["keys"] == committed["keys"]
+    assert stored["failure_streak"] == committed["failure_streak"]
+    assert stored["last_outcome"] == committed["last_outcome"]
+    assert summary["rekeyed"] == []
+    (detail,) = details
+    assert detail["entry_id"] == committed["id"]
+    assert detail["classification"] == "fails_the_same_way"
+    assert detail["approximate"] is True
+
+
 @pytest.mark.parametrize("counterfeit", ["prefix", "not_replay_step"])
 def test_publish_does_not_accept_counterfeit_final_replay_row(counterfeit):
     keys = key_chain(function="boundary", indices=(2,))
