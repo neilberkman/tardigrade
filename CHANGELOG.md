@@ -1460,6 +1460,24 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Trace-replay interrupted-erase `mram_fault_evidence` now matches live
+  evidence (`scripts/run_runtime_fault_sweep.py`, `scripts/report_schema.py`,
+  `schemas/audit-report.schema.json`, `scripts/audit_report.py`,
+  `scripts/rejudge_report.py`, `scripts/merge_runtime_sweep_reports.py`,
+  `scripts/merge_state_search.py`). `_build_trace_replay_erase_snapshot` and
+  `_deferred_mram_erase_replay_fault_evidence` now record
+  `erase_trace_count` up to and including the cut (`fault_at + 1`) instead of
+  the calibration total, and emit surviving uncorrectable marks under
+  `uncorrectable_words` instead of `uncorrectable_word_addresses`. The audit
+  report schema validates `mram_fault_evidence` keys strictly and rejects
+  `uncorrectable_word_addresses`, while report rejudge and report/state-search
+  merge rename that legacy key to `uncorrectable_words` where present without
+  altering recorded counts. Docs and the field reference also note that saved
+  trace-replay rows written before cut-prefix clamping carry the calibration
+  erase total, clarify per-mode behavior for
+  `TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE=1` (`erase_trace` is emitted on live
+  erase rows only), and separate program vs erase semantics for uncorrectable
+  mark fields.
 - Live recovery boots after non-program cuts now carry the cut's resolved
   `fault_type` name in `boot_role.cut`, `boot_role.preceding_cut`,
   `boot_role.preceding_cuts[]`, and `boot_cycles[].boot_role`

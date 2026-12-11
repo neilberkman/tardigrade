@@ -478,7 +478,7 @@ Core outcome, classification, check, and evidence fields emitted per fault or co
 | `differing_bytes` | integer \\| null | `stable` | no | — | Byte difference count from closest declared image. |
 | `fault_snapshot` | object \\| null | `stable` | no | — | Persistent-state snapshot summary and image comparison. |
 | `fault_snapshot_file` | string \\| null | `stable` | no | — | Path to materialized persistent-state snapshot binary (omitted if unavailable). |
-| `mram_fault_evidence` | object \\| null | `stable` | no | — | Tracked-word write evidence emitted for single-cut MRAM rows. |
+| `mram_fault_evidence` | object \\| null | `stable` | no | — | Tracked-word program or erase evidence emitted for single-cut MRAM rows. |
 | `marginal_operations` | object \\| null | `stable` | no | — | Marginal write/erase stress evidence when configured. |
 | `failure_explanation` | object | `stable` | no | — | Structured root-cause explanation attached to failing rows. |
 | `corpus_replay` | object \\| null | `stable` | no | — | Chain-corpus replay resolution record for this row. |
@@ -501,6 +501,40 @@ Structured root-cause explanation attached to failing rows (see [Failure explana
 | `comparison_reference` | object \\| null | `diagnostic` | no | — | Reference comparison summary against expected state or passing sibling. |
 | `failed_checks` | array | `stable` | no | — | List of failed criteria/check summaries contributing to this failure. |
 | `details` | object | `diagnostic` | no | — | Additional target- or check-specific diagnostic metadata. |
+
+### `runtime_sweep_results[].mram_fault_evidence`
+
+Exact single-cut tracked-word program or erase evidence emitted for MRAM rows in live execute and trace-replay modes.
+
+| Field | Type | Stability | Required | Allowed values | Description |
+| --- | --- | --- | :---: | --- | --- |
+| `contract_version` | integer | `stable` | no | — | Version of the MRAM fault evidence payload (currently 1). |
+| `operation_kind` | string | `stable` | no | `program`, `erase` | Operation kind recorded in this MRAM evidence payload. |
+| `selected_write_index` | integer | `stable` | no | — | 0-based planned write index selected for the cut. |
+| `backend_write_index` | integer | `stable` | no | — | 1-based backend program index at the cut. |
+| `selected_erase_index` | integer | `stable` | no | — | 0-based planned erase index selected for the cut. |
+| `backend_erase_index` | integer | `stable` | no | — | 1-based backend erase index at the cut. |
+| `program_address` | string | `stable` | no | — | Absolute bus address of the faulted program or erase operation. |
+| `erase_address` | string | `stable` | no | — | Absolute bus address of the faulted erase operation. |
+| `offset` | integer | `stable` | no | — | Byte offset within the MRAM region. |
+| `program_width` | integer | `stable` | no | — | Positive byte width of the faulted program unit (or erase size for erase rows). |
+| `erase_size` | integer | `stable` | no | — | Positive byte size of the faulted erase operation. |
+| `intended_bytes` | string | `stable` | no | — | Hex-encoded bytes intended to be written or filled by the cut operation. |
+| `pre_program_bytes` | string | `stable` | no | — | Hex-encoded bytes present immediately before the cut. |
+| `pre_erase_bytes` | string | `stable` | no | — | Hex-encoded bytes present immediately before the interrupted erase. |
+| `post_fault_bytes` | string | `stable` | no | — | Hex-encoded bytes present immediately after the cut. |
+| `post_erase_bytes` | string | `stable` | no | — | Hex-encoded bytes present immediately after the interrupted erase. |
+| `write_trace_count` | integer | `stable` | no | — | Number of program trace events recorded up to and including the cut. |
+| `erase_trace_count` | integer | `stable` | no | — | Number of erase trace events recorded up to and including the cut. Saved trace-replay rows written before cut-prefix clamping carry the calibration erase total, which rejudge and merge preserve unchanged. |
+| `write_trace` | array | `diagnostic` | no | — | Full ordered program trace up to and including the cut when TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE=1 (emitted on both live execute and trace-replay program rows). |
+| `erase_trace` | array | `diagnostic` | no | — | Full ordered erase trace up to and including the cut when TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE=1 on live execute erase rows only (omitted on trace-replay erase rows, which report erase_trace_count only). |
+| `exact` | boolean | `stable` | no | — | True when every required MRAM fault-evidence invariant matched. |
+| `fault_pc` | string \\| null | `stable` | no | — | Hex CPU program counter at the cut when captured. |
+| `fault_call_context` | string \\| null | `diagnostic` | no | — | Call-context identifier at the cut when captured. |
+| `word_marked_uncorrectable` | boolean | `stable` | no | — | Program evidence: true only when the faulted program word itself is marked uncorrectable (omitted otherwise, even if unrelated inherited marks remain in MRAM). Erase evidence: true when any uncorrectable word mark is present in the post-cut MRAM state (including inherited pre-cut marks) or the backend fault-marked flag is set; omitted otherwise. |
+| `uncorrectable_word_address` | string | `stable` | no | — | Program evidence: program_address of the faulted word when word_marked_uncorrectable is true (omitted otherwise). Erase evidence: first address in uncorrectable_words when word_marked_uncorrectable is true (omitted otherwise). |
+| `uncorrectable_words` | array | `stable` | no | — | Erase evidence only (omitted on program evidence): all surviving uncorrectable word addresses in the post-cut MRAM state, including marks inherited from the pre-cut baseline. |
+| `capability_error` | string | `stable` | no | — | Diagnostic error when the backend could not prove exact evidence. |
 
 ## Corpus Summary JSON (`schemas/corpus-summary.schema.json`)
 

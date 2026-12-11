@@ -194,7 +194,7 @@ ENV_OPTIONS: Tuple[EnvOption, ...] = (
         name="TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE",
         value_type="bool",
         default="false",
-        effect="Embed full write_trace/erase_trace arrays in mram_fault_evidence instead of counts only.",
+        effect="Embed full write_trace (live and replay) and live erase_trace arrays in mram_fault_evidence instead of counts only.",
         commands=("audit",),
     ),
     EnvOption(

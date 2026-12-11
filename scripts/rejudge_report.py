@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 from audit_report import (
     assemble_audit_verdict,
     finalize_runtime_sweep_summary,
+    normalize_legacy_mram_fault_evidence_row,
     ownership_plan_for_report,
     summarize_runtime_sweep,
 )
@@ -772,6 +773,15 @@ def rejudge_report(
 
     rejudged = copy.deepcopy(dict(report_data))
     rows: List[Dict[str, Any]] = rejudged["runtime_sweep_results"]
+    for row in rows:
+        normalize_legacy_mram_fault_evidence_row(row)
+    if isinstance(rejudged.get("control_result"), dict):
+        normalize_legacy_mram_fault_evidence_row(rejudged["control_result"])
+    for extra_section in ("multi_fault_results", "terminal_error_results"):
+        extra_rows = rejudged.get(extra_section)
+        if isinstance(extra_rows, list):
+            for row in extra_rows:
+                normalize_legacy_mram_fault_evidence_row(row)
 
     orig_summary = report_data.get("summary") if isinstance(report_data.get("summary"), Mapping) else {}
     orig_rs = (

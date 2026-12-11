@@ -843,6 +843,155 @@ def _security_aggregate_schema() -> Dict[str, Any]:
     }
 
 
+def _mram_fault_evidence_schema() -> Dict[str, Any]:
+    return {
+        "type": ["object", "null"],
+        "description": "Tracked-word program or erase evidence emitted for single-cut MRAM rows.",
+        "x-stability": "stable",
+        "additionalProperties": False,
+        "properties": {
+            "contract_version": _prop(
+                "integer",
+                "Version of the MRAM fault evidence payload (currently 1).",
+                stability="stable",
+                minimum=1,
+            ),
+            "operation_kind": _enum_prop(
+                ["program", "erase"],
+                "Operation kind recorded in this MRAM evidence payload.",
+                stability="stable",
+            ),
+            "selected_write_index": _nonneg_int(
+                "0-based planned write index selected for the cut.",
+                stability="stable",
+            ),
+            "backend_write_index": _prop(
+                "integer",
+                "1-based backend program index at the cut.",
+                stability="stable",
+                minimum=1,
+            ),
+            "selected_erase_index": _nonneg_int(
+                "0-based planned erase index selected for the cut.",
+                stability="stable",
+            ),
+            "backend_erase_index": _prop(
+                "integer",
+                "1-based backend erase index at the cut.",
+                stability="stable",
+                minimum=1,
+            ),
+            "program_address": _prop(
+                "string",
+                "Absolute bus address of the faulted program or erase operation.",
+                stability="stable",
+            ),
+            "erase_address": _prop(
+                "string",
+                "Absolute bus address of the faulted erase operation.",
+                stability="stable",
+            ),
+            "offset": _nonneg_int(
+                "Byte offset within the MRAM region.",
+                stability="stable",
+            ),
+            "program_width": _prop(
+                "integer",
+                "Positive byte width of the faulted program unit (or erase size for erase rows).",
+                stability="stable",
+                minimum=1,
+            ),
+            "erase_size": _prop(
+                "integer",
+                "Positive byte size of the faulted erase operation.",
+                stability="stable",
+                minimum=1,
+            ),
+            "intended_bytes": _prop(
+                "string",
+                "Hex-encoded bytes intended to be written or filled by the cut operation.",
+                stability="stable",
+            ),
+            "pre_program_bytes": _prop(
+                "string",
+                "Hex-encoded bytes present immediately before the cut.",
+                stability="stable",
+            ),
+            "pre_erase_bytes": _prop(
+                "string",
+                "Hex-encoded bytes present immediately before the interrupted erase.",
+                stability="stable",
+            ),
+            "post_fault_bytes": _prop(
+                "string",
+                "Hex-encoded bytes present immediately after the cut.",
+                stability="stable",
+            ),
+            "post_erase_bytes": _prop(
+                "string",
+                "Hex-encoded bytes present immediately after the interrupted erase.",
+                stability="stable",
+            ),
+            "write_trace_count": _nonneg_int(
+                "Number of program trace events recorded up to and including the cut.",
+                stability="stable",
+            ),
+            "erase_trace_count": _nonneg_int(
+                "Number of erase trace events recorded up to and including the cut. Saved trace-replay rows written before cut-prefix clamping carry the calibration erase total, which rejudge and merge preserve unchanged.",
+                stability="stable",
+            ),
+            "write_trace": _prop(
+                "array",
+                "Full ordered program trace up to and including the cut when TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE=1 (emitted on both live execute and trace-replay program rows).",
+                stability="diagnostic",
+                items={"type": "object", "additionalProperties": True},
+            ),
+            "erase_trace": _prop(
+                "array",
+                "Full ordered erase trace up to and including the cut when TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE=1 on live execute erase rows only (omitted on trace-replay erase rows, which report erase_trace_count only).",
+                stability="diagnostic",
+                items={"type": "object", "additionalProperties": True},
+            ),
+            "exact": _prop(
+                "boolean",
+                "True when every required MRAM fault-evidence invariant matched.",
+                stability="stable",
+            ),
+            "fault_pc": _prop(
+                "string",
+                "Hex CPU program counter at the cut when captured.",
+                stability="stable",
+                nullable=True,
+            ),
+            "fault_call_context": _prop(
+                "string",
+                "Call-context identifier at the cut when captured.",
+                stability="diagnostic",
+                nullable=True,
+            ),
+            "word_marked_uncorrectable": _prop(
+                "boolean",
+                "Program evidence: true only when the faulted program word itself is marked uncorrectable (omitted otherwise, even if unrelated inherited marks remain in MRAM). Erase evidence: true when any uncorrectable word mark is present in the post-cut MRAM state (including inherited pre-cut marks) or the backend fault-marked flag is set; omitted otherwise.",
+                stability="stable",
+            ),
+            "uncorrectable_word_address": _prop(
+                "string",
+                "Program evidence: program_address of the faulted word when word_marked_uncorrectable is true (omitted otherwise). Erase evidence: first address in uncorrectable_words when word_marked_uncorrectable is true (omitted otherwise).",
+                stability="stable",
+            ),
+            "uncorrectable_words": _str_list(
+                "Erase evidence only (omitted on program evidence): all surviving uncorrectable word addresses in the post-cut MRAM state, including marks inherited from the pre-cut baseline.",
+                stability="stable",
+            ),
+            "capability_error": _prop(
+                "string",
+                "Diagnostic error when the backend could not prove exact evidence.",
+                stability="stable",
+            ),
+        },
+    }
+
+
 def _result_row_schema() -> Dict[str, Any]:
     return {
         "type": "object",
@@ -925,7 +1074,7 @@ def _result_row_schema() -> Dict[str, Any]:
             "differing_bytes": _nonneg_int("Byte difference count from closest declared image.", stability="stable", nullable=True),
             "fault_snapshot": _prop("object", "Persistent-state snapshot summary and image comparison.", stability="stable", nullable=True, additionalProperties=True),
             "fault_snapshot_file": _prop("string", "Path to materialized persistent-state snapshot binary (omitted if unavailable).", stability="stable", nullable=True),
-            "mram_fault_evidence": _prop("object", "Tracked-word write evidence emitted for single-cut MRAM rows.", stability="stable", nullable=True, additionalProperties=True),
+            "mram_fault_evidence": {"$ref": "#/definitions/mram_fault_evidence"},
             "marginal_operations": _prop("object", "Marginal write/erase stress evidence when configured.", stability="stable", nullable=True, additionalProperties=True),
             "failure_explanation": {"$ref": "#/definitions/failure_explanation"},
             "corpus_replay": _prop("object", "Chain-corpus replay resolution record for this row.", stability="stable", nullable=True, additionalProperties=True),
@@ -953,6 +1102,7 @@ def build_audit_report_schema() -> Dict[str, Any]:
         "definitions": {
             "point_count_kind": _point_count_kind_schema(),
             "failure_explanation": _failure_explanation_schema(),
+            "mram_fault_evidence": _mram_fault_evidence_schema(),
             "runtime_sweep_summary": _runtime_sweep_summary_schema(),
             "result_row": _result_row_schema(),
         },

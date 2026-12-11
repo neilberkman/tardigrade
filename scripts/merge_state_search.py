@@ -16,7 +16,8 @@ from types import SimpleNamespace
 
 from audit_report import (
     apply_complete_state_search_policy,
-    compute_region_breakdown, compute_verdict, ownership_plan_for_report,
+    compute_region_breakdown, compute_verdict,
+    normalize_legacy_mram_fault_evidence_row, ownership_plan_for_report,
     qualify_ownership_verdict, summarize_runtime_sweep,
 )
 from chain_corpus import corpus_policy_failure, count_approximate_records
@@ -1271,6 +1272,8 @@ def merge_reports(reports):
     # Ordinary runtime points and the clean control are repeated on all shards.
     rows = [r for r in first["runtime_sweep_results"] if r.get("fault_type") != "rs"]
     rows = states + copy.deepcopy(rows)
+    for row in rows:
+        normalize_legacy_mram_fault_evidence_row(row)
     first_sweep = first["summary"]["runtime_sweep"]
     context = first["state_search_shard"]["report_context"]
     expect = ExpectConfig(**context["expect"])
