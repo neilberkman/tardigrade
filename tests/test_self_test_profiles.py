@@ -354,6 +354,8 @@ class SelfTestProfileDiscoveryTests(unittest.TestCase):
         discovered = {p.name for p in discover_profiles(repo_root)}
 
         self.assertNotIn("nuttx_nxboot_128.yaml", discovered)
+        self.assertNotIn("security_toctou_no_protection.yaml", discovered)
+        self.assertNotIn("security_toctou_with_protection.yaml", discovered)
         self.assertNotIn("fault_copy_before_validate.yaml", discovered)
         self.assertNotIn("fault_staging_overlap.yaml", discovered)
         self.assertNotIn("mcuboot_head_move_nrf52_revert_extended.yaml", discovered)
@@ -364,6 +366,7 @@ class SelfTestProfileDiscoveryTests(unittest.TestCase):
         self.assertNotIn("mcuboot_head_move_nrf52_revert_write_faults_nohashbypass.yaml", discovered)
         self.assertNotIn("mcuboot_head_move_nrf52_revert_nohashbypass.yaml", discovered)
         self.assertNotIn("mcuboot_head_move_nrf52_revert.yaml", discovered)
+        self.assertNotIn("mcuboot_head_move_nrf52_seccounter_downgrade_rc_injection.yaml", discovered)
         self.assertNotIn("mcuboot_head_move_nrf52_upgrade.yaml", discovered)
         self.assertNotIn("mcuboot_head_move_nrf52_upgrade_extended_selftest.yaml", discovered)
         self.assertNotIn("mcuboot_head_move_nrf52_verify_instruction_skip.yaml", discovered)
@@ -396,6 +399,7 @@ class SelfTestProfileDiscoveryTests(unittest.TestCase):
             "mcuboot_head_move_nrf52_revert_rc_injection.yaml",
             "mcuboot_head_move_nrf52_revert_rc_injection_multiboot.yaml",
             "mcuboot_head_move_nrf52_revert_write_faults.yaml",
+            "mcuboot_head_move_nrf52_seccounter_downgrade_rc_injection.yaml",
             "mcuboot_head_move_stm32f4_revert_driver_error.yaml",
             "mcuboot_head_offset_nrf52_revert_rc_injection_multiboot.yaml",
             "mcuboot_head_scratch_nrf52_revert_rc_injection_multiboot.yaml",

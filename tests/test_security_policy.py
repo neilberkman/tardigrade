@@ -402,16 +402,39 @@ class SecurityProfileLoadTests(unittest.TestCase):
         self.assertEqual(profile.security_policy.minimum_version, 2)
         self.assertFalse(profile.security_policy.toctou_protection)
 
-    def test_bit_corruption_validates_in_execute_mode_and_pure_nvm_state_still_refuses_it(self):
-        path = ROOT / "profiles" / "esp_idf_ota_upgrade_copy_guard.yaml"
-        profile = load_profile(path, repo_root=ROOT, validate_runtime=True)
+    def test_load_toctou_no_protection(self):
+        path = ROOT / "profiles" / "security_toctou_no_protection.yaml"
+        if not path.exists():
+            self.skipTest("profile not found")
+        profile = load_profile(path)
+        self.assertEqual(profile.name, "security_toctou_no_protection")
+        self.assertFalse(profile.security_policy.toctou_protection)
         self.assertIn("bit_corruption", profile.fault_sweep.fault_types)
-        self.assertEqual(profile.fault_sweep.evaluation_mode, "execute")
-        validate_runtime_fault_mode_compat(profile, "execute")
-        # Switching to pure NVMemory in state mode still refuses bit_corruption.
-        profile.platform = "platforms/cortex_m0_nvm.repl"
-        with self.assertRaisesRegex(RuntimeError, "does not support fault type"):
-            validate_runtime_fault_mode_compat(profile, "state")
+
+    def test_load_toctou_with_protection(self):
+        path = ROOT / "profiles" / "security_toctou_with_protection.yaml"
+        if not path.exists():
+            self.skipTest("profile not found")
+        profile = load_profile(path)
+        self.assertEqual(profile.name, "security_toctou_with_protection")
+        self.assertTrue(profile.security_policy.toctou_protection)
+        self.assertIn("bit_corruption", profile.fault_sweep.fault_types)
+
+    def test_toctou_profiles_validate_in_execute_mode_and_pure_nvm_state_still_refuses_bit_corruption(self):
+        for name in (
+            "security_toctou_no_protection.yaml",
+            "security_toctou_with_protection.yaml",
+        ):
+            path = ROOT / "profiles" / name
+            if not path.exists():
+                self.skipTest("profile not found")
+            profile = load_profile(path, repo_root=ROOT, validate_runtime=True)
+            self.assertEqual(profile.fault_sweep.evaluation_mode, "execute")
+            validate_runtime_fault_mode_compat(profile, "execute")
+            # Switching to pure NVMemory in state mode still refuses bit_corruption.
+            profile.platform = "platforms/cortex_m0_nvm.repl"
+            with self.assertRaisesRegex(RuntimeError, "does not support fault type"):
+                validate_runtime_fault_mode_compat(profile, "state")
 
     def test_power_loss_profile_remains_valid_in_state_mode_on_pure_nvm(self):
         path = ROOT / "profiles" / "security_rollback_with_protection.yaml"
