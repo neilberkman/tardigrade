@@ -1441,6 +1441,23 @@ or a `Changelog: none` line in the PR description or commit message).
   PR differentials and the removal of the PR #1597, PR #2205, and PR #2206
   pairs, and lists which fault types run against real upstream firmware.
 
+### Removed
+
+- Nine tracked profiles under `profiles/` that failed and guarded nothing:
+  `esp_idf_fault_crc_covers_state_crc_schema_guard.yaml`,
+  `esp_idf_fault_no_abort_rollback_guard.yaml`,
+  `esp_idf_fault_no_crc_crc_guard.yaml`,
+  `esp_idf_fault_no_fallback_fallback_guard.yaml`,
+  `esp_idf_fault_single_sector_ss_guard.yaml`,
+  `security_toctou_no_protection.yaml`, `security_toctou_with_protection.yaml`
+  and `fault_residual_image_naive.yaml` were referenced by no document or
+  workflow, were excluded from the self-test, and failed their clean control.
+  `mcuboot_head_move_nrf52_seccounter_downgrade_rc_injection.yaml` declared the
+  wrong slot layout, and the downgrade-rejection path it audits erases without
+  writing, so it had no return-code point to inject. Their entries leave
+  `scripts/tracked_profile_sweep_manifest.json`, and `README.md` now counts 277
+  tracked profiles in the weekly sweep.
+
 ### Fixed
 
 - The NVS configuration example boots the checked-in MRAM fixture at its

@@ -20,49 +20,6 @@
       ],
       "observed": "authorization review evidence is incomplete"
     },
-    "profiles/esp_idf_fault_crc_covers_state_crc_schema_guard.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
-      "verdict_causes": [
-        "clean_control"
-      ],
-      "observed": "clean control ends in wrong_image where success is expected"
-    },
-    "profiles/esp_idf_fault_no_abort_rollback_guard.yaml": {
-      "mode": "quick",
-      "exit_status": 1,
-      "verdict_status": "fail",
-      "verdict_causes": [
-        "control_checks"
-      ],
-      "observed": "clean control fails its checks"
-    },
-    "profiles/esp_idf_fault_no_crc_crc_guard.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
-      "verdict_causes": [
-        "clean_control"
-      ],
-      "observed": "clean control ends in wrong_image where success is expected"
-    },
-    "profiles/esp_idf_fault_no_fallback_fallback_guard.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
-      "verdict_causes": [],
-      "observed": "verdict \"ERROR — Calibration did not complete cleanly (reason='budget', writes=3, erases=1). Refusing to run a partial sweep.\" with no recorded causes"
-    },
-    "profiles/esp_idf_fault_single_sector_ss_guard.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
-      "verdict_causes": [
-        "clean_control"
-      ],
-      "observed": "clean control ends in wrong_image where success is expected"
-    },
     "profiles/esp_idf_ota_no_rollback.yaml": {
       "mode": "quick",
       "exit_status": 3,
@@ -117,15 +74,6 @@
       ],
       "observed": "multi_fault campaign: some fault points are skipped"
     },
-    "profiles/fault_residual_image_naive.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
-      "verdict_causes": [
-        "clean_control"
-      ],
-      "observed": "clean control ends in success where wrong_image is expected"
-    },
     "profiles/firmware_otp_blow_nop_harness.yaml": {
       "mode": "quick",
       "exit_status": 3,
@@ -162,15 +110,6 @@
         "coverage_incomplete:stopped:max_new_states"
       ],
       "observed": "state search stops at its configured max_new_states bound"
-    },
-    "profiles/mcuboot_head_move_nrf52_seccounter_downgrade_rc_injection.yaml": {
-      "mode": "quick",
-      "exit_status": 1,
-      "verdict_status": "error",
-      "verdict_causes": [
-        "geometry_preflight"
-      ],
-      "observed": "compiled flash map differs from the declared slot layout"
     },
     "profiles/mcuboot_head_move_nrf52_upgrade_extended_selftest.yaml": {
       "mode": "quick",
@@ -519,24 +458,6 @@
       ],
       "observed": "some fault points end in an infrastructure error"
     },
-    "profiles/security_toctou_no_protection.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
-      "verdict_causes": [
-        "clean_control"
-      ],
-      "observed": "clean control times out"
-    },
-    "profiles/security_toctou_with_protection.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
-      "verdict_causes": [
-        "clean_control"
-      ],
-      "observed": "clean control times out"
-    },
     "profiles/zephyr_fcb_raw_internal_head_rotation_sweep.yaml": {
       "mode": "full",
       "exit_status": 0,
@@ -681,16 +602,11 @@
     "profiles/authorization_review_vulnerable.yaml": 8,
     "profiles/demo_mcuboot_offset_upgrade.yaml": 42,
     "profiles/esp_idf_fault_crc_covers_state.yaml": 38,
-    "profiles/esp_idf_fault_crc_covers_state_crc_schema_guard.yaml": 11,
     "profiles/esp_idf_fault_no_abort.yaml": 39,
-    "profiles/esp_idf_fault_no_abort_rollback_guard.yaml": 35,
     "profiles/esp_idf_fault_no_crc.yaml": 36,
     "profiles/esp_idf_fault_no_crc_copy_guard.yaml": 48,
-    "profiles/esp_idf_fault_no_crc_crc_guard.yaml": 8,
     "profiles/esp_idf_fault_no_fallback.yaml": 33,
-    "profiles/esp_idf_fault_no_fallback_fallback_guard.yaml": 8,
     "profiles/esp_idf_fault_single_sector.yaml": 29,
-    "profiles/esp_idf_fault_single_sector_ss_guard.yaml": 8,
     "profiles/esp_idf_ota_crc_guard.yaml": 30,
     "profiles/esp_idf_ota_crc_schema_guard.yaml": 36,
     "profiles/esp_idf_ota_fallback_guard.yaml": 31,
@@ -726,7 +642,6 @@
     "profiles/fault_no_vector_check.yaml": 22,
     "profiles/fault_no_vector_check_selftest.yaml": 15,
     "profiles/fault_residual_image_erased.yaml": 15,
-    "profiles/fault_residual_image_naive.yaml": 7,
     "profiles/fault_single_replica.yaml": 18,
     "profiles/fault_single_replica_selftest.yaml": 15,
     "profiles/fault_staging_overlap.yaml": 21,
@@ -754,7 +669,6 @@
     "profiles/mcuboot_head_move_nrf52_revert_write_faults_long.yaml": 199,
     "profiles/mcuboot_head_move_nrf52_revert_write_faults_nohashbypass.yaml": 214,
     "profiles/mcuboot_head_move_nrf52_revert_write_faults_selftest.yaml": 183,
-    "profiles/mcuboot_head_move_nrf52_seccounter_downgrade_rc_injection.yaml": 1,
     "profiles/mcuboot_head_move_nrf52_upgrade.yaml": 54,
     "profiles/mcuboot_head_move_nrf52_upgrade_extended.yaml": 115,
     "profiles/mcuboot_head_move_nrf52_upgrade_extended_selftest.yaml": 124,
@@ -880,8 +794,6 @@
     "profiles/security_otp_security_fuses.yaml": 22,
     "profiles/security_rollback_no_protection.yaml": 21,
     "profiles/security_rollback_with_protection.yaml": 19,
-    "profiles/security_toctou_no_protection.yaml": 10,
-    "profiles/security_toctou_with_protection.yaml": 10,
     "profiles/update_protocol_artifact_binding_fixed.yaml": 22,
     "profiles/update_protocol_artifact_binding_vulnerable.yaml": 17,
     "profiles/zephyr_fcb_raw_internal_head_ordinary_sweep.yaml": 22,

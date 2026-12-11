@@ -225,17 +225,6 @@ class TestMaxResetVectorOffset(unittest.TestCase):
 class TestResidualImageProfileLoading(unittest.TestCase):
     """Test that profiles with residual_image load correctly."""
 
-    def test_load_naive_profile(self):
-        profile_path = ROOT / "profiles" / "fault_residual_image_naive.yaml"
-        if not profile_path.exists():
-            self.skipTest("Profile not found")
-        profile = load_profile(profile_path)
-        self.assertIsNotNone(profile.residual_image)
-        self.assertEqual(profile.residual_image.slot, "staging")
-        self.assertIn("test_image.bin", profile.residual_image.prior_image)
-        self.assertIsNone(profile.residual_image.fill_pattern)
-        self.assertEqual(profile.success_criteria.max_reset_vector_offset, 248)
-
     def test_load_erased_profile(self):
         profile_path = ROOT / "profiles" / "fault_residual_image_erased.yaml"
         if not profile_path.exists():
@@ -263,11 +252,12 @@ class TestResidualImageProfileLoading(unittest.TestCase):
 class TestResidualImageRobotVars(unittest.TestCase):
     """Test that residual_image config produces correct robot variables."""
 
-    def test_residual_vars_emitted(self):
-        profile_path = ROOT / "profiles" / "fault_residual_image_naive.yaml"
+    def test_residual_vars_emitted_without_a_fill_pattern(self):
+        profile_path = ROOT / "profiles" / "fault_residual_image_erased.yaml"
         if not profile_path.exists():
             self.skipTest("Profile not found")
         profile = load_profile(profile_path)
+        profile.residual_image.fill_pattern = None
         vars_list = profile.robot_vars(ROOT)
         var_dict = {}
         for v in vars_list:
@@ -293,7 +283,7 @@ class TestResidualImageRobotVars(unittest.TestCase):
         self.assertEqual(var_dict.get("RESIDUAL_IMAGE_FILL"), "0x00")
 
     def test_max_reset_vector_offset_emitted(self):
-        profile_path = ROOT / "profiles" / "fault_residual_image_naive.yaml"
+        profile_path = ROOT / "profiles" / "fault_residual_image_erased.yaml"
         if not profile_path.exists():
             self.skipTest("Profile not found")
         profile = load_profile(profile_path)
@@ -327,7 +317,7 @@ class TestInitialStatesPreservesResidualImage(unittest.TestCase):
     """expand_initial_states must carry residual_image through."""
 
     def test_residual_image_survives_expansion(self):
-        profile_path = ROOT / "profiles" / "fault_residual_image_naive.yaml"
+        profile_path = ROOT / "profiles" / "fault_residual_image_erased.yaml"
         if not profile_path.exists():
             self.skipTest("Profile not found")
         profile = load_profile(profile_path)
