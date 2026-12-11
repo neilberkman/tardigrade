@@ -1685,5 +1685,501 @@ def test_python_trace_replay_emits_mram_fault_evidence_from_reset_matching_live(
         assert len(load_calls) == 1
 
 
+def test_live_and_replay_mram_fault_evidence_parity_for_erase_and_program_cuts(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Live execute and trace-replay MRAM rows produce identical default mram_fault_evidence."""
+    import os
+    import time as _time
+    import types
+
+    import check_report_formats
+    from profile_loader import load_profile
+    from recovery_state import PersistentState, apply_interrupted_operation
+    from writeback_reconstruction import validate_erase_trace_data
+
+    bus_base = 0x60000000
+    flash_size = 0x200
+    word_size = 8
+    initial_image = bytearray([0xAA] * flash_size)
+
+    erase_offsets = [0x100 + i * word_size for i in range(4)]
+    erase_pcs = [f"0x080020{i + 1:02X}" for i in range(4)]
+    erase_ctxs = [f"0x080020{i + 1:02X}@0x08002000@0x20001FE0" for i in range(4)]
+    write_ops = [
+        (
+            i + 1,
+            erase_offsets[i],
+            word_size,
+            (0x1122334455667700 + i).to_bytes(word_size, "little"),
+            f"0x080010{i + 1:02X}",
+            f"0x080010{i + 1:02X}@0x08001000@0x20001FE0",
+        )
+        for i in range(4)
+    ]
+
+    # Calibration files read by the real replay loader and calibration PC/context readers.
+    erase_csv = tmp_path / "cal_erase_trace.csv"
+    erase_ctx_txt = tmp_path / "cal_erase_trace_call_context.txt"
+    erase_csv.write_text(
+        "erase_index,flash_offset,writes_at_this_point,erase_size,pc\n"
+        + "\n".join(
+            f"{i + 1},{off},0,{word_size},{erase_pcs[i]}"
+            for i, off in enumerate(erase_offsets)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    erase_ctx_txt.write_text(
+        "\n".join(f"{i + 1}:{ctx}" for i, ctx in enumerate(erase_ctxs)) + "\n",
+        encoding="utf-8",
+    )
+
+    prog_csv = tmp_path / "cal_program_trace.csv"
+    prog_ctx_txt = tmp_path / "cal_program_trace_call_context.txt"
+    pre_erased = bytes([0xFF] * word_size)
+    prog_csv.write_text(
+        "write_index,program_address,offset,width,intended_hex,pre_program_hex,post_program_hex,faulted,pc\n"
+        + "\n".join(
+            f"{w_idx},0x{bus_base + off:08X},{off},{w},{intended.hex()},{pre_erased.hex()},{intended.hex()},false,{pc}"
+            for w_idx, off, w, intended, pc, _ctx in write_ops
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    prog_ctx_txt.write_text(
+        "\n".join(f"{w_idx}:{ctx}" for w_idx, _o, _w, _i, _p, ctx in write_ops) + "\n",
+        encoding="utf-8",
+    )
+
+    class _FakeArray:
+        @staticmethod
+        def CreateInstance(_elem_type, length: int):
+            return bytearray(length)
+
+    fake_system = types.ModuleType("System")
+    fake_system.Byte = int
+    fake_system.Array = _FakeArray
+    monkeypatch.setitem(sys.modules, "System", fake_system)
+
+    def _run_pair(torn_mode: str, *, embed_trace: bool):
+        if embed_trace:
+            monkeypatch.setenv("TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE", "1")
+        else:
+            monkeypatch.delenv("TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE", raising=False)
+
+        storage = bytearray(initial_image)
+        armed = {"kind": None, "at": 0}
+
+        class _ModelMram:
+            Size = flash_size
+            ProgramUnitSize = word_size
+            WordSize = word_size
+            EraseFill = 0xFF
+            EraseFaultFired = False
+            EraseFaultEvidenceExact = True
+            FaultEvidenceExact = True
+            FaultEverFired = False
+            LastFaultInjected = False
+            LastFaultWriteIndex = 0
+            LastFaultEraseIndex = 0
+            LastFaultProgramAddress = 0
+            LastFaultAddress = 0
+            LastFaultOffset = 0
+            LastFaultEraseSize = word_size
+            LastFaultProgramWidth = word_size
+            LastFaultIntendedBytes = bytes([0xFF] * word_size)
+            LastFaultPreEraseBytes = bytes([0xAA] * word_size)
+            LastFaultPreProgramBytes = bytes([0xAA] * word_size)
+            LastFaultPostEraseBytes = bytes([0xAA] * word_size)
+            LastFaultPostFaultBytes = bytes([0xAA] * word_size)
+            LastFaultPC = 0
+            LastFaultCallContext = ""
+            LastFaultMarkedUncorrectable = False
+            LastFaultWordMarkedUncorrectable = False
+            FaultMemorySnapshot = bytes(initial_image)
+            TotalWordWrites = 0
+            TotalPageErases = 0
+            ProgramTraceCount = 0
+            EraseTraceCount = 0
+            _prog_trace = ""
+            _prog_ctx = ""
+            _erase_trace = ""
+            _erase_ctx = ""
+            _fault_uncorr: list[int] = []
+
+            def ProgramTraceToString(self) -> str:
+                return self._prog_trace
+
+            def WriteCallContextToString(self) -> str:
+                return self._prog_ctx
+
+            def EraseTraceToString(self) -> str:
+                return self._erase_trace
+
+            def EraseCallContextToString(self) -> str:
+                return self._erase_ctx
+
+            def FaultUncorrectableWordsToString(self) -> str:
+                return "".join(
+                    f"{idx + 1}:0x{bus_base + off:08X}\n"
+                    for idx, off in enumerate(self._fault_uncorr)
+                )
+
+            def ReadBytes(self, offset: int, count: int) -> bytes:
+                return bytes(storage[offset : offset + count])
+
+            def WriteBytes(self, offset: int, data: bytes, start: int = 0, count=None) -> None:
+                length = len(data) if count is None else int(count)
+                storage[offset : offset + length] = bytes(data[start : start + length])
+
+        mram = _ModelMram()
+
+        def _run_until_done(_cpu, *, label="", **_kw):
+            if "_p1" not in label:
+                return {"reason": "vtor_captured", "iters": 1, "emulated_s": 0.01}
+            storage[:] = initial_image
+            mram.TotalWordWrites = mram.TotalPageErases = 0
+            mram.FaultEverFired = mram.EraseFaultFired = mram.LastFaultInjected = False
+            mram.LastFaultMarkedUncorrectable = mram.LastFaultWordMarkedUncorrectable = False
+            mram._fault_uncorr = []
+            if armed["kind"] == "e":
+                target_1 = armed["at"]
+                e_lines, e_ctx_lines = [], []
+                for idx_0, off in enumerate(erase_offsets):
+                    idx_1 = idx_0 + 1
+                    pre = bytes(storage[off : off + word_size])
+                    e_lines.append(f"{idx_1}:{off}:0:{word_size}:{erase_pcs[idx_0]}")
+                    e_ctx_lines.append(f"{idx_1}:{erase_ctxs[idx_0]}")
+                    if idx_1 < target_1:
+                        storage[off : off + word_size] = bytes([0xFF] * word_size)
+                    elif idx_1 == target_1:
+                        marked = torn_mode == "uncorrectable"
+                        post = bytes(pre) if marked else bytes([0xFF] * (word_size // 2)) + bytes(pre[word_size // 2 :])
+                        storage[off : off + word_size] = post
+                        mram.TotalPageErases = idx_1
+                        mram.EraseFaultFired = mram.FaultEverFired = mram.LastFaultInjected = True
+                        mram.LastFaultWriteIndex = 0
+                        mram.LastFaultEraseIndex = idx_1
+                        mram.LastFaultOffset = off
+                        mram.LastFaultProgramAddress = mram.LastFaultAddress = bus_base + off
+                        mram.LastFaultEraseSize = mram.LastFaultProgramWidth = word_size
+                        mram.LastFaultIntendedBytes = bytes([0xFF] * word_size)
+                        mram.LastFaultPreEraseBytes = mram.LastFaultPreProgramBytes = pre
+                        mram.LastFaultPostEraseBytes = mram.LastFaultPostFaultBytes = post
+                        mram.LastFaultPC = int(erase_pcs[idx_0], 16)
+                        mram.LastFaultCallContext = erase_ctxs[idx_0]
+                        mram.LastFaultMarkedUncorrectable = mram.LastFaultWordMarkedUncorrectable = marked
+                        mram._fault_uncorr = [off] if marked else []
+                        mram.FaultMemorySnapshot = bytes(storage)
+                        mram.EraseTraceCount = idx_1
+                        mram._erase_trace = "\n".join(e_lines) + "\n"
+                        mram._erase_ctx = "\n".join(e_ctx_lines) + "\n"
+                        return {"reason": "fault_fired", "iters": 1, "emulated_s": 0.01}
+            elif armed["kind"] == "w":
+                for off in erase_offsets:
+                    storage[off : off + word_size] = bytes([0xFF] * word_size)
+                mram.TotalPageErases = len(erase_offsets)
+                target_1 = armed["at"]
+                p_lines, p_ctx_lines = [], []
+                for w_idx, off, w, intended, pc, ctx in write_ops:
+                    pre = bytes(storage[off : off + w])
+                    p_ctx_lines.append(f"{w_idx}:{ctx}")
+                    if w_idx < target_1:
+                        storage[off : off + w] = intended
+                        p_lines.append(f"{w_idx}:{off}:{w}:{intended.hex()}:{pre.hex()}:{intended.hex()}:0:{pc}")
+                    elif w_idx == target_1:
+                        marked = torn_mode == "uncorrectable"
+                        post = bytes(pre) if marked else bytes(intended[: w // 2]) + bytes([0xFF] * (w - w // 2))
+                        storage[off : off + w] = post
+                        p_lines.append(f"{w_idx}:{off}:{w}:{intended.hex()}:{pre.hex()}:{post.hex()}:1:{pc}")
+                        mram.TotalWordWrites = w_idx
+                        mram.FaultEverFired = mram.LastFaultInjected = True
+                        mram.LastFaultWriteIndex = w_idx
+                        mram.LastFaultEraseIndex = 0
+                        mram.LastFaultOffset = off
+                        mram.LastFaultProgramAddress = mram.LastFaultAddress = bus_base + off
+                        mram.LastFaultProgramWidth = w
+                        mram.LastFaultIntendedBytes = intended
+                        mram.LastFaultPreProgramBytes = pre
+                        mram.LastFaultPostFaultBytes = post
+                        mram.LastFaultPC = int(pc, 16)
+                        mram.LastFaultCallContext = ctx
+                        mram.LastFaultMarkedUncorrectable = mram.LastFaultWordMarkedUncorrectable = marked
+                        mram._fault_uncorr = [off] if marked else []
+                        mram.FaultMemorySnapshot = bytes(storage)
+                        mram.ProgramTraceCount = w_idx
+                        mram._prog_trace = "\n".join(p_lines) + "\n"
+                        mram._prog_ctx = "\n".join(p_ctx_lines) + "\n"
+                        return {"reason": "fault_fired", "iters": 1, "emulated_s": 0.01}
+            return {"reason": "vtor_captured", "iters": 1, "emulated_s": 0.01}
+
+        def _reset_nvmc_for_sweep(tracking_start=None):
+            mram.TotalWordWrites = mram.TotalPageErases = 0
+            mram.FaultEverFired = mram.EraseFaultFired = mram.LastFaultInjected = False
+            mram.LastFaultMarkedUncorrectable = mram.LastFaultWordMarkedUncorrectable = False
+            mram._fault_uncorr = []
+
+        ns = _runtime_functions(
+            "_base_fault_type_code",
+            "_decode_exact_program_bytes",
+            "_program_bytes_hex",
+            "_little_endian_trace_value",
+            "_iter_call_context_records",
+            "_lookup_call_context_for_index",
+            "parse_call_context_map",
+            "parse_mram_program_trace",
+            "load_trace_call_context_map",
+            "load_trace_pc_map",
+            "load_erase_trace_pc_map",
+            "load_erase_trace_data",
+            "_validated_erase_trace",
+            "_get_calibration_op_pc",
+            "_get_calibration_op_call_context",
+            "load_mram_program_trace_data",
+            "_cached_mram_program_trace_data",
+            "_mram_program_trace_events_for_replay",
+            "_embed_mram_evidence_write_trace",
+            "_deferred_mram_replay_fault_evidence",
+            "_deferred_mram_erase_replay_fault_evidence",
+            "_trace_replay_mram_torn_value",
+            "_trace_replay_erase_region",
+            "_trace_replay_write_value",
+            "_recovery_model_backend_kind",
+            "_recovery_model_program_unit",
+            "_recovery_model_erase_torn_word",
+            "EraseCutWriteTraceError",
+            "_erase_cut_write_trace_shortfall",
+            "_build_trace_replay_erase_snapshot",
+            "collect_mram_fault_evidence",
+            "collect_mram_erase_fault_evidence",
+            "build_cycle_record",
+            "run_followup_boot_cycles",
+            "_build_fault_result",
+            "run_execute_fault",
+            "run_trace_replay_fault",
+            globals_dict={
+                "os": os,
+                "_time": _time,
+                "backend": {
+                    "kind": "mram",
+                    "bus_base": bus_base,
+                    "data": mram,
+                    "supports_i2c_fault": False,
+                    "i2c_fault_reason": "",
+                    "supports_otp_fault": False,
+                    "otp_fault_reason": "",
+                    "supports_command_fault": False,
+                    "command_fault_reason": "",
+                },
+                "tracking_start_address_config": 0,
+                "program_trace_file_path": str(prog_csv),
+                "trace_file_path": "",
+                "erase_trace_file_path": str(erase_csv),
+                "trace_data_loaded": None,
+                "_mram_program_trace_loaded": None,
+                "_mram_program_trace_loaded_path": None,
+                "erase_trace_loaded": None,
+                "_calibration_write_pc_cache": None,
+                "_calibration_erase_pc_cache": None,
+                "_calibration_write_ctx_cache": None,
+                "_calibration_erase_ctx_cache": None,
+                "_writeback_snapshot_reconstruction_status": None,
+                "_TRACE_REPLAY_SUPPORTED_FAULT_TYPES": frozenset(("w", "e")),
+                "_TRACE_REPLAY_WRITE_FAULT_TYPES": frozenset(("b", "s", "g", "x", "d", "l", "r")),
+                "_I2C_WIRE_CODE_TO_FAULT_TYPE": {},
+                "_OTP_WIRE_CODES": frozenset(),
+                "_WRITE_FAULT_MODE": {"w": 0},
+                "writeback_active": lambda: False,
+                "run_trace_replay_fault_native": lambda *a, **kw: None,
+                "_validated_writeback_trace": lambda rows: list(rows),
+                "completed_writes_before_cut": completed_writes_before_cut,
+                "PersistentState": PersistentState,
+                "apply_interrupted_operation": apply_interrupted_operation,
+                "validate_erase_trace_data": validate_erase_trace_data,
+                "log": lambda _msg: None,
+                "monitor": SimpleNamespace(
+                    Machine={"sysbus.cpu": SimpleNamespace(IsHalted=False, GetRegisterUnsafe=lambda _r: 0x08000101)},
+                    Parse=lambda _cmd: None,
+                ),
+                "bus": SimpleNamespace(ReadDoubleWord=lambda _addr: 0x08000000),
+                "restore_phase1_baseline": lambda: storage.__setitem__(slice(None), initial_image),
+                "reload_images_cached": lambda: storage.__setitem__(slice(None), initial_image),
+                "_hash_bypass_active": False,
+                "update_sequence_enabled": False,
+                "success_marker_addr": 0,
+                "slot_exec_base": 0x08000000,
+                "slot_exec_size": 0x1000,
+                "slot_staging_base": 0x08001000,
+                "slot_staging_size": 0x1000,
+                "sram_start": 0x20000000,
+                "sram_end": 0x20010000,
+                "boot_cycles": 1,
+                "max_writes_cap": 16,
+                "include_erase_fault_points": True,
+                "postmortem_dump_no_boot": False,
+                "resume_trace_no_boot": False,
+                "metadata_delta_enabled": False,
+                "durability_model": "direct",
+                "capture_metadata_delta_snapshot": lambda: None,
+                "annotate_result_metadata_delta": lambda *a, **k: None,
+                "_metadata_delta_marker_written": lambda _sig: False,
+                "_replay_storage_geometry": lambda: (bus_base, flash_size, word_size, 0xFF),
+                "_replay_storage_read_bytes": lambda off, length: bytes(storage[off : off + length]),
+                "_replay_storage_write_bytes": lambda off, data: storage.__setitem__(
+                    slice(off, off + len(data)), bytearray(data)
+                ),
+                "to_py_bytes": lambda value: bytearray(value) if value is not None else None,
+                "to_clr_bytes": lambda value: bytes(value),
+                "mram_torn_word": torn_mode,
+                "mram_torn_word_seed": 0,
+                "torn_word": "fixed",
+                "torn_word_explicit": False,
+                "torn_word_seed": 0,
+                "_require_mram_uncorrectable_support": lambda: None,
+                "_mram_uncorrectable_target": lambda: mram,
+                "_snapshot_mram_uncorrectable_offsets": lambda: [],
+                "_snapshot_mram_uncorrectable_addresses": lambda: [],
+                "_snapshot_mram_fault_uncorrectable_offsets": lambda: list(mram._fault_uncorr),
+                "_snapshot_mram_fault_uncorrectable_addresses": lambda: [
+                    f"0x{bus_base + off:08X}" for off in mram._fault_uncorr
+                ],
+                "_restore_mram_uncorrectable_offsets": lambda _offs: None,
+                "_clear_mram_uncorrectable_read_log": lambda: None,
+                "_run_replay_cross_check_live_cut": lambda *a, **kw: None,
+                "restore_flash_and_boot": lambda _data: None,
+                "collect_semantic_state": lambda _ctx: None,
+                "reset_nvmc_for_sweep": _reset_nvmc_for_sweep,
+                "reset_nvmc_for_recovery": lambda: None,
+                "reset_verification_probes": lambda: None,
+                "reset_rc_injection_state": lambda enabled=False: None,
+                "_fault_uses_rc_injection_return_hook": lambda _ft: False,
+                "_select_point_mram_torn_word": lambda _idx: None,
+                "_select_point_torn_word": lambda _idx: None,
+                "_record_point_mram_torn_word": lambda _res, _tw: None,
+                "_record_point_torn_word": lambda _res, _tw: None,
+                "arm_fault": lambda arm_at, write_fault_mode=0: armed.update(kind="w", at=int(arm_at)),
+                "arm_erase_fault": lambda arm_at, erase_fault_mode=0: armed.update(kind="e", at=int(arm_at)),
+                "disarm_fault": lambda: None,
+                "disarm_write_fault": lambda: None,
+                "disarm_erase_fault": lambda: None,
+                "was_fault_injected": lambda: bool(mram.LastFaultInjected),
+                "get_last_write_address": lambda: int(mram.LastFaultAddress),
+                "get_last_fault_pc": lambda: int(mram.LastFaultPC),
+                "get_last_fault_call_context": lambda: mram.LastFaultCallContext or None,
+                "get_total_writes": lambda: int(mram.TotalWordWrites),
+                "get_total_erases": lambda: int(mram.TotalPageErases),
+                "get_effective_criteria": lambda _ft: {},
+                "arm_vtor_watchpoint": lambda: None,
+                "disarm_vtor_watchpoint": lambda: None,
+                "phase1_wall_timeout": lambda default_s=4.0: default_s,
+                "phase1_max_iters": lambda default_s=4.0: 10,
+                "_copy_on_boot_vtor_settle_iters": lambda: 0,
+                "run_until_done": _run_until_done,
+                "phase2_wall_timeout_s": 5.0,
+                "phase2_time_slice": 0.01,
+                "_last_recovery_setup_detail": None,
+                "_last_phase1_setup_detail": None,
+                "as_int": int,
+                "evaluate_boot_outcome": lambda *a, **kw: ("hard_fault", None, {}),
+                "classify_fault_result": lambda *a, **kw: "unrecoverable",
+                "analyze_boot_cycles": lambda recs: {"cycles": len(recs)},
+                "set_multiboot_cycles_run": lambda _sig, _recs: None,
+                "analyze_fault_snapshot": lambda *a, **k: {"sha256": "00"},
+                "persist_fault_snapshot": lambda *a, **k: None,
+                "collect_verification_probe_telemetry": lambda: (None, None, None),
+                "collect_function_return_probe_telemetry": lambda: None,
+                "collect_terminal_error_telemetry": lambda *a, **k: None,
+                "merge_verification_probe_signals": lambda _sig: None,
+                "merge_function_return_probe_signals": lambda _sig: None,
+                "merge_terminal_error_signals": lambda _sig, *a, **k: None,
+                "attach_verification_probe_fields": lambda _res: None,
+                "attach_function_return_probe_fields": lambda _res: None,
+                "attach_terminal_error_fields": lambda _res, *a, **k: None,
+                "attach_rc_injection_fields": lambda _res, _sig: None,
+                "_apply_rc_injection_result_contract": lambda *a, **k: None,
+                "_attach_function_return_probe_result_fields": lambda *a, **k: None,
+                "_encode_pre_recovery_state": lambda *a, **k: None,
+                "_attach_result_recovery_coverage": lambda *a, **k: None,
+                "annotate_boot_span_result": lambda r: r,
+                "annotate_update_sequence_result": lambda r: r,
+                "_finalize_recovery_marker_precondition_result": lambda r: r,
+                "_attach_uncorrectable_read_signals": lambda *a, **kw: None,
+                "merge_stop_status_signals": lambda *a, **kw: None,
+                "fmt_u32": lambda value: "0x{:08X}".format(int(value) & 0xFFFFFFFF),
+            },
+        )
+
+        replay_erase_rows = []
+        for fp in range(len(erase_offsets)):
+            live_row = ns["run_execute_fault"](fp, "e")
+            replay_row = ns["run_trace_replay_fault"](fp, "e")
+            assert live_row["signals"].get("trace_replay_mode") == "execute"
+            assert replay_row["signals"].get("trace_replay_mode") == "python"
+            live_ev = live_row["mram_fault_evidence"]
+            replay_ev = replay_row["mram_fault_evidence"]
+            assert replay_ev["erase_trace_count"] == fp + 1
+            assert replay_ev["fault_pc"] == erase_pcs[fp]
+            assert replay_ev["fault_call_context"] == erase_ctxs[fp]
+            assert "uncorrectable_word_addresses" not in replay_ev
+            if embed_trace:
+                assert "erase_trace" in live_ev and len(live_ev["erase_trace"]) == fp + 1
+                assert "erase_trace" not in replay_ev
+                assert {k: v for k, v in live_ev.items() if k != "erase_trace"} == replay_ev
+            else:
+                assert "erase_trace" not in live_ev and "erase_trace" not in replay_ev
+                assert replay_ev == live_ev
+            if torn_mode == "uncorrectable":
+                assert replay_ev["post_erase_bytes"] == "aa" * word_size
+                assert replay_ev["uncorrectable_words"] == [f"0x{bus_base + erase_offsets[fp]:08X}"]
+            else:
+                assert replay_ev["post_erase_bytes"] == ("ff" * 4) + ("aa" * 4)
+                assert "uncorrectable_words" not in replay_ev
+            check_report_formats._validate_result_row_schema(live_row)
+            check_report_formats._validate_result_row_schema(replay_row)
+            replay_erase_rows.append(replay_row)
+
+        program_write_trace_counts = []
+        for fp in range(len(write_ops)):
+            live_row = ns["run_execute_fault"](fp, "w")
+            replay_row = ns["run_trace_replay_fault"](fp, "w")
+            assert live_row["signals"].get("trace_replay_mode") == "execute"
+            assert replay_row["signals"].get("trace_replay_mode") == "python"
+            live_ev = live_row["mram_fault_evidence"]
+            replay_ev = replay_row["mram_fault_evidence"]
+            assert live_ev["write_trace_count"] == fp + 1
+            assert replay_ev["write_trace_count"] == fp + 1
+            assert replay_ev == live_ev
+            program_write_trace_counts.append(replay_ev["write_trace_count"])
+            if embed_trace:
+                assert len(replay_ev["write_trace"]) == fp + 1
+            else:
+                assert "write_trace" not in replay_ev
+            check_report_formats._validate_result_row_schema(live_row)
+            check_report_formats._validate_result_row_schema(replay_row)
+        assert program_write_trace_counts == [1, 2, 3, 4]
+
+        return replay_erase_rows
+
+    replay_erase_rows = _run_pair("uncorrectable", embed_trace=False)
+    _run_pair("uncorrectable", embed_trace=True)
+    _run_pair("half", embed_trace=False)
+
+    minimal_profile = load_profile(
+        str(ROOT / "examples" / "erase_before_program" / "profile_erase_uncorrectable.yaml"),
+        repo_root=ROOT,
+    )
+    summary = summarize_runtime_sweep(
+        replay_erase_rows, total_writes=len(erase_offsets), profile=minimal_profile
+    )
+    failure_rows = summary.get("failures") or []
+    assert len(failure_rows) == 4
+    for fp, f_row in enumerate(failure_rows):
+        f_ev = f_row["mram_fault_evidence"]
+        assert f_ev["erase_trace_events"] == fp + 1
+        assert f_ev["uncorrectable_words"] == [f"0x{bus_base + erase_offsets[fp]:08X}"]
+
+
+
 
 

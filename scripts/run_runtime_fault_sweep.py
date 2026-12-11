@@ -30005,6 +30005,9 @@ def _deferred_mram_erase_replay_fault_evidence(
     bus_base = int(backend.get('bus_base') or 0)
     erase_addr = fmt_u32(bus_base + int(flash_offset))
     intended = bytearray([int(erase_fill) & 0xFF]) * int(erase_size)
+    cut_trace_count = int(erase_trace_count)
+    if cut_trace_count > int(selected_erase_index) + 1:
+        cut_trace_count = int(selected_erase_index) + 1
     evidence = {
         'contract_version': 1,
         'operation_kind': 'erase',
@@ -30020,7 +30023,7 @@ def _deferred_mram_erase_replay_fault_evidence(
         'pre_program_bytes': _program_bytes_hex(pre_erase_bytes),
         'post_fault_bytes': _program_bytes_hex(post_erase_bytes),
         'post_erase_bytes': _program_bytes_hex(post_erase_bytes),
-        'erase_trace_count': int(erase_trace_count),
+        'erase_trace_count': cut_trace_count,
         'exact': True,
     }
     _cal_pc_fn = globals().get('_get_calibration_op_pc')
@@ -30034,7 +30037,7 @@ def _deferred_mram_erase_replay_fault_evidence(
     if uncorrectable_addresses:
         evidence['word_marked_uncorrectable'] = True
         evidence['uncorrectable_word_address'] = uncorrectable_addresses[0]
-        evidence['uncorrectable_word_addresses'] = list(uncorrectable_addresses)
+        evidence['uncorrectable_words'] = list(uncorrectable_addresses)
     return evidence
 
 
@@ -30193,7 +30196,7 @@ def _build_trace_replay_erase_snapshot(
                 fill_byte,
                 pre_erase_bytes,
                 post_erase_bytes,
-                len(erases),
+                target_erase_idx + 1,
                 uncorrectable_addresses=uncorr_addrs,
             )
         return (

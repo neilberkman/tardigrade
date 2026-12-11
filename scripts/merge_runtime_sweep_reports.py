@@ -4,13 +4,20 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime as dt
 import json
 import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from audit_report import compute_verdict, summarize_expected_points, summarize_runtime_sweep
+from audit_report import (
+    compute_verdict,
+    mram_fault_evidence_needs_normalization,
+    normalize_legacy_mram_fault_evidence_row,
+    summarize_expected_points,
+    summarize_runtime_sweep,
+)
 from report_formats import add_report_options, requested, saved_run, validate_report_paths, write_formats
 from profile_loader import ExpectConfig, ProfileConfig, load_profile
 
@@ -177,6 +184,9 @@ def merge_runtime_sweep_payloads(
             if identity in seen:
                 continue
             seen.add(identity)
+            if mram_fault_evidence_needs_normalization(row):
+                row = copy.deepcopy(row)
+                normalize_legacy_mram_fault_evidence_row(row)
             if row.get("is_control", False):
                 if control_row is None:
                     control_row = row

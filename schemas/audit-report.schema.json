@@ -211,6 +211,183 @@
         }
       }
     },
+    "mram_fault_evidence": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Tracked-word program or erase evidence emitted for single-cut MRAM rows.",
+      "x-stability": "stable",
+      "additionalProperties": false,
+      "properties": {
+        "contract_version": {
+          "type": "integer",
+          "description": "Version of the MRAM fault evidence payload (currently 1).",
+          "x-stability": "stable",
+          "minimum": 1
+        },
+        "operation_kind": {
+          "type": "string",
+          "description": "Operation kind recorded in this MRAM evidence payload.",
+          "x-stability": "stable",
+          "enum": [
+            "program",
+            "erase"
+          ]
+        },
+        "selected_write_index": {
+          "type": "integer",
+          "description": "0-based planned write index selected for the cut.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "backend_write_index": {
+          "type": "integer",
+          "description": "1-based backend program index at the cut.",
+          "x-stability": "stable",
+          "minimum": 1
+        },
+        "selected_erase_index": {
+          "type": "integer",
+          "description": "0-based planned erase index selected for the cut.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "backend_erase_index": {
+          "type": "integer",
+          "description": "1-based backend erase index at the cut.",
+          "x-stability": "stable",
+          "minimum": 1
+        },
+        "program_address": {
+          "type": "string",
+          "description": "Absolute bus address of the faulted program or erase operation.",
+          "x-stability": "stable"
+        },
+        "erase_address": {
+          "type": "string",
+          "description": "Absolute bus address of the faulted erase operation.",
+          "x-stability": "stable"
+        },
+        "offset": {
+          "type": "integer",
+          "description": "Byte offset within the MRAM region.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "program_width": {
+          "type": "integer",
+          "description": "Positive byte width of the faulted program unit (or erase size for erase rows).",
+          "x-stability": "stable",
+          "minimum": 1
+        },
+        "erase_size": {
+          "type": "integer",
+          "description": "Positive byte size of the faulted erase operation.",
+          "x-stability": "stable",
+          "minimum": 1
+        },
+        "intended_bytes": {
+          "type": "string",
+          "description": "Hex-encoded bytes intended to be written or filled by the cut operation.",
+          "x-stability": "stable"
+        },
+        "pre_program_bytes": {
+          "type": "string",
+          "description": "Hex-encoded bytes present immediately before the cut.",
+          "x-stability": "stable"
+        },
+        "pre_erase_bytes": {
+          "type": "string",
+          "description": "Hex-encoded bytes present immediately before the interrupted erase.",
+          "x-stability": "stable"
+        },
+        "post_fault_bytes": {
+          "type": "string",
+          "description": "Hex-encoded bytes present immediately after the cut.",
+          "x-stability": "stable"
+        },
+        "post_erase_bytes": {
+          "type": "string",
+          "description": "Hex-encoded bytes present immediately after the interrupted erase.",
+          "x-stability": "stable"
+        },
+        "write_trace_count": {
+          "type": "integer",
+          "description": "Number of program trace events recorded up to and including the cut.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "erase_trace_count": {
+          "type": "integer",
+          "description": "Number of erase trace events recorded up to and including the cut. Saved trace-replay rows written before cut-prefix clamping carry the calibration erase total, which rejudge and merge preserve unchanged.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "write_trace": {
+          "type": "array",
+          "description": "Full ordered program trace up to and including the cut when TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE=1 (emitted on both live execute and trace-replay program rows).",
+          "x-stability": "diagnostic",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "erase_trace": {
+          "type": "array",
+          "description": "Full ordered erase trace up to and including the cut when TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE=1 on live execute erase rows only (omitted on trace-replay erase rows, which report erase_trace_count only).",
+          "x-stability": "diagnostic",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "exact": {
+          "type": "boolean",
+          "description": "True when every required MRAM fault-evidence invariant matched.",
+          "x-stability": "stable"
+        },
+        "fault_pc": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Hex CPU program counter at the cut when captured.",
+          "x-stability": "stable"
+        },
+        "fault_call_context": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Call-context identifier at the cut when captured.",
+          "x-stability": "diagnostic"
+        },
+        "word_marked_uncorrectable": {
+          "type": "boolean",
+          "description": "Program evidence: true only when the faulted program word itself is marked uncorrectable (omitted otherwise, even if unrelated inherited marks remain in MRAM). Erase evidence: true when any uncorrectable word mark is present in the post-cut MRAM state (including inherited pre-cut marks) or the backend fault-marked flag is set; omitted otherwise.",
+          "x-stability": "stable"
+        },
+        "uncorrectable_word_address": {
+          "type": "string",
+          "description": "Program evidence: program_address of the faulted word when word_marked_uncorrectable is true (omitted otherwise). Erase evidence: first address in uncorrectable_words when word_marked_uncorrectable is true (omitted otherwise).",
+          "x-stability": "stable"
+        },
+        "uncorrectable_words": {
+          "type": "array",
+          "description": "Erase evidence only (omitted on program evidence): all surviving uncorrectable word addresses in the post-cut MRAM state, including marks inherited from the pre-cut baseline.",
+          "x-stability": "stable",
+          "items": {
+            "type": "string"
+          }
+        },
+        "capability_error": {
+          "type": "string",
+          "description": "Diagnostic error when the backend could not prove exact evidence.",
+          "x-stability": "stable"
+        }
+      }
+    },
     "runtime_sweep_summary": {
       "type": "object",
       "description": "Aggregated counts, integrity checks, control baseline, and diagnostics for a runtime fault sweep.",
@@ -2172,13 +2349,7 @@
           "x-stability": "stable"
         },
         "mram_fault_evidence": {
-          "type": [
-            "object",
-            "null"
-          ],
-          "description": "Tracked-word write evidence emitted for single-cut MRAM rows.",
-          "x-stability": "stable",
-          "additionalProperties": true
+          "$ref": "#/definitions/mram_fault_evidence"
         },
         "marginal_operations": {
           "type": [

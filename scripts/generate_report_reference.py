@@ -124,6 +124,7 @@ def render_report_reference(schemas: Mapping[str, Mapping[str, Any]]) -> str:
     campaign_item = clause_item["properties"]["campaigns"]["items"]
     row_schema = _resolve(audit, audit_props["runtime_sweep_results"]["items"])
     fe_schema = _resolve(audit, row_schema["properties"]["failure_explanation"])
+    mram_ev_schema = _resolve(audit, row_schema["properties"]["mram_fault_evidence"])
 
     lines: List[str] = [
         "# Report and Corpus Field Reference",
@@ -264,6 +265,14 @@ def render_report_reference(schemas: Mapping[str, Mapping[str, Any]]) -> str:
             "`runtime_sweep_results[].failure_explanation`",
             "Structured root-cause explanation attached to failing rows (see [Failure explanations](failure-explanations.md) for narrative examples).",
             fe_schema,
+            root=audit,
+        )
+    )
+    lines.extend(
+        _render_properties_table(
+            "`runtime_sweep_results[].mram_fault_evidence`",
+            "Exact single-cut tracked-word program or erase evidence emitted for MRAM rows in live execute and trace-replay modes.",
+            mram_ev_schema,
             root=audit,
         )
     )

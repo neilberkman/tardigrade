@@ -5943,11 +5943,14 @@ backend write/erase indices (`selected_write_index` / `backend_write_index` or
 (`program_width` / `erase_size`), intended/pre/post byte strings
 (`intended_bytes`, `pre_program_bytes` / `pre_erase_bytes`,
 `post_fault_bytes` / `post_erase_bytes`), uncorrectable marks
-(`word_marked_uncorrectable`, `uncorrectable_word_address`,
-`uncorrectable_words`), operation trace length (`write_trace_count` or
-`erase_trace_count`), and when available `fault_pc` and `fault_call_context`.
-The full ordered trace list (`write_trace` or `erase_trace`) is omitted by
-default and embedded only when `TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE=1`;
+(`word_marked_uncorrectable`, `uncorrectable_word_address`, and on erase rows
+`uncorrectable_words`), operation trace length up to and including the cut
+(`write_trace_count` or `erase_trace_count`), and when available `fault_pc` and
+`fault_call_context`. By default, live and trace-replay rows emit the same
+evidence keys; when `TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE=1` is set,
+`write_trace` is embedded on both live and trace-replay program rows while
+`erase_trace` is embedded on live erase rows only (trace-replay erase rows
+report `erase_trace_count` without `erase_trace`).
 `summary.runtime_sweep.failures[].mram_fault_evidence` mirrors the trace count
 as `write_trace_events` or `erase_trace_events`. Recovery state-search
 (`fault_type: "rs"`) and explicit multi-cut (`fault_type: "p2:..."` / `pc:...`)
@@ -6036,7 +6039,7 @@ runtime_sweep_results[]                 -- per-point detail
   .fault_class                          -- recoverable/previous_image/wrong_image/unrecoverable
   .signals                              -- raw harness signals (VTOR, markers, etc.)
   .recovery_coverage                    -- (when recovery_coverage is enabled) per-boot executed probe PCs and recording overhead
-  .mram_fault_evidence                  -- (single-cut MRAM rows) contract_version, exact, exact program/erase bytes, address, offset, width/size, uncorrectable marks, write_trace_count/erase_trace_count (full write_trace/erase_trace when TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE=1), optional fault_pc/fault_call_context
+  .mram_fault_evidence                  -- (single-cut MRAM rows) contract_version, exact, exact program/erase bytes, address, offset, width/size, uncorrectable marks (uncorrectable_word_address; plus uncorrectable_words on erase rows), cut-prefix write_trace_count/erase_trace_count (with TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE=1, write_trace on live/replay program rows and erase_trace on live erase rows), optional fault_pc/fault_call_context
   .fault_snapshot                       -- immediate digest, closest image, byte ranges
   .fault_snapshot_file                  -- (single-cut MRAM rows) path to raw immediate persistent-memory snapshot (in audit_runs/ with --keep-run-artifacts, or materialized in <report>.snapshots/ otherwise)
   .postmortem_partition_dump            -- (no_boot only) slot header/trailer data

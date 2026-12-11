@@ -2890,6 +2890,30 @@ def summarize_known_findings(
     }
 
 
+def mram_fault_evidence_needs_normalization(row: Any) -> bool:
+    """Return True when a saved row carries legacy uncorrectable_word_addresses."""
+    if not isinstance(row, Mapping):
+        return False
+    evidence = row.get("mram_fault_evidence")
+    return isinstance(evidence, Mapping) and "uncorrectable_word_addresses" in evidence
+
+
+def normalize_legacy_mram_fault_evidence_row(row: Any) -> Any:
+    """Rename legacy uncorrectable_word_addresses to uncorrectable_words in place."""
+    if not isinstance(row, dict):
+        return row
+    evidence = row.get("mram_fault_evidence")
+    if not isinstance(evidence, dict):
+        return row
+    if "uncorrectable_word_addresses" in evidence:
+        legacy = evidence.pop("uncorrectable_word_addresses")
+        if "uncorrectable_words" not in evidence and legacy is not None:
+            evidence["uncorrectable_words"] = (
+                list(legacy) if isinstance(legacy, (list, tuple)) else legacy
+            )
+    return row
+
+
 def summarize_runtime_sweep(
     results: List[Dict[str, Any]],
     total_writes: int = 0,

@@ -483,7 +483,7 @@ Boolean variables accept `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`
 | `TARDIGRADE_PERIPHERAL_CACHE_DIR` | `path` | `XDG_CACHE_HOME/tardigrade/peripherals (or ~/.cache/tardigrade/peripherals)` | `audit`, `debug`, `export-repro`, `self-test` | Shared directory for compiled C# peripheral assemblies reused across audit processes (overridden by --peripheral-cache-dir). |
 | `TARDIGRADE_DISABLE_PERIPHERAL_BATCH_COMPILE` | `bool` | `false` | `audit` | Disable batched compilation of C# peripherals and fall back to per-file includes. |
 | `TARDIGRADE_FULL_FIRST_CUT_STATES` | `bool` | `false` | `audit` | Same as --full-first-cut-states (disable first-cut persistent-state deduplication). |
-| `TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE` | `bool` | `false` | `audit` | Embed full write_trace/erase_trace arrays in mram_fault_evidence instead of counts only. |
+| `TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE` | `bool` | `false` | `audit` | Embed full write_trace (live and replay) and live erase_trace arrays in mram_fault_evidence instead of counts only. |
 | `TARDIGRADE_CGROUP_DIR` | `path` | `auto (/proc/self/cgroup)` | `audit` | Explicit cgroup v2 directory read for memory-aware worker sizing (disables ancestor walk). |
 | `TARDIGRADE_CALIBRATION_HMAC_KEY_FILE` | `path` | `XDG_STATE_HOME/tardigrade/calibration_cache.key` | `audit` | Path to the HMAC key file used to authenticate reusable calibration cache files. |
 | `XDG_STATE_HOME` | `path` | `~/.local/state` | `audit` | Base directory for default calibration cache HMAC key storage. |

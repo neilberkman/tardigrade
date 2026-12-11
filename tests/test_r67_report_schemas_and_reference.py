@@ -765,6 +765,391 @@ def test_schema_rejects_unknown_keys_and_invalid_enums() -> None:
         )
 
 
+def _schema_validation_error_types() -> tuple[type[BaseException], ...]:
+    errors: list[type[BaseException]] = []
+    try:
+        from jsonschema import ValidationError  # type: ignore[import-untyped]
+        errors.append(ValidationError)
+    except ImportError:
+        pass
+    try:
+        from fastjsonschema import JsonSchemaException  # type: ignore[import-untyped]
+        errors.append(JsonSchemaException)
+    except ImportError:
+        pass
+    assert errors, "no JSON schema validator library is installed"
+    return tuple(errors)
+
+
+def test_audit_report_schema_rejects_uncorrectable_word_addresses_in_row_evidence() -> None:
+    validation_errors = _schema_validation_error_types()
+    erase_evidence = {
+        "contract_version": 1,
+        "operation_kind": "erase",
+        "selected_erase_index": 0,
+        "backend_erase_index": 1,
+        "erase_address": "0x60000100",
+        "program_address": "0x60000100",
+        "offset": 0x100,
+        "erase_size": 8,
+        "program_width": 8,
+        "intended_bytes": "ff" * 8,
+        "pre_erase_bytes": "aa" * 8,
+        "pre_program_bytes": "aa" * 8,
+        "post_fault_bytes": "ff" * 4 + "aa" * 4,
+        "post_erase_bytes": "ff" * 4 + "aa" * 4,
+        "erase_trace_count": 1,
+        "exact": True,
+        "word_marked_uncorrectable": True,
+        "uncorrectable_word_address": "0x60000100",
+        "uncorrectable_words": ["0x60000100"],
+    }
+    valid_row = {
+        "is_control": False,
+        "fault_at": 0,
+        "fault_type": "e",
+        "operation_kind": "erase",
+        "fault_injected": True,
+        "boot_outcome": "hard_fault",
+        "effective_outcome": "hard_fault",
+        "fault_class": "unrecoverable",
+        "status": "cut_and_judged",
+        "mram_fault_evidence": copy.deepcopy(erase_evidence),
+    }
+    valid_report = {
+        "report_schema_version": 1,
+        "profile": "erase_uncorrectable",
+        "verdict": "PASS",
+        "summary": {
+            "verdict_status": "pass",
+            "has_warnings": False,
+            "unclassified_findings": 0,
+        },
+        "runtime_sweep_results": [copy.deepcopy(valid_row)],
+    }
+    check_report_formats.validate_audit_report_schema(valid_report)
+    check_report_formats._validate_result_row_schema(valid_row)
+
+    bad_report = copy.deepcopy(valid_report)
+    bad_row = bad_report["runtime_sweep_results"][0]
+    bad_ev = bad_row["mram_fault_evidence"]
+    bad_ev["uncorrectable_word_addresses"] = bad_ev.pop("uncorrectable_words")
+    with pytest.raises(validation_errors, match="uncorrectable_word_addresses"):
+        check_report_formats.validate_audit_report_schema(bad_report)
+    with pytest.raises(validation_errors, match="uncorrectable_word_addresses"):
+        check_report_formats._validate_result_row_schema(bad_row)
+
+    program_row = {
+        "is_control": False,
+        "fault_at": 0,
+        "fault_type": "w",
+        "operation_kind": "program",
+        "fault_injected": True,
+        "boot_outcome": "success",
+        "effective_outcome": "success",
+        "fault_class": "recoverable",
+        "status": "cut_and_judged",
+        "mram_fault_evidence": {
+            "contract_version": 1,
+            "operation_kind": "program",
+            "selected_write_index": 0,
+            "backend_write_index": 1,
+            "program_address": "0x60000100",
+            "offset": 0x100,
+            "program_width": 8,
+            "intended_bytes": "11" * 8,
+            "pre_program_bytes": "ff" * 8,
+            "post_fault_bytes": "11" * 4 + "ff" * 4,
+            "write_trace_count": 1,
+            "exact": True,
+        },
+    }
+    program_report = copy.deepcopy(valid_report)
+    program_report["runtime_sweep_results"] = [copy.deepcopy(program_row)]
+    check_report_formats.validate_audit_report_schema(program_report)
+    check_report_formats._validate_result_row_schema(program_row)
+
+    # Backend indices are 1-based and program width / erase size are positive.
+    for base_report, field_name in (
+        (program_report, "backend_write_index"),
+        (program_report, "program_width"),
+        (valid_report, "backend_erase_index"),
+        (valid_report, "erase_size"),
+    ):
+        for bad_val in (0, -1):
+            invalid_report = copy.deepcopy(base_report)
+            invalid_row = invalid_report["runtime_sweep_results"][0]
+            invalid_row["mram_fault_evidence"][field_name] = bad_val
+            with pytest.raises(validation_errors):
+                check_report_formats.validate_audit_report_schema(invalid_report)
+            with pytest.raises(validation_errors):
+                check_report_formats._validate_result_row_schema(invalid_row)
+        min_valid_report = copy.deepcopy(base_report)
+        min_valid_row = min_valid_report["runtime_sweep_results"][0]
+        min_valid_row["mram_fault_evidence"][field_name] = 1
+        check_report_formats.validate_audit_report_schema(min_valid_report)
+        check_report_formats._validate_result_row_schema(min_valid_row)
+
+    # Field reference describes program vs erase semantics separately and states
+    # accurately that erase_trace is live-only.
+    ev_props = report_schema.build_audit_report_schema()["definitions"]["mram_fault_evidence"]["properties"]
+    for field_name in ("word_marked_uncorrectable", "uncorrectable_word_address", "uncorrectable_words"):
+        desc = ev_props[field_name]["description"].lower()
+        assert "program evidence" in desc and "erase evidence" in desc, f"{field_name}: {desc}"
+    assert "live execute" in ev_props["erase_trace"]["description"].lower()
+    assert "omitted on trace-replay erase rows" in ev_props["erase_trace"]["description"].lower()
+    count_desc = ev_props["erase_trace_count"]["description"].lower()
+    assert "calibration erase total" in count_desc and "preserve unchanged" in count_desc
+    report_fields_md = (ROOT / "docs" / "report-fields.md").read_text(encoding="utf-8").lower()
+    assert "calibration erase total" in report_fields_md
+
+
+def test_rejudge_and_merge_rewrite_legacy_erase_evidence_to_schema_valid_output(
+    tmp_path: Path,
+) -> None:
+    """Rejudge, runtime merge, and state-search merge rename legacy keys without changing counts."""
+    from merge_runtime_sweep_reports import merge_runtime_sweep_payloads
+    from merge_state_search import merge_reports as merge_state_search_reports
+    from profile_loader import load_profile
+    from rejudge_report import rejudge_report
+    from tests.test_state_search_shards import model as make_state_search_shard
+
+    validation_errors = _schema_validation_error_types()
+    profile_path = tmp_path / "profile_no_cross_check.yaml"
+    profile_path.write_text(
+        "base_profile: {}\nfault_sweep:\n  trace_replay_cross_check_every: 0\n".format(
+            ROOT / "examples" / "erase_before_program" / "profile_with_erases.yaml"
+        ),
+        encoding="utf-8",
+    )
+    profile = load_profile(profile_path, repo_root=ROOT)
+
+    def _erase_ev(
+        idx: int,
+        *,
+        backend_idx: int,
+        trace_count: int,
+        uncorrectable: bool,
+        embed_trace: bool,
+    ) -> dict:
+        fault_off = 0x100 + (backend_idx - 1) * 8
+        fault_addr = f"0x{0x60000000 + fault_off:08X}"
+        post_bytes = "aa" * 8 if uncorrectable else ("ff" * 4 + "aa" * 4)
+        ev = {
+            "contract_version": 1,
+            "operation_kind": "erase",
+            "selected_erase_index": idx,
+            "backend_erase_index": backend_idx,
+            "erase_address": fault_addr,
+            "program_address": fault_addr,
+            "offset": fault_off,
+            "erase_size": 8,
+            "program_width": 8,
+            "intended_bytes": "ff" * 8,
+            "pre_erase_bytes": "aa" * 8,
+            "pre_program_bytes": "aa" * 8,
+            "post_fault_bytes": post_bytes,
+            "post_erase_bytes": post_bytes,
+            "erase_trace_count": trace_count,
+            "exact": True,
+            "fault_pc": f"0x{0x08002000 + backend_idx:08X}",
+            "fault_call_context": f"erase_ctx_{backend_idx}",
+        }
+        if embed_trace:
+            events = []
+            for i in range(trace_count):
+                e_idx = i + 1
+                e_off = 0x100 + i * 8
+                e_addr = f"0x{0x60000000 + e_off:08X}"
+                is_faulted = e_idx == backend_idx
+                item: dict = {
+                    "erase_index": e_idx,
+                    "erase_address": e_addr,
+                    "program_address": e_addr,
+                    "offset": e_off,
+                    "writes_at_this_point": 0,
+                    "erase_size": 8,
+                    "program_width": 8,
+                    "faulted": is_faulted,
+                    "pc": f"0x{0x08002000 + e_idx:08X}",
+                    "call_context": f"erase_ctx_{e_idx}",
+                }
+                if is_faulted:
+                    item["intended_bytes"] = "ff" * 8
+                    item["pre_erase_bytes"] = "aa" * 8
+                    item["post_erase_bytes"] = post_bytes
+                events.append(item)
+            ev["erase_trace"] = events
+        if uncorrectable:
+            ev["word_marked_uncorrectable"] = True
+            ev["uncorrectable_word_address"] = fault_addr
+            ev["uncorrectable_word_addresses"] = [fault_addr]
+        return ev
+
+    def _make_report(erase_row: dict, cut_idx: int, torn_mode: str) -> dict:
+        return {
+            "engine": "renode-test",
+            "report_schema_version": 1,
+            "profile": profile.name,
+            "profile_path": str(profile.profile_path),
+            "calibrated_writes": 2,
+            "calibrated_erases": 4,
+            "setup_writes": 0,
+            "fault_points_tested": 2,
+            "verdict": "ERROR" if erase_row.get("infrastructure_error") else "PASS",
+            "expect": {"should_find_issues": True, "control_outcome": "success", "points": []},
+            "runtime_sweep_plan": [
+                {"fault_at": 0, "fault_type": "w", "torn_word_mode": "half"},
+                {"fault_at": cut_idx, "fault_type": "e", "torn_word_mode": torn_mode},
+            ],
+            "runtime_sweep_results": [
+                {
+                    "is_control": True, "fault_at": -1, "fault_type": "control",
+                    "operation_kind": "control", "fault_injected": False,
+                    "boot_outcome": "success", "effective_outcome": "success",
+                    "fault_class": "recoverable",
+                    "signals": {"vtor": "0x10100000", "vtor_ok": True, "pc": "0x10100041",
+                                "pc_ok": True, "marker_actual": "0xB007C0DE", "marker_ok": True},
+                },
+                {
+                    "is_control": False, "fault_at": 0, "fault_type": "w",
+                    "operation_kind": "program", "fault_injected": True,
+                    "boot_outcome": "success", "effective_outcome": "success",
+                    "fault_class": "recoverable",
+                    "signals": {"trace_replay_mode": "python", "vtor": "0x10100000", "vtor_ok": True,
+                                "pc": "0x10100041", "pc_ok": True, "marker_actual": "0xB007C0DE", "marker_ok": True},
+                },
+                copy.deepcopy(erase_row),
+            ],
+            "summary": {"runtime_sweep": {"total_writes": 2, "campaign_integrity": {
+                "expected_fault_points": 2, "expected_control_points": 1,
+            }}},
+            "execution": {"run_utc": "2026-12-10T00:00:00Z"},
+        }
+
+    cases = (
+        # (label, cut_idx, torn_mode, replay_mode, infra, backend_idx, trace_count, embed_trace)
+        ("legacy_replay_uncorrectable_infra", 0, "uncorrectable", "python", True, 1, 4, False),
+        ("legacy_replay_half_judged", 1, "half", "python", False, 2, 4, False),
+        ("live_prefixed_half_embedded", 0, "half", "execute", False, 3, 3, True),
+        ("live_prefixed_half_no_trace", 1, "half", "execute", False, 3, 3, False),
+    )
+    for (
+        label,
+        cut_idx,
+        torn_mode,
+        replay_mode,
+        infra,
+        backend_idx,
+        trace_count,
+        embed_trace,
+    ) in cases:
+        uncorr = torn_mode == "uncorrectable"
+        signals = (
+            {"trace_replay_mode": replay_mode}
+            if infra
+            else {
+                "trace_replay_mode": replay_mode,
+                "vtor": "0x10100000",
+                "vtor_ok": False,
+                "pc": "0xEFFFFFFE",
+                "marker_actual": "0x00000000",
+                "marker_ok": False,
+            }
+        )
+        erase_row = {
+            "is_control": False,
+            "fault_at": cut_idx,
+            "fault_type": "e",
+            "operation_kind": "erase",
+            "fault_injected": True,
+            "boot_outcome": "infra_error" if infra else "hard_fault",
+            "effective_outcome": "infra_error" if infra else "hard_fault",
+            "fault_class": "infrastructure_error" if infra else "unrecoverable",
+            "boot_role": {
+                "phase": "recovery",
+                "generation": 1,
+                "source": "computed_source" if replay_mode == "python" else "live_injection",
+            },
+            "signals": signals,
+            "mram_fault_evidence": _erase_ev(
+                cut_idx,
+                backend_idx=backend_idx,
+                trace_count=trace_count,
+                uncorrectable=uncorr,
+                embed_trace=embed_trace,
+            ),
+        }
+        if replay_mode == "python":
+            erase_row["trace_replay_cross_check"] = {
+                "checked": True,
+                "matched": True,
+                "cut": {"kind": "erase", "index": cut_idx, "fault_type": "e"},
+            }
+        if infra:
+            erase_row.update(
+                infrastructure_error=True,
+                error_kind="runfor_exception",
+                error="model recovery RunFor failure",
+            )
+
+        saved_report = _make_report(erase_row, cut_idx, torn_mode)
+        if uncorr:
+            with pytest.raises(validation_errors, match="uncorrectable_word_addresses"):
+                check_report_formats._validate_result_row_schema(erase_row)
+            with pytest.raises(validation_errors, match="uncorrectable_word_addresses"):
+                check_report_formats.validate_audit_report_schema(saved_report)
+
+        shards = [make_state_search_shard(i, count=2) for i in range(2)]
+        for shard in shards:
+            shard["fault_points_tested"] = int(shard["fault_points_tested"]) + 1
+            shard["state_search_shard"]["report_context"]["planned_fault_types"].append("e")
+            shard["runtime_sweep_results"].append(copy.deepcopy(erase_row))
+
+        input_ev = copy.deepcopy(erase_row["mram_fault_evidence"])
+        expected_ev = copy.deepcopy(input_ev)
+        if uncorr:
+            expected_ev["uncorrectable_words"] = expected_ev.pop(
+                "uncorrectable_word_addresses"
+            )
+
+        for writer_name, output in (
+            ("rejudge", rejudge_report(saved_report, profile, repo_root=ROOT)),
+            ("runtime_merge", merge_runtime_sweep_payloads([saved_report])),
+            ("shard_merge", merge_state_search_reports(shards)),
+        ):
+            rebuilt = next(r for r in output["runtime_sweep_results"] if r.get("fault_type") == "e")
+            ev = rebuilt["mram_fault_evidence"]
+            assert ev == expected_ev, f"{label} {writer_name} e[{cut_idx}]: {ev}"
+            assert ev["erase_trace_count"] == trace_count, f"{label} {writer_name} e[{cut_idx}]: {ev}"
+            assert "uncorrectable_word_addresses" not in ev
+            if embed_trace:
+                assert ev["erase_trace"] == input_ev["erase_trace"], (
+                    f"{label} {writer_name} e[{cut_idx}]: erase_trace altered"
+                )
+            else:
+                assert "erase_trace" not in ev
+            if uncorr:
+                assert ev["uncorrectable_words"] == [
+                    f"0x{0x60000100 + (backend_idx - 1) * 8:08X}"
+                ]
+            check_report_formats._validate_result_row_schema(rebuilt)
+            check_report_formats.validate_audit_report_schema(output)
+            if not infra:
+                fails = [
+                    f["mram_fault_evidence"]
+                    for f in output["summary"]["runtime_sweep"].get("failures", [])
+                    if (f.get("mram_fault_evidence") or {}).get("operation_kind") == "erase"
+                ]
+                assert len(fails) == 1
+                assert fails[0]["erase_trace_events"] == trace_count
+
+        # Input payload was not mutated by runtime merge.
+        orig_ev = saved_report["runtime_sweep_results"][2]["mram_fault_evidence"]
+        assert orig_ev == input_ev
+
+
+
 def test_static_scan_emitted_report_keys_are_declared_in_audit_schema() -> None:
     """Every top-level report key and summary.runtime_sweep key emitted by report writers is declared in the schema."""
     schema = json.loads((ROOT / "schemas/audit-report.schema.json").read_text(encoding="utf-8"))
