@@ -664,8 +664,26 @@ def require_bounded_state_search_report(
     search = _required_object(runtime, "recovery_state_search", "runtime_sweep")
     if evidence_policy == "best-first-zero-issue" and search.get("order") != "best_first":
         raise ValueError("recovery_state_search.order must be best_first")
-    if _required_int(search, "states_booted", "recovery_state_search", minimum=1) != shard_limit:
-        raise ValueError("recovery_state_search.states_booted must equal max_new_states")
+    search_corpus = _required_object(search, "corpus", "recovery_state_search")
+    states_booted = _required_int(
+        search, "states_booted", "recovery_state_search", minimum=1
+    )
+    replay_boots = _required_int(
+        search_corpus, "replay_boots", "recovery_state_search.corpus"
+    )
+    replay_boots_counted = search_corpus.get("replay_boots_counted_in_states_booted")
+    if not isinstance(replay_boots_counted, bool):
+        raise ValueError(
+            "recovery_state_search.corpus.replay_boots_counted_in_states_booted "
+            "must be a boolean"
+        )
+    # max_new_states bounds exploration only; replayed boots come on top.
+    exploration_boots = states_booted - (replay_boots if replay_boots_counted else 0)
+    if exploration_boots != shard_limit:
+        raise ValueError(
+            "recovery_state_search exploration boots must equal max_new_states, "
+            "expected {}, got {}".format(shard_limit, exploration_boots)
+        )
     _required_int(search, "deeper_cut_states_booted", "recovery_state_search", minimum=1)
     if evidence_policy == "complete-first-cuts":
         for field in (
@@ -693,7 +711,6 @@ def require_bounded_state_search_report(
         if operations_considered + excluded_by_address + excluded_by_fault_type != operations_seen:
             raise ValueError("recovery operation filter accounting does not balance")
     _required_int(search, "cross_checks_run", "recovery_state_search", minimum=1)
-    search_corpus = _required_object(search, "corpus", "recovery_state_search")
     _require_corpus_replay_accounting(
         search_corpus,
         "recovery_state_search.corpus",

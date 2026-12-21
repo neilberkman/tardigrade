@@ -108,6 +108,8 @@ def _bounded_report() -> dict:
                         "entries_replayed": 0,
                         "entries_not_found": 0,
                         "entries_deferred": 0,
+                        "replay_boots": 0,
+                        "replay_boots_counted_in_states_booted": True,
                     },
                 },
                 "point_counts": {
@@ -393,6 +395,40 @@ class TestBoundedStateSearchPolicy(unittest.TestCase):
         search["states_computed"] = 39
         with self.assertRaisesRegex(ValueError, "40|states_computed"):
             self._check_complete(report)
+
+    def test_bounded_policies_compare_exploration_boots_with_the_state_bound(self):
+        for build, check in (
+            (_bounded_report, self._check),
+            (self._best_first_report, self._check_best_first),
+        ):
+            for booted, counted, accepted in (
+                (192 + 65, True, True),
+                (192, False, True),
+                (192, True, False),
+                (192 + 65, False, False),
+                (92, True, False),
+            ):
+                report = build()
+                summary = report["summary"]
+                search = summary["runtime_sweep"]["recovery_state_search"]
+                search["states_booted"] = booted
+                for corpus in (search["corpus"], summary["chain_corpus"]):
+                    corpus.update({
+                        "entries_available": 3,
+                        "entries_replayed": 3,
+                        "replay_boots": 65,
+                        "replay_boots_counted_in_states_booted": counted,
+                    })
+                with self.subTest(
+                    check=check.__name__, booted=booted, counted=counted
+                ):
+                    if accepted:
+                        check(report)
+                    else:
+                        with self.assertRaisesRegex(
+                            ValueError, "exploration boots must equal max_new_states"
+                        ):
+                            check(report)
 
     def test_rejects_bad_best_first_order_issue_or_skip_reason(self):
         for name in ("order", "issue", "skip_reason", "operation_accounting"):

@@ -46,6 +46,9 @@ def _wide_write(index, offset, value):
     }
 
 
+_BATCHED_EXPAND = RecoveryStateExplorer._expand
+
+
 def _sequential_expand(self, frames, selected, counts, preview=False):
     """Pre-batching expansion used as an exact differential oracle."""
     self._last_expanded_parent = None
@@ -100,9 +103,19 @@ def _sequential_expand(self, frames, selected, counts, preview=False):
         if not preview:
             self._computed_frontier.pop(key, None)
         return parent, index, candidate
-    return RecoveryStateExplorer._expand(
-        self, frames, selected, counts, preview
-    )
+    # The best-first schedule puts filtered-out operations first; hide all but
+    # the next one so the batch degenerates to one operation per call.
+    parent, cursor = frames[0][:2]
+    if parent is None or parent not in self._bf_excluded_counts:
+        self._bf_schedule(parent, selected)
+    excluded = self._bf_excluded_counts.get(parent)
+    if excluded is not None and cursor < excluded:
+        self._bf_excluded_counts[parent] = cursor + 1
+    try:
+        return _BATCHED_EXPAND(self, frames, selected, counts, preview)
+    finally:
+        if excluded is not None:
+            self._bf_excluded_counts[parent] = excluded
 
 
 def _fixture_options(order="breadth_first"):
@@ -158,7 +171,9 @@ def _run_sequential(monkeypatch, explorer):
         return explorer.run()
 
 
-@pytest.mark.parametrize("order", ["breadth_first", "coverage_guided"])
+@pytest.mark.parametrize(
+    "order", ["breadth_first", "coverage_guided", "best_first"]
+)
 def test_batched_prefix_matches_sequential_rows_and_report_exactly(
     monkeypatch, order
 ):
@@ -172,7 +187,9 @@ def test_batched_prefix_matches_sequential_rows_and_report_exactly(
     assert actual_summary == expected_summary
 
 
-@pytest.mark.parametrize("order", ["breadth_first", "coverage_guided"])
+@pytest.mark.parametrize(
+    "order", ["breadth_first", "coverage_guided", "best_first"]
+)
 def test_batched_prefix_preserves_checkpoint_state_and_frontier(monkeypatch, order):
     options = dict(_fixture_options(order), max_new_states=3)
     expected = RecoveryStateExplorer(**options)
@@ -230,12 +247,12 @@ def _report(explorer, rows):
     }
 
 
-def _shard_reports(monkeypatch, sequential):
+def _shard_reports(monkeypatch, sequential, order):
     reports = []
     partitions = []
     for shard_index in range(2):
         explorer = ShardedRecoveryStateExplorer(
-            **_fixture_options(), shard_index=shard_index, shard_count=2
+            **_fixture_options(order), shard_index=shard_index, shard_count=2
         )
         if sequential:
             rows, summary = _run_sequential(monkeypatch, explorer)
@@ -246,9 +263,10 @@ def _shard_reports(monkeypatch, sequential):
     return reports, partitions
 
 
-def test_sharded_batched_exclusions_and_merge_match_sequential(monkeypatch):
-    expected_reports, expected_partitions = _shard_reports(monkeypatch, True)
-    actual_reports, actual_partitions = _shard_reports(monkeypatch, False)
+@pytest.mark.parametrize("order", ["breadth_first", "best_first"])
+def test_sharded_batched_exclusions_and_merge_match_sequential(monkeypatch, order):
+    expected_reports, expected_partitions = _shard_reports(monkeypatch, True, order)
+    actual_reports, actual_partitions = _shard_reports(monkeypatch, False, order)
 
     for report in actual_reports:
         expansion = report["runtime_sweep_results"][0]["shard_expansion"]
@@ -343,7 +361,8 @@ def test_batched_prefix_matches_sequential_for_overlapping_wide_mram_writes_and_
     assert actual == expected
 
 
-def test_batched_excluded_tail_stops_resumably_at_wall_deadline():
+@pytest.mark.parametrize("order", ["breadth_first", "best_first"])
+def test_batched_excluded_tail_stops_resumably_at_wall_deadline(order):
     excluded_count = 1023
 
     class TailClock:
@@ -366,7 +385,8 @@ def test_batched_excluded_tail_stops_resumably_at_wall_deadline():
     )
 
     def boot(_state, _chain, generation):
-        if generation == 2:
+        # best_first drains the excluded operations before the next boot.
+        if generation == (1 if order == "best_first" else 2):
             clock.ticking = True
         return (
             {"fault_injected": True, "boot_outcome": "success", "signals": {}},
@@ -388,6 +408,7 @@ def test_batched_excluded_tail_stops_resumably_at_wall_deadline():
         "torn_word_mode": "programmed",
         "recovery_fault_types": ("power_loss",),
         "address_ranges": ({"start": 0, "end": 0},),
+        "order": order,
         "shard_index": 0,
         "shard_count": 2,
     }
@@ -468,3 +489,46 @@ def test_dense_selected_trace_avoids_prefix_walker(monkeypatch):
     assert len(rows) > 1
     assert summary["recovery_operations_considered"] == 64
     assert created == []
+
+
+def test_best_first_ranks_frames_per_candidate_not_per_excluded_operation(monkeypatch):
+    excluded_count = 2000
+    trace = merge_operation_traces(
+        [_write(1, 0, 0x0F), *[
+            _write(index + 2, 1, index % 256) for index in range(excluded_count)
+        ]],
+        [],
+    )
+    selections = []
+    select = RecoveryStateExplorer._select_best_first_frame
+
+    def counting_select(self, frames, selected):
+        selections.append(len(frames))
+        return select(self, frames, selected)
+
+    monkeypatch.setattr(
+        RecoveryStateExplorer, "_select_best_first_frame", counting_select
+    )
+    _, summary = RecoveryStateExplorer(
+        PersistentState.from_bytes(b"\xff\xff"),
+        merge_operation_traces([_write(1, 0, 0xF0)], []),
+        first_cuts=(0,),
+        max_cuts=2,
+        max_new_states=20,
+        max_wall_time_s=30,
+        clock=lambda: 0.0,
+        boot_state=lambda _state, _chain, generation: (
+            {"fault_injected": True, "boot_outcome": "success", "signals": {}},
+            trace if generation == 1 else (),
+        ),
+        backend_kind="mram",
+        torn_word_mode="programmed",
+        recovery_fault_types=("power_loss",),
+        address_ranges=({"start": 0, "end": 0},),
+        order="best_first",
+    ).run()
+
+    assert summary["complete"]
+    assert summary["recovery_operations_excluded_by_address"] == excluded_count
+    assert summary["recovery_operations_considered"] == 1
+    assert len(selections) < 10

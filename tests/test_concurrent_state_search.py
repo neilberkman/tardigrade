@@ -7,6 +7,7 @@ import copy
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -754,6 +755,9 @@ class TestConcurrentStateSearch(unittest.TestCase):
 
     def test_sweep_converts_worker_crash_and_timeout_like_serial_failure(self):
         """Acceptance Test 3c: sweep.py reports concurrent worker crashes identically to serial."""
+        # The sweep deletes transient directories anywhere under its work_dir.
+        work_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(work_dir.cleanup)
         from pathlib import Path
         from sweep import run_runtime_sweep
 
@@ -778,13 +782,13 @@ class TestConcurrentStateSearch(unittest.TestCase):
                 "sweep.build_fault_robot_vars", return_value=[]
             ):
                 rows = run_runtime_sweep(
-                    repo_root=Path("/tmp"),
+                    repo_root=Path(work_dir.name),
                     renode_test="renode-test",
                     robot_suite="tests/ota_fault_point.robot",
                     profile=fake_profile,
                     fault_points=[0],
                     robot_vars=[],
-                    work_dir=Path("/tmp"),
+                    work_dir=Path(work_dir.name),
                     renode_remote_server_dir="",
                     include_control=False,
                     num_workers=2,
@@ -869,6 +873,9 @@ class TestConcurrentStateSearch(unittest.TestCase):
 
     def test_sharded_sweep_dispatches_concurrent_workers_with_audit_session_reuse(self):
         """Item 113: sharded workers=2 runs concurrent search and forwards audit_session."""
+        # The sweep deletes transient directories anywhere under its work_dir.
+        work_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(work_dir.cleanup)
         from pathlib import Path
         from sweep import run_runtime_sweep
 
@@ -935,13 +942,13 @@ class TestConcurrentStateSearch(unittest.TestCase):
             "sweep.build_fault_robot_vars", return_value=[]
         ):
             rows = run_runtime_sweep(
-                repo_root=Path("/tmp"),
+                repo_root=Path(work_dir.name),
                 renode_test="renode-test",
                 robot_suite="tests/ota_fault_point.robot",
                 profile=fake_profile,
                 fault_points=[0],
                 robot_vars=[],
-                work_dir=Path("/tmp"),
+                work_dir=Path(work_dir.name),
                 renode_remote_server_dir="",
                 include_control=True,
                 num_workers=2,

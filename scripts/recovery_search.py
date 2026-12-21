@@ -3812,7 +3812,32 @@ class RecoveryStateExplorer(object):
             is not None
         )
         if is_excluded:
-            next_cursor = cursor + 1
+            # The schedule lists every filtered-out operation first, and no
+            # other frame can outrank this one until they are drained, so take
+            # them together instead of re-ranking all frames for each one.
+            self._last_expand_batched = True
+            end = max(cursor + 1, self._bf_excluded_counts[parent])
+            next_cursor = cursor
+            while next_cursor < end:
+                if (
+                    not preview
+                    and next_cursor > cursor
+                    and self.budget.wall_expired()
+                ):
+                    break
+                index = schedule[next_cursor]
+                exclusion = _recovery_exclusion(
+                    operations[index],
+                    self.recovery_operation_kinds,
+                    self.flash_base,
+                    self.address_ranges,
+                )
+                counts["recovery_operations_seen"] += 1
+                counts[exclusion] += 1
+                self._last_skipped_exclusions[exclusion] = (
+                    int(self._last_skipped_exclusions.get(exclusion, 0)) + 1
+                )
+                next_cursor += 1
             if next_cursor < len(schedule):
                 frames.appendleft((parent, next_cursor, base_state, 0))
             elif not preview and parent in self._parent_cov:
@@ -3822,7 +3847,6 @@ class RecoveryStateExplorer(object):
                 if psig:
                     self._expanded_signatures.add(psig)
             self._last_expanded_index = index
-            self._selected(op, False, selected, counts)
             return None
 
         key = (parent, index)

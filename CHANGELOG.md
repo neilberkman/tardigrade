@@ -1443,6 +1443,15 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- `order: best_first` state searches skip a recovery trace's filtered-out
+  operations in one step. Each one was a separate scheduling step that ranked
+  every open frame again, which used up `max_wall_time_s` on traces with many
+  operations outside `address_ranges`. Boot order, results and counts are
+  unchanged.
+- `scripts/action_helpers.py require-bounded-state-search-report` compares
+  `max_new_states` with exploration boots. It compared `states_booted`, which
+  can include corpus replay boots, so it refused every such search that had
+  replayed a corpus entry.
 - Trace-replay interrupted-erase `mram_fault_evidence` now matches live
   evidence (`scripts/run_runtime_fault_sweep.py`, `scripts/report_schema.py`,
   `schemas/audit-report.schema.json`, `scripts/audit_report.py`,
