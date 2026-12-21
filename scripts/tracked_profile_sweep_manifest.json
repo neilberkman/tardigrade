@@ -347,9 +347,18 @@
       "exit_status": 3,
       "verdict_status": "fail",
       "verdict_causes": [
-        "coverage_incomplete:stopped:max_wall_time_s"
+        "coverage_incomplete:stopped:max_new_states"
       ],
-      "observed": "state search stops at its configured max_wall_time_s bound"
+      "unstable_outcomes": [
+        {
+          "exit_status": 3,
+          "verdict_status": "fail",
+          "verdict_causes": [
+            "coverage_incomplete:stopped:max_wall_time_s"
+          ]
+        }
+      ],
+      "observed": "state search stops at its configured max_new_states bound or state search stops at its configured max_wall_time_s bound"
     },
     "profiles/mcuboot_head_offset_stm32f4_upgrade.yaml": {
       "mode": "quick",
