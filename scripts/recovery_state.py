@@ -771,6 +771,201 @@ def _mram_fault_bytes(previous, intended, mode, erase_fill, operation_index, off
     )
 
 
+# MRAM torn-word modes a cut may leave in the unit programmed just before the
+# interrupted one (``fault_sweep.mram_torn_word_adjacent``).
+_ADJACENT_MRAM_MODES = (
+    "half",
+    "half_retain",
+    "untouched",
+    "erased",
+    "programmed",
+    "uncorrectable",
+    "corrupted",
+)
+
+
+def adjacent_program_before_cut(write_events, erase_events, cut_index):
+    """Return the program a write cut leaves torn beside the interrupted one.
+
+    ``write_events`` are ``(write_index, offset, value, width)`` in trace
+    order and ``erase_events`` are ``(offset, writes_at_this_point, size)``.
+    Write cut ``cut_index`` interrupts write ``cut_index + 1``.  The program
+    completed just before it is adjacent when it has the same width, its unit
+    lies directly below or above the interrupted unit, and no erase was issued
+    between the two.  Returns ``(previous_event, interrupted_event)`` or
+    ``None``.
+    """
+    completed = completed_writes_before_cut("write", cut_index)
+    if completed < 1:
+        return None
+    previous = None
+    interrupted = None
+    for event in write_events:
+        index = int(event[0])
+        if index == completed:
+            previous = event
+        elif index == completed + 1:
+            interrupted = event
+            break
+        elif index > completed + 1:
+            break
+    if previous is None or interrupted is None:
+        return None
+    width = int(previous[3])
+    if width <= 0 or int(interrupted[3]) != width:
+        return None
+    if abs(int(interrupted[1]) - int(previous[1])) != width:
+        return None
+    for erase in erase_events or ():
+        if int(erase[1]) == completed:
+            return None
+    return previous, interrupted
+
+
+def unit_bytes_before_program(
+    initial_image, write_events, erase_events, program_index, erase_fill, page_size
+):
+    """Return the bytes a program's unit held just before that program ran.
+
+    Replays only the unit's own byte range: every earlier write and erase of
+    the calibration trace that overlaps it, in trace order, over
+    ``initial_image``.
+    """
+    target = None
+    for event in write_events:
+        if int(event[0]) == int(program_index):
+            target = event
+            break
+    if target is None:
+        raise RecoveryStateError(
+            "calibration trace has no write {}".format(program_index)
+        )
+    start = int(target[1])
+    width = int(target[3])
+    end = start + width
+    if start < 0 or width <= 0 or end > len(initial_image):
+        raise RecoveryStateError(
+            "write {} lies outside the persistent image".format(program_index)
+        )
+    unit = bytearray(_coerce_bytes(initial_image[start:end]))
+    fill = int(erase_fill) & 0xFF
+    erases = sorted(
+        (
+            int(erase[1]),
+            int(erase[0]),
+            int(erase[2]) if int(erase[2]) > 0 else int(page_size),
+        )
+        for erase in (erase_events or ())
+    )
+    erase_position = 0
+
+    def apply_erases_before(write_index):
+        position = erase_position
+        while position < len(erases) and erases[position][0] < write_index:
+            _writes_at, erase_start, erase_size = erases[position]
+            low = max(start, erase_start)
+            high = min(end, erase_start + erase_size)
+            for byte_offset in range(low, high):
+                unit[byte_offset - start] = fill
+            position += 1
+        return position
+
+    for event in write_events:
+        index = int(event[0])
+        if index >= int(program_index):
+            break
+        erase_position = apply_erases_before(index)
+        event_start = int(event[1])
+        event_width = int(event[3])
+        low = max(start, event_start)
+        high = min(end, event_start + event_width)
+        if low < high:
+            data = _little_endian_bytes(event[2], event_width)
+            for byte_offset in range(low, high):
+                unit[byte_offset - start] = bytearray(data)[byte_offset - event_start]
+    erase_position = apply_erases_before(int(program_index))
+    return bytes(unit)
+
+
+def adjacent_torn_word_mode(cut_mode, choices, seed, program_index):
+    """Pick the mode of the adjacent unit: a listed mode other than the cut's.
+
+    ``choices`` is the profile's ``(mode, weight)`` list.  The pick depends
+    only on the seed and the adjacent program's index, so a cut replayed alone
+    gets the same one.
+    """
+    candidates = [
+        (str(mode), int(weight))
+        for mode, weight in choices
+        if str(mode) != str(cut_mode) and int(weight) > 0
+    ]
+    if not candidates:
+        raise RecoveryStateError(
+            "an adjacent torn word needs a second torn-word mode besides {!r}".format(
+                cut_mode
+            )
+        )
+    for mode, _weight in candidates:
+        if mode not in _ADJACENT_MRAM_MODES:
+            raise RecoveryStateError("unknown MRAM torn-word mode {!r}".format(mode))
+    mask64 = 0xFFFFFFFFFFFFFFFF
+    mixed = (
+        ((int(seed) & 0xFFFFFFFF) << 32) | (int(program_index) & 0xFFFFFFFF)
+    ) & mask64
+    mixed ^= 0x41444A4143454E54
+    mixed = (mixed + 0x9E3779B97F4A7C15) & mask64
+    mixed = ((mixed ^ (mixed >> 30)) * 0xBF58476D1CE4E5B9) & mask64
+    mixed = ((mixed ^ (mixed >> 27)) * 0x94D049BB133111EB) & mask64
+    mixed ^= mixed >> 31
+    pick = mixed % sum(weight for _mode, weight in candidates)
+    for mode, weight in candidates:
+        if pick < weight:
+            return mode
+        pick -= weight
+    return candidates[-1][0]
+
+
+def apply_adjacent_torn_program(
+    image, uncorrectable_offsets, previous_event, previous_bytes, mode,
+    erase_fill, seed
+):
+    """Leave the program completed before a cut torn in ``mode``.
+
+    ``image`` (a bytearray holding the post-cut persistent bytes) and
+    ``uncorrectable_offsets`` (a set of marked unit offsets) are changed in
+    place: the unit of ``previous_event`` takes the bytes an interrupted
+    program of it leaves in ``mode``, computed from ``previous_bytes`` (what
+    the unit held before the program) and its intended value, exactly as for a
+    cut of that program.  ``uncorrectable`` marks the unit; no other mode
+    restores a mark the completed program had cleared.  Returns the record
+    kept on the fault point.
+    """
+    mode = str(mode).strip().lower()
+    if mode not in _ADJACENT_MRAM_MODES:
+        raise RecoveryStateError("unknown MRAM torn-word mode {!r}".format(mode))
+    index = int(previous_event[0])
+    offset = int(previous_event[1])
+    width = int(previous_event[3])
+    if offset < 0 or width <= 0 or offset + width > len(image):
+        raise RecoveryStateError(
+            "write {} lies outside the persistent image".format(index)
+        )
+    intended = _little_endian_bytes(previous_event[2], width)
+    torn = _mram_fault_bytes(
+        previous_bytes, intended, mode, erase_fill, index, offset, seed
+    )
+    image[offset:offset + width] = bytearray(torn)
+    uncorrectable_offsets.discard(offset)
+    if mode == "uncorrectable":
+        uncorrectable_offsets.add(offset)
+    return {
+        "mode": mode,
+        "write_index": index,
+        "offset": offset,
+        "width": width,
+    }
+
+
 def _apply_write_fault(
     state,
     operation,

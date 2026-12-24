@@ -1117,3 +1117,760 @@ def test_e2e_item480_wide_unit_custom_memory_erase_replay_and_cross_check(
     assert cc["checked"] >= 4
     assert cc["matched"] == cc["checked"]
     assert cc.get("not_run", 0) == 0
+
+
+# ---------------------------------------------------------------------------
+# fault_sweep.mram_torn_word_adjacent
+# ---------------------------------------------------------------------------
+
+_ADJ_CHOICES = [("untouched", 1), ("uncorrectable", 1), ("corrupted", 1)]
+_ADJ_BASE = 0x10000000
+_ADJ_SIZE = 256
+
+
+def _adjacent_trace():
+    """Three 8-byte programs of consecutive units, then one far away."""
+    return [
+        (1, 16, _make_wide_value(8, 0x41), 8),
+        (2, 24, _make_wide_value(8, 0x51), 8),
+        (3, 32, _make_wide_value(8, 0x61), 8),
+        (4, 128, _make_wide_value(8, 0x71), 8),
+    ]
+
+
+def _write_program_trace_csv(path: Path, initial: bytes, writes) -> None:
+    """Write the calibration program trace the MRAM models export."""
+    image = bytearray(initial)
+    lines = [
+        "write_index,program_address,offset,width,intended_hex,"
+        "pre_program_hex,post_program_hex,faulted"
+    ]
+    for index, offset, value, width in writes:
+        intended = bytes((value >> (8 * i)) & 0xFF for i in range(width))
+        pre = bytes(image[offset:offset + width])
+        image[offset:offset + width] = intended
+        lines.append(
+            "{},0x{:08X},{},{},{},{},{},false".format(
+                index, _ADJ_BASE + offset, offset, width,
+                intended.hex(), pre.hex(), intended.hex(),
+            )
+        )
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _adjacent_namespace(tmp_path, storage, writes, erases, cut_mode, *, adjacent=True):
+    trace_path = tmp_path / "program_trace.csv"
+    _write_program_trace_csv(trace_path, bytes(storage), writes)
+    ns = _replay_builder_namespace(
+        storage=storage,
+        write_trace=writes,
+        erase_trace=erases,
+        program_unit=8,
+        backend_kind="mram",
+        base_addr=_ADJ_BASE,
+        torn_mode=cut_mode,
+    )
+    from recovery_state import (
+        adjacent_program_before_cut,
+        adjacent_torn_word_mode,
+        apply_adjacent_torn_program,
+    )
+
+    ns.update(
+        {
+            "os": os,
+            "mram_torn_word_adjacent": adjacent,
+            "mram_torn_word_choices": list(_ADJ_CHOICES),
+            "program_trace_file_path": str(trace_path),
+            "erase_trace_file_path": "",
+            "adjacent_program_before_cut": adjacent_program_before_cut,
+            "adjacent_torn_word_mode": adjacent_torn_word_mode,
+            "apply_adjacent_torn_program": apply_adjacent_torn_program,
+            "_adjacent_torn_word_record": None,
+            "_mram_program_trace_loaded": None,
+            "_mram_program_trace_loaded_path": None,
+            "_mram_uncorrectable_target": lambda: object(),
+        }
+    )
+    # Define the helpers in the builder's own globals, as in the runtime.
+    wanted = {
+        "_decode_exact_program_bytes",
+        "_little_endian_trace_value",
+        "load_mram_program_trace_data",
+        "_cached_mram_program_trace_data",
+        "_apply_mram_adjacent_torn_word",
+        "_record_point_mram_torn_word",
+    }
+    tree = ast.parse(RUNTIME.read_text(encoding="utf-8"), filename=str(RUNTIME))
+    selected = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    assert {node.name for node in selected} == wanted
+    exec(compile(ast.Module(body=selected, type_ignores=[]), str(RUNTIME), "exec"), ns, ns)
+    return ns
+
+
+def _replay_cut(ns, storage, initial, cut):
+    storage[:] = initial
+    out = ns["_build_trace_replay_power_loss_snapshot"](
+        cut, "w", _ADJ_BASE, _ADJ_SIZE, 32, 0xFF
+    )
+    return bytes(out[1]), list(out[10])
+
+
+def test_adjacent_program_is_torn_in_a_second_mode_on_replayed_cuts(tmp_path: Path) -> None:
+    from recovery_state import adjacent_torn_word_mode
+
+    initial = bytes((0x20 + i) & 0xFF for i in range(_ADJ_SIZE))
+    writes = _adjacent_trace()
+    storage = bytearray(initial)
+    ns = _adjacent_namespace(tmp_path, storage, writes, [], "untouched")
+
+    # Cut 1 interrupts write 2 (unit 24); write 1 (unit 16) adjoins it.
+    image, marks = _replay_cut(ns, storage, initial, 1)
+    adjacent_mode = adjacent_torn_word_mode("untouched", _ADJ_CHOICES, 11, 1)
+    assert adjacent_mode in ("uncorrectable", "corrupted")
+    record = ns["_adjacent_torn_word_record"]
+    assert record == {
+        "mode": adjacent_mode,
+        "write_index": 1,
+        "address": "0x{:08X}".format(_ADJ_BASE + 16),
+        "width": 8,
+    }
+    intended_first = bytes((writes[0][2] >> (8 * i)) & 0xFF for i in range(8))
+    assert image[24:32] == initial[24:32]  # the cut unit: untouched
+    if adjacent_mode == "uncorrectable":
+        assert image[16:24] == initial[16:24]
+        assert marks == [16]
+    else:
+        assert image[16:24] != intended_first and image[16:24] != initial[16:24]
+        assert marks == []
+    assert image[:16] == initial[:16] and image[32:] == initial[32:]
+
+    # The record reaches the fault point's row with the cut's own mode.
+    row = ns["_record_point_mram_torn_word"]({"fault_at": 1}, "untouched")
+    assert row["mram_torn_word"] == "untouched"
+    assert row["mram_torn_word_adjacent"] == record
+
+
+def test_adjacent_mode_never_equals_the_cut_mode_and_is_stable() -> None:
+    from recovery_state import adjacent_torn_word_mode
+
+    for cut_mode, _weight in _ADJ_CHOICES:
+        picks = [adjacent_torn_word_mode(cut_mode, _ADJ_CHOICES, 7, i) for i in range(64)]
+        assert cut_mode not in picks
+        assert len(set(picks)) == 2
+        assert picks == [
+            adjacent_torn_word_mode(cut_mode, _ADJ_CHOICES, 7, i) for i in range(64)
+        ]
+
+
+def test_cut_without_an_adjacent_program_is_left_as_before(tmp_path: Path) -> None:
+    initial = bytes((0x20 + i) & 0xFF for i in range(_ADJ_SIZE))
+    writes = _adjacent_trace()
+    storage = bytearray(initial)
+    on = _adjacent_namespace(tmp_path, storage, writes, [], "untouched")
+    off = _adjacent_namespace(tmp_path, storage, writes, [], "untouched", adjacent=False)
+
+    # Cut 0 has no earlier program; cut 3 interrupts the far write.
+    for cut in (0, 3):
+        assert _replay_cut(on, storage, initial, cut) == _replay_cut(off, storage, initial, cut)
+        assert on["_adjacent_torn_word_record"] is None
+
+    # An erase issued between the two programs breaks the adjacency.
+    erased = _adjacent_namespace(tmp_path, storage, writes, [(64, 1, 32)], "untouched")
+    _replay_cut(erased, storage, initial, 1)
+    assert erased["_adjacent_torn_word_record"] is None
+
+    # With the option off nothing beside the cut unit changes on any cut.
+    image, marks = _replay_cut(off, storage, initial, 1)
+    intended_first = bytes((writes[0][2] >> (8 * i)) & 0xFF for i in range(8))
+    assert image[16:24] == intended_first and marks == []
+    assert off["_adjacent_torn_word_record"] is None
+
+
+def _live_program_events(ns, initial, writes, cut, after_cut=()):
+    """The faulted run's programs, parsed from the text the memory model exports.
+
+    ``writes`` are the programs the run made up to the one at ``cut``, the
+    interrupted program. ``after_cut`` are programs the firmware went on to
+    make past a cut that does not stop the CPU.
+    """
+    wanted = {"parse_mram_program_trace", "parse_call_context_map", "_program_bytes_hex"}
+    tree = ast.parse(RUNTIME.read_text(encoding="utf-8"), filename=str(RUNTIME))
+    selected = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    assert {node.name for node in selected} == wanted
+    parser_ns = dict(ns)
+    parser_ns.setdefault("fmt_u32", lambda value: "0x{:08X}".format(value))
+    exec(compile(ast.Module(body=selected, type_ignores=[]), str(RUNTIME), "exec"), parser_ns)
+    image = bytearray(initial)
+    lines = []
+    for position, (index, offset, value, width) in enumerate(writes[: cut + 1]):
+        intended = bytes((value >> (8 * i)) & 0xFF for i in range(width))
+        pre = bytes(image[offset:offset + width])
+        faulted = position == cut
+        if not faulted:
+            image[offset:offset + width] = intended
+        lines.append(
+            "{}:{}:{}:{}:{}:{}:{}".format(
+                index, offset, width, intended.hex(), pre.hex(),
+                bytes(image[offset:offset + width]).hex(), "1" if faulted else "0",
+            )
+        )
+    for index, offset, value, width in after_cut:
+        intended = bytes((value >> (8 * i)) & 0xFF for i in range(width))
+        pre = bytes(image[offset:offset + width])
+        image[offset:offset + width] = intended
+        lines.append(
+            "{}:{}:{}:{}:{}:{}:0".format(
+                index, offset, width, intended.hex(), pre.hex(), intended.hex()
+            )
+        )
+    return parser_ns["parse_mram_program_trace"]("\n".join(lines), len(initial), _ADJ_BASE)
+
+
+@pytest.mark.parametrize("cut_mode", ["untouched", "uncorrectable", "corrupted"])
+@pytest.mark.parametrize("cut", [1, 2])
+def test_live_cut_snapshot_gets_the_same_adjacent_outcome_as_replay(
+    tmp_path: Path, cut_mode: str, cut: int
+) -> None:
+    initial = bytes((0x20 + i) & 0xFF for i in range(_ADJ_SIZE))
+    writes = _adjacent_trace()
+    storage = bytearray(initial)
+    with_adjacent = _adjacent_namespace(tmp_path, storage, writes, [], cut_mode)
+    without = _adjacent_namespace(tmp_path, storage, writes, [], cut_mode, adjacent=False)
+
+    replay_image, replay_marks = _replay_cut(with_adjacent, storage, initial, cut)
+    replay_record = dict(with_adjacent["_adjacent_torn_word_record"])
+
+    # A live cut leaves what the peripheral tore: the interrupted unit only.
+    live_image, live_marks = _replay_cut(without, storage, initial, cut)
+    assert (live_image, live_marks) != (replay_image, replay_marks)
+    image = bytearray(live_image)
+    marks = set(live_marks)
+    record = with_adjacent["_apply_mram_adjacent_torn_word"](
+        cut, image, marks,
+        live_events=_live_program_events(with_adjacent, initial, writes, cut),
+        live_erases=[],
+    )
+
+    assert record == replay_record
+    assert bytes(image) == replay_image
+    assert sorted(marks) == replay_marks
+
+
+def _live_erase(offset, writes_at, size=8):
+    """One erase as the runtime reports it from the faulted run's trace."""
+    return {"flash_offset": offset, "writes_at_this_point": writes_at, "erase_size": size}
+
+
+def test_live_cut_places_erases_from_the_faulted_run_not_from_calibration(
+    tmp_path: Path,
+) -> None:
+    initial = bytes((0x20 + i) & 0xFF for i in range(_ADJ_SIZE))
+    writes = _adjacent_trace()
+    storage = bytearray(initial)
+
+    # Calibration saw no erase between the first two programs. The faulted
+    # run erased another unit between them, which ends the adjacency.
+    ns = _adjacent_namespace(tmp_path, storage, writes, [], "half")
+    image = bytearray(initial)
+    marks: set = set()
+    record = ns["_apply_mram_adjacent_torn_word"](
+        1, image, marks,
+        live_events=_live_program_events(ns, initial, writes, 1),
+        live_erases=[_live_erase(128, 1)],
+    )
+    assert record is None and bytes(image) == initial and marks == set()
+    assert ns["_adjacent_torn_word_record"] is None
+
+    # The converse: calibration had that erase between them, the faulted run
+    # issued it before the first program, so the pair stands.
+    moved = _adjacent_namespace(tmp_path, storage, writes, [(128, 1, 8)], "half")
+    plain = _adjacent_namespace(tmp_path, storage, writes, [], "half", adjacent=False)
+    live_image, live_marks = _replay_cut(plain, storage, initial, 1)
+    image = bytearray(live_image)
+    marks = set(live_marks)
+    record = moved["_apply_mram_adjacent_torn_word"](
+        1, image, marks,
+        live_events=_live_program_events(moved, initial, writes, 1),
+        live_erases=[_live_erase(128, 0)],
+    )
+    assert record is not None and record["write_index"] == 1
+    assert bytes(image) != live_image
+
+    # Without the run's erases their place among its programs is unknown.
+    with pytest.raises(Exception, match="requires the erases of the faulted run"):
+        ns["_apply_mram_adjacent_torn_word"](
+            1, bytearray(initial), set(),
+            live_events=_live_program_events(ns, initial, writes, 1),
+        )
+
+
+def test_live_cut_needs_no_calibration_trace(tmp_path: Path) -> None:
+    # A component audit with a fixed write count, or --no-trace-replay, runs
+    # live cuts without the calibration trace files.
+    initial = bytes((0x20 + i) & 0xFF for i in range(_ADJ_SIZE))
+    writes = _adjacent_trace()
+    storage = bytearray(initial)
+    reference = _adjacent_namespace(tmp_path, storage, writes, [], "uncorrectable")
+    plain = _adjacent_namespace(tmp_path, storage, writes, [], "uncorrectable", adjacent=False)
+    replay_image, replay_marks = _replay_cut(reference, storage, initial, 1)
+    live_image, live_marks = _replay_cut(plain, storage, initial, 1)
+
+    ns = _adjacent_namespace(tmp_path, storage, writes, [], "uncorrectable")
+    live_events = _live_program_events(ns, initial, writes, 1)
+    ns["program_trace_file_path"] = ""
+    ns["erase_trace_file_path"] = ""
+    image = bytearray(live_image)
+    marks = set(live_marks)
+    assert ns["_apply_mram_adjacent_torn_word"](
+        1, image, marks, live_events=live_events, live_erases=[]
+    ) is not None
+    assert bytes(image) == replay_image and sorted(marks) == replay_marks
+
+
+def test_live_cut_follows_the_programs_of_the_faulted_run(tmp_path: Path) -> None:
+    initial = bytes((0x20 + i) & 0xFF for i in range(_ADJ_SIZE))
+    writes = _adjacent_trace()
+    storage = bytearray(initial)
+    ns = _adjacent_namespace(tmp_path, storage, writes, [], "half")
+    ns["mram_torn_word_choices"] = [("half", 1), ("corrupted", 1)]
+
+    # The faulted run put its second program 16 bytes further on than
+    # calibration did: the two units no longer adjoin and nothing is torn.
+    moved = [writes[0], (2, 40, writes[1][2], 8)] + writes[2:]
+    image = bytearray(initial)
+    assert ns["_apply_mram_adjacent_torn_word"](
+        1, image, set(),
+        live_events=_live_program_events(ns, initial, moved, 1), live_erases=[],
+    ) is None
+    assert bytes(image) == initial
+
+    # Same place, other data than calibration wrote: the torn unit is made
+    # from what this run intended to program there.
+    other_data = [(1, 16, 0x0102030405060708, 8)] + writes[1:]
+    image = bytearray(initial)
+    image[16:24] = (0x0102030405060708).to_bytes(8, "little")
+    record = ns["_apply_mram_adjacent_torn_word"](
+        1, image, set(),
+        live_events=_live_program_events(ns, initial, other_data, 1), live_erases=[],
+    )
+    assert record["mode"] == "corrupted"
+    flipped = bytes(image[16:24])
+    assert flipped != (0x0102030405060708).to_bytes(8, "little")
+    assert 3 <= sum(
+        bin(a ^ b).count("1")
+        for a, b in zip(flipped, (0x0102030405060708).to_bytes(8, "little"))
+    ) <= 5
+
+
+def test_live_cut_ignores_programs_the_firmware_makes_after_the_cut(tmp_path: Path) -> None:
+    initial = bytes((0x20 + i) & 0xFF for i in range(_ADJ_SIZE))
+    writes = _adjacent_trace()
+    storage = bytearray(initial)
+    with_adjacent = _adjacent_namespace(tmp_path, storage, writes, [], "uncorrectable")
+    plain = _adjacent_namespace(tmp_path, storage, writes, [], "uncorrectable", adjacent=False)
+    replay_image, replay_marks = _replay_cut(with_adjacent, storage, initial, 1)
+    replay_record = dict(with_adjacent["_adjacent_torn_word_record"])
+    live_image, live_marks = _replay_cut(plain, storage, initial, 1)
+
+    # An uncorrectable cut leaves the CPU running: recovery code programs on,
+    # past the last write calibration ever saw and at other places.
+    live_events = _live_program_events(
+        with_adjacent, initial, writes, 1,
+        after_cut=[(3, 64, 0x1111, 8), (9, 16, 0x2222, 8)],
+    )
+    image = bytearray(live_image)
+    marks = set(live_marks)
+    record = with_adjacent["_apply_mram_adjacent_torn_word"](
+        1, image, marks, live_events=live_events, live_erases=[]
+    )
+
+    assert record == replay_record
+    assert bytes(image) == replay_image and sorted(marks) == replay_marks
+
+
+def test_live_cut_takes_the_previous_bytes_from_the_faulted_run(tmp_path: Path) -> None:
+    initial = bytes((0x20 + i) & 0xFF for i in range(_ADJ_SIZE))
+    writes = _adjacent_trace()
+    storage = bytearray(initial)
+    ns = _adjacent_namespace(tmp_path, storage, writes, [], "half")
+    ns["mram_torn_word_choices"] = [("half", 1), ("untouched", 1)]
+
+    # The faulted run found other bytes in unit 16 than calibration did
+    # (same programs, same places): the unit goes back to what this run saw.
+    live_initial = bytearray(initial)
+    live_initial[16:24] = bytes(range(0xA0, 0xA8))
+    live_events = _live_program_events(ns, bytes(live_initial), writes, 1)
+    image = bytearray(live_initial)
+    image[16:24] = bytes((writes[0][2] >> (8 * i)) & 0xFF for i in range(8))
+
+    record = ns["_apply_mram_adjacent_torn_word"](
+        1, image, set(), live_events=live_events, live_erases=[]
+    )
+
+    assert record["mode"] == "untouched" and record["write_index"] == 1
+    assert bytes(image[16:24]) == bytes(range(0xA0, 0xA8))
+
+
+def test_adjacent_outcome_needs_the_program_trace_on_a_live_cut(tmp_path: Path) -> None:
+    initial = bytes((0x20 + i) & 0xFF for i in range(_ADJ_SIZE))
+    storage = bytearray(initial)
+    ns = _adjacent_namespace(tmp_path, storage, _adjacent_trace(), [], "untouched")
+    ns["program_trace_file_path"] = str(tmp_path / "absent.csv")
+
+    with pytest.raises(Exception, match="requires the calibration program trace"):
+        ns["_apply_mram_adjacent_torn_word"](1, bytearray(initial), set())
+
+
+def _debug_adjacent_namespace(tmp_path, cut_mode, cut, recorded="missing"):
+    """The debug replay's cut step over a memory model double at a live cut.
+
+    ``recorded`` is what the report row says about the adjoining program: a
+    mapping, None for a row that records none, or "missing" when the replay
+    was given no record at all.
+    """
+    import json as _json
+    from types import SimpleNamespace
+
+    initial = bytes((0x20 + i) & 0xFF for i in range(_ADJ_SIZE))
+    writes = _adjacent_trace()
+    storage = bytearray(initial)
+    ns = _adjacent_namespace(tmp_path, storage, writes, [], cut_mode)
+    plain = _adjacent_namespace(tmp_path, storage, writes, [], cut_mode, adjacent=False)
+    live_image, live_marks = _replay_cut(plain, storage, initial, cut)
+
+    # What the model exports after the faulted run, in its own text format.
+    events = _live_program_events(ns, initial, writes, cut)
+    text = "\n".join(
+        "{}:{}:{}:{}:{}:{}:{}".format(
+            e["write_index"], e["offset"], e["program_width"], e["intended_bytes"],
+            e["pre_program_bytes"], e["post_program_bytes"], "1" if e["faulted"] else "0",
+        )
+        for e in events
+    )
+    expected_file = tmp_path / "debug_expected_state.json"
+    if recorded != "missing":
+        expected_file.write_text(_json.dumps({"mram_torn_word_adjacent": recorded}))
+    wanted = {
+        "parse_mram_program_trace", "parse_call_context_map", "_program_bytes_hex",
+        "_apply_live_mram_adjacent_torn_word", "_debug_run_cut_segment",
+    }
+    tree = ast.parse(RUNTIME.read_text(encoding="utf-8"), filename=str(RUNTIME))
+    selected = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    assert {node.name for node in selected} == wanted
+    ns.update(
+        {
+            "json": _json,
+            "fmt_u32": lambda value: "0x{:08X}".format(value),
+            "to_py_bytes": bytes,
+            "to_clr_bytes": bytes,
+            "debug_mode": True,
+            "debug_expected_state_file": str(expected_file) if recorded != "missing" else "",
+            # A debug replay runs the cut under its recorded single mode, with
+            # no list to draw from and no calibration traces.
+            "mram_torn_word_choices": [],
+            "program_trace_file_path": "",
+            "backend": {
+                "kind": "mram",
+                "bus_base": _ADJ_BASE,
+                "backend_sysbus_name": "sysbus.mram",
+                "data": SimpleNamespace(
+                    Size=_ADJ_SIZE, EraseFill=0xFF, ProgramTraceToString=lambda: text
+                ),
+            },
+            "_debug_run_cut_segment_live": lambda *args, **kwargs: (
+                {
+                    "flash": bytes(live_image),
+                    "uncorrectable_offsets": list(live_marks),
+                    "uncorrectable_addresses": [],
+                },
+                {"fault_address": 0},
+            ),
+        }
+    )
+    exec(compile(ast.Module(body=selected, type_ignores=[]), str(RUNTIME), "exec"), ns, ns)
+    return ns, initial, bytes(live_image), list(live_marks)
+
+
+@pytest.mark.parametrize("stop_at_this_cut", [False, True])
+def test_debug_replay_applies_the_neighbour_the_report_row_records(
+    tmp_path: Path, stop_at_this_cut: bool
+) -> None:
+    # The row was made under a list the reloaded profile does not have: its
+    # neighbour is `untouched`, whatever a draw from another list would give.
+    recorded = {
+        "address": "0x{:08X}".format(_ADJ_BASE + 16), "mode": "untouched",
+        "width": 8, "write_index": 1,
+    }
+    ns, initial, live_image, live_marks = _debug_adjacent_namespace(
+        tmp_path, "programmed", 1, recorded=recorded
+    )
+
+    snapshot, _meta = ns["_debug_run_cut_segment"](
+        0, 1, "w", None, stop_at_this_cut=stop_at_this_cut
+    )
+
+    image = bytes(snapshot["flash"])
+    assert image[16:24] == initial[16:24]  # back to what it held before its program
+    assert image[:16] + image[24:] == live_image[:16] + live_image[24:]
+    assert snapshot["uncorrectable_offsets"] == live_marks == []
+    assert ns["_adjacent_torn_word_record"] == recorded
+
+
+def test_debug_replay_of_a_row_without_a_neighbour_changes_nothing(tmp_path: Path) -> None:
+    # A pair exists in the replayed run, but the row records none (its own run
+    # had an erase between the two programs): the snapshot stays as cut.
+    ns, _initial, live_image, live_marks = _debug_adjacent_namespace(
+        tmp_path, "programmed", 1, recorded=None
+    )
+    snapshot, _meta = ns["_debug_run_cut_segment"](0, 1, "w", None)
+    assert bytes(snapshot["flash"]) == live_image
+    assert snapshot["uncorrectable_offsets"] == live_marks
+    assert ns["_adjacent_torn_word_record"] is None
+
+    # The first program has no program before it, in any run.
+    first, _initial, first_image, _marks = _debug_adjacent_namespace(
+        tmp_path, "programmed", 0, recorded=None
+    )
+    snapshot, _meta = first["_debug_run_cut_segment"](0, 0, "w", None, stop_at_this_cut=True)
+    assert bytes(snapshot["flash"]) == first_image
+
+
+def test_debug_replay_refuses_a_record_its_run_does_not_reproduce(tmp_path: Path) -> None:
+    elsewhere = {
+        "address": "0x{:08X}".format(_ADJ_BASE + 64), "mode": "untouched",
+        "width": 8, "write_index": 1,
+    }
+    ns, *_rest = _debug_adjacent_namespace(tmp_path, "programmed", 1, recorded=elsewhere)
+    with pytest.raises(Exception, match="has no program 1 at .* to tear"):
+        ns["_debug_run_cut_segment"](0, 1, "w", None)
+
+    missing, *_rest = _debug_adjacent_namespace(tmp_path, "programmed", 1)
+    with pytest.raises(Exception, match="needs the report row's record"):
+        missing["_debug_run_cut_segment"](0, 1, "w", None)
+
+
+def _adjacent_campaign_report(tmp_path: Path):
+    """A report of the handled example run with the adjacent mode: w[0] plain, w[1] with a neighbour."""
+    import json as _json
+
+    import yaml
+
+    source = ROOT / "examples" / "mram_ecc_record_recovery" / "profile_handled.yaml"
+    data = yaml.safe_load(source.read_text(encoding="utf-8"))
+    data["platform"] = str((ROOT / data["platform"]).resolve())
+    data["bootloader"]["elf"] = str((ROOT / data["bootloader"]["elf"]).resolve())
+    for name, rel in list((data.get("images") or {}).items()):
+        data["images"][name] = str((ROOT / rel).resolve())
+    # The run was made with --torn-word-mode untouched,programmed; the
+    # profile's own list holds neither the cut's mode nor a neighbour mode.
+    data["fault_sweep"]["mram_torn_word"] = ["uncorrectable", "half"]
+    data["fault_sweep"]["mram_torn_word_adjacent"] = True
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    adjacent = {"address": "0x10100200", "mode": "untouched", "width": 8, "write_index": 1}
+
+    def row(point, record):
+        entry = {
+            "fault_at": point, "fault_type": "w", "fault_injected": True,
+            "boot_outcome": "success", "boot_slot": "exec", "signals": {},
+            "mram_torn_word": "programmed",
+        }
+        if record is not None:
+            entry["mram_torn_word_adjacent"] = record
+        return entry
+
+    report = tmp_path / "report.json"
+    report.write_text(
+        _json.dumps(
+            {
+                "profile": data["name"],
+                "profile_path": str(profile_path),
+                "runtime_sweep_results": [row(0, None), row(1, adjacent)],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return profile_path, report, adjacent
+
+
+def test_replay_target_of_an_adjacent_campaign_carries_the_rows_record(tmp_path: Path) -> None:
+    import json as _json
+
+    from debug_point import build_debug_robot_vars, resolve_debug_target
+
+    _profile_path, report, adjacent = _adjacent_campaign_report(tmp_path)
+
+    for point, record in (("0", None), ("1", adjacent)):
+        target = resolve_debug_target(report=report, point=point, repo_root=ROOT)
+        fault_sweep = target.profile.fault_sweep
+        assert fault_sweep.mram_torn_word == "programmed"  # also what an export names
+        assert not fault_sweep.mram_torn_word_choices
+        robot_vars, _base = build_debug_robot_vars(
+            target, repo_root=ROOT, stop_at="recovery-reset", port=3333,
+            ready_file=tmp_path / "run{}".format(point) / "ready.json", timeout_s=30,
+        )
+        values = dict(item.split(":", 1) for item in robot_vars)
+        assert values["MRAM_TORN_WORD"] == "programmed"
+        assert not values.get("MRAM_TORN_WORD_CHOICES")
+        assert values["MRAM_TORN_WORD_ADJACENT"] == "true"
+        expected = _json.loads(Path(values["DEBUG_EXPECTED_STATE_FILE"]).read_text())
+        assert expected["mram_torn_word_adjacent"] == record
+
+
+def test_reproduction_block_of_an_adjacent_campaign_resolves_to_its_row_or_is_refused(
+    tmp_path: Path,
+) -> None:
+    import json as _json
+
+    import export_repro
+    from debug_point import DebugError, resolve_debug_target
+    from report_points import reproduction
+
+    profile_path, report, adjacent = _adjacent_campaign_report(tmp_path)
+    rows = _json.loads(report.read_text(encoding="utf-8"))["runtime_sweep_results"]
+    block = _json.dumps(reproduction(rows[1]))
+    assert _json.loads(block) == {"FAULT_POINTS_CSV": "1", "FAULT_TYPE_CSV": "w"}
+
+    # With its report the block is the row: the same record, the same mode.
+    by_point = resolve_debug_target(report=report, point="1", repo_root=ROOT)
+    by_block = resolve_debug_target(report=report, reproduction=block, repo_root=ROOT)
+    assert by_block.row == by_point.row
+    assert by_block.row["mram_torn_word_adjacent"] == adjacent
+    assert by_block.profile.fault_sweep.mram_torn_word == "programmed"
+    # So the offline export of it is refused like the point selector's.
+    for selector in ({"point": "1"}, {"reproduction": block}):
+        target = export_repro.resolve_export_target(report=report, repo_root=ROOT, **selector)
+        with pytest.raises(export_repro.ExportReproError, match="without the emulator"):
+            export_repro.reconstruct_persistent_state(target, repo_root=ROOT, renode_test="")
+
+    # Without a row nothing records the adjoining program: no replay, no bundle.
+    with pytest.raises(DebugError, match="without its report row"):
+        resolve_debug_target(reproduction=block, profile=profile_path, repo_root=ROOT)
+    with pytest.raises(export_repro.ExportReproError, match="cannot export .* without its report row"):
+        export_repro.resolve_export_target(
+            reproduction=block, profile=profile_path, repo_root=ROOT
+        )
+    # A block the report holds no row for.
+    other = _json.dumps({"FAULT_POINTS_CSV": "3", "FAULT_TYPE_CSV": "w"})
+    with pytest.raises(DebugError, match="without its report row"):
+        resolve_debug_target(report=report, reproduction=other, repo_root=ROOT)
+
+
+def test_offline_export_of_an_adjacent_row_is_refused_without_the_emulator(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    import export_repro
+
+    target = SimpleNamespace(
+        row={"mram_torn_word_adjacent": {"mode": "untouched", "write_index": 1}},
+        point_name="w[1]",
+        pre_recovery_state=None,
+        checkpoint_snapshot=None,
+    )
+    original = export_repro._decode_preloaded_state_from_target
+    export_repro._decode_preloaded_state_from_target = lambda *_a, **_k: None
+    try:
+        with pytest.raises(export_repro.ExportReproError, match="without the emulator"):
+            export_repro.reconstruct_persistent_state(
+                target, repo_root=ROOT, renode_test="", report_data={}
+            )
+    finally:
+        export_repro._decode_preloaded_state_from_target = original
+
+
+def _adjacent_example_profile(tmp_path: Path, **fault_sweep):
+    """The handled MRAM example with the adjacent mode on, loaded from a temp copy."""
+    import yaml
+
+    from profile_loader import load_profile
+
+    source = ROOT / "examples" / "mram_ecc_record_recovery" / "profile_handled.yaml"
+    data = yaml.safe_load(source.read_text(encoding="utf-8"))
+    data["platform"] = str((ROOT / data["platform"]).resolve())
+    data["bootloader"]["elf"] = str((ROOT / data["bootloader"]["elf"]).resolve())
+    for name, rel in list((data.get("images") or {}).items()):
+        data["images"][name] = str((ROOT / rel).resolve())
+    data["fault_sweep"]["mram_torn_word"] = ["untouched", "uncorrectable"]
+    data["fault_sweep"]["mram_torn_word_adjacent"] = True
+    data["fault_sweep"].update(fault_sweep)
+    path = tmp_path / "adjacent_profile.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    return load_profile(path, repo_root=ROOT)
+
+
+def _override_args(**values):
+    import argparse
+
+    args = argparse.Namespace(
+        torn_word_mode=None, rotation_count=None, rotation_index=None,
+        evaluation_mode=None, robot_var=[], no_trace_replay=False,
+    )
+    for key, value in values.items():
+        setattr(args, key, value)
+    return args
+
+
+@pytest.mark.parametrize(
+    ("overrides", "eval_mode", "message"),
+    [
+        # --evaluation-mode state is applied after the profile was validated.
+        ({"evaluation_mode": "state"}, "state", "requires evaluation mode 'execute'"),
+        # --torn-word-mode with one mode replaces the profile's list.
+        ({"torn_word_mode": ["untouched"]}, "execute", "the effective setting is a single mode"),
+    ],
+)
+def test_adjacent_mode_is_checked_on_the_effective_settings(
+    tmp_path: Path, overrides, eval_mode, message
+) -> None:
+    from audit_bootloader import _apply_cli_profile_overrides, _validate_pre_calibration_profile
+    from profile_loader import ProfileError
+
+    profile = _adjacent_example_profile(tmp_path)
+    args = _override_args(**overrides)
+    _apply_cli_profile_overrides(profile, args, ROOT)
+    assert profile.fault_sweep.mram_torn_word_adjacent is True
+
+    with pytest.raises(ProfileError, match=message):
+        _validate_pre_calibration_profile(
+            profile, ROOT, eval_mode=eval_mode, strict=False, args=args
+        )
+
+
+def test_adjacent_mode_refuses_distinct_state_selection_and_state_claims(
+    tmp_path: Path,
+) -> None:
+    from fault_plan import CalibrationInputs, build_fault_plan
+    from profile_loader import ProfileError
+
+    # Three 8-byte programs, two of them to the same unit: the computed state
+    # of every cut is the same, and only the adjacent outcome tells them apart.
+    initial = (ROOT / "examples" / "mram_ecc_record_recovery" / "initial_mram.bin").read_bytes()
+    trace = tmp_path / "program_trace.csv"
+    _write_program_trace_csv(
+        trace, initial, [(1, 0x200, 0, 8), (2, 0x200, 0, 8), (3, 0x208, 0, 8)]
+    )
+    calibration = CalibrationInputs(max_writes=3, program_trace_file=str(trace))
+
+    with pytest.raises(ProfileError, match="distinct_states is not supported with fault_sweep.mram_torn_word_adjacent"):
+        build_fault_plan(
+            _adjacent_example_profile(tmp_path, sweep_strategy="distinct_states"),
+            calibration,
+            repo_root=ROOT,
+        )
+
+    plan = build_fault_plan(_adjacent_example_profile(tmp_path), calibration, repo_root=ROOT)
+    assert plan.fault_points == [0, 1, 2]
+    assert plan.first_cut_states_summary is None
+
+    plain = _adjacent_example_profile(tmp_path, mram_torn_word_adjacent=False)
+    assert build_fault_plan(plain, calibration, repo_root=ROOT).first_cut_states_summary is not None

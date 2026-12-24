@@ -70,6 +70,7 @@ ${RECOVERY_TRACKING_START_ADDRESS}    ${EMPTY}
 ${MRAM_TORN_WORD}              half
 ${MRAM_TORN_WORD_SEED}         0
 ${MRAM_TORN_WORD_CHOICES}      ${EMPTY}
+${MRAM_TORN_WORD_ADJACENT}     false
 ${TORN_WORD}                   fixed
 ${TORN_WORD_SEED}              0
 ${TORN_WORD_CHOICES}           ${EMPTY}
@@ -400,6 +401,7 @@ Run Runtime Fault Point
     Execute Command    $mram_torn_word="${MRAM_TORN_WORD}"
     Execute Command    $mram_torn_word_seed="${MRAM_TORN_WORD_SEED}"
     Execute Command    $mram_torn_word_choices="${MRAM_TORN_WORD_CHOICES}"
+    Execute Command    $mram_torn_word_adjacent="${MRAM_TORN_WORD_ADJACENT}"
     Execute Command    $torn_word="${TORN_WORD}"
     Execute Command    $torn_word_seed="${TORN_WORD_SEED}"
     Execute Command    $torn_word_choices="${TORN_WORD_CHOICES}"

@@ -2087,6 +2087,71 @@ expect:
 - A `phase2_fault` point draws independently for its first and second cut, using each cut's own fault index. The first draw remains the top-level `mram_torn_word` for compatibility, and `phase2_fault.p1_mram_torn_word` plus `phase2_fault.p2_mram_torn_word` record both draws. Other compound points (`multi_fault` and cascading write/erase) continue to use the point's one drawn mode for all their cuts.
 - The profile loader passes the list to the sweep as the Robot variable `MRAM_TORN_WORD_CHOICES` (`mode:weight,...`), alongside `MRAM_TORN_WORD` (set to the first listed mode) and `MRAM_TORN_WORD_SEED`. Leaving `MRAM_TORN_WORD_CHOICES` empty runs single-mode.
 
+#### Adjacent words in different outcomes
+
+A cut in the modes above changes one program unit. When firmware programs
+several units in a row, a supply that collapses during one of them can also
+catch the unit programmed just before it, and the two need not fail the same
+way:
+
+<!-- docs-test: context=mram_platform -->
+```yaml
+fault_sweep:
+  mram_torn_word: [untouched, uncorrectable, corrupted]
+  mram_torn_word_seed: 7
+  mram_torn_word_adjacent: true # default: false
+```
+
+With `mram_torn_word_adjacent`, a `power_loss` program cut whose interrupted
+program directly follows a program of the adjoining unit also leaves that
+earlier unit torn. Adjoining means the same width, the unit directly below or
+above the interrupted one, and no erase issued between the two programs.
+The interrupted unit takes the cut's own mode as before. The earlier unit
+takes a different listed mode, picked from the seed and that program's index
+(weights apply among the remaining modes), and holds exactly what a cut of
+that program in that mode leaves: its pre-program bytes for `untouched`, the
+pre-program bytes plus an unreadable mark for `uncorrectable`, the intended
+bytes with flipped bits for `corrupted`, and so on. Only `uncorrectable`
+leaves a mark on it; no other mode restores a mark its completed program had
+cleared. A cut with no such program before it (the first write, a write after
+an erase, a write elsewhere) is unchanged.
+
+The option needs a memory-mapped MRAM backend, `evaluation_mode: execute` and
+the list form of `mram_torn_word` with at least two modes, and is refused with
+`durability_model: writeback`, `phase2_fault`, `multi_fault`,
+`marginal_operations` and `sweep_strategy: distinct_states`. These are checked
+again on the effective settings before calibration, so
+`--evaluation-mode state` or a single `--torn-word-mode` on such a profile is
+refused. Erase cuts are not affected. The outcome is applied to the post-cut
+persistent state the recovery boot starts from: trace replay computes it while
+rebuilding the cut, and a live cut rewrites the earlier unit in the
+peripheral's cut snapshot, so a sampled
+[trace-replay cross-check](#trace-replay-live-cross-checks) compares both
+units. A live cut takes everything from the run it interrupts: the programs
+and the erases its memory model recorded up to the interrupted program, so the
+pair, the erase order between the two programs and the earlier unit's previous
+bytes are that run's own, whatever calibration saw. It needs no calibration
+trace, and works with `--no-trace-replay` and in component audits. A fault
+point where it applied records
+`mram_torn_word_adjacent: {mode, write_index, address, width}` beside its
+`mram_torn_word`; a point without the key had no adjoining program.
+
+`debug` replays such a point under the cut's recorded mode and applies to the
+adjoining program exactly what the row records: the recorded mode on the
+recorded unit, or nothing for a row without the key. Nothing is drawn again,
+so a row made under a command-line list reproduces from a profile that does
+not hold that list, and a replay in which the recorded program is not where
+the row says stops with an error. The replayed uncorrectable marks are
+compared with the row's, also when the row has none. `export-repro`
+reconstructs such a row by that replay; without an emulator it refuses the
+row, because offline reconstruction would leave the adjoining program
+completed. A `--reproduction` block passed with the report resolves to its
+row; a program cut with no row behind it is refused by both commands,
+because only the row records the adjoining program. Because the computed first-cut state of a cut does not include
+the neighbour, a profile with the option reports no first-cut state
+identities. This is a modelling choice for campaigns, not a measured failure
+distribution of any part.
+
 #### Exact-cut expectations
 
 Use `expect.points` when a particular program or erase cut must retain a known
@@ -7455,6 +7520,7 @@ Renode emulation clock settings.
 | `mram_torn_word` | string \| list | `half` | MRAM/tracked backend | Torn-word mode or weighted mode list for `MRAMMemory` / `CustomMemoryFaultTracker`. |
 | `mram_torn_word_seed` | int (uint32) | `0` | MRAM/tracked backend | PRNG seed for `mram_torn_word`. |
 | `mram_torn_word_overrides` | mapping | `{}` | MRAM/tracked backend | Per-range or per-point torn-word mode overrides. |
+| `mram_torn_word_adjacent` | bool | `false` | MRAM backend, `mram_torn_word` list of two or more modes | A program cut also leaves the unit programmed just before it, when that unit adjoins the interrupted one, in a second listed mode. |
 | `torn_word` | string \| list | `fixed` | always | Torn-word fault mode (`fixed`, `half`, `partial_bits`, `uncorrectable`, or weighted list). |
 | `torn_word_seed` | int (uint32) | `0` | always | PRNG seed for `torn_word`. |
 | `torn_word_overrides` | mapping | `{}` | always | Per-range or per-point overrides for `torn_word`. |

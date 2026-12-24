@@ -1904,6 +1904,17 @@ def reconstruct_persistent_state(
         else:
             runner_available = shutil.which(str(renode_test)) is not None
 
+    if not runner_available and isinstance(
+        (target.row or {}).get("mram_torn_word_adjacent"), dict
+    ):
+        # Offline reconstruction replays the clean trace up to the cut and
+        # would leave the adjoining program completed.
+        raise ExportReproError(
+            f"cannot export point {target.point_name!r} without the emulator: its "
+            "cut also tore the adjoining program, and the report holds no "
+            "snapshot of that state; pass --renode-test so the cut is replayed"
+        )
+
     if runner_available:
         return _reconstruct_state_via_renode(
             target,

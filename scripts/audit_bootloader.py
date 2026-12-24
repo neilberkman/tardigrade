@@ -2696,6 +2696,7 @@ _FAULT_PHASE_ONLY_CALIBRATION_ROBOT_VARS = frozenset((
     "METADATA_DELTA_FIELDS",
     "METADATA_FAULT_REGIONS",
     "MRAM_TORN_WORD",
+    "MRAM_TORN_WORD_ADJACENT",
     "MRAM_TORN_WORD_CHOICES",
     "MRAM_TORN_WORD_SEED",
     "NVS_CORRUPTION_MODES",
@@ -3951,6 +3952,22 @@ def _validate_pre_calibration_profile(
         raise ProfileError(str(exc)) from exc
     if profile.memory.flash_wear and (eval_mode != "execute" or no_control):
         raise ProfileError("flash wear requires an execute control")
+    if getattr(profile.fault_sweep, "mram_torn_word_adjacent", False):
+        # Checked on the effective settings: the command line can replace the
+        # mode list and the evaluation mode after the profile was validated.
+        adjacent_context = "fault_sweep.mram_torn_word_adjacent"
+        if eval_mode != "execute":
+            raise ProfileError(
+                "{} requires evaluation mode 'execute'".format(adjacent_context)
+            )
+        if (
+            profile.fault_sweep.torn_word_explicit
+            or len(profile.fault_sweep.mram_torn_word_choices or ()) < 2
+        ):
+            raise ProfileError(
+                "{} requires a list of at least two mram_torn_word modes; the "
+                "effective setting is a single mode".format(adjacent_context)
+            )
     if getattr(profile.fault_sweep, "cut_rotation", None):
         # Checked on the effective settings, after command-line overrides.
         if eval_mode != "execute":

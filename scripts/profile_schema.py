@@ -526,6 +526,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
             _f("mram_torn_word", "string | list", "`half`", "MRAM/tracked backend", "Torn-word mode or weighted mode list for `MRAMMemory` / `CustomMemoryFaultTracker`."),
             _f("mram_torn_word_seed", "int (uint32)", "`0`", "MRAM/tracked backend", "PRNG seed for `mram_torn_word`."),
             _f("mram_torn_word_overrides", "mapping", "`{}`", "MRAM/tracked backend", "Per-range or per-point torn-word mode overrides."),
+            _f("mram_torn_word_adjacent", "bool", "`false`", "MRAM backend, `mram_torn_word` list of two or more modes", "A program cut also leaves the unit programmed just before it, when that unit adjoins the interrupted one, in a second listed mode."),
             _f("torn_word", "string | list", "`fixed`", "always", "Torn-word fault mode (`fixed`, `half`, `partial_bits`, `uncorrectable`, or weighted list)."),
             _f("torn_word_seed", "int (uint32)", "`0`", "always", "PRNG seed for `torn_word`."),
             _f("torn_word_overrides", "mapping", "`{}`", "always", "Per-range or per-point overrides for `torn_word`."),

@@ -1248,6 +1248,66 @@ def test_debug_state_verification_matches_failure_explanation_and_checkpoint_sna
         verify_fn(bad_state, expected_payload=comparison_only_payload)
 
 
+def test_debug_verification_checks_an_absent_mark_list_on_an_adjacent_campaign_row():
+    import binascii
+    import hashlib
+    import re
+    from recovery_checkpoint import restore_snapshots
+    from recovery_search import first_persistent_difference
+    from recovery_state import PersistentState
+
+    source = (ROOT / "scripts/run_runtime_fault_sweep.py").read_text(encoding="utf-8")
+    m_block = re.search(
+        r"(def _debug_snapshot_from_persistent_state\(.*?\n)(?=\ndef _debug_apply_snapshot_in_place)",
+        source,
+        re.S,
+    )
+    assert m_block is not None
+    ns: dict[str, Any] = {
+        "PersistentState": PersistentState,
+        "restore_snapshots": restore_snapshots,
+        "first_persistent_difference": first_persistent_difference,
+        "to_clr_bytes": lambda b: bytes(bytearray(b)),
+        "to_py_bytes": lambda b: bytearray(b),
+        "fmt_u32": lambda v: f"0x{int(v) & 0xFFFFFFFF:08X}",
+        "base64": __import__("base64"),
+        "binascii": binascii,
+        "hashlib": hashlib,
+        "json": json,
+        "os": __import__("os"),
+        "debug_expected_state_file": "",
+    }
+    exec(m_block.group(1), ns)
+    verify_fn = ns["_debug_verify_rebuilt_state"]
+
+    raw_nvm = bytearray(b"\xff" * 256)
+
+    def rebuilt(marks):
+        return PersistentState.from_bytes(
+            raw_nvm, name="nvm", base_address=0x10100000, uncorrectable_words=marks
+        )
+
+    # The report row has no mark at its cut, so its fault snapshot has no
+    # mark list; the replay left the adjoining unit marked.
+    row_snapshot = {"sha256": hashlib.sha256(bytes(raw_nvm)).hexdigest()}
+    plain = {"expected_explanation": {"fault_snapshot": dict(row_snapshot)}}
+    adjacent = dict(plain, mram_torn_word_adjacent=None)
+
+    with pytest.raises(RuntimeError, match=r"rebuilt uncorrectable words \['0x10100020'\] do not match"):
+        verify_fn(rebuilt((("nvm", 0x20),)), expected_payload=adjacent)
+    verify_fn(rebuilt(()), expected_payload=adjacent)
+    # A row that lists its marks is compared as before, and a replay of a
+    # campaign without the adjacent mode keeps skipping an absent list.
+    listed = dict(adjacent)
+    listed["expected_explanation"] = {
+        "fault_snapshot": dict(row_snapshot, uncorrectable_words=["0x10100020"])
+    }
+    verify_fn(rebuilt((("nvm", 0x20),)), expected_payload=listed)
+    with pytest.raises(RuntimeError, match="do not match report fault_snapshot"):
+        verify_fn(rebuilt(()), expected_payload=listed)
+    verify_fn(rebuilt((("nvm", 0x20),)), expected_payload=plain)
+
+
 def test_resolve_external_nvm_and_shard_edge_targets(tmp_path):
     spi_nor_profile = ROOT / "profiles/mcuboot_zephyr_spi_nor_state_search.yaml"
     i2c_eeprom_profile = ROOT / "profiles/zephyr_i2c_eeprom_storage_sweep.yaml"
