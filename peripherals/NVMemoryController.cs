@@ -246,7 +246,18 @@ namespace Antmicro.Renode.Peripherals.Memory
 
             var data = new byte[count];
             Array.Copy(array, startingIndex, data, 0, count);
-            WriteBytesInternal(offset, data);
+            // A bulk copy is tooling loading or restoring an image, not the
+            // firmware programming words: it does not count toward word wear.
+            var owner = AliasTarget ?? this;
+            owner.bulkWriteDepth++;
+            try
+            {
+                WriteBytesInternal(offset, data);
+            }
+            finally
+            {
+                owner.bulkWriteDepth--;
+            }
         }
 
         public void WriteBytes(long offset, byte[] array, int startingIndex, int count)
@@ -806,6 +817,25 @@ namespace Antmicro.Renode.Peripherals.Memory
         {
             get { return AliasTarget != null ? AliasTarget.UncorrectableWordCount : uncorrectableWords.Count; }
         }
+
+        // Opt-in wear by completed programs per word; see WordWear.
+        public WordWear WordWear => AliasTarget != null ? AliasTarget.WordWear : wordWear;
+
+        public void ConfigureWordWear(uint correctableAfter, uint uncorrectableAfter)
+        {
+            WordWear.Configure(correctableAfter, uncorrectableAfter);
+        }
+
+        public void ClearWordWear()
+        {
+            WordWear.Clear();
+        }
+
+        public bool WordWearEnabled => WordWear.Enabled;
+        public ulong WordWearCorrectableReads => WordWear.CorrectableReads;
+        public uint WordWearCount(long offset) => WordWear.Count(AlignDown(offset, WordSize));
+        public bool IsWordCorrectable(long offset) => WordWear.IsCorrectable(AlignDown(offset, WordSize));
+        public string WordWearToString() => WordWear.WornToString();
 
         public bool LastFaultMarkedUncorrectable
         {
@@ -1588,7 +1618,7 @@ namespace Antmicro.Renode.Peripherals.Memory
             }
             if(ProgramScheduler != null)
             {
-                ProgramScheduler(offset, data.Length, () => CompleteProgram(offset, data));
+                ProgramScheduler(offset, data.Length, CompletedLater(() => CompleteProgram(offset, data)));
                 return;
             }
             if(WriteLatencyMicros != 0)
@@ -1613,7 +1643,7 @@ namespace Antmicro.Renode.Peripherals.Memory
                 CompleteProgram(address, immediateSlice);
                 return;
             }
-            operationTimer.Start(delay, () =>
+            operationTimer.Start(delay, CompletedLater(() =>
             {
                 var slice = new byte[count];
                 Array.Copy(data, cursor, slice, 0, count);
@@ -1622,7 +1652,31 @@ namespace Antmicro.Renode.Peripherals.Memory
                 {
                     StartProgramUnit(offset, data, cursor + count, delay);
                 }
-            });
+            }));
+        }
+
+        // The completion of a program that the model's own delay or an
+        // attached controller's clock puts off. One that a bulk copy queued is
+        // still tooling's when it completes, after the copy has returned, and
+        // so is every unit it chains behind itself.
+        private Action CompletedLater(Action complete)
+        {
+            if(bulkWriteDepth == 0)
+            {
+                return complete;
+            }
+            return () =>
+            {
+                bulkWriteDepth++;
+                try
+                {
+                    complete();
+                }
+                finally
+                {
+                    bulkWriteDepth--;
+                }
+            };
         }
 
         private void CompleteProgram(long offset, byte[] data)
@@ -1765,6 +1819,7 @@ namespace Antmicro.Renode.Peripherals.Memory
                     }
 
                     ClearUncorrectableWordInternal(wordStart);
+                    ApplyWordWear(wordStart);
                     RecordProgramTrace(
                         currentWriteIndex, wordStart, intendedWord,
                         previousWord, ReadStorageWord(wordStart), false, writePc
@@ -1917,6 +1972,7 @@ namespace Antmicro.Renode.Peripherals.Memory
 
                     ProgramWord(wordStart, mergedWord);
                     ClearUncorrectableWordInternal(wordStart);
+                    ApplyWordWear(wordStart);
                     RecordProgramTrace(
                         currentWriteIndex, wordStart, mergedWord,
                         previousWord, ReadStorageWord(wordStart), false, writePc
@@ -2358,6 +2414,38 @@ namespace Antmicro.Renode.Peripherals.Memory
             uncorrectableWords.Add(AlignDown(wordStart, WordSize));
         }
 
+        // A completed, campaign-tracked program of the word counts toward its
+        // wear; past the uncorrectable count the word is marked again after
+        // every program.
+        private void ApplyWordWear(long wordStart)
+        {
+            // Neither a bulk image copy nor a program the CPU makes after an
+            // interrupted operation counts. Until tooling clears the fault
+            // for the recovery boot, the device is in its cut state.
+            if(bulkWriteDepth > 0 || FaultEverFired || eraseFaultFired)
+            {
+                return;
+            }
+            if(wordWear.Enabled && wordWear.RecordProgram(AlignDown(wordStart, WordSize)))
+            {
+                MarkWordUncorrectableInternal(wordStart);
+            }
+        }
+
+        private bool CpuIsReading()
+        {
+            try
+            {
+                var bus = machine == null ? null : machine.GetSystemBus(this);
+                ICPU cpu;
+                return bus != null && bus.TryGetCurrentCPU(out cpu) && cpu != null;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private void ClearUncorrectableWordInternal(long wordStart)
         {
             if(uncorrectableWords.Count > 0)
@@ -2382,6 +2470,10 @@ namespace Antmicro.Renode.Peripherals.Memory
 
         private void CheckUncorrectableCpuRead(long offset, int accessSize)
         {
+            if(wordWear.CorrectableUnits > 0 && !FaultEverFired && !eraseFaultFired && CpuIsReading())
+            {
+                wordWear.NoteCpuRead(offset, accessSize, WordSize, uncorrectableWords.Contains);
+            }
             if(uncorrectableWords.Count == 0 || machine == null || accessSize <= 0)
             {
                 return;
@@ -2663,6 +2755,8 @@ namespace Antmicro.Renode.Peripherals.Memory
         private readonly List<EraseTraceEntry> eraseTrace = new List<EraseTraceEntry>();
         private readonly List<ProgramTraceEntry> programTrace = new List<ProgramTraceEntry>();
         private readonly HashSet<long> uncorrectableWords = new HashSet<long>();
+        private readonly WordWear wordWear = new WordWear();
+        private int bulkWriteDepth;
         private readonly List<UncorrectableReadEntry> uncorrectableReads = new List<UncorrectableReadEntry>();
         private bool writeTraceEnabled;
         private bool eraseTraceEnabled;

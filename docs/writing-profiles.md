@@ -430,6 +430,109 @@ revert boot. Campaign evidence includes cumulative counts, observed image bytes
 and handoff, failure cycle and phase, and the number of emulated and skipped
 cycles. See [report formats](report-formats.md) for the output fields.
 
+### Word wear
+
+`memory.word_wear` is an opt-in model of a program unit wearing out by its own
+number of programs. It is off by default, and without it no model ever wears a
+word.
+
+<!-- docs-test: context=mram_platform -->
+```yaml
+memory:
+  word_wear:
+    correctable_after: 3
+    uncorrectable_after: 5
+```
+
+Each word-granular memory model (`NVMemory`, also behind `NVMemoryController`
+and `GenericNvmController`, `MappedMRAMTracker`, and
+`CustomMemoryFaultTracker`) counts the completed, campaign-tracked programs of
+every program unit. A unit programmed more than `correctable_after` times
+reads as ECC-corrected: a CPU read returns the stored data and is counted. A
+read that also touches a unit marked uncorrectable faults and is not counted,
+whatever the counts of the units it covers.
+A unit programmed more than `uncorrectable_after` times is marked
+uncorrectable after that program and after every later one, so a CPU read of
+it raises the same bus error as an interrupted `uncorrectable` program.
+Tooling reads return the stored bytes. An erase of the unit, or an interrupted
+program that rewrites it, clears the mark as for any marked unit; its count
+stays, and its next completed program marks it again. An interrupted program
+does not count. Programs before `tracking_start_address` are not counted, and
+neither is a bulk image copy by tooling, such as the restore a cold recovery
+makes, also when a delay on the model, or the clock of a separate controller
+in timed write mode, completes the copy's programs after the copy has
+returned. Counting stops at an interrupted operation and resumes with the
+recovery boot: what the CPU goes on to program or read after a cut that
+leaves it running is not part of the state recovery starts from.
+
+Counts belong to one device life. They start at zero at the baseline of every
+fault point (for an `update_sequence`, at the start of the faulted phase),
+accumulate through the interrupted boot, and carry across the cut, the
+recovery boot and every follow-up cycle; a machine reset does not clear them.
+The memory model does the counting while firmware executes, so a profile with
+`word_wear` runs every cut's prefix live instead of rebuilding it by trace
+replay.
+
+Each result row records `word_wear`: the two counts, `corrected_reads` (CPU
+reads of corrected units in that device life), and `worn_units`, the address,
+program count and state (`correctable` or `uncorrectable`) of every unit past
+`correctable_after`. With `fault_sweep.report_uncorrectable_marks`, marks left
+by wear are also listed with the other surviving marks in
+`signals.uncorrectable_words_remaining` and `signals.uncorrectable_marks`.
+
+Both counts are integers with `1 <= correctable_after <= uncorrectable_after`.
+The option needs a runtime profile that executes the CPU and a memory model
+with the counter; it is refused with `evaluation_mode: state` (also when the
+command line selects it), `durability_model: writeback`, recovery-state
+search, `sweep_strategy: distinct_states`, `memory.flash_wear` and any fault
+type other than `power_loss` and `interrupted_erase` (a fault such as
+`bit_corruption` lets its program complete, and the models count only
+programs no fault is applied to). The fault types are checked on the
+resolved profile, so a faulted `update_sequence` phase counts, and wear is
+counted for one cut per point: `phase2_fault`, `metadata_fault`,
+`marginal_operations`, `multi_fault`, `hook_fault`, `confirm_cycle`,
+`partial_staging` and `state_fuzzer` are refused, the planner refuses a plan
+that holds any mechanism other than a single `power_loss` or
+`interrupted_erase` cut, and the runtime refuses such a fault list when it
+arrives with wear on, at startup and on every batch of a persistent worker.
+It is also refused with `memory.flash_timing` (a timed restore or image copy
+by tooling returns before its programs complete, and they then overwrite the
+state the next boot starts from, clearing marks as they go) and with the same
+delay set on the device: `machine_properties`
+that give a peripheral a non-zero `WriteLatencyMicros` or
+`EraseLatencyMicros`, or an `OperationTiming` other than `off`, are refused
+at load, and the runtime reads the memory model, the storage behind its
+controller, the timing table of that controller and of a separate one named
+by `nvm_controller`, and whether a controller has put its program clock on
+the model, once the properties are applied, at the start of each device life,
+after every setup script and boot-cycle hook, and before a cold restore, so a
+delay from the platform description or one a script sets during a device life
+is refused as well. It is refused in a multi-component profile, on the parent or on any component, because each component is calibrated,
+planned and dispatched as a campaign of its own; with
+`fault_sweep.cut_rotation` (wear runs every cut live, and a rotated run is
+credited only for cuts rebuilt from the calibration trace); and with
+`--robot-var`, which could set any of these behind the checks. `WORD_WEAR`
+itself cannot be set with `--robot-var`, under any spelling Robot Framework
+reads as that variable (it ignores case, spaces and underscores). The
+computed first-cut state of a cut carries no program counts, so a profile
+with the option reports no first-cut state identities, and the cached machine
+shell (`ENABLE_MACHINE_SNAPSHOTS`) is not used, because restoring it would
+bring back the counts of the moment it was saved.
+The clean control runs under the same counts: when the uninterrupted update
+programs a word past `uncorrectable_after` and then reads it, the control
+reports that outcome and no cut is dispatched. `export-repro` refuses a row
+recorded with `word_wear`, and any point of a profile that sets the option
+whether or not a row is at hand, because a bundle starts from the stored
+bytes and marks and has no program counts to continue from.
+
+This is a campaign control for a plausible failure mode, not a datasheet
+behaviour. No manufacturer document used here gives a per-word program count
+after which a word turns correctable or uncorrectable, parts differ by
+orders of magnitude in rated endurance, and real wear is statistical where
+this model is a threshold. Choose small counts to reach the worn states
+within a campaign, and read a finding as "the firmware does not survive a
+word that wears out here", not as a prediction of when a part will.
+
 Firmware issues a command, polls the part's status register, and sees the updated storage at expiry. Resetting an unarmed device during that interval discards its pending program, buffered data or erase while preserving previously completed units. When a power-loss, write, or erase fault is armed at operation $N$, operations $1 \dots N-1$ complete at their configured deadlines and the cut interrupts operation $N$ mid-flight, applying the configured torn-program or interrupted-erase outcome without letting the completion timer overwrite the faulted state.
 
 ### Postmortem flash evidence
@@ -7236,6 +7339,7 @@ Renode emulation clock settings.
 | `slots` | mapping<name, mapping> | required | always | Named firmware image slots (`base`, `size`, optional `compiled_offset`). |
 | `flash_timing` | string \| bool \| mapping | `off` | `mode: runtime`, `evaluation_mode: execute` | Datasheet flash program/erase timing model (`off`, `typical`, `maximum`, or `{program_us, erase_us}`). |
 | `flash_wear` | string \| bool \| mapping | `off` | `scenario: runtime`, `evaluation_mode: execute` | Flash endurance tracking or wear-failure injection (`off` or `{mode, endurance_cycles, seed, cycles}`). |
+| `word_wear` | string \| bool \| mapping | `off` | word-granular memory model, `evaluation_mode: execute` | Wear of one program unit by its count of completed programs (`off` or `{correctable_after, uncorrectable_after}`). A campaign control, not a datasheet behaviour. |
 | `bootloader_region` | mapping | none | always | Bootloader flash region `{base, size}`. |
 | `trace_address_map` | list<mapping> | `[]` | always | Offset-to-address translation intervals for write/erase traces. |
 | `erase_regions` | list<mapping> | `[]` | always | Declared durable flash erase regions and sector sizes. |

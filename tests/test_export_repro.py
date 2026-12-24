@@ -882,6 +882,56 @@ def test_license_filtering_refuses_prohibited_license_without_pinned_upstream(tm
         )
 
 
+def test_export_refuses_a_row_recorded_with_word_wear(tmp_path):
+    report_path = _make_pr3011_report_with_explanation(tmp_path)
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    row = next(r for r in report["runtime_sweep_results"] if r.get("fault_at") == 3)
+    row["word_wear"] = {
+        "correctable_after": 2,
+        "uncorrectable_after": 3,
+        "corrected_reads": 0,
+        "worn_units": [],
+    }
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+
+    with pytest.raises(ExportReproError, match="recorded with memory.word_wear"):
+        export_reproducer(
+            report=report_path,
+            point="3,0",
+            output=tmp_path / "out_wear",
+            repo_root=ROOT,
+        )
+    # The row's own reproduction block, with the same report, is that row.
+    import report_points
+
+    block = json.dumps(report_points.reproduction(row))
+    with pytest.raises(ExportReproError, match="recorded with memory.word_wear"):
+        resolve_export_target(report=report_path, reproduction=block, repo_root=ROOT)
+
+
+def test_export_of_a_word_wear_profile_is_refused_without_its_report_row(tmp_path):
+    data = yaml.safe_load(
+        (ROOT / "examples/mram_ecc_record_recovery/profile_handled.yaml").read_text(encoding="utf-8")
+    )
+    data["platform"] = str((ROOT / data["platform"]).resolve())
+    data["bootloader"]["elf"] = str((ROOT / data["bootloader"]["elf"]).resolve())
+    for image, rel in list((data.get("images") or {}).items()):
+        data["images"][image] = str((ROOT / rel).resolve())
+    block = json.dumps({"FAULT_POINTS_CSV": "1", "FAULT_TYPE_CSV": "w"})
+
+    plain = tmp_path / "plain.yaml"
+    plain.write_text(yaml.safe_dump(data), encoding="utf-8")
+    assert resolve_export_target(reproduction=block, profile=plain, repo_root=ROOT).row is None
+
+    # A unit may already hold a completed program at this cut, and a bundle
+    # cannot carry the counts whether or not a row is at hand.
+    data["memory"]["word_wear"] = {"correctable_after": 1, "uncorrectable_after": 1}
+    worn = tmp_path / "worn.yaml"
+    worn.write_text(yaml.safe_dump(data), encoding="utf-8")
+    with pytest.raises(ExportReproError, match="memory.word_wear"):
+        resolve_export_target(reproduction=block, profile=worn, repo_root=ROOT)
+
+
 def test_refusals_for_unreconstructible_points(tmp_path):
     report_path = _make_pr3011_report_with_explanation(tmp_path)
 

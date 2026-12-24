@@ -205,6 +205,28 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         }
 
         public int UncorrectableWordCount => uncorrectableWords.Count;
+
+        // Opt-in wear by completed programs per unit; see WordWear.
+        public WordWear WordWear { get; } = new WordWear();
+
+        public void ConfigureWordWear(uint correctableAfter, uint uncorrectableAfter)
+        {
+            WordWear.Configure(correctableAfter, uncorrectableAfter);
+            SyncReadHookBinding();
+        }
+
+        public void ClearWordWear()
+        {
+            WordWear.Clear();
+            SyncReadHookBinding();
+        }
+
+        public bool WordWearEnabled => WordWear.Enabled;
+        public ulong WordWearCorrectableReads => WordWear.CorrectableReads;
+        public uint WordWearCount(long offset) => WordWear.Count(AlignDown(offset, ProgramUnitSize));
+        public bool IsWordCorrectable(long offset) => WordWear.IsCorrectable(AlignDown(offset, ProgramUnitSize));
+        public string WordWearToString() => WordWear.WornToString();
+
         public bool ThrowBusAccessException { get; set; } = true;
         public bool RaiseBusErrorOnUncorrectableRead { get; set; } = true;
         public bool LastFaultMarkedUncorrectable => lastFaultMarkedUncorrectable;
@@ -990,8 +1012,21 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 && uncorrectableWords.Count > 0
                 && (PassthroughMode || !FaultRequiresImmediateStop)
                 && HasUncorrectableWordInSpan(offset, width);
+            // After an interrupted operation the device is in its cut state
+            // until tooling clears the fault: reads do not count.
+            var needWear = WordWear.CorrectableUnits > 0 && !AnyFaultFired;
             if(!needReadSet && !needReadObserver && !needUncorrectable)
             {
+                if(needWear)
+                {
+                    ICPU wearCpu;
+                    ulong wearPc;
+                    if(TryGetActiveCpu(out wearCpu, out wearPc, readPc: false))
+                    {
+                        WordWear.NoteCpuRead(offset, width, ProgramUnitSize, uncorrectableWords.Contains);
+                    }
+                    return;
+                }
                 if(!HasActiveReadConsumer())
                 {
                     SyncReadHookBinding();
@@ -1005,6 +1040,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 // Ignore tooling/monitor/probe reads outside CPU execution.
                 return;
+            }
+            if(needWear)
+            {
+                WordWear.NoteCpuRead(offset, width, ProgramUnitSize, uncorrectableWords.Contains);
             }
             if(needReadSet)
             {
@@ -1098,7 +1137,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         {
             return (readSetTracker.Enabled && readSetTracker.Complete)
                 || (readObserver.Enabled && !readObserver.Observed)
-                || (!targetHandlesUncorrectableExplicitly && uncorrectableWords.Count > 0);
+                || (!targetHandlesUncorrectableExplicitly && uncorrectableWords.Count > 0)
+                || WordWear.CorrectableUnits > 0;
         }
 
         private void SyncReadHookBinding(bool force = false)
@@ -1581,6 +1621,21 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     {
                         SyncUncorrectableHookBinding();
                         SyncReadHookBinding();
+                    }
+                    if(WordWear.Enabled)
+                    {
+                        // A completed program counts toward the unit's wear;
+                        // past the uncorrectable count it is marked again
+                        // after every program.
+                        var correctableBefore = WordWear.CorrectableUnits;
+                        if(!AnyFaultFired && WordWear.RecordProgram(unitOffset))
+                        {
+                            MarkWordUncorrectableInternal(unitOffset);
+                        }
+                        if(WordWear.CorrectableUnits != correctableBefore)
+                        {
+                            SyncReadHookBinding();
+                        }
                     }
                 }
 

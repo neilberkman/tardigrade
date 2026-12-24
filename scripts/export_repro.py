@@ -255,6 +255,20 @@ def resolve_export_target(
             "timing, and only the row records whether one was; pass the audit "
             "report with --report, and --point when more than one row matches"
         )
+    if isinstance(row.get("word_wear"), dict):
+        raise ExportReproError(
+            f"cannot export point {target.point_name!r}: the row was recorded with "
+            "memory.word_wear, and a bundle does not carry the per-word program "
+            "counts its recovery boots continue from"
+        )
+    if getattr(target.profile.memory, "word_wear", None):
+        # Also without a row at hand: a unit may hold completed programs at
+        # the cut whether or not the report listed it as worn.
+        raise ExportReproError(
+            f"cannot export point {target.point_name!r}: the profile sets "
+            "memory.word_wear, and a bundle does not carry the per-word program "
+            "counts its recovery boots continue from"
+        )
     raw_outcome = str(row.get("boot_outcome") or target.expected_outcome or "").strip()
     if raw_outcome in ("pending_shard_merge", "checkpoint_pending"):
         if target.pre_recovery_state is None and target.checkpoint_snapshot is None:

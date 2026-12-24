@@ -3354,6 +3354,146 @@ if recovery_tracking_start_address is not None and evaluation_mode != 'execute':
     raise ValueError('recovery_tracking_start_address requires execute evaluation mode')
 flash_timing_probe = get_optional_var('flash_timing_probe', 'false').lower() == 'true'
 flash_wear_config_raw = get_optional_var('flash_wear_b64', '')
+# memory.word_wear: (correctable_after, uncorrectable_after), or None when off.
+_word_wear_raw = get_optional_var('word_wear', '').strip()
+word_wear_config = None
+if _word_wear_raw:
+    try:
+        _word_wear_parts = [int(part, 0) for part in _word_wear_raw.split(',')]
+    except Exception:
+        _word_wear_parts = []
+    if (
+        len(_word_wear_parts) != 2
+        or _word_wear_parts[0] < 1
+        or _word_wear_parts[1] < _word_wear_parts[0]
+    ):
+        raise RuntimeError(
+            'word_wear must be "correctable_after,uncorrectable_after" with '
+            '1 <= correctable_after <= uncorrectable_after'
+        )
+    word_wear_config = (int(_word_wear_parts[0]), int(_word_wear_parts[1]))
+
+
+def _word_wear_target():
+    """The memory model object that counts programs per word, or None."""
+    data = backend.get('data') if isinstance(backend, dict) else None
+    for candidate in (data, getattr(data, 'Nvm', None) if data is not None else None):
+        if candidate is not None and hasattr(candidate, 'ConfigureWordWear'):
+            return candidate
+    return None
+
+
+def _word_wear_operation_timing():
+    """Operation timing in force on the model that counts wear and its controllers.
+
+    Read from the devices themselves, so a platform default, a machine
+    property, a controller's storage and a separate controller that shares
+    the memory are all seen, and so is a program clock such a controller
+    has put on the model.
+    """
+    data = backend.get('data') if isinstance(backend, dict) else None
+    controller = backend.get('controller') if isinstance(backend, dict) else None
+    target = _word_wear_target()
+    alias_target = getattr(target, 'AliasTarget', None)
+    in_force = []
+    checked = []
+    for device in (
+        data, target, alias_target, controller, getattr(controller, 'Nvm', None)
+    ):
+        if device is None or any(device is seen for seen in checked):
+            continue
+        checked.append(device)
+        for name in ('WriteLatencyMicros', 'EraseLatencyMicros'):
+            micros = int(getattr(device, name, 0) or 0)
+            if micros != 0:
+                in_force.append('{}={}'.format(name, micros))
+        table = getattr(device, 'OperationTiming', None)
+        if table is not None and str(table).strip().lower() != 'off':
+            in_force.append('OperationTiming={}'.format(table))
+    for device in (target, alias_target):
+        # Set while a controller in timed write mode owns the program clock.
+        if device is not None and getattr(device, 'ProgramScheduler', None) is not None:
+            in_force.append('ProgramScheduler=set')
+            break
+    return in_force
+
+
+def _require_word_wear_supported_run(requested_fault_types=None):
+    """With word wear on, refuse a run whose programs wear cannot count.
+
+    Checked when the run starts, on every request of a persistent session
+    (which replaces the fault list of the one it started with), each time a
+    device life begins, after every setup script and boot-cycle hook, and
+    before a cold restore.
+    """
+    if globals().get('word_wear_config') is None:
+        return
+    if get_optional_var('flash_timing', '').strip().lower() not in ('', 'off'):
+        # Whatever set the two variables: a timed image copy returns before
+        # its programs complete, on top of the state the next boot starts from.
+        raise RuntimeError('word wear is not supported with flash timing')
+    timing = _word_wear_operation_timing()
+    if timing:
+        raise RuntimeError(
+            'word wear is not supported with operation timing on the memory '
+            'model ({}): a timed restore or image copy returns before its '
+            'programs complete, and they then overwrite the state the next boot '
+            'starts from'.format(', '.join(timing))
+        )
+    if requested_fault_types is not None:
+        other_mechanisms = sorted(
+            set(requested_fault_types) - set(('w', 'e', 'control'))
+        )
+        if other_mechanisms:
+            raise RuntimeError(
+                'word wear is supported for single power_loss and interrupted_erase '
+                'cuts only; this run was asked for {}'.format(
+                    ', '.join(other_mechanisms)
+                )
+            )
+
+
+def _begin_word_wear_device_life():
+    """Arm word wear with every count at zero: a fresh device begins here."""
+    config = globals().get('word_wear_config')
+    if config is None:
+        return False
+    target = _word_wear_target()
+    if target is None:
+        raise RuntimeError(
+            'memory.word_wear requires a memory model that counts programs per '
+            'word; {} does not'.format(backend.get('backend_sysbus_name'))
+        )
+    _require_word_wear_supported_run()
+    target.ConfigureWordWear(int(config[0]), int(config[1]))
+    return True
+
+
+def _word_wear_evidence():
+    """Worn units of the current device life, for a result row."""
+    config = globals().get('word_wear_config')
+    if config is None:
+        return None
+    target = _word_wear_target()
+    if target is None:
+        return None
+    bus_base = int(backend.get('bus_base') or 0)
+    worn = []
+    for line in str(target.WordWearToString() or '').splitlines():
+        parts = line.strip().split(':')
+        if len(parts) != 3:
+            continue
+        worn.append({
+            'address': fmt_u32(bus_base + int(parts[0])),
+            'programs': int(parts[1]),
+            'state': parts[2],
+        })
+    return {
+        'correctable_after': int(config[0]),
+        'uncorrectable_after': int(config[1]),
+        'corrected_reads': int(target.WordWearCorrectableReads),
+        'worn_units': worn,
+    }
 if (get_optional_var('flash_timing', '').lower() not in ('', 'off')
         and not flash_timing_probe
         and int(get_optional_var('flash_timing_phase_wall_s', '0')) <= 0):
@@ -3379,6 +3519,8 @@ if machine_properties:
             _mprops_applied, ','.join(sorted(machine_properties.keys()))
         )
     )
+# The devices now hold the platform's values and the profile's properties.
+_require_word_wear_supported_run()
 run_duration = str(monitor.GetVariable('run_duration'))
 max_step_limit_configured = int(monitor.GetVariable('max_step_limit'))
 max_step_limit_resolution = resolve_runtime_step_limit(
@@ -3785,6 +3927,10 @@ _bl_region_size_raw = get_optional_var('bootloader_region_size', '').strip()
 bootloader_region_base_config = int(_bl_region_base_raw, 0) if _bl_region_base_raw else None
 bootloader_region_size_config = int(_bl_region_size_raw, 0) if _bl_region_size_raw else None
 if retained_regions or vbat_present_config is not None:
+    enable_machine_snapshots = False
+if word_wear_config is not None:
+    # A cached machine would bring back the program counts and corrected
+    # reads of the moment it was saved, rewinding the current device life.
     enable_machine_snapshots = False
 bootloader_entry = int(str(monitor.GetVariable('bootloader_entry')), 0)
 bootloader_elf = str(monitor.GetVariable('bootloader_elf')).strip()
@@ -5140,6 +5286,11 @@ def _include_phase_setup(path, phase_key):
         _counters = globals().get('_TIMING_COUNTERS')
         if isinstance(_counters, dict):
             _counters['setup_script_s'] = float(_counters.get('setup_script_s', 0.0)) + max(0.0, _setup_dt - _stim_dt)
+    # The script may have set a delay on the memory model since the wear
+    # check this device life began with.
+    _wear_check_fn = globals().get('_require_word_wear_supported_run')
+    if callable(_wear_check_fn):
+        _wear_check_fn()
     if setup_once_per_machine:
         _phase_setup_runs.add(key)
     return True
@@ -5323,6 +5474,8 @@ if fault_type_csv_raw:
     fault_type_list = [x.strip() for x in fault_type_csv_raw.split(',') if x.strip()]
 else:
     fault_type_list = []
+# Checked on the variables as they arrive, before any point is dispatched.
+_require_word_wear_supported_run(fault_type_list)
 
 # Read-fault config from profile (robot variables).
 read_fault_seed = int(str(monitor.GetVariable('read_fault_seed')).strip() or '0')
@@ -5524,6 +5677,10 @@ def annotate_update_sequence_result(result):
 def annotate_boot_span_result(result):
     if not isinstance(result, dict):
         return result
+    _wear_fn = globals().get('_word_wear_evidence')
+    _wear_evidence = _wear_fn() if callable(_wear_fn) else None
+    if _wear_evidence is not None:
+        result['word_wear'] = _wear_evidence
     if globals().get('volatile_regions_auto_enabled', False):
         report_fn = globals().get('_volatile_regions_report')
         if callable(report_fn):
@@ -9396,6 +9553,10 @@ def run_boot_cycle_hook(next_cycle_index, cycle_records):
             if isinstance(_counters, dict):
                 _counters['boot_cycle_hook_s'] = float(_counters.get('boot_cycle_hook_s', 0.0)) + max(0.0, _hook_dt - _hook_stim_dt)
         log('boot_cycle_hook: ran {} before cycle {}'.format(hook_path, next_cycle_index))
+        # The hook runs before the reset and restore of the next cycle.
+        _wear_check_fn = globals().get('_require_word_wear_supported_run')
+        if callable(_wear_check_fn):
+            _wear_check_fn()
         return
     _time_mod = globals().get('_time')
     _hook_t0 = _time_mod.time() if _time_mod is not None else 0.0
@@ -9410,6 +9571,9 @@ def run_boot_cycle_hook(next_cycle_index, cycle_records):
         if isinstance(_counters, dict):
             _counters['boot_cycle_hook_s'] = float(_counters.get('boot_cycle_hook_s', 0.0)) + max(0.0, _hook_dt - _hook_stim_dt)
     log('boot_cycle_hook: included {} before cycle {}'.format(hook_path, next_cycle_index))
+    _wear_check_fn = globals().get('_require_word_wear_supported_run')
+    if callable(_wear_check_fn):
+        _wear_check_fn()
 
 
 class _HookFaultStop(Exception):
@@ -13674,6 +13838,9 @@ def prepare_clean_phase1_state():
     needs_pre_boot = restore_initial_flash_cache()
     _flash_restore_s = max(0.0, _time.time() - _flash_restore_started)
     _clear_mram_uncorrectable_words()
+    _begin_wear_fn = globals().get('_begin_word_wear_device_life')
+    if callable(_begin_wear_fn):
+        _begin_wear_fn()
     if needs_pre_boot:
         b = backend
         if b['kind'] == 'slow':
@@ -13745,6 +13912,10 @@ def restore_phase1_baseline():
         if callable(_reset_hist_fn):
             _reset_hist_fn(_p1_reset_kind)
         restore_flash_and_boot(_cached_update_sequence_fault_flash)
+        _begin_wear_fn = globals().get('_begin_word_wear_device_life')
+        if callable(_begin_wear_fn):
+            # Word wear counts programs from the start of the faulted phase.
+            _begin_wear_fn()
         _apply_update_phase_pre_boot(update_sequence_fault_phase)
         if _hash_bypass_active:
             apply_hash_bypass()
@@ -13841,6 +14012,11 @@ def prepare_cold_reset(apply_tracking_gate=True):
         nvm_size = int(flash_ref.Size)
         nvm_snapshot = flash_ref.ReadBytes(0, nvm_size)
     _machine_reset(apply_tracking_gate=apply_tracking_gate)
+    # The copy below is tooling's. With word wear on it is made only on an
+    # untimed model; a reset keeps a delay that was set on the device.
+    _wear_check_fn = globals().get('_require_word_wear_supported_run')
+    if callable(_wear_check_fn):
+        _wear_check_fn()
     # Restore the NVM contents that were saved before reset.
     if b['kind'] == 'mram':
         b['data'].WriteBytes(0, nvm_snapshot, 0, len(nvm_snapshot))
@@ -14615,6 +14791,9 @@ def reload_images_cached():
             pass
         b = backend
         _clear_mram_uncorrectable_words()
+        _begin_wear_fn = globals().get('_begin_word_wear_device_life')
+        if callable(_begin_wear_fn):
+            _begin_wear_fn()
         if b['kind'] == 'mram':
             b['data'].WriteBytes(0, _cached_update_sequence_fault_flash, 0, len(_cached_update_sequence_fault_flash))
         elif b['kind'] == 'fast':
@@ -14628,6 +14807,9 @@ def reload_images_cached():
         pass
     b = backend
     _clear_mram_uncorrectable_words()
+    _begin_wear_fn = globals().get('_begin_word_wear_device_life')
+    if callable(_begin_wear_fn):
+        _begin_wear_fn()
     if _cached_initial_flash is not None and b['kind'] == 'mram':
         b['data'].WriteBytes(0, _cached_initial_flash, 0, len(_cached_initial_flash))
     elif _cached_initial_flash is not None and b['kind'] == 'fast':
@@ -40058,6 +40240,9 @@ def _execute_main_dispatch():
             and trace_source_exists
             and not retained_regions
             and vbat_present_config is None
+            # Wear is counted by the memory model as programs execute, so
+            # every cut runs its prefix live.
+            and globals().get('word_wear_config') is None
         )
 
         if (
@@ -40480,6 +40665,8 @@ def _apply_audit_session_request(cmd, req):
         _set_session_hash_bypass(bool(req.get('hash_bypass', True)))
     else:
         raise RuntimeError('unknown audit session command: {!r}'.format(cmd))
+    # The session started under its own fault list; this request replaced it.
+    _require_word_wear_supported_run(fault_type_list)
 
 
 def _cleanup_after_audit_session_command(cmd):

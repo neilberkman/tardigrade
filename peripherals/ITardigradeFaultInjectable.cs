@@ -170,6 +170,135 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private readonly List<Unit> worn = new List<Unit>();
     }
 
+    // Opt-in wear of one program unit by its number of completed programs:
+    // past CorrectableAfter programs a read of the unit is ECC-corrected, past
+    // UncorrectableAfter the unit reads uncorrectable. The counts are campaign
+    // controls for a plausible failure mode; no part's datasheet specifies
+    // them. Counts are device lifetime state and survive a machine reset.
+    public sealed class WordWear
+    {
+        public bool Enabled { get; private set; }
+        public uint CorrectableAfter { get; private set; }
+        public uint UncorrectableAfter { get; private set; }
+        public ulong CorrectableReads { get; private set; }
+        public int CorrectableUnits { get; private set; }
+
+        public void Configure(uint correctableAfter, uint uncorrectableAfter)
+        {
+            if(correctableAfter == 0 || uncorrectableAfter < correctableAfter)
+            {
+                throw new ArgumentException(
+                    "word wear needs 1 <= correctable_after <= uncorrectable_after");
+            }
+            CorrectableAfter = correctableAfter;
+            UncorrectableAfter = uncorrectableAfter;
+            Enabled = true;
+            Clear();
+        }
+
+        public void Disable()
+        {
+            Enabled = false;
+            Clear();
+        }
+
+        // Forget every count: the start of a new device life.
+        public void Clear()
+        {
+            counts.Clear();
+            CorrectableReads = 0;
+            CorrectableUnits = 0;
+        }
+
+        public uint Count(long unitOffset)
+        {
+            uint count;
+            return counts.TryGetValue(unitOffset, out count) ? count : 0U;
+        }
+
+        // Counts one completed program of the unit. Returns true when the
+        // unit now reads uncorrectable.
+        public bool RecordProgram(long unitOffset)
+        {
+            if(!Enabled)
+            {
+                return false;
+            }
+            var before = Count(unitOffset);
+            var after = before == uint.MaxValue ? before : before + 1;
+            counts[unitOffset] = after;
+            var wasCorrectable = before > CorrectableAfter && before <= UncorrectableAfter;
+            var isCorrectable = after > CorrectableAfter && after <= UncorrectableAfter;
+            if(isCorrectable && !wasCorrectable)
+            {
+                CorrectableUnits++;
+            }
+            else if(wasCorrectable && !isCorrectable)
+            {
+                CorrectableUnits--;
+            }
+            return after > UncorrectableAfter;
+        }
+
+        public bool IsCorrectable(long unitOffset)
+        {
+            var count = Count(unitOffset);
+            return Enabled && count > CorrectableAfter && count <= UncorrectableAfter;
+        }
+
+        public bool IsUncorrectable(long unitOffset)
+        {
+            return Enabled && Count(unitOffset) > UncorrectableAfter;
+        }
+
+        // A CPU read of [offset, offset + size) with the given unit size.
+        // Counts a CPU read that returns ECC-corrected data. A read that
+        // touches a unit marked uncorrectable faults instead and returns
+        // nothing, so it is not counted whatever the other units' counts are.
+        public void NoteCpuRead(long offset, int size, long unitSize, Func<long, bool> isMarkedUncorrectable)
+        {
+            if(!Enabled || CorrectableUnits == 0 || size <= 0 || unitSize <= 0)
+            {
+                return;
+            }
+            var first = offset - (offset % unitSize);
+            var last = (offset + size - 1) - ((offset + size - 1) % unitSize);
+            var corrected = false;
+            for(var unit = first; unit <= last; unit += unitSize)
+            {
+                if(isMarkedUncorrectable != null && isMarkedUncorrectable(unit))
+                {
+                    return;
+                }
+                corrected |= IsCorrectable(unit);
+            }
+            if(corrected)
+            {
+                CorrectableReads++;
+            }
+        }
+
+        // One "offset:count:state" line per unit past CorrectableAfter, by
+        // ascending offset; state is correctable or uncorrectable.
+        public string WornToString()
+        {
+            var result = new StringBuilder();
+            foreach(var entry in counts.OrderBy(pair => pair.Key))
+            {
+                if(entry.Value <= CorrectableAfter)
+                {
+                    continue;
+                }
+                result.AppendFormat(System.Globalization.CultureInfo.InvariantCulture,
+                    "{0}:{1}:{2}\n", entry.Key, entry.Value,
+                    entry.Value > UncorrectableAfter ? "uncorrectable" : "correctable");
+            }
+            return result.ToString();
+        }
+
+        private readonly Dictionary<long, uint> counts = new Dictionary<long, uint>();
+    }
+
     // The runner opens this clock while the CPU is paused at recovery reset.
     // Operation indices belong to the same device counters as the data trace.
     public sealed class RecoveryTraceTimes

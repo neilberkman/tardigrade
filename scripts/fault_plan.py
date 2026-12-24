@@ -1329,6 +1329,7 @@ def build_fault_plan(
                 "fault_sweep.mram_torn_word_adjacent",
                 getattr(profile.fault_sweep, "mram_torn_word_adjacent", False),
             ),
+            ("memory.word_wear", getattr(profile.memory, "word_wear", None)),
         )
         if enabled
     ]
@@ -2686,6 +2687,23 @@ def build_fault_plan(
                     len(fault_points), profile.name
                 ),
                 file=sys.stderr,
+            )
+
+    if getattr(profile.memory, "word_wear", None):
+        # Whatever put a mechanism into the effective settings, the memory
+        # models count programs for single power-loss cuts and interrupted
+        # erases only: a nested cut or a fault that lets its program complete
+        # would leave the counts wrong.
+        other_mechanisms = sorted(
+            set(str(code) for code in (fault_types_list or ()))
+            - {"w", "e"}
+        )
+        if other_mechanisms:
+            raise ProfileError(
+                "memory.word_wear is supported for single power_loss and "
+                "interrupted_erase cuts only; the plan holds {}".format(
+                    ", ".join(other_mechanisms)
+                )
             )
 
     if point_ids_only:

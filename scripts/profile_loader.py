@@ -1261,6 +1261,9 @@ class MemoryConfig:
         "retained_regions",
         "vbat_present",
         "persistent_ranges",
+        # Private so profiles without it keep their calibration cache
+        # material; the setting reaches the key through its Robot variable.
+        "_word_wear",
     )
 
     def __init__(
@@ -1283,9 +1286,11 @@ class MemoryConfig:
         flash_timing: Optional[str | Dict[str, int]] = None,
         flash_wear: Optional[Dict[str, Any]] = None,
         persistent_ranges: Optional[List[MemoryRegionConfig]] = None,
+        word_wear: Optional[Dict[str, int]] = None,
     ) -> None:
         self.flash_timing = flash_timing
         self.flash_wear = flash_wear
+        self._word_wear = dict(word_wear) if word_wear else None
         self.sram_start = sram_start
         self.sram_end = sram_end
         if isinstance(write_granularity, bool) or not isinstance(write_granularity, int) or write_granularity <= 0:
@@ -1319,6 +1324,11 @@ class MemoryConfig:
         self.retained_regions = retained_regions or []
         self.vbat_present = vbat_present
         self.persistent_ranges = persistent_ranges or []
+
+    @property
+    def word_wear(self) -> Optional[Dict[str, int]]:
+        """``{"correctable_after": C, "uncorrectable_after": U}`` or None when off."""
+        return self._word_wear
 
 
 class ResidualImageConfig:
@@ -5499,6 +5509,40 @@ class ProfileConfig:
             or fault_sweep.evaluation_mode != "execute"
         ):
             raise ProfileError("memory.flash_wear requires a runtime execute profile")
+        if memory.word_wear:
+            wear_context = "memory.word_wear"
+            # The fault types, nested fault settings, operation timing and
+            # rotation are checked by validate_word_wear_campaign, once the
+            # update sequence has been resolved.
+            if (
+                getattr(fault_sweep, "mode", None) != "runtime"
+                or getattr(fault_sweep, "evaluation_mode", None) == "state"
+            ):
+                raise ProfileError(
+                    "{} requires a runtime execute profile".format(wear_context)
+                )
+            if (
+                str(getattr(fault_sweep, "durability_model", None) or "direct")
+                .strip().lower() == "writeback"
+            ):
+                raise ProfileError(
+                    "{} is not supported with durability_model 'writeback'".format(
+                        wear_context
+                    )
+                )
+            if fault_sweep.phase2_fault.state_search.enabled:
+                raise ProfileError(
+                    "{} is not supported with recovery-state search, which "
+                    "computes states without executing their programs".format(
+                        wear_context
+                    )
+                )
+            if memory.flash_wear:
+                raise ProfileError(
+                    "{} and memory.flash_wear cannot be configured together".format(
+                        wear_context
+                    )
+                )
         self.state_fuzzer = state_fuzzer
         self.expect = expect
         configured_torn_modes = [
@@ -7291,6 +7335,13 @@ class ProfileConfig:
             _validate_flash_wear_campaign(self)
             encoded_wear = base64.b64encode(json.dumps(wear).encode("utf-8")).decode("ascii")
             vars_list.append("FLASH_WEAR_B64:{}".format(encoded_wear))
+        if mem.word_wear:
+            vars_list.append(
+                "WORD_WEAR:{},{}".format(
+                    mem.word_wear["correctable_after"],
+                    mem.word_wear["uncorrectable_after"],
+                )
+            )
 
         # NVM controller: optional separate command-based controller peripheral
         # (e.g. for MRAM platforms where flash_backend is the memory, not the
@@ -8043,6 +8094,36 @@ def _parse_flash_timing(raw: Any) -> Optional[str | Dict[str, int]]:
     )
 
 
+def _parse_word_wear(raw: Any) -> Optional[Dict[str, int]]:
+    """Parse ``memory.word_wear`` into its two program counts, or None when off."""
+    context = "memory.word_wear"
+    if raw is None or raw is False or raw == "off":
+        return None
+    if not isinstance(raw, dict):
+        raise ProfileError(
+            "{}: expected off or a mapping with correctable_after and "
+            "uncorrectable_after".format(context)
+        )
+    unknown = sorted(
+        str(key) for key in set(raw) - {"correctable_after", "uncorrectable_after"}
+    )
+    if unknown:
+        raise ProfileError("{}: unknown field(s): {}".format(context, ", ".join(unknown)))
+    values = {}
+    for key in ("correctable_after", "uncorrectable_after"):
+        value = _require(raw, key, context)
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 0xFFFFFFFF:
+            raise ProfileError(
+                "{}.{}: expected integer in 1..4294967295".format(context, key)
+            )
+        values[key] = int(value)
+    if values["correctable_after"] > values["uncorrectable_after"]:
+        raise ProfileError(
+            "{}: correctable_after must not exceed uncorrectable_after".format(context)
+        )
+    return values
+
+
 def _parse_flash_wear(raw: Any) -> Optional[Dict[str, Any]]:
     if raw is None or raw is False or raw == "off":
         return None
@@ -8060,6 +8141,112 @@ def _parse_flash_wear(raw: Any) -> Optional[Dict[str, Any]]:
             raise ProfileError("memory.flash_wear.{} must be a uint32 >= {}".format(field, minimum))
         wear[field] = value
     return wear
+
+
+def _sets_operation_timing(property_path: str, value: Any) -> bool:
+    """Whether a machine property gives a memory model a program or erase delay."""
+    name = property_path.split(".")[-1]
+    if name in ("WriteLatencyMicros", "EraseLatencyMicros"):
+        try:
+            return int(str(value), 0) != 0
+        except ValueError:
+            return True
+    if name == "OperationTiming":
+        return str(value).strip().lower() != "off"
+    return False
+
+
+def validate_word_wear_campaign(profile: ProfileConfig) -> None:
+    """Refuse the campaigns whose programs ``memory.word_wear`` cannot count.
+
+    Checked on the resolved profile, once the faulted update phase has set
+    the fault types, and again on the effective settings before calibration.
+    The memory models count a program when it completes with no fault
+    applied to it, and stop counting at a cut until the recovery boot. That
+    holds for one power-loss program cut or one interrupted erase per point,
+    with programs that complete when the firmware makes them.
+    """
+    memory = profile.memory
+    components = list(
+        getattr(getattr(profile, "multi_component", None), "components", None) or ()
+    )
+    if components and (
+        getattr(memory, "word_wear", None)
+        or any(getattr(getattr(c, "memory", None), "word_wear", None) for c in components)
+    ):
+        # A component brings its own memory, fault sweep and operation model
+        # and is calibrated, planned and dispatched apart from its parent.
+        raise ProfileError(
+            "memory.word_wear is not supported in a multi-component profile: "
+            "each component runs its own campaign, outside the checks wear "
+            "is supported under"
+        )
+    if not getattr(memory, "word_wear", None):
+        return
+    context = "memory.word_wear"
+    fault_sweep = profile.fault_sweep
+    configured = set(str(name) for name in (getattr(fault_sweep, "fault_types", None) or ()))
+    for phase in getattr(profile, "update_sequence", None) or ():
+        if getattr(phase, "fault_injection", False):
+            configured.update(str(name) for name in (getattr(phase, "fault_types", None) or ()))
+    unsupported = sorted(configured - {"power_loss", "interrupted_erase"})
+    if unsupported:
+        raise ProfileError(
+            "{} is supported with the power_loss and interrupted_erase "
+            "fault types only (got {})".format(context, ", ".join(unsupported))
+        )
+    # Each of these plans or runs faults beside the one cut per point.
+    secondary = [
+        "fault_sweep." + nested
+        for nested in (
+            "phase2_fault", "metadata_fault", "marginal_operations",
+            "multi_fault", "hook_fault", "confirm_cycle",
+        )
+        if getattr(getattr(fault_sweep, nested, None), "enabled", False)
+    ]
+    if getattr(fault_sweep, "partial_staging", None) is not None:
+        secondary.append("fault_sweep.partial_staging")
+    if getattr(getattr(profile, "state_fuzzer", None), "enabled", False):
+        secondary.append("state_fuzzer")
+    if secondary:
+        raise ProfileError(
+            "{} is not supported with {}: wear is counted for "
+            "a single power_loss or interrupted_erase cut per point".format(
+                context, secondary[0]
+            )
+        )
+    timed_properties = sorted(
+        "{}.{}".format(peripheral, path)
+        for peripheral, properties in (
+            getattr(profile, "machine_properties", None) or {}
+        ).items()
+        for path, value in dict(properties).items()
+        if _sets_operation_timing(str(path), value)
+    )
+    if timed_properties:
+        # The runtime reads the same from the device, where a platform's own
+        # default shows as well.
+        raise ProfileError(
+            "{} is not supported with operation timing set in "
+            "machine_properties ({}): a timed restore or image copy returns "
+            "before its programs complete, and they then overwrite the state "
+            "the next boot starts from".format(context, ", ".join(timed_properties))
+        )
+    if getattr(memory, "flash_timing", None):
+        # A timed bulk copy by tooling returns before its programs complete.
+        # They are not counted, but each one rewrites its word, clears its
+        # mark and advances the write count during the boot that follows.
+        raise ProfileError(
+            "{} is not supported with memory.flash_timing: a timed restore or "
+            "image copy returns before its programs complete, and they then "
+            "overwrite the state the next boot starts from".format(context)
+        )
+    if getattr(fault_sweep, "cut_rotation", None):
+        raise ProfileError(
+            "{} is not supported with fault_sweep.cut_rotation: wear runs every "
+            "cut live, and a rotated run is credited only for cut states "
+            "rebuilt from the calibration trace".format(context)
+        )
 
 
 def _validate_flash_wear_campaign(profile: ProfileConfig) -> None:
@@ -8210,6 +8397,7 @@ def _parse_memory(raw: Dict[str, Any]) -> MemoryConfig:
         page_size_explicit=("page_size" in raw),
         flash_timing=_parse_flash_timing(raw.get("flash_timing")),
         flash_wear=_parse_flash_wear(raw.get("flash_wear")),
+        word_wear=_parse_word_wear(raw.get("word_wear")),
         erase_fill=erase_fill,
         persistent_ranges=persistent_ranges,
     )
@@ -19867,6 +20055,8 @@ def _load_profile_after_header(
             faulted_phase.expected_rollback_at_cycle
         )
         profile.fault_sweep.fault_types = list(faulted_phase.fault_types)
+
+    validate_word_wear_campaign(profile)
 
     if "nvs_corruption" in profile.fault_sweep.fault_types:
         if profile.nvs_region is None:
