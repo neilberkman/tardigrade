@@ -1153,7 +1153,13 @@ class MemoryRegionConfig:
     coupling evidence collection to a particular bootloader.
     """
 
-    __slots__ = ("name", "base", "size", "sector_size", "parent", "power_loss_fill")
+    # ``_fill_file`` is private so regions without one keep the calibration
+    # cache material they had before the field existed; the file's bytes reach
+    # the cache key through the generated Robot variable.
+    __slots__ = (
+        "name", "base", "size", "sector_size", "parent", "power_loss_fill",
+        "_fill_file", "_fill_explicit",
+    )
 
     def __init__(
         self,
@@ -1163,6 +1169,8 @@ class MemoryRegionConfig:
         name: Optional[str] = None,
         parent: Optional[str] = None,
         power_loss_fill: int = 0,
+        fill_file: Optional[str] = None,
+        fill_explicit: bool = False,
     ) -> None:
         self.name = str(name) if name is not None else None
         self.base = int(base)
@@ -1170,6 +1178,28 @@ class MemoryRegionConfig:
         self.sector_size = int(sector_size) if sector_size is not None else None
         self.parent = str(parent) if parent is not None else None
         self.power_loss_fill = power_loss_fill
+        self._fill_file = str(fill_file) if fill_file is not None else None
+        self._fill_explicit = bool(fill_explicit)
+
+    @property
+    def has_reset_contents(self) -> bool:
+        """Whether the profile sets this region's reset contents itself.
+
+        An explicit ``fill: 0`` counts: it asks for the reset-contents rules,
+        unlike a region that omits the keys and keeps the zero clear it
+        always had.
+        """
+        return bool(self._fill_explicit or self.power_loss_fill or self._fill_file)
+
+    @property
+    def fill_file(self) -> Optional[str]:
+        """Profile path of the reset image written at the region base, if any."""
+        return self._fill_file
+
+
+# A reset image is register-sized state, and its bytes travel to the sweep
+# runtime inside a Robot variable.
+VOLATILE_FILL_FILE_MAX_BYTES = 4096
 
 
 def _parse_erase_fill_byte(value: Any, field: str = "memory.erase_fill") -> int:
@@ -5782,6 +5812,55 @@ class ProfileConfig:
         """Resolve a path relative to repo_root, declaring project root, cwd, or the profile directory."""
         return self.resolve_input_path(repo_root, value)
 
+    def volatile_region_fill_data(
+        self, repo_root: Path, index: int
+    ) -> Optional[bytes]:
+        """Read the reset image of ``memory.volatile_regions[index]``, if it names one."""
+        region = self.memory.volatile_regions[index]
+        if not region.fill_file:
+            return None
+        ctx = "memory.volatile_regions[{}].fill_file".format(index)
+        resolved = Path(self.resolve_input_path(repo_root, region.fill_file, ctx=ctx))
+        try:
+            data = resolved.read_bytes()
+        except OSError as exc:
+            raise ProfileError("{}: cannot read {}: {}".format(ctx, resolved, exc))
+        limit = min(int(region.size), VOLATILE_FILL_FILE_MAX_BYTES)
+        if not data or len(data) > limit:
+            raise ProfileError(
+                "{}: {} holds {} byte(s); expected 1..{} (the region size, "
+                "at most {} bytes)".format(
+                    ctx, resolved, len(data), limit, VOLATILE_FILL_FILE_MAX_BYTES
+                )
+            )
+        return data
+
+    def volatile_region_payload(self, repo_root: Path) -> List[Dict[str, Any]]:
+        """Explicit volatile regions as the sweep runtime and bundles read them.
+
+        ``fill`` and ``fill_data`` (lowercase hex of the reset image) appear
+        only on a region that states reset contents, so a profile without a
+        reset fill produces the payload it produced before the keys existed.
+        Such a region always carries ``fill``, also when it is zero and also
+        beside an image: the bytes past the end of the image take it, and
+        the runtime tells a stated zero from a region that states nothing.
+        """
+        _refuse_reset_fill_matching_success_marker(self, repo_root)
+        payload: List[Dict[str, Any]] = []
+        for index, region in enumerate(self.memory.volatile_regions):
+            entry: Dict[str, Any] = {
+                "name": region.name or "volatile_{}".format(index),
+                "base": region.base,
+                "size": region.size,
+            }
+            if region.has_reset_contents:
+                entry["fill"] = int(region.power_loss_fill)
+            data = self.volatile_region_fill_data(repo_root, index)
+            if data is not None:
+                entry["fill_data"] = data.hex()
+            payload.append(entry)
+        return payload
+
     def symbol_source_path(self, repo_root: Path) -> Optional[str]:
         """Resolve the ELF used for symbols and DWARF without changing load input."""
         source = self.symbols_elf or self.bootloader_elf
@@ -6566,14 +6645,7 @@ class ProfileConfig:
         if mem.erase_fill is not None:
             vars_list.append("MEMORY_ERASE_FILL:0x{:02X}".format(mem.erase_fill))
         if mem.volatile_regions:
-            volatile_payload = [
-                {
-                    "name": region.name or "volatile_{}".format(index),
-                    "base": region.base,
-                    "size": region.size,
-                }
-                for index, region in enumerate(mem.volatile_regions)
-            ]
+            volatile_payload = self.volatile_region_payload(repo_root)
             encoded_volatile = base64.b64encode(
                 json.dumps(
                     volatile_payload, sort_keys=True, separators=(",", ":")
@@ -7785,9 +7857,19 @@ def _parse_memory_regions(
                     "{}.parent must be a non-empty ownership id".format(path)
                 )
         fill = 0
+        fill_file = None
+        fill_explicit = False
         if field == "memory.retained_regions":
             _reject_unknown_keys(entry, frozenset({"name", "base", "size", "fill"}), path)
             fill = _parse_erase_fill_byte(entry.get("fill", 0), path + ".fill")
+        elif field == "memory.volatile_regions":
+            if entry.get("fill") is not None:
+                fill = _parse_erase_fill_byte(entry["fill"], path + ".fill")
+                fill_explicit = True
+            if entry.get("fill_file") is not None:
+                fill_file = _parse_non_empty_str(
+                    entry["fill_file"], path + ".fill_file"
+                )
         regions.append(
             MemoryRegionConfig(
                 base=base,
@@ -7796,6 +7878,8 @@ def _parse_memory_regions(
                 name=name,
                 parent=parent,
                 power_loss_fill=fill,
+                fill_file=fill_file,
+                fill_explicit=fill_explicit,
             )
         )
     regions.sort(key=lambda region: (region.base, region.size))
@@ -7988,6 +8072,18 @@ def _parse_memory(raw: Dict[str, Any]) -> MemoryConfig:
     persistent_ranges = _parse_persistent_ranges(raw.get("persistent_ranges"))
     if any(region.sector_size is not None for region in volatile_regions):
         raise ProfileError("memory.volatile_regions does not accept sector_size")
+    for region in volatile_regions:
+        # memory.sram is itself cleared to zero, and the order in which two
+        # overlapping ranges are written is not part of the profile.
+        if (region.power_loss_fill or region.fill_file) and (
+            region.base < sram_end and sram_start < region.base + region.size
+        ):
+            raise ProfileError(
+                "memory.volatile_regions: region {} sets a reset fill but "
+                "overlaps memory.sram, which resets to zero".format(
+                    region.name or "at 0x{:08X}".format(region.base)
+                )
+            )
     for index, partition in enumerate(postmortem_partitions):
         if not partition.name:
             raise ProfileError(
@@ -9115,6 +9211,66 @@ def _validate_component_runtime_inputs(
         _ACTIVE_REQUIRES_BUILD = prev_requires_build
 
 
+def _refuse_reset_fill_matching_success_marker(
+    profile: "ProfileConfig", repo_root: Path
+) -> None:
+    """Refuse reset contents that write bytes of a success marker's expected value.
+
+    A marker in volatile memory is evidence that firmware ran only while the
+    reset before the boot cannot produce its value. A filled region that
+    covers the marker in whole or in part is refused when every marker byte
+    it writes equals the expected byte: the bytes it does not write keep
+    whatever an earlier boot left there.
+    """
+    regions = list(profile.memory.volatile_regions)
+    if not any(region.has_reset_contents for region in regions):
+        return
+    criteria_sets = [("success_criteria", profile.success_criteria)]
+    for phase_index, phase in enumerate(profile.update_sequence or []):
+        criteria_sets.append(
+            (
+                "update_sequence[{}].success_criteria".format(phase_index),
+                phase.success_criteria,
+            )
+        )
+    images: Dict[int, bytes] = {}
+    for context, criteria in criteria_sets:
+        address = getattr(criteria, "marker_address", None)
+        value = getattr(criteria, "marker_value", None)
+        if address is None or value is None:
+            continue
+        expected = (int(value) & 0xFFFFFFFF).to_bytes(4, "little")
+        written = []
+        for marker_offset in range(4):
+            byte_address = int(address) + marker_offset
+            for index, region in enumerate(regions):
+                offset = byte_address - int(region.base)
+                if not 0 <= offset < int(region.size):
+                    continue
+                if index not in images:
+                    images[index] = profile.volatile_region_fill_data(repo_root, index) or b""
+                image = images[index]
+                if region.has_reset_contents:
+                    reset_byte = (
+                        image[offset] if offset < len(image)
+                        else int(region.power_loss_fill or 0) & 0xFF
+                    )
+                    written.append((index, reset_byte == expected[marker_offset]))
+                break
+        if written and all(matches for _index, matches in written):
+            raise ProfileError(
+                "memory.volatile_regions[{}]: the reset contents at 0x{:08X} write "
+                "{} byte(s) of {}.marker_value 0x{:08X}, so a reset alone would "
+                "satisfy the marker".format(
+                    written[0][0],
+                    int(address),
+                    len(written),
+                    context,
+                    int(value) & 0xFFFFFFFF,
+                )
+            )
+
+
 def _validate_component_runtime_inputs_inner(
     profile: ProfileConfig,
     repo_root: Path,
@@ -9158,6 +9314,14 @@ def _validate_component_runtime_inputs_inner(
         )
     if profile.nvs_region is not None and profile.nvs_region.snapshot:
         _resolve_req(profile.nvs_region.snapshot, "nvs_region.snapshot")
+    for index, region in enumerate(profile.memory.volatile_regions):
+        if region.fill_file:
+            _resolve_req(
+                region.fill_file,
+                "memory.volatile_regions[{}].fill_file".format(index),
+            )
+            profile.volatile_region_fill_data(repo_root, index)
+    _refuse_reset_fill_matching_success_marker(profile, repo_root)
     if profile.residual_image is not None and profile.residual_image.prior_image:
         _resolve_req(profile.residual_image.prior_image, "residual_image.prior_image")
     ps = profile.fault_sweep.partial_staging
@@ -18100,6 +18264,18 @@ def _validate_strict_profile_data(
         nvs_region = data.get("nvs_region")
         if isinstance(nvs_region, dict) and nvs_region.get("snapshot"):
             _validate_strict_relative_path(nvs_region.get("snapshot"), "nvs_region.snapshot")
+        strict_memory = data.get("memory")
+        strict_volatile = (
+            strict_memory.get("volatile_regions")
+            if isinstance(strict_memory, dict) else None
+        )
+        if isinstance(strict_volatile, list):
+            for index, region in enumerate(strict_volatile):
+                if isinstance(region, dict) and region.get("fill_file"):
+                    _validate_strict_relative_path(
+                        region.get("fill_file"),
+                        "memory.volatile_regions[{}].fill_file".format(index),
+                    )
         residual = data.get("residual_image")
         if isinstance(residual, dict) and residual.get("prior_image"):
             _validate_strict_relative_path(

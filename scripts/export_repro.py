@@ -2251,12 +2251,23 @@ def _reported_volatile_regions(target: DebugTarget) -> list[dict[str, Any]] | No
                 size = int(str(region["size"]), 0) if isinstance(region["size"], str) else int(region["size"])
                 if base < 0 or size <= 0 or base + size > 0x100000000:
                     raise ValueError
-                resolved.append({
+                entry = {
                     "name": str(region.get("name") or "volatile_{}".format(index)),
                     "base": "0x{:08X}".format(base),
                     "size": size,
                     "source": str(region.get("source") or "auto"),
-                })
+                }
+                fill = int(region.get("fill", 0) or 0)
+                if not 0 <= fill <= 0xFF:
+                    raise ValueError
+                if "fill" in region or region.get("fill_data"):
+                    entry["fill"] = fill
+                if region.get("fill_data"):
+                    fill_data = str(region["fill_data"])
+                    if len(bytes.fromhex(fill_data)) > size:
+                        raise ValueError
+                    entry["fill_data"] = fill_data
+                resolved.append(entry)
         except (KeyError, TypeError, ValueError):
             continue
         return resolved
@@ -2285,8 +2296,23 @@ def _volatile_auto_exclusions(profile: Any, repo_root: Path) -> list[dict[str, A
     return exclusions
 
 
-def _fallback_auto_volatile_regions(memory: Any) -> list[dict[str, Any]]:
-    """Serialize declared volatile spans as runtime auto discovery would."""
+def _fallback_auto_volatile_regions(
+    memory: Any, explicit: list[dict[str, Any]] | None = None
+) -> list[dict[str, Any]]:
+    """Serialize declared volatile spans as runtime auto discovery would.
+
+    ``explicit`` is the profile's volatile-region payload; it carries the
+    reset fill of each declared region.
+    """
+    if explicit is None:
+        explicit = [
+            {
+                "name": region.name or "volatile_{}".format(index),
+                "base": int(region.base),
+                "size": int(region.size),
+            }
+            for index, region in enumerate(memory.volatile_regions or ())
+        ]
     declared = [
         {
             "name": "sram",
@@ -2294,15 +2320,7 @@ def _fallback_auto_volatile_regions(memory: Any) -> list[dict[str, Any]]:
             "size": int(memory.sram_end) - int(memory.sram_start),
             "source": "memory.sram",
         }
-    ] + [
-        {
-            "name": region.name or "volatile_{}".format(index),
-            "base": int(region.base),
-            "size": int(region.size),
-            "source": "explicit",
-        }
-        for index, region in enumerate(memory.volatile_regions or ())
-    ]
+    ] + [dict(region, source="explicit") for region in explicit]
     retained = [
         (int(region.base), int(region.base) + int(region.size))
         for region in memory.retained_regions or ()
@@ -2325,12 +2343,20 @@ def _fallback_auto_volatile_regions(memory: Any) -> list[dict[str, Any]]:
             name = str(region["name"])
             if len(pieces) > 1:
                 name += "@0x{:X}".format(start)
-            resolved.append({
+            piece = {
                 "name": name,
                 "base": "0x{:08X}".format(start),
                 "size": end - start,
                 "source": str(region["source"]),
-            })
+            }
+            if "fill" in region or region.get("fill_data"):
+                piece["fill"] = int(region.get("fill", 0) or 0)
+            if region.get("fill_data"):
+                hex_start = 2 * (start - int(region["base"]))
+                piece_hex = str(region["fill_data"])[hex_start:hex_start + 2 * (end - start)]
+                if piece_hex:
+                    piece["fill_data"] = piece_hex
+            resolved.append(piece)
     return resolved
 
 
@@ -2502,17 +2528,17 @@ def _build_recovery_config_dict(
 
     resolved_volatile_regions = _reported_volatile_regions(target)
     if resolved_volatile_regions is not None:
+        # The row already records every range with its reset bytes, so the
+        # profile's fill_file is not read again.
         exported_volatile_regions = resolved_volatile_regions
     elif getattr(mem, "volatile_regions_auto", False):
-        exported_volatile_regions = _fallback_auto_volatile_regions(mem)
+        exported_volatile_regions = _fallback_auto_volatile_regions(
+            mem, prof.volatile_region_payload(repo_root)
+        )
     else:
         exported_volatile_regions = [
-            {
-                "name": region.name or f"volatile_{index}",
-                "base": f"0x{int(region.base):08X}",
-                "size": int(region.size),
-            }
-            for index, region in enumerate(mem.volatile_regions or ())
+            dict(region, base=f"0x{int(region['base']):08X}")
+            for region in prof.volatile_region_payload(repo_root)
         ]
     recovery_cfg: dict[str, Any] = {
         "bootloader_elf": elf_rel,
@@ -2531,6 +2557,14 @@ def _build_recovery_config_dict(
             for r in (mem.erase_regions or ())
         ],
         "volatile_regions": exported_volatile_regions,
+        "retained_regions": [
+            {
+                "base": "0x{:08X}".format(int(region.base)),
+                "size": int(region.size),
+                "fill": int(region.power_loss_fill or 0) & 0xFF,
+            }
+            for region in (mem.retained_regions or ())
+        ],
         "volatile_regions_auto": bool(
             getattr(mem, "volatile_regions_auto", False)
             and resolved_volatile_regions is None
@@ -2784,6 +2818,50 @@ def _subtract_bundle_ranges(base, size, exclusions):
                 next_pieces.append((ex_end, end))
         pieces = next_pieces
     return [(start, end - start) for start, end in pieces if end > start]
+
+
+def _reset_bundle_volatile_region(bus, vreg):
+    """Write a volatile region's reset contents: zero, or its fill and image."""
+    v_base = int(str(vreg['base']), 0)
+    v_size = int(vreg['size'])
+    if v_size <= 0:
+        return
+    reset_buf = Array.CreateInstance(Byte, v_size)
+    fill = int(vreg.get('fill', 0) or 0) & 0xFF
+    data_hex = str(vreg.get('fill_data') or '')[:2 * v_size]
+    if fill:
+        for byte_index in range(v_size):
+            reset_buf[byte_index] = fill
+    for byte_index in range(len(data_hex) // 2):
+        reset_buf[byte_index] = int(data_hex[2 * byte_index:2 * byte_index + 2], 16)
+    bus.WriteBytes(reset_buf, v_base)
+
+
+def _reset_bundle_volatile_memory(bus, volatile_regions, retained_regions, reset_kind):
+    """Reset every volatile range, then keep or refill the retained bytes.
+
+    Retained bytes survive a warm reset, take their power-loss fill after a
+    power loss, and read zero after power-on, as in the sweep runtime.
+    """
+    saved_retained = []
+    if reset_kind == 'warm':
+        for region in retained_regions:
+            r_base = int(str(region['base']), 0)
+            saved_retained.append((r_base, bus.ReadBytes(r_base, int(region['size']))))
+    for vreg in volatile_regions:
+        _reset_bundle_volatile_region(bus, vreg)
+    if reset_kind == 'warm':
+        for r_base, r_bytes in saved_retained:
+            bus.WriteBytes(r_bytes, r_base)
+        return
+    for region in retained_regions:
+        r_size = int(region['size'])
+        r_fill = 0 if reset_kind == 'power_on' else int(region.get('fill', 0) or 0) & 0xFF
+        fill_buf = Array.CreateInstance(Byte, r_size)
+        if r_fill:
+            for byte_index in range(r_size):
+                fill_buf[byte_index] = r_fill
+        bus.WriteBytes(fill_buf, int(str(region['base']), 0))
 
 
 def _discover_bundle_volatile_regions(machine, rcfg, backend_dev, nvm_base, nvm_size):
@@ -3584,11 +3662,9 @@ def run_standalone_reproducer():
     volatile_regions.extend(_discover_bundle_volatile_regions(
         m_ref, rcfg, backend_dev, nvm_base, nvm_size
     ))
-    for vreg in volatile_regions:
-        v_base = int(str(vreg['base']), 0)
-        v_size = int(vreg['size'])
-        if v_size > 0:
-            bus.WriteBytes(Array.CreateInstance(Byte, v_size), v_base)
+    retained_regions = [dict(region) for region in rcfg.get('retained_regions') or ()]
+    # The reproduced boot follows the power-loss cut.
+    _reset_bundle_volatile_memory(bus, volatile_regions, retained_regions, 'power_loss')
     boot_role = {
         'phase': 'recovery',
         'generation': 1,
@@ -5197,11 +5273,7 @@ def run_standalone_reproducer():
             monitor.Parse('machine Reset')
             monitor.Parse('machine Pause')
             _apply_repro_machine_properties()
-            for vreg in volatile_regions:
-                v_base = int(str(vreg['base']), 0)
-                v_size = int(vreg['size'])
-                if v_size > 0:
-                    bus.WriteBytes(Array.CreateInstance(Byte, v_size), v_base)
+            _reset_bundle_volatile_memory(bus, volatile_regions, retained_regions, 'warm')
             if marker_addr != 0 and sram_start <= marker_addr < sram_end:
                 bus.WriteDoubleWord(marker_addr, 0)
             if mram_target is not None:

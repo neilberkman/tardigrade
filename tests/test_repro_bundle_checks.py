@@ -650,6 +650,52 @@ def test_bundle_falls_back_to_runtime_auto_volatile_discovery(tmp_path):
     assert recovery["volatile_auto_exclusions"]
 
 
+def test_bundle_carries_retained_regions_and_recorded_reset_bytes(tmp_path):
+    (tmp_path / "reset.bin").write_bytes(bytes([0x01, 0x02]))
+    profile = _write_profile(
+        tmp_path,
+        "memory:\n"
+        "  volatile_regions:\n"
+        "    - auto\n"
+        "    - {name: regs, base: 0x21000000, size: 8, fill: 0xEE, fill_file: reset.bin}\n"
+        "  retained_regions:\n"
+        "    - {name: latch, base: 0x21000002, size: 2, fill: 0x44}\n",
+    )
+    resolved = [
+        {
+            "name": "regs",
+            "base": 0x21000000,
+            "size": 8,
+            "source": "explicit",
+            "fill": 0xEE,
+            "fill_data": "0102",
+        },
+    ]
+    report, state_id = _write_report(
+        tmp_path,
+        profile,
+        row_overrides={"resolved_volatile_regions": resolved},
+    )
+    # The row records the reset bytes, so the image file is not read again.
+    (tmp_path / "reset.bin").unlink()
+    bundle = tmp_path / "bundle"
+
+    export_reproducer(
+        report=report, state=state_id[:12], output=bundle, repo_root=ROOT
+    )
+
+    recovery = json.loads(
+        (bundle / "state/persistent_state.json").read_text(encoding="utf-8")
+    )["recovery_config"]
+    assert recovery["volatile_regions"] == [
+        {**region, "base": "0x{:08X}".format(region["base"])}
+        for region in resolved
+    ]
+    assert recovery["retained_regions"] == [
+        {"base": "0x21000002", "size": 2, "fill": 0x44}
+    ]
+
+
 def test_bundle_stages_runtime_imports_and_explicit_support_tree(tmp_path):
     (tmp_path / "framing.py").write_text("FRAME = 'aa'\n", encoding="utf-8")
     (tmp_path / "pacer.py").write_text(

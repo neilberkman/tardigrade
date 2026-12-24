@@ -41,7 +41,17 @@ def reset_setup(profile: ProfileConfig) -> str:
     # Split the union into disjoint spans. Retained subranges inside ordinary
     # SRAM use their own fill and may cross adjacent declared RAM banks.
     ranges = [(memory.sram_start, memory.sram_end, 0)]
-    ranges.extend((r.base, r.base + r.size, 0) for r in memory.volatile_regions)
+    for index, region in enumerate(memory.volatile_regions):
+        ranges.append((region.base, region.base + region.size, region.power_loss_fill))
+        # A reset image becomes one span per run of equal bytes.
+        data = profile.volatile_region_fill_data(ROOT, index) or b""
+        run_start = 0
+        for position in range(1, len(data) + 1):
+            if position == len(data) or data[position] != data[run_start]:
+                ranges.append(
+                    (region.base + run_start, region.base + position, data[run_start])
+                )
+                run_start = position
     retained = [(r.base, r.base + r.size, r.power_loss_fill) for r in memory.retained_regions]
     all_ranges = ranges + retained
     if any(not 0 <= start < end <= 1 << 32 for start, end, _ in all_ranges):

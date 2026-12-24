@@ -2355,6 +2355,8 @@ _cached_phase1_snapshot_path = None
 _cached_recovery_snapshot_path = None
 _machine_selector = '0'
 _recovery_marker_precondition = None
+# A reset of the current fault point that itself left the marker's value.
+_recovery_marker_reset_evidence = None
 _last_phase1_setup_detail = None
 _last_recovery_setup_detail = None
 
@@ -2717,12 +2719,23 @@ def _resolve_auto_volatile_regions(
             name = str(region.get('name') or 'volatile')
             if len(pieces) > 1:
                 name = '{}@0x{:X}'.format(name, piece_base)
-            resolved.append({
+            piece = {
                 'name': name,
                 'base': piece_base,
                 'size': piece_size,
                 'source': str(region.get('source') or 'explicit'),
-            })
+            }
+            # A piece keeps the reset fill of the bytes it covers. A region
+            # with an image states its reset contents for every byte, so a
+            # piece past the end of the image carries the fill too.
+            if 'fill' in region or region.get('fill_data'):
+                piece['fill'] = int(region.get('fill', 0) or 0) & 0xFF
+            if region.get('fill_data'):
+                hex_start = 2 * (piece_base - int(region['base']))
+                piece_hex = str(region['fill_data'])[hex_start:hex_start + 2 * piece_size]
+                if piece_hex:
+                    piece['fill_data'] = piece_hex
+            resolved.append(piece)
 
     accepted_auto_ranges = []
     for region in auto_regions:
@@ -2756,21 +2769,42 @@ def _resolve_auto_volatile_regions(
 
 
 def _volatile_regions_report():
-    return [
-        {
+    report = []
+    for region in globals().get('volatile_regions') or ():
+        entry = {
             'name': str(region.get('name') or 'volatile'),
             'base': int(region['base']),
             'size': int(region['size']),
             'source': str(region.get('source') or 'explicit'),
         }
-        for region in globals().get('volatile_regions') or ()
-    ]
+        if 'fill' in region:
+            entry['fill'] = int(region['fill']) & 0xFF
+        if region.get('fill_data'):
+            entry['fill_data'] = str(region['fill_data'])
+        report.append(entry)
+    return report
 
 
 def _clear_volatile_memory():
-    """Clear every resolved volatile range before a recovery boot."""
+    """Write the reset contents of every resolved volatile range before a boot.
+
+    A range resets to zero unless its region carries ``fill`` (one byte) or
+    ``fill_data`` (hex of the bytes at the start of the range, the rest taking
+    ``fill``).
+    """
     import System
     chunk_limit = 65536
+
+    def _reset_bytes(region, offset, count):
+        fill = int(region.get('fill', 0) or 0) & 0xFF
+        data_hex = str(region.get('fill_data') or '')[2 * offset:2 * (offset + count)]
+        if not fill and not data_hex:
+            return None
+        expected = bytearray([fill]) * int(count)
+        for data_index in range(len(data_hex) // 2):
+            expected[data_index] = int(data_hex[2 * data_index:2 * data_index + 2], 16)
+        return expected
+
     active_retained = list(globals().get('retained_regions') or ())
     active_reset_kind = str(globals().get('_current_boot_reset_kind') or 'power_loss')
     saved_retained = []
@@ -2803,13 +2837,20 @@ def _clear_volatile_memory():
         remaining = region_size
         while remaining > 0:
             chunk_size = min(remaining, chunk_limit)
-            zeroes = System.Array.CreateInstance(System.Byte, chunk_size)
-            bus.WriteBytes(zeroes, cursor)
+            reset_buf = System.Array.CreateInstance(System.Byte, chunk_size)
+            reset_bytes = _reset_bytes(region, cursor - region_base, chunk_size)
+            if reset_bytes is not None:
+                for byte_index in range(chunk_size):
+                    reset_buf[byte_index] = reset_bytes[byte_index]
+            bus.WriteBytes(reset_buf, cursor)
             cursor += chunk_size
             remaining -= chunk_size
         for probe_address in probe_addresses:
             observed = to_py_bytes(bus.ReadBytes(probe_address, probe_size))
-            if any(bytearray(observed)):
+            expected = _reset_bytes(region, probe_address - region_base, probe_size)
+            if expected is None:
+                expected = bytearray(probe_size)
+            if bytearray(observed) != expected:
                 raise RuntimeError(
                     'volatile region {} did not clear at {}'.format(
                         region.get('name', 'unnamed'), fmt_u32(probe_address)
@@ -2833,6 +2874,9 @@ def _clear_volatile_memory():
                     for i in range(r_size):
                         fill_buf[i] = r_fill
                 bus.WriteBytes(fill_buf, r_base)
+    _note_marker_fn = globals().get('_note_recovery_marker_after_reset')
+    if callable(_note_marker_fn):
+        _note_marker_fn()
 
 
 def _capture_recovery_marker_precondition():
@@ -2892,6 +2936,50 @@ def _verify_recovery_marker_cleared():
     evidence['matched_after_clear'] = actual == success_marker_value
     if evidence['matched_after_clear']:
         log('recovery: success marker still matched after volatile clear')
+
+
+def _note_recovery_marker_after_reset():
+    """Record a reset whose own contents leave the success marker's expected value.
+
+    Called after every volatile reset, once the retained bytes are back in
+    place. It applies only to a marker that a region with reset contents
+    (``fill`` or ``fill_data``) overlaps, in whole or in part. The record is
+    kept for the rest of the fault point: a later reset that happens not to
+    produce the value does not clear it.
+    """
+    global _recovery_marker_reset_evidence
+    if success_marker_addr == 0 or _recovery_marker_reset_evidence is not None:
+        return
+    marker_end = success_marker_addr + 4
+    if not any(
+        ('fill' in region or region.get('fill_data'))
+        and int(region['base']) < marker_end
+        and success_marker_addr < int(region['base']) + int(region['size'])
+        for region in volatile_regions
+    ):
+        return
+    reset_kind = str(globals().get('_current_boot_reset_kind') or 'power_loss')
+    try:
+        actual = as_int(bus.ReadDoubleWord(success_marker_addr))
+    except Exception as exc:
+        # A marker that could not be read after the reset is not known to be
+        # clear; the point stays inconclusive whatever later reads return.
+        _recovery_marker_reset_evidence = {
+            'address': success_marker_addr,
+            'expected': success_marker_value,
+            'read_error': str(exc),
+            'reset_kind': reset_kind,
+        }
+        log('recovery: success marker could not be read after the volatile reset')
+        return
+    if actual == success_marker_value:
+        _recovery_marker_reset_evidence = {
+            'address': success_marker_addr,
+            'expected': success_marker_value,
+            'actual_after_reset': actual,
+            'reset_kind': reset_kind,
+        }
+        log('recovery: the volatile reset left the success marker matched')
 
 # Read monitor variables.
 result_file = str(monitor.GetVariable('result_file'))
@@ -3362,12 +3450,33 @@ if volatile_regions_b64:
         size = int(region.get('size', 0))
         if base < 0 or size <= 0 or base + size > 0x100000000:
             raise RuntimeError('volatile region {} has an invalid range'.format(index))
-        volatile_regions.append({
+        fill = int(region.get('fill', 0) or 0)
+        if fill < 0 or fill > 0xFF:
+            raise RuntimeError('volatile region {} has an invalid fill byte'.format(index))
+        decoded_region = {
             'name': str(region.get('name') or 'volatile_{}'.format(index)),
             'base': base,
             'size': size,
             'source': 'explicit',
-        })
+        }
+        if 'fill' in region or region.get('fill_data'):
+            # Kept also when zero, and beside an image: a profile that states
+            # the reset contents gets the marker checks on every byte of the
+            # region, one that omits them does not.
+            decoded_region['fill'] = fill
+        if region.get('fill_data'):
+            try:
+                fill_data = binascii.unhexlify(str(region['fill_data']))
+            except Exception as exc:
+                raise RuntimeError(
+                    'volatile region {} has an invalid reset image: {}'.format(index, exc)
+                )
+            if len(fill_data) > size:
+                raise RuntimeError(
+                    'volatile region {} reset image exceeds the region'.format(index)
+                )
+            decoded_region['fill_data'] = str(region['fill_data'])
+        volatile_regions.append(decoded_region)
 retained_regions = []
 retained_regions_b64 = get_optional_var('retained_regions_b64', '')
 if retained_regions_b64:
@@ -23009,6 +23118,30 @@ def classify_fault_result(boot_outcome, boot_slot, signals, effective_criteria=N
 
 def _apply_recovery_marker_precondition(
         signals, boot_outcome, fault_class, fault_injected):
+    reset_evidence = globals().get('_recovery_marker_reset_evidence')
+    if fault_injected and isinstance(reset_evidence, dict):
+        # A reset of this point produced the marker value by itself, so a
+        # match after any of its boots is not evidence that firmware ran.
+        record = {
+            'address': fmt_u32(reset_evidence['address']),
+            'expected': fmt_u32(reset_evidence['expected']),
+            'reset_kind': reset_evidence['reset_kind'],
+        }
+        if 'read_error' in reset_evidence:
+            explanation = 'success marker could not be read after a volatile reset'
+            error_kind = 'recovery_marker_clear_unverified'
+            record['read_error'] = reset_evidence['read_error']
+        else:
+            explanation = 'the volatile reset contents match the success marker'
+            error_kind = 'recovery_marker_written_by_reset'
+            record['actual_after_reset'] = fmt_u32(reset_evidence['actual_after_reset'])
+        signals['recovery_marker_written_by_reset'] = record
+        signals['recovery_observation_inconclusive'] = explanation
+        return 'infra_error', 'infrastructure_error', {
+            'infrastructure_error': True,
+            'error_kind': error_kind,
+            'error': 'recovery observation is inconclusive: {}'.format(explanation),
+        }
     evidence = _recovery_marker_precondition
     if (
         not fault_injected
@@ -33829,7 +33962,7 @@ def _state_search_boot_state(
         corpus_replay_needs_trace=None,
         record_read_set=False, capture_final_state=False, snapshot_record=None,
         followup_snapshot_ctx=None, enforce_point_budget=False):
-    global _recovery_marker_precondition
+    global _recovery_marker_precondition, _recovery_marker_reset_evidence
     _pb_started = False
     _start_pb_fn = globals().get('_start_point_budget')
     _clear_pb_fn = globals().get('_clear_point_budget')
@@ -33857,6 +33990,7 @@ def _state_search_boot_state(
             else:
                 _begin_tree_fn()
         _recovery_marker_precondition = None
+        _recovery_marker_reset_evidence = None
         started = _time.time()
         _start_ctx_fn = globals().get('_start_boot_timing_context')
         _load_end_fn = globals().get('_record_boot_machine_load_end')
@@ -36275,8 +36409,9 @@ def _dispatch_fault_point(fp, ft, default_run_fn):
     # Dispatch a single fault point to the appropriate runner function.
     #
     # Returns the result dict from the runner.
-    global _recovery_marker_precondition
+    global _recovery_marker_precondition, _recovery_marker_reset_evidence
     _recovery_marker_precondition = None
+    _recovery_marker_reset_evidence = None
     parts = None  # IronPython requires pre-declaration for locals used in multiple if-branches
     # A writeback control has no fault provenance to replay.  Route it through
     # normal execute mode and never let writeback validation turn it into a

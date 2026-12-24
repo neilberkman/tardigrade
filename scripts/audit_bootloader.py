@@ -1231,6 +1231,11 @@ def _validate_profile_asset_containment(
             )
         if current.nvs_region is not None:
             validate(current.nvs_region.snapshot, prefix + "nvs_region.snapshot")
+        for index, region in enumerate(current.memory.volatile_regions):
+            validate(
+                region.fill_file,
+                prefix + "memory.volatile_regions[{}].fill_file".format(index),
+            )
         validate(
             current.fault_sweep.boot_cycle_hook,
             prefix + "fault_sweep.boot_cycle_hook",

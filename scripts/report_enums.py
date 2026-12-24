@@ -195,6 +195,7 @@ ROW_ERROR_KINDS = (
     "recovery_coverage_parity",
     "recovery_marker_clear_unverified",
     "recovery_marker_preexisting",
+    "recovery_marker_written_by_reset",
     "recovery_state_cross_check_cut_not_reached",
     "recovery_state_cross_check_mismatch",
     "recovery_state_determinism_preflight",

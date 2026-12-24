@@ -1756,6 +1756,78 @@ def test_bundle_auto_volatile_discovery_excludes_persistent_aliases(
     assert discovered == []
 
 
+def test_bundle_resets_volatile_region_to_its_fill_and_image() -> None:
+    import ast
+
+    tree = ast.parse(export_repro._render_reproduce_recovery_py())
+    body = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_reset_bundle_volatile_region"
+    ]
+    writes: list[tuple[int, bytes]] = []
+    namespace: dict[str, object] = {
+        "Array": types.SimpleNamespace(
+            CreateInstance=lambda _kind, size: bytearray(size)
+        ),
+        "Byte": object(),
+    }
+    exec(compile(ast.Module(body=body, type_ignores=[]), "reproducer", "exec"), namespace)
+    bus = types.SimpleNamespace(
+        WriteBytes=lambda data, address: writes.append((address, bytes(data)))
+    )
+    reset = namespace["_reset_bundle_volatile_region"]
+
+    reset(bus, {"base": "0x21000000", "size": 6, "fill": 0xEE, "fill_data": "0102"})
+    reset(bus, {"base": "0x22000000", "size": 4})
+
+    assert writes == [
+        (0x21000000, bytes([0x01, 0x02, 0xEE, 0xEE, 0xEE, 0xEE])),
+        (0x22000000, bytes(4)),
+    ]
+
+
+def test_bundle_keeps_or_refills_retained_bytes_inside_a_filled_region() -> None:
+    import ast
+
+    tree = ast.parse(export_repro._render_reproduce_recovery_py())
+    wanted = {"_reset_bundle_volatile_region", "_reset_bundle_volatile_memory"}
+    body = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    assert {node.name for node in body} == wanted
+    namespace: dict[str, object] = {
+        "Array": types.SimpleNamespace(
+            CreateInstance=lambda _kind, size: bytearray(size)
+        ),
+        "Byte": object(),
+    }
+    exec(compile(ast.Module(body=body, type_ignores=[]), "reproducer", "exec"), namespace)
+    reset = namespace["_reset_bundle_volatile_memory"]
+    volatile = [{"base": "0x21000000", "size": 8, "fill": 0xEE}]
+    retained = [{"base": "0x21000002", "size": 2, "fill": 0x44}]
+
+    def run(reset_kind: str) -> bytes:
+        memory = {0x21000000 + i: 0x77 for i in range(8)}
+        bus = types.SimpleNamespace(
+            WriteBytes=lambda data, address: memory.update(
+                (address + i, value) for i, value in enumerate(bytes(data))
+            ),
+            ReadBytes=lambda address, size: bytes(memory[address + i] for i in range(size)),
+        )
+        reset(bus, volatile, retained, reset_kind)
+        return bytes(memory[0x21000000 + i] for i in range(8))
+
+    assert run("warm") == bytes([0xEE, 0xEE, 0x77, 0x77, 0xEE, 0xEE, 0xEE, 0xEE])
+    assert run("power_loss") == bytes([0xEE, 0xEE, 0x44, 0x44, 0xEE, 0xEE, 0xEE, 0xEE])
+    assert run("power_on") == bytes([0xEE, 0xEE, 0x00, 0x00, 0xEE, 0xEE, 0xEE, 0xEE])
+
+    script = export_repro._render_reproduce_recovery_py()
+    assert "_reset_bundle_volatile_memory(bus, volatile_regions, retained_regions, 'power_loss')" in script
+    assert "_reset_bundle_volatile_memory(bus, volatile_regions, retained_regions, 'warm')" in script
+
+
 def test_reproduce_recovery_honors_phase2_time_slice_without_image_hash(
     tmp_path: Path, monkeypatch
 ) -> None:
