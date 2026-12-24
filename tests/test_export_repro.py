@@ -1828,6 +1828,64 @@ def test_bundle_keeps_or_refills_retained_bytes_inside_a_filled_region() -> None
     assert "_reset_bundle_volatile_memory(bus, volatile_regions, retained_regions, 'warm')" in script
 
 
+def test_bundle_lists_marks_the_cut_did_not_make() -> None:
+    import ast
+
+    tree = ast.parse(export_repro._render_reproduce_recovery_py())
+    wanted = {
+        "_parse_uncorrectable_words_table",
+        "_parse_uncorrectable_reads_table",
+        "_snapshot_uncorrectable_addresses",
+        "_collect_uncorrectable_read_observation",
+        "_attach_uncorrectable_read_signals",
+    }
+    body = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    wanted.add("uncorrectable_mark_entries")
+    body = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    assert {node.name for node in body} == wanted
+    namespace: dict[str, object] = {
+        "_fmt_u32": lambda value: "0x{:08X}".format(value),
+    }
+    exec(compile(ast.Module(body=body, type_ignores=[]), "reproducer", "exec"), namespace)
+    target = types.SimpleNamespace(
+        UncorrectableWordsToString=lambda: "512:0x10100200\n",
+        UncorrectableReadsToString=lambda: "",
+        UncorrectableReadCount=0,
+    )
+    attach = namespace["_attach_uncorrectable_read_signals"]
+
+    # Without the profile option the bundle lists nothing the cut did not mark.
+    unlisted: dict[str, object] = {}
+    attach(unlisted, target, 0x10100000, "success", "vtor_captured", [])
+    assert unlisted == {}
+
+    # recovery_config.uncorrectable_mark_regions, as the exporter writes it.
+    namespace["uncorrectable_mark_regions"] = [[0x10100000, 0x10102000, "slot:exec"]]
+    inherited: dict[str, object] = {}
+    attach(inherited, target, 0x10100000, "success", "vtor_captured", [])
+    assert inherited == {
+        "uncorrectable_words_remaining": ["0x10100200"],
+        "uncorrectable_marks": [
+            {"address": "0x10100200", "region": "slot:exec", "regions": ["slot:exec"]},
+        ],
+    }
+
+    marked: dict[str, object] = {}
+    attach(
+        marked, target, 0x10100000, "success", "vtor_captured", ["0x10100200"],
+        torn_word_mode="uncorrectable",
+    )
+    assert marked["uncorrectable_words_at_fault"] == ["0x10100200"]
+    assert marked["uncorrectable_words_remaining"] == ["0x10100200"]
+    assert marked["mram_torn_word_mode"] == "uncorrectable"
+
+
 def test_reproduce_recovery_honors_phase2_time_slice_without_image_hash(
     tmp_path: Path, monkeypatch
 ) -> None:

@@ -7,6 +7,34 @@
 DEFAULT_BOOT_OBSERVATION_SLICES = 200
 
 
+def uncorrectable_mark_entries(addresses, regions):
+    """Pair surviving uncorrectable-word addresses with the regions holding them.
+
+    ``regions`` is a sequence of (start, end, id).  Each entry lists the named
+    regions that contain the address, smallest first; ``region`` is the
+    smallest, or None for a mark outside every named region.
+    """
+    marks = []
+    for value in addresses or ():
+        if isinstance(value, bool):
+            continue
+        try:
+            address = int(value, 0) if hasattr(value, 'lower') else int(value)
+        except (TypeError, ValueError):
+            continue
+        containing = sorted(
+            (int(end) - int(start), str(region_id))
+            for start, end, region_id in regions
+            if int(start) <= address < int(end)
+        )
+        marks.append({
+            'address': '0x{:08X}'.format(address),
+            'region': containing[0][1] if containing else None,
+            'regions': [region_id for _size, region_id in containing],
+        })
+    return marks
+
+
 def has_image_scoped_checks(config):
     return any(
         isinstance(check, dict) and (

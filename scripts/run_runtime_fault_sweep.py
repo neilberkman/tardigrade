@@ -1795,6 +1795,11 @@ include_erase_fault_points = (
 trace_replay_cross_check_every = get_optional_int_var(
     'trace_replay_cross_check_every', 100
 )
+# fault_sweep.report_uncorrectable_marks: also list marks the cut did not make.
+report_uncorrectable_marks = (
+    get_optional_var('report_uncorrectable_marks', '').strip().lower()
+    in ('1', 'true', 'yes', 'on')
+)
 if trace_replay_cross_check_every < 0:
     raise Exception('trace_replay_cross_check_every must be non-negative')
 
@@ -15565,6 +15570,10 @@ def _attach_uncorrectable_read_signals(
             torn_word_mode if torn_word_mode is not None else mram_torn_word
         )
         signals['uncorrectable_words_at_fault'] = marked_list
+        signals['uncorrectable_words_remaining'] = remaining
+    elif remaining and globals().get('report_uncorrectable_marks'):
+        # Marks this cut did not make (an earlier cut or phase left them)
+        # still survive the boot and are listed with the rest.
         signals['uncorrectable_words_remaining'] = remaining
     exec_ev = signals.get('recovery_execution')
     obs = collect_uncorrectable_read_observation(

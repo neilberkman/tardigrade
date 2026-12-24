@@ -3771,6 +3771,7 @@ class FaultSweepConfig:
         "allow_followup_timeout",
         "points",
         "trace_replay_cross_check_every",
+        "report_uncorrectable_marks",
         "trace_replay_cross_check",
         "_driver_functions",
         "recovery_coverage",
@@ -3862,6 +3863,7 @@ class FaultSweepConfig:
         allow_followup_timeout: bool = False,
         points: Optional[List[Tuple[int, str]]] = None,
         trace_replay_cross_check_every: int = 100,
+        report_uncorrectable_marks: bool = False,
         trace_replay_cross_check: Optional[
             Union[TraceReplayCrossCheckConfig, Dict[str, Any]]
         ] = None,
@@ -4308,6 +4310,9 @@ class FaultSweepConfig:
                     "fault_sweep.include_erase_fault_points: false"
                 )
             self.include_erase_fault_points = True
+        self.report_uncorrectable_marks = _parse_bool(
+            report_uncorrectable_marks, "fault_sweep.report_uncorrectable_marks"
+        )
         self.trace_replay_cross_check_every = _parse_int(
             trace_replay_cross_check_every,
             "fault_sweep.trace_replay_cross_check_every",
@@ -6576,6 +6581,11 @@ class ProfileConfig:
             ),
             "TRACE_REPLAY_CROSS_CHECK_EVERY:{}".format(
                 fs.trace_replay_cross_check_every
+            ),
+            *(
+                ["REPORT_UNCORRECTABLE_MARKS:true"]
+                if fs.report_uncorrectable_marks
+                else []
             ),
             "HEURISTIC_TRACE_REQUIRED:{}".format(
                 str(
@@ -10371,6 +10381,7 @@ def _parse_fault_sweep(
             trace_replay_cross_check_every=raw.get(
                 "trace_replay_cross_check_every", 100
             ),
+            report_uncorrectable_marks=raw.get("report_uncorrectable_marks", False),
             trace_replay_cross_check=_parse_trace_replay_cross_check(
                 raw.get("trace_replay_cross_check")
             ),

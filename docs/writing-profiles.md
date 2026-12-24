@@ -2008,6 +2008,44 @@ fault_sweep:
 - `uncorrectable`: models an embedded MRAM macro whose word-level ECC rejects a partially programmed codeword. Storage retains the pre-program bytes (`untouched`) and the word is marked unreadable. Any CPU read overlapping a marked word raises a bus error to the CPU (BusFault on ARMv7-M/v8-M when `SHCSR.BUSFAULTENA` is enabled, otherwise HardFault) so the target's fault handler runs. Programming or erasing the word clears the mark. Tooling reads (snapshots, image hashing, memory checks) still return the stored bytes without raising and report the marked word(s). Recovery observations record the marked word's address and whether the target `recovered`, `stalled`, or `faulted`.
 - `corrupted`: models the ECC miscorrection or missed multi-bit error case. The word stores the intended bytes with 3 to 5 distinct bits flipped deterministically from `mram_torn_word_seed` (or `CorruptionSeed`, mixed with the write index and word offset), and reads return the corrupted bytes with no bus error.
 
+A row whose cut marked a word lists the addresses still marked after the boot
+in `signals.uncorrectable_words_remaining`. With
+`fault_sweep.report_uncorrectable_marks: true` every mark that survives a boot
+is reported, wherever it lies and whichever cut made it. The list is then also
+recorded for marks an earlier cut or update phase left that the row's own cut
+did not make, and `uncorrectable_marks` is written beside every such list and
+pairs each address with the profile's named persistent regions that contain
+it. The lists appear in the row's `signals`, in each boot-cycle record's
+`signals`, in `phase2_fault.recovery_boot_signals` for the boot between two
+cuts, in each chain cut's `recovery_boot_signals`, and in the output of a
+standalone reproducer bundle. The option is off by default, and a report
+written without it is the report earlier versions wrote; `rejudge` adds the
+region entries to a saved report when the profile sets the option, from the
+lists that report recorded.
+
+```yaml
+fault_sweep:
+  report_uncorrectable_marks: true
+```
+
+```json
+"uncorrectable_marks": [
+  {"address": "0x10100208", "region": "range:record_b", "regions": ["range:record_b", "slot:exec"]},
+  {"address": "0x10105000", "region": null, "regions": []}
+]
+```
+
+`regions` holds every containing region, smallest first, and `region` is the
+first of them. Region identifiers are `slot:<name>`, `range:<name>` for a named
+`memory.persistent_ranges` entry, `partition:<name>` for
+`memory.postmortem_partitions`, `metadata:<name>` for
+`metadata_fault_regions`, `persistent:<field>` for a
+`persistent_state_layout` field, `nvs` and `bootloader`. A mark outside all of
+them, such as one in free space, has `region: null`; comparing the list across
+a row's boot cycles shows whether the firmware rewrote or erased the word
+before using it again. A state probe can still query one range with
+`uncorrectable_words(address, size)`.
+
 #### Choosing a mode for parts with and without word ECC
 
 - **Parts with built-in word ECC** (common on embedded MRAM macros that compute parity over the whole program word and write data and parity together): a power cut mid-program produces a partially programmed codeword, never a clean split between lower and upper data halves. Do **not** rely on `half` or `half_retain` for such parts. Instead, use:
@@ -7209,6 +7247,7 @@ Renode emulation clock settings.
 | `allow_followup_timeout` | bool | `false` | always | Allow follow-up boot cycles to time out without failing the point. |
 | `points` | list<string \| int> | `[]` | always | Explicit single-fault point IDs or write indices to test. |
 | `trace_replay_cross_check_every` | int (>= 0) | `100` | always | Interval for live cross-checking trace-replayed points (`0` disables). |
+| `report_uncorrectable_marks` | bool | `false` | always | List every uncorrectable-word mark that survives a boot, including marks the cut did not make, with the named regions holding each (`signals.uncorrectable_marks`). |
 | `trace_replay_cross_check` | bool \| mapping | derived from `trace_replay_cross_check_every` | always | Structured cross-check schedule (`false` or `{first, last, every_sampled, every}`). |
 | `driver_functions` | list<string> | `[]` | always | Driver function names stripped from call chains (merged with top-level `driver_functions`). |
 | `recovery_coverage` | mapping | disabled | `evaluation_mode: execute` | Recovery code-coverage tracking configuration. |

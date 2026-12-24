@@ -2540,6 +2540,8 @@ def _build_recovery_config_dict(
             dict(region, base=f"0x{int(region['base']):08X}")
             for region in prof.volatile_region_payload(repo_root)
         ]
+    from result_checks import _named_persistent_regions
+
     recovery_cfg: dict[str, Any] = {
         "bootloader_elf": elf_rel,
         "bootloader_entry": f"0x{int(prof.bootloader_entry):08X}",
@@ -2556,6 +2558,16 @@ def _build_recovery_config_dict(
             }
             for r in (mem.erase_regions or ())
         ],
+        **(
+            {
+                "uncorrectable_mark_regions": [
+                    [int(start), int(end), str(region_id)]
+                    for start, end, region_id in _named_persistent_regions(prof)
+                ]
+            }
+            if getattr(prof.fault_sweep, "report_uncorrectable_marks", False)
+            else {}
+        ),
         "volatile_regions": exported_volatile_regions,
         "retained_regions": [
             {
@@ -3252,6 +3264,13 @@ def _attach_uncorrectable_read_signals(
         signals_dict['uncorrectable_words_remaining'] = remaining
         if torn_word_mode:
             signals_dict['mram_torn_word_mode'] = torn_word_mode
+    mark_regions = globals().get('uncorrectable_mark_regions')
+    if not marked_list and remaining and mark_regions is not None:
+        signals_dict['uncorrectable_words_remaining'] = remaining
+    if mark_regions is not None and signals_dict.get('uncorrectable_words_remaining'):
+        signals_dict['uncorrectable_marks'] = uncorrectable_mark_entries(
+            signals_dict['uncorrectable_words_remaining'], mark_regions
+        )
     logging_available, obs = _collect_uncorrectable_read_observation(
         target, bus_base, boot_outcome, stop_reason, marked_list
     )
@@ -3568,6 +3587,9 @@ def run_standalone_reproducer():
     pstate = meta['persistent_state']
     rcfg = meta['recovery_config']
     sc = rcfg['success_criteria']
+    # Named regions for listing surviving marks; absent unless the profile
+    # sets fault_sweep.report_uncorrectable_marks.
+    globals()['uncorrectable_mark_regions'] = rcfg.get('uncorrectable_mark_regions')
 
     bin_rel = pstate.get('binary_file', 'state/persistent_state.bin')
     bin_path = os.path.join(cwd, bin_rel)

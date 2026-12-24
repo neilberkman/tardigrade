@@ -2183,3 +2183,225 @@ def test_live_and_replay_mram_fault_evidence_parity_for_erase_and_program_cuts(
 
 
 
+
+
+class _MarkedMram:
+    """MRAM stand-in exposing the uncorrectable-word tables the models print."""
+
+    def __init__(self, bus_base: int, marked_offsets):
+        self._bus_base = bus_base
+        self.marked_offsets = set(marked_offsets)
+        self.UncorrectableReadCount = 0
+        self.LastUncorrectableReadWordAddress = 0
+
+    def MarkWordUncorrectable(self, offset: int) -> None:
+        self.marked_offsets.add(int(offset))
+
+    def UncorrectableWordsToString(self) -> str:
+        return "".join(
+            "{}:0x{:08X}\n".format(off, self._bus_base + off)
+            for off in sorted(self.marked_offsets)
+        )
+
+    def UncorrectableReadsToString(self) -> str:
+        return ""
+
+
+def _attach_marks(marked_offsets, marked_at_fault, bus_base=0x10100000, report=True):
+    """Signals as the sweep runtime attaches them; ``report`` is the runtime's
+    copy of ``fault_sweep.report_uncorrectable_marks``."""
+    mram = _MarkedMram(bus_base, marked_offsets)
+    ns = _runtime_functions(
+        "_mram_uncorrectable_target",
+        "_parse_uncorrectable_words_table",
+        "_parse_uncorrectable_reads_table",
+        "_snapshot_mram_uncorrectable_addresses",
+        "collect_uncorrectable_read_observation",
+        "_attach_uncorrectable_read_signals",
+        globals_dict={
+            "backend": {"kind": "mram", "data": mram, "bus_base": bus_base},
+            "mram_torn_word": "untouched",
+            "fmt_u32": lambda value: "0x{:08X}".format(value),
+            "report_uncorrectable_marks": report,
+        },
+    )
+    signals: dict = {}
+    ns["_attach_uncorrectable_read_signals"](
+        signals, "hard_fault", marked_at_fault=marked_at_fault
+    )
+    return signals
+
+
+def _mark_profile(tmp_path, *, report=True, extra_memory=""):
+    from profile_loader import load_profile
+
+    source = ROOT / "examples" / "mram_ecc_record_recovery" / "profile_handled.yaml"
+    text = source.read_text(encoding="utf-8")
+    if extra_memory:
+        text = text.replace(
+            "  write_granularity: 8\n", "  write_granularity: 8\n" + extra_memory
+        )
+    if report:
+        assert text.count("fault_sweep:\n") == 1
+        text = text.replace(
+            "fault_sweep:\n", "fault_sweep:\n  report_uncorrectable_marks: true\n"
+        )
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(text, encoding="utf-8")
+    return load_profile(profile_path, repo_root=ROOT)
+
+
+def test_marks_the_cut_did_not_make_are_still_listed_after_the_boot() -> None:
+    # Two marks survive the boot; this cut marked neither of them.
+    signals = _attach_marks({0x200, 0x1F00}, marked_at_fault=[])
+
+    assert signals == {
+        "uncorrectable_words_remaining": ["0x10100200", "0x10101F00"],
+    }
+    # A boot that leaves no mark records nothing, as before.
+    assert _attach_marks(set(), marked_at_fault=[]) == {}
+
+
+def test_report_lists_every_surviving_mark_with_its_named_regions(tmp_path) -> None:
+    from result_checks import annotate_result_checks
+
+    profile = _mark_profile(
+        tmp_path,
+        extra_memory=(
+            "  persistent_ranges:\n"
+            "    - { name: record_b, base: 0x10100200, size: 0x20 }\n"
+        ),
+    )
+
+    # Record B word (cut), a word in the staging slot, and one past both slots.
+    cut_signals = _attach_marks(
+        {0x208, 0x2010, 0x3FF8}, marked_at_fault=["0x10100208"]
+    )
+    cycle_signals = _attach_marks({0x3FF8}, marked_at_fault=["0x10100208"])
+    row = {
+        "fault_at": 3,
+        "fault_type": "w",
+        "fault_injected": True,
+        "boot_outcome": "hard_fault",
+        "signals": cut_signals,
+        "boot_cycles": [
+            {"cycle": 0, "boot_outcome": "hard_fault", "signals": dict(cut_signals)},
+            {"cycle": 1, "boot_outcome": "success", "signals": cycle_signals},
+        ],
+    }
+
+    annotate_result_checks([row], profile, ROOT)
+
+    assert row["signals"]["uncorrectable_marks"] == [
+        {
+            "address": "0x10100208",
+            "region": "range:record_b",
+            "regions": ["range:record_b", "slot:exec"],
+        },
+        {"address": "0x10102010", "region": "slot:staging", "regions": ["slot:staging"]},
+        {"address": "0x10103FF8", "region": "slot:staging", "regions": ["slot:staging"]},
+    ]
+    assert row["boot_cycles"][0]["signals"]["uncorrectable_marks"] == (
+        row["signals"]["uncorrectable_marks"]
+    )
+    assert row["boot_cycles"][1]["signals"]["uncorrectable_marks"] == [
+        {"address": "0x10103FF8", "region": "slot:staging", "regions": ["slot:staging"]},
+    ]
+
+
+def test_mark_outside_every_named_region_is_listed_without_a_region(tmp_path) -> None:
+    from result_checks import annotate_result_checks
+
+    profile = _mark_profile(tmp_path)
+    signals = _attach_marks({0x5000}, marked_at_fault=[])
+    row = {
+        "fault_at": 1,
+        "fault_type": "w",
+        "fault_injected": True,
+        "boot_outcome": "success",
+        "signals": signals,
+    }
+
+    annotate_result_checks([row], profile, ROOT)
+
+    assert row["signals"]["uncorrectable_marks"] == [
+        {"address": "0x10105000", "region": None, "regions": []},
+    ]
+
+    clean = {
+        "fault_at": 2,
+        "fault_type": "w",
+        "fault_injected": True,
+        "boot_outcome": "success",
+        "signals": _attach_marks(set(), marked_at_fault=[]),
+    }
+    annotate_result_checks([clean], profile, ROOT)
+    assert "uncorrectable_marks" not in clean["signals"]
+
+
+def test_marks_are_listed_on_intermediate_recovery_boots(tmp_path) -> None:
+    from result_checks import annotate_result_checks
+
+    profile = _mark_profile(tmp_path)
+    expected = [
+        {"address": "0x10100210", "region": "slot:exec", "regions": ["slot:exec"]},
+    ]
+    # The recovery boot between two cuts reports its marks under the
+    # phase-two record, and each cut of a chain under its own record.
+    row = {
+        "fault_at": 0,
+        "fault_type": "p2:0:1:w:w",
+        "fault_injected": True,
+        "boot_outcome": "success",
+        "signals": _attach_marks(set(), marked_at_fault=[]),
+        "phase2_fault": {
+            "recovery_boot_signals": _attach_marks(
+                {0x210}, marked_at_fault=["0x10100210"]
+            ),
+        },
+        "multi_fault": {
+            "cuts": [
+                {"recovery_boot_signals": _attach_marks({0x210}, marked_at_fault=[])},
+                {"recovery_boot_signals": _attach_marks(set(), marked_at_fault=[])},
+            ],
+        },
+    }
+
+    annotate_result_checks([row], profile, ROOT)
+
+    assert "uncorrectable_marks" not in row["signals"]
+    assert row["phase2_fault"]["recovery_boot_signals"]["uncorrectable_marks"] == expected
+    cuts = row["multi_fault"]["cuts"]
+    assert cuts[0]["recovery_boot_signals"]["uncorrectable_marks"] == expected
+    assert "uncorrectable_marks" not in cuts[1]["recovery_boot_signals"]
+
+
+def test_mark_listing_is_off_unless_the_profile_asks_for_it(tmp_path) -> None:
+    from result_checks import annotate_result_checks
+
+    profile = _mark_profile(tmp_path, report=False)
+    assert profile.fault_sweep.report_uncorrectable_marks is False
+    assert not any(
+        item.startswith("REPORT_UNCORRECTABLE_MARKS:") for item in profile.robot_vars(ROOT)
+    )
+
+    # A mark the cut did not make adds nothing to the row, as before the option.
+    assert _attach_marks({0x200}, marked_at_fault=[], report=False) == {}
+    # The existing list for a mark the cut did make is unchanged and not annotated.
+    cut_signals = _attach_marks({0x200}, marked_at_fault=["0x10100200"], report=False)
+    row = {
+        "fault_at": 0,
+        "fault_type": "w",
+        "fault_injected": True,
+        "boot_outcome": "hard_fault",
+        "signals": cut_signals,
+    }
+    before = dict(cut_signals)
+    annotate_result_checks([row], profile, ROOT)
+    assert {
+        key: value for key, value in row["signals"].items() if key in before
+    } == before
+    assert "uncorrectable_marks" not in row["signals"]
+
+    enabled = _mark_profile(tmp_path, report=True)
+    assert "REPORT_UNCORRECTABLE_MARKS:true" in enabled.robot_vars(ROOT)
