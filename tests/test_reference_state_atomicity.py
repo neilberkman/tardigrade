@@ -3349,3 +3349,491 @@ def test_bundle_inputs_carry_the_controls_cycle_count_to_the_bundle_checks() -> 
     )
     names = [item["name"] for item in evaluated["invariant_violations"]]
     assert names == ["reference_state_atomicity"]
+
+
+# --- failed_boots.check_untouched -------------------------------------------
+
+RUNTIME = ROOT / "scripts" / "run_runtime_fault_sweep.py"
+FAILED_BOOT_CONFIG = {
+    "reference_state_atomicity": {
+        "must_change": ["commit.a", "commit.b", "commit.c"],
+        "ignore": ["diagnostic"],
+        "failed_boots": {"check_untouched": True},
+    }
+}
+
+
+def _runtime_cycle_records(cycles):
+    """Build boot-cycle records with the sweep runtime's own record builder.
+
+    ``cycles`` is a list of ``(boot_outcome, semantic_state)`` or
+    ``(boot_outcome, semantic_state, stop_status)``.
+    """
+    import ast
+
+    tree = ast.parse(RUNTIME.read_text(encoding="utf-8"), filename=str(RUNTIME))
+    body = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "build_cycle_record"
+    ]
+    probed = {}
+    namespace = {
+        "_current_boot_reset_kind": "warm",
+        "collect_semantic_state": lambda context: probed[context["cycle"]],
+    }
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(RUNTIME), "exec"), namespace)
+    records = []
+    for index, entry in enumerate(cycles):
+        outcome, state = entry[0], entry[1]
+        probed[index] = state
+        records.append(
+            namespace["build_cycle_record"](
+                index,
+                outcome,
+                "exec" if outcome == "success" else None,
+                {},
+                stop_status=entry[2] if len(entry) > 2 else None,
+                fault_injected=True,
+            )
+        )
+    return records
+
+
+def _failed_row_check(cycles, *, config=FAILED_BOOT_CONFIG, final_outcome=None):
+    records = _runtime_cycle_records(cycles)
+    final = final_outcome or records[-1]["boot_outcome"]
+    cut_state = records[0].get("semantic_state")
+    result_dict = _result_dict(cut_state, records)
+    result_dict["boot_outcome"] = records[0]["boot_outcome"]
+    result_dict["final_boot_outcome"] = final
+    result = _fault_result(cut_state)
+    result.boot_outcome = records[0]["boot_outcome"]
+    return check_reference_state_atomicity(
+        result,
+        invariant_config=config,
+        result_dict=result_dict,
+        boot_cycles=records,
+        control_state=AFTER,
+    )
+
+
+def _state(*, commit=None, untouched=7, **extra):
+    state = {
+        "commit": dict(commit or BEFORE["commit"]),
+        "untouched": {"value": untouched},
+        "diagnostic": {"counter": 99},
+    }
+    state.update(extra)
+    return state
+
+
+def test_failed_final_boot_reports_untouched_change_when_opted_in() -> None:
+    cycles = [("hard_fault", _state(untouched=0))]
+
+    # Without the option a row whose final boot failed is not judged.
+    _failed_row_check(cycles, config=CONFIG)
+
+    with pytest.raises(InvariantViolation) as raised:
+        _failed_row_check(cycles)
+
+    details = raised.value.details
+    assert raised.value.invariant_name == "reference_state_atomicity"
+    assert [
+        (item["path"], item["stage"], item["cycle"], item["phase"], item["boot_outcome"])
+        for item in details["violations"]
+    ] == [("untouched.value", "cut", 0, "unexpected", "hard_fault")]
+    assert details["after_cut"][0]["expected"] == 7
+    assert details["after_cut"][0]["actual"] == 0
+    assert details["after_cut"][0]["disposition"] == "changed"
+    assert details["failed_boots"] == {
+        "final_boot_outcome": "hard_fault",
+        "judged_cycles": [0],
+        "checked_paths": ["untouched.value"],
+    }
+    assert details["finding_code"] == "REFERENCE_STATE_ATOMICITY_VIOLATION"
+
+
+def test_failed_final_boot_does_not_judge_rewritten_paths() -> None:
+    mixed = {"a": 1, "b": 0, "c": 5}
+    _failed_row_check(
+        [("hard_fault", _state(commit=mixed)), ("no_boot", _state(commit=mixed))]
+    )
+
+
+def test_failed_final_boot_checks_every_boot_cycle() -> None:
+    with pytest.raises(InvariantViolation) as raised:
+        _failed_row_check(
+            [
+                ("hard_fault", _state()),
+                ("success", _state()),
+                ("hard_fault", _state(untouched=8)),
+            ]
+        )
+
+    details = raised.value.details
+    assert [
+        (item["path"], item["stage"], item["cycle"], item["boot_outcome"])
+        for item in details["violations"]
+    ] == [("untouched.value", "repeat", 2, "hard_fault")]
+    assert details["failed_boots"]["judged_cycles"] == [0, 1, 2]
+    assert "after_cut" not in details
+    assert details["after_repeat"][0]["disposition"] == "changed"
+
+
+def test_failed_final_boot_reports_untouched_path_the_probe_lost() -> None:
+    state = _state()
+    del state["untouched"]
+
+    with pytest.raises(InvariantViolation) as raised:
+        _failed_row_check([("no_boot", state)])
+
+    violation = raised.value.details["violations"][0]
+    assert (violation["path"], violation["phase"]) == ("untouched.value", "missing")
+    assert raised.value.details["after_cut"][0]["disposition"] == "lost"
+
+
+def test_failed_boot_paths_restrict_the_check_to_named_untouched_leaves() -> None:
+    before = {"commit": {"a": 0}, "records": {"one": 1, "two": 2}, "live": {"status": "ok"}}
+    after = {"commit": {"a": 1}, "records": {"one": 1, "two": 2}, "live": {"status": "ok"}}
+    config = {
+        "failed_boots": {"check_untouched": True, "paths": ["records"]},
+    }
+
+    def run(state, paths=("records",)):
+        scoped = dict(config, failed_boots={"check_untouched": True, "paths": list(paths)})
+        records = _runtime_cycle_records([("hard_fault", state)])
+        return _check_custom_reference(
+            before, after, records, scoped,
+            boot_outcome="hard_fault", final_boot_outcome="hard_fault",
+        )
+
+    # A leaf outside the named paths may be unreadable on a failed boot.
+    run({"commit": {"a": 0}, "records": {"one": 1, "two": 2}})
+
+    with pytest.raises(InvariantViolation) as raised:
+        run({"commit": {"a": 0}, "records": {"one": 1, "two": 0}})
+    assert [item["path"] for item in raised.value.details["violations"]] == ["records.two"]
+    assert raised.value.details["failed_boots"]["checked_paths"] == [
+        "records.one", "records.two",
+    ]
+
+    with pytest.raises(ValueError, match="matches no untouched reference leaf"):
+        run({"commit": {"a": 0}, "records": {"one": 1, "two": 2}}, paths=("commit",))
+
+
+def test_failed_boot_check_skips_infrastructure_cycles_and_rows() -> None:
+    infra = {
+        "reason": "runfor_infrastructure_error",
+        "infrastructure_error": True,
+        "error_kind": "runfor_infrastructure_error",
+    }
+    _failed_row_check(
+        [("hard_fault", _state()), ("infra_error", _state(untouched=0), infra)]
+    )
+
+    records = _runtime_cycle_records([("hard_fault", _state(untouched=0))])
+    result_dict = _result_dict(records[0]["semantic_state"], records)
+    result_dict["final_boot_outcome"] = "hard_fault"
+    result_dict["infrastructure_error"] = True
+    check_reference_state_atomicity(
+        _fault_result(records[0]["semantic_state"]),
+        invariant_config=FAILED_BOOT_CONFIG,
+        result_dict=result_dict,
+        boot_cycles=records,
+        control_state=AFTER,
+    )
+
+
+def test_failed_boot_check_uses_untouched_finding_code_and_check_name() -> None:
+    config = {
+        "reference_state_atomicity": {
+            **FAILED_BOOT_CONFIG["reference_state_atomicity"],
+            "finding_codes": {"untouched": "UNTOUCHED_RECORD_LOST"},
+            "check_names": {"untouched": "preserved_items_intact"},
+        }
+    }
+    with pytest.raises(InvariantViolation) as raised:
+        _failed_row_check([("hard_fault", _state(untouched=0))], config=config)
+
+    assert raised.value.invariant_name == "preserved_items_intact"
+    assert raised.value.details["finding_code"] == "UNTOUCHED_RECORD_LOST"
+    assert raised.value.details["finding_codes"] == ["UNTOUCHED_RECORD_LOST"]
+    assert raised.value.details["violations"][0]["finding_code"] == "UNTOUCHED_RECORD_LOST"
+
+
+def test_failed_boot_check_honors_fault_records_tolerances_and_extra_leaves() -> None:
+    before = {"commit": 0, "crash_log": "", "mode": "idle"}
+    after = {"commit": 1, "crash_log": "", "mode": "idle"}
+    config = {
+        "failed_boots": {"check_untouched": True},
+        "tolerated": {"mode": ["recovering"]},
+        "extra_path_categories": {"scratch": "rewritten"},
+        "first_boot_fault": {
+            "fault_record_paths": ["crash_log"],
+            "fault_record_patterns": {"crash_log": "^fault:"},
+        },
+    }
+
+    def run(*states):
+        records = _runtime_cycle_records([("hard_fault", state) for state in states])
+        return _check_custom_reference(
+            before, after, records, config,
+            boot_outcome="hard_fault", final_boot_outcome="hard_fault",
+        )
+
+    run(
+        {"commit": 0, "crash_log": "fault: bus", "mode": "recovering", "scratch": {"n": 1}},
+        {"commit": 0, "crash_log": "fault: bus again", "mode": "idle"},
+    )
+
+    with pytest.raises(InvariantViolation) as raised:
+        run(
+            {"commit": 0, "crash_log": "garbage", "mode": "idle", "orphan": 3},
+            {"commit": 0, "crash_log": "", "mode": "recovering"},
+        )
+    assert [
+        (item["cycle"], item["path"]) for item in raised.value.details["violations"]
+    ] == [(0, "crash_log"), (0, "orphan"), (1, "mode")]
+
+
+def test_failed_cut_boot_gets_no_repeat_allowance() -> None:
+    config = {
+        "reference_state_atomicity": dict(
+            FAILED_BOOT_CONFIG["reference_state_atomicity"],
+            repeat={"untouched.value": "any"},
+        )
+    }
+
+    # The rule describes repeat boots, so it does not cover the cut boot.
+    with pytest.raises(InvariantViolation) as raised:
+        _failed_row_check([("hard_fault", _state(untouched=0))], config=config)
+    assert [
+        (item["cycle"], item["path"], item["phase"])
+        for item in raised.value.details["violations"]
+    ] == [(0, "untouched.value", "unexpected")]
+
+    assert _failed_row_check(
+        [("hard_fault", _state()), ("hard_fault", _state(untouched=0))], config=config
+    ) is None
+
+
+def test_failed_boot_fault_record_needs_a_boot_that_itself_failed() -> None:
+    before = {"commit": 0, "crash_log": ""}
+    after = {"commit": 1, "crash_log": ""}
+    config = {
+        "failed_boots": {"check_untouched": True},
+        "first_boot_fault": {
+            "fault_record_paths": ["crash_log"],
+            "fault_record_patterns": {"crash_log": "^fault:"},
+        },
+    }
+
+    def run(*cycles):
+        records = _runtime_cycle_records(
+            [
+                (outcome, {"commit": 0, "crash_log": log})
+                for outcome, log in cycles
+            ]
+        )
+        return _check_custom_reference(
+            before, after, records, config,
+            boot_outcome=records[0]["boot_outcome"],
+            final_boot_outcome=records[-1]["boot_outcome"],
+        )
+
+    def violations(*cycles):
+        with pytest.raises(InvariantViolation) as raised:
+            run(*cycles)
+        return [
+            (item["cycle"], item["path"]) for item in raised.value.details["violations"]
+        ]
+
+    # A boot that succeeded cannot have written a fault record, whatever a
+    # later boot did; neither can a boot that timed out.
+    assert violations(("success", "fault: bus"), ("hard_fault", "fault: bus")) == [
+        (0, "crash_log")
+    ]
+    assert violations(("timeout", "fault: bus"), ("hard_fault", "")) == [(0, "crash_log")]
+
+    # A record written by a failed boot may be kept by the boots after it,
+    # and a later successful boot may not replace it.
+    assert run(
+        ("hard_fault", "fault: bus"), ("success", "fault: bus"), ("hard_fault", "fault: bus")
+    ) is None
+    assert violations(
+        ("hard_fault", "fault: bus"), ("success", "fault: other"), ("hard_fault", "fault: other")
+    ) == [(1, "crash_log")]
+
+
+def _followup_cycles_with_exhausted_point_budget(records):
+    """Run the runtime's follow-up loop with the point budget already spent."""
+    import ast
+
+    wanted = {
+        "_start_point_budget",
+        "_clear_point_budget",
+        "_point_budget_remaining_s",
+        "_point_budget_elapsed_s",
+        "_point_budget_is_exceeded",
+        "_point_budget_timeout_reason",
+        "_continue_followup_boot_cycles",
+    }
+    tree = ast.parse(RUNTIME.read_text(encoding="utf-8"), filename=str(RUNTIME))
+    body = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    assert {node.name for node in body} == wanted
+    clock = SimpleNamespace(now=1000.0)
+    started = []
+    namespace = {
+        "_time": SimpleNamespace(time=lambda: clock.now),
+        "_point_budget_start": None,
+        "_point_budget_deadline": None,
+        "boot_cycles": 2,
+        "phase2_wall_timeout_s": 30.0,
+        "backend": {
+            "kind": "fast",
+            "data": SimpleNamespace(
+                FlashSize=4096,
+                Flash=SimpleNamespace(ReadBytes=lambda _o, _n: b"\xff" * 4096),
+            ),
+        },
+        "monitor": SimpleNamespace(Machine={"sysbus.cpu": SimpleNamespace()}),
+        "run_boot_cycle_hook": lambda *_a, **_kw: None,
+        "restore_flash_and_boot": lambda *_a, **_kw: None,
+        "_hash_bypass_active": False,
+        "_mram_uncorrectable_target": lambda: None,
+        "_boot_followup_cycle": lambda *_a, **_kw: started.append(1),
+        "analyze_boot_cycles": lambda recs: {"status": "timeout"},
+        "point_budget_s": 0.2,
+    }
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(RUNTIME), "exec"), namespace)
+    namespace["_start_point_budget"]()
+    clock.now += 1.0
+    try:
+        cycle_records, _analysis, _ms = namespace["_continue_followup_boot_cycles"](
+            list(records), start_cycle_index=len(records), fault_injected=True, label="fu"
+        )
+    finally:
+        namespace["_clear_point_budget"]()
+    assert started == []
+    return cycle_records
+
+
+def _check_failed_row_records(records, *, config=FAILED_BOOT_CONFIG):
+    cut_state = records[0].get("semantic_state")
+    result_dict = _result_dict(cut_state, records)
+    result_dict["boot_outcome"] = records[0]["boot_outcome"]
+    result_dict["final_boot_outcome"] = records[-1]["boot_outcome"]
+    result = _fault_result(cut_state)
+    result.boot_outcome = records[0]["boot_outcome"]
+    return check_reference_state_atomicity(
+        result,
+        invariant_config=config,
+        result_dict=result_dict,
+        boot_cycles=records,
+        control_state=AFTER,
+    )
+
+
+def test_follow_up_boot_that_never_started_keeps_the_cut_boot_finding() -> None:
+    corrupted = _followup_cycles_with_exhausted_point_budget(
+        _runtime_cycle_records([("hard_fault", _state(untouched=0))])
+    )
+    assert corrupted[1]["skipped_due_to_point_budget"] is True
+    assert "semantic_state" not in corrupted[1]
+
+    with pytest.raises(InvariantViolation) as raised:
+        _check_failed_row_records(corrupted)
+    details = raised.value.details
+    assert [(item["cycle"], item["path"]) for item in details["violations"]] == [
+        (0, "untouched.value")
+    ]
+    assert details["failed_boots"]["judged_cycles"] == [0]
+    assert "unobserved_cycles" not in details["failed_boots"]
+
+    intact = _followup_cycles_with_exhausted_point_budget(
+        _runtime_cycle_records([("hard_fault", _state())])
+    )
+    assert _check_failed_row_records(intact) is None
+
+
+def test_boot_without_probe_state_does_not_hide_an_observed_finding() -> None:
+    def records(cut_untouched, *later):
+        built = _runtime_cycle_records(
+            [("hard_fault", _state(untouched=cut_untouched))]
+            + [(outcome, _state(untouched=value)) for outcome, value in later]
+        )
+        return built
+
+    # Cycle 1 ran and timed out without returning probe state.
+    unread = records(0, ("timeout", 7))
+    del unread[1]["semantic_state"]
+    with pytest.raises(InvariantViolation) as raised:
+        _check_failed_row_records(unread)
+    assert raised.value.details["failed_boots"]["judged_cycles"] == [0]
+    assert raised.value.details["failed_boots"]["unobserved_cycles"] == [1]
+
+    # With nothing observed against the reference the row cannot be judged.
+    unread_intact = records(7, ("timeout", 7))
+    del unread_intact[1]["semantic_state"]
+    with pytest.raises(ValueError, match="cycle 1 record is missing semantic_state"):
+        _check_failed_row_records(unread_intact)
+
+    # A timeout that did return state is still judged.
+    with pytest.raises(InvariantViolation) as raised:
+        _check_failed_row_records(records(7, ("timeout", 0)))
+    assert [
+        (item["cycle"], item["path"]) for item in raised.value.details["violations"]
+    ] == [(1, "untouched.value")]
+
+
+def test_failed_boot_option_leaves_successful_rows_judged_as_before() -> None:
+    cut = _state(commit={"a": 1, "b": 0, "c": 0})
+    with pytest.raises(InvariantViolation) as with_option:
+        _check(cut, config=FAILED_BOOT_CONFIG)
+    with pytest.raises(InvariantViolation) as without_option:
+        _check(cut, config=CONFIG)
+
+    assert with_option.value.details == without_option.value.details
+    assert sorted(
+        item["path"] for item in with_option.value.details["violations"]
+    ) == ["commit.a", "commit.b", "commit.c"]
+
+
+@pytest.mark.parametrize(
+    ("failed_boots", "message"),
+    [
+        (True, "expected mapping"),
+        ({"check_untouched": "yes"}, "check_untouched"),
+        ({"check_untouched": True, "regions": []}, "unknown field"),
+        ({"paths": ["untouched"]}, "requires check_untouched"),
+        ({"check_untouched": True, "paths": "untouched"}, "expected list"),
+        ({"check_untouched": True, "paths": ["diagnostic.counter"]}, "also ignored"),
+    ],
+)
+def test_profile_loader_rejects_malformed_failed_boots(failed_boots, message) -> None:
+    with pytest.raises(ProfileError, match=message):
+        _parse_invariant_config(
+            {
+                "reference_state_atomicity": {
+                    "ignore": ["diagnostic"],
+                    "failed_boots": failed_boots,
+                }
+            }
+        )
+
+
+def test_profile_loader_accepts_failed_boots() -> None:
+    parsed = _parse_invariant_config(
+        {
+            "reference_state_atomicity": {
+                "failed_boots": {"check_untouched": True, "paths": ["untouched"]},
+            }
+        }
+    )
+    assert parsed["reference_state_atomicity"]["failed_boots"] == {
+        "check_untouched": True,
+        "paths": ["untouched"],
+    }

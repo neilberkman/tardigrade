@@ -2613,6 +2613,289 @@ def _reference_atomicity_extra_category(
     return max(matches, key=lambda item: len(item[0]))[1]
 
 
+def _reference_atomicity_path_matches(path: str, patterns: Sequence[str]) -> bool:
+    """Match a leaf against dotted prefixes or shell-style patterns."""
+    for pattern in patterns:
+        if any(character in pattern for character in "*?["):
+            if fnmatch.fnmatchcase(path, pattern):
+                return True
+        elif path == pattern or path.startswith(pattern + "."):
+            return True
+    return False
+
+
+def _reference_atomicity_parse_failed_boots(raw: Any) -> Tuple[bool, List[str]]:
+    """Parse ``failed_boots`` into (check_untouched, path patterns)."""
+    if raw is None:
+        return False, []
+    if not isinstance(raw, dict):
+        raise ValueError("reference_state_atomicity failed_boots must be a mapping")
+    unknown = sorted(str(key) for key in set(raw) - {"check_untouched", "paths"})
+    if unknown:
+        raise ValueError(
+            "reference_state_atomicity failed_boots has unknown field(s): {}".format(
+                ", ".join(unknown)
+            )
+        )
+    check_untouched = raw.get("check_untouched", False)
+    if not isinstance(check_untouched, bool):
+        raise ValueError(
+            "reference_state_atomicity failed_boots check_untouched must be boolean"
+        )
+    raw_paths = raw.get("paths")
+    if raw_paths is None:
+        raw_paths = []
+    if not isinstance(raw_paths, list) or not all(
+        isinstance(path, str) and path.strip() for path in raw_paths
+    ):
+        raise ValueError(
+            "reference_state_atomicity failed_boots paths must be a list of patterns"
+        )
+    if raw_paths and not check_untouched:
+        raise ValueError(
+            "reference_state_atomicity failed_boots paths requires check_untouched: true"
+        )
+    return check_untouched, [path.strip() for path in raw_paths]
+
+
+def _check_reference_atomicity_failed_boots(
+    result: FaultResult,
+    result_dict: Dict[str, Any],
+    cycles: Any,
+    final_outcome: Any,
+    *,
+    untouched_paths: Sequence[str],
+    scope_patterns: Sequence[str],
+    reference_paths: Any,
+    before_flat: Dict[str, Any],
+    after_flat: Dict[str, Any],
+    changed_paths: Sequence[str],
+    unchanged_paths: Sequence[str],
+    ignored: Sequence[str],
+    verified_content: Callable[[str], bool],
+    extra_path_categories: Dict[str, str],
+    verification_specs_by_check: Dict[str, Dict[str, Any]],
+    repeat_rules: Dict[str, str],
+    tolerated: Dict[str, List[Any]],
+    fault_record_paths: Sequence[str],
+    fault_record_patterns: Dict[str, "re.Pattern[str]"],
+    finding_code: str,
+    finding_codes: Dict[str, str],
+    check_names: Dict[str, str],
+    before_phase: Any,
+) -> None:
+    """Judge untouched paths on every boot of a row whose final boot failed.
+
+    Untouched means what it means on a successful row: a tracked leaf the
+    clean control left at its ``before`` value, or an unexpected leaf that
+    ``extra_path_categories`` does not classify as rewritten.  Nothing is
+    asserted about the paths the control rewrote, because a boot that did not
+    succeed has not finished deciding between ``before`` and ``after``.
+    """
+    if result_dict.get("infrastructure_error"):
+        return
+    judged: List[Tuple[int, Any, Dict[str, Any], Dict[str, Any]]] = []
+    # Boots that ran but returned no probe state: (cycle, evaluation error).
+    unobserved: List[Tuple[int, str]] = []
+    if isinstance(cycles, list) and cycles:
+        for index, record in enumerate(cycles):
+            if isinstance(record, dict) and (
+                record.get("infrastructure_error")
+                # The point's budget ran out before this boot started.
+                or record.get("skipped_due_to_point_budget")
+            ):
+                continue
+            try:
+                state = _reference_atomicity_record_state(
+                    record, "failed-boot cycle {}".format(index)
+                )
+            except ValueError as exc:
+                unobserved.append((index, str(exc)))
+                continue
+            judged.append((index, record.get("boot_outcome"), state, record))
+    else:
+        if not isinstance(result.nvm_state, dict):
+            raise ValueError("reference_state_atomicity requires semantic cut state")
+        judged.append((0, final_outcome, result.nvm_state, result_dict))
+
+    def boot_faulted(outcome: Any, record: Dict[str, Any]) -> bool:
+        """Whether this boot itself failed in a way that may leave a fault record."""
+        if str(outcome or "").strip().lower() in {
+            "", "success", "infra_error", "infrastructure_error", "timeout",
+        }:
+            return False
+        return not str(record.get("stop_reason") or "").strip().lower().startswith(
+            ("runfor_infrastructure_error", "wall_timeout")
+        )
+
+    def in_scope(path: str) -> bool:
+        return not scope_patterns or _reference_atomicity_path_matches(
+            path, scope_patterns
+        )
+
+    selected = [path for path in untouched_paths if in_scope(path)]
+    for pattern in scope_patterns:
+        if not any(
+            _reference_atomicity_path_matches(path, [pattern])
+            for path in untouched_paths
+        ):
+            raise ValueError(
+                "reference_state_atomicity failed_boots path {!r} matches no "
+                "untouched reference leaf".format(pattern)
+            )
+
+    cut_observations: List[Dict[str, Any]] = []
+    repeat_observations: List[Dict[str, Any]] = []
+    violations: List[Dict[str, Any]] = []
+    # The fault record each path holds from an earlier boot that failed.
+    fault_record_values: Dict[str, Any] = {}
+    for cycle_index, cycle_outcome, state, cycle_record in judged:
+        stage = "cut" if cycle_index == 0 else "repeat"
+        observations = cut_observations if cycle_index == 0 else repeat_observations
+        flat = _reference_atomicity_flatten(state)
+        faulted = boot_faulted(cycle_outcome, cycle_record)
+        for path in selected:
+            expected = before_flat[path]
+            present = path in flat
+            actual = flat.get(path)
+            verification = verification_specs_by_check.get(path)
+            repeat_rule = _reference_atomicity_repeat_rule(path, repeat_rules)
+            if not present:
+                phase = "missing"
+            elif verification is not None:
+                if _reference_atomicity_matches_verify_spec(actual, verification):
+                    phase = "verified"
+                elif cycle_index == 0 and actual in tolerated.get(path, []):
+                    phase = "tolerated"
+                else:
+                    phase = "unexpected"
+            elif actual == expected:
+                phase = "before"
+            # Repeat rules describe boots after the cut boot.
+            elif cycle_index > 0 and repeat_rule == "any":
+                phase = "any"
+            elif (
+                cycle_index > 0
+                and repeat_rule == "append_only"
+                and isinstance(expected, list)
+                and isinstance(actual, list)
+                and actual[:len(expected)] == expected
+            ):
+                phase = "append_only"
+            elif (
+                path in fault_record_values
+                and type(actual) is type(fault_record_values[path])
+                and actual == fault_record_values[path]
+            ):
+                # An earlier failed boot wrote this record and it is kept.
+                phase = "fault_record"
+            elif path in fault_record_paths and faulted and (
+                fault_record_patterns.get(path) is None
+                or (
+                    isinstance(actual, str)
+                    and fault_record_patterns[path].search(actual) is not None
+                )
+            ):
+                # Only a boot that itself failed may write a fault record.
+                phase = "fault_record"
+                fault_record_values[path] = actual
+            elif cycle_index == 0 and actual in tolerated.get(path, []):
+                phase = "tolerated"
+            else:
+                phase = "unexpected"
+            observation = _reference_atomicity_observation(
+                path, expected, after_flat[path], actual, stage, phase
+            )
+            observation["cycle"] = cycle_index
+            observation["boot_outcome"] = cycle_outcome
+            observations.append(observation)
+            if phase in {"missing", "unexpected"}:
+                violations.append(observation)
+        for path in sorted(set(flat) - set(reference_paths)):
+            if (
+                _reference_atomicity_ignored(path, ignored)
+                or verified_content(path)
+                or not in_scope(path)
+                or _reference_atomicity_extra_category(path, extra_path_categories)
+                != "untouched"
+            ):
+                continue
+            observation = _reference_atomicity_observation(
+                path, None, None, flat[path], stage, "unexpected"
+            )
+            observation["cycle"] = cycle_index
+            observation["boot_outcome"] = cycle_outcome
+            observations.append(observation)
+            violations.append(observation)
+    if not violations:
+        if unobserved:
+            # Nothing observed contradicts the reference, and a boot that ran
+            # could not be read: the row cannot be judged.
+            raise ValueError(unobserved[0][1])
+        return
+
+    applied_code = _reference_atomicity_path_finding_code(
+        "untouched", finding_code, finding_codes
+    )
+    if finding_codes:
+        for violation in violations:
+            violation["finding_code"] = applied_code
+    details: Dict[str, Any] = {
+        "violations": violations,
+        "cut_observations": cut_observations,
+        "repeat_observations": repeat_observations,
+        "changed_paths": list(changed_paths),
+        "unchanged_paths": list(unchanged_paths),
+        "before_phase": before_phase,
+        "tolerated_state": None,
+        "fault_at": result.fault_at,
+        "failed_boots": {
+            "final_boot_outcome": final_outcome,
+            "judged_cycles": [index for index, _outcome, _state, _record in judged],
+            "checked_paths": list(selected),
+        },
+        "finding_code": applied_code,
+    }
+    if finding_codes:
+        details["finding_codes"] = [applied_code]
+    if unobserved:
+        details["failed_boots"]["unobserved_cycles"] = [
+            index for index, _error in unobserved
+        ]
+    for stage, key in (("cut", "after_cut"), ("repeat", "after_repeat")):
+        staged = []
+        for item in violations:
+            if item["stage"] != stage:
+                continue
+            evidence = dict(item)
+            expected = before_flat.get(item["path"])
+            evidence["expected"] = expected
+            if item["phase"] == "missing" or (
+                item.get("actual") is None and expected is not None
+            ):
+                evidence["disposition"] = "lost"
+            else:
+                evidence["disposition"] = "changed"
+            staged.append(evidence)
+        if staged:
+            details[key] = staged
+    raise InvariantViolation(
+        invariant_name=check_names.get("untouched", "reference_state_atomicity"),
+        description=(
+            "Untouched state changed on a boot of a row whose final boot was "
+            "{}: {}.".format(
+                final_outcome,
+                ", ".join(
+                    "cycle {}:{}".format(item["cycle"], item["path"])
+                    for item in violations
+                ),
+            )
+        ),
+        result=result,
+        details=details,
+    )
+
+
 def check_reference_state_atomicity(
     result: FaultResult,
     invariant_config: Optional[Dict[str, Any]] = None,
@@ -2679,7 +2962,11 @@ def check_reference_state_atomicity(
         final_outcome = result.boot_outcome
     sequence = result_dict.get("update_sequence")
     phase_records = sequence.get("phase_records") if isinstance(sequence, dict) else None
-    if not is_control and str(final_outcome or "") != "success":
+    check_failed_boots, failed_boot_patterns = _reference_atomicity_parse_failed_boots(
+        raw_config.get("failed_boots")
+    )
+    failed_final_boot = not is_control and str(final_outcome or "") != "success"
+    if failed_final_boot and not check_failed_boots:
         # Validate clean worker setup phases before skipping post-fault
         # boot-cycle comparisons on non-success final outcomes.
         _check_reference_atomicity_control(
@@ -3788,6 +4075,38 @@ def check_reference_state_atomicity(
                             ", ".join(sorted(non_append_changed_phases)),
                         )
                     )
+        return
+    if failed_final_boot:
+        # Only the untouched part of the reference is judged: the paths the
+        # control rewrote have no settled value until a boot succeeds.
+        _check_reference_atomicity_failed_boots(
+            result,
+            result_dict,
+            boot_cycles if boot_cycles is not None else result_dict.get("boot_cycles"),
+            final_outcome,
+            untouched_paths=[
+                path for path in tracked_paths
+                if violation_category(path) == "untouched"
+            ],
+            scope_patterns=failed_boot_patterns,
+            reference_paths=reference_paths,
+            before_flat=before_flat,
+            after_flat=after_flat,
+            changed_paths=changed_paths,
+            unchanged_paths=unchanged_paths,
+            ignored=ignored,
+            verified_content=verified_content,
+            extra_path_categories=extra_path_categories,
+            verification_specs_by_check=verification_specs_by_check,
+            repeat_rules=repeat_rules,
+            tolerated=tolerated,
+            fault_record_paths=fault_record_paths,
+            fault_record_patterns=fault_record_patterns,
+            finding_code=finding_code,
+            finding_codes=finding_codes,
+            check_names=check_names,
+            before_phase=clean_records[-1].get("phase_name"),
+        )
         return
     written_flat: Dict[str, Any] = {}
     if accept_rules:
