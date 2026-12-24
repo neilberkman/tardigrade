@@ -13,6 +13,25 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- `fault_sweep.mram_torn_word_adjacent` (`scripts/recovery_state.py`,
+  `scripts/run_runtime_fault_sweep.py`, `scripts/profile_loader.py`). With
+  it, an MRAM `power_loss` program cut whose interrupted program directly
+  follows a program of the adjoining unit (same width, no erase between them)
+  also leaves that earlier unit torn, in a listed `mram_torn_word` mode
+  different from the cut's own, picked from the seed and that program's index.
+  The earlier unit holds what a cut of its program in that mode leaves. Trace
+  replay and live cuts apply the same outcome to the state the recovery boot
+  starts from, and the fault point records `mram_torn_word_adjacent`
+  (`mode`, `write_index`, `address`, `width`). A live cut derives the pair,
+  the erase order and the previous bytes from the programs and erases its own
+  run recorded; `debug` applies the neighbour the row records,
+  `export-repro` refuses such a row when it has no emulator to replay the
+  cut, and both refuse a program cut of such a campaign that has no report
+  row behind it.
+  Off by default; requires the list form with at least two modes and is
+  refused with `durability_model: writeback`, `phase2_fault`, `multi_fault`,
+  `marginal_operations`, `sweep_strategy: distinct_states` and, on the
+  effective settings, state evaluation.
 - `fault_sweep.cut_rotation: {count, index}` with the `tardigrade audit`
   overrides `--rotation-count` and `--rotation-index`, and the
   `tardigrade merge-cut-coverage` command (`scripts/fault_plan.py`,

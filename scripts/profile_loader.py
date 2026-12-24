@@ -522,6 +522,32 @@ def _validate_mram_torn_word_backend(
                     "fault_sweep.mram_torn_word 'uncorrectable' is not supported "
                     "with durability_model 'writeback'"
                 )
+    if getattr(fs, "mram_torn_word_adjacent", False):
+        context = "fault_sweep.mram_torn_word_adjacent"
+        if not is_mram:
+            raise ProfileError(
+                "{} is only supported on MRAM backends (got flash_backend='{}', "
+                "platform='{}')".format(context, flash_backend or "", platform or "")
+            )
+        eval_mode = str(getattr(fs, "evaluation_mode", None) or "").strip().lower()
+        if eval_mode == "state":
+            raise ProfileError("{} requires evaluation_mode 'execute'".format(context))
+        durability = (
+            str(getattr(fs, "durability_model", None) or "direct").strip().lower()
+        )
+        if durability == "writeback":
+            raise ProfileError(
+                "{} is not supported with durability_model 'writeback'".format(context)
+            )
+        for attribute, label in (
+            ("phase2_fault", "phase2_fault"),
+            ("multi_fault", "multi_fault"),
+            ("marginal_operations", "marginal_operations"),
+        ):
+            if getattr(getattr(fs, attribute, None), "enabled", False):
+                raise ProfileError(
+                    "{} is not supported with fault_sweep.{}".format(context, label)
+                )
 
 
 def _validate_marginal_operations_backend(
@@ -3758,6 +3784,7 @@ class FaultSweepConfig:
         "mram_torn_word_seed",
         "mram_torn_word_choices",
         "mram_torn_word_overrides",
+        "mram_torn_word_adjacent",
         "torn_word",
         "torn_word_explicit",
         "torn_word_seed",
@@ -3852,6 +3879,7 @@ class FaultSweepConfig:
         mram_torn_word_explicit: bool = False,
         mram_torn_word_seed: int = 0,
         mram_torn_word_overrides: Any = None,
+        mram_torn_word_adjacent: bool = False,
         torn_word: Any = "fixed",
         torn_word_explicit: bool = False,
         torn_word_seed: int = 0,
@@ -4258,6 +4286,13 @@ class FaultSweepConfig:
             raise ProfileError(
                 "fault_sweep.mram_torn_word_overrides requires the list form of "
                 "fault_sweep.mram_torn_word"
+            )
+        self.mram_torn_word_adjacent = bool(mram_torn_word_adjacent)
+        if self.mram_torn_word_adjacent and len(self.mram_torn_word_choices) < 2:
+            raise ProfileError(
+                "fault_sweep.mram_torn_word_adjacent requires fault_sweep."
+                "mram_torn_word to list at least two modes: the adjacent word "
+                "takes a mode other than the cut's"
             )
         self.torn_word, self.torn_word_choices = _parse_torn_word(torn_word)
         self.torn_word_explicit = bool(torn_word_explicit)
@@ -6581,6 +6616,11 @@ class ProfileConfig:
             "MRAM_TORN_WORD:{}".format(fs.mram_torn_word),
             "IMAGE_PAD_BYTE:0x{:02X}".format(self.image_pad_byte(repo_root)),
             "MRAM_TORN_WORD_SEED:{}".format(fs.mram_torn_word_seed),
+            *(
+                ["MRAM_TORN_WORD_ADJACENT:true"]
+                if fs.mram_torn_word_adjacent
+                else []
+            ),
             "INCLUDE_ERASE_FAULT_POINTS:{}".format(
                 "true" if fs.include_erase_fault_points else "false"
             ),
@@ -10345,6 +10385,10 @@ def _parse_fault_sweep(
             mram_torn_word=raw.get("mram_torn_word", "half"),
             mram_torn_word_explicit="mram_torn_word" in raw,
             mram_torn_word_seed=raw.get("mram_torn_word_seed", 0),
+            mram_torn_word_adjacent=_parse_bool(
+                raw.get("mram_torn_word_adjacent", False),
+                "fault_sweep.mram_torn_word_adjacent",
+            ),
             mram_torn_word_overrides=raw.get("mram_torn_word_overrides"),
             torn_word=raw.get("torn_word", "fixed"),
             torn_word_explicit="torn_word" in raw,

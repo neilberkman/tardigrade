@@ -1320,6 +1320,26 @@ def build_fault_plan(
     sweep_strategy = getattr(profile.fault_sweep, "sweep_strategy", "heuristic")
     heuristic_requested = sweep_strategy == "heuristic"
     distinct_states_requested = sweep_strategy == "distinct_states"
+    # Options that change the state a cut leaves in ways the computed
+    # first-cut state does not model.
+    unmodelled_cut_state = [
+        option
+        for option, enabled in (
+            (
+                "fault_sweep.mram_torn_word_adjacent",
+                getattr(profile.fault_sweep, "mram_torn_word_adjacent", False),
+            ),
+        )
+        if enabled
+    ]
+    if distinct_states_requested and unmodelled_cut_state:
+        raise ProfileError(
+            "sweep_strategy: distinct_states is not supported with {}: cuts are "
+            "selected by a computed state that leaves its effect out, so a cut "
+            "it changes could be dropped as a duplicate".format(
+                " and ".join(unmodelled_cut_state)
+            )
+        )
     heuristic_explicitly_requested = bool(
         getattr(profile.fault_sweep, "sweep_strategy_explicit", False)
     )
@@ -2823,7 +2843,9 @@ def build_fault_plan(
                 if planned_mode is not None:
                     torn_word_modes[index] = planned_mode
 
-    if first_cut_states_summary is None and (
+    # With such an option the computed states would claim an identity the
+    # cuts do not have, so none is reported.
+    if first_cut_states_summary is None and not unmodelled_cut_state and (
         (trace_file and os.path.isfile(str(trace_file)))
         or (program_trace_file and os.path.isfile(str(program_trace_file)))
     ):

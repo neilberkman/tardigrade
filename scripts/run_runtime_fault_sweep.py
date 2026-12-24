@@ -53,6 +53,9 @@ from writeback_reconstruction import (
 )
 from recovery_state import (
     PersistentState,
+    adjacent_program_before_cut,
+    adjacent_torn_word_mode,
+    apply_adjacent_torn_program,
     apply_completed_operation,
     apply_interrupted_operation,
     completed_writes_before_cut,
@@ -1607,6 +1610,14 @@ if mram_torn_word not in (
         )
     )
 mram_torn_word_seed = get_optional_int_var('mram_torn_word_seed', 0) & 0xFFFFFFFF
+_mram_torn_word_adjacent_raw = get_optional_var(
+    'mram_torn_word_adjacent', 'false'
+).strip().lower()
+if _mram_torn_word_adjacent_raw not in ('', '0', '1', 'false', 'true', 'no', 'yes'):
+    raise Exception('mram_torn_word_adjacent must be true or false')
+mram_torn_word_adjacent = _mram_torn_word_adjacent_raw in ('1', 'true', 'yes')
+# What the last fault point's cut left in the unit beside the interrupted one.
+_adjacent_torn_word_record = None
 
 
 def _parse_mram_torn_word_choices(text):
@@ -1983,6 +1994,220 @@ def _apply_mram_torn_word_mode():
         _apply_torn_word_mode()
     return applied
 
+def _apply_mram_adjacent_torn_word(
+        fault_at, image, uncorrectable_offsets, write_events=None,
+        previous_bytes=None, live_events=None, live_erases=None,
+        recorded='unset'):
+    """Leave the program completed just before an MRAM write cut torn as well.
+
+    With ``fault_sweep.mram_torn_word_adjacent``, a cut whose interrupted
+    program directly follows a program of the adjoining unit leaves that unit
+    in a second listed mode.  ``image`` (bytearray) and
+    ``uncorrectable_offsets`` (set) hold the post-cut persistent state and are
+    changed in place.
+
+    Trace replay passes the events it replayed and the bytes the adjoining
+    unit held before its program; the erase order is the calibration trace's.
+    A live cut passes ``live_events`` and ``live_erases``, the programs and
+    erases its memory model recorded in the faulted run: the pair, the erase
+    order and the previous bytes all come from that run.  A debug replay
+    passes ``recorded``, the row's ``mram_torn_word_adjacent`` (a mapping, or
+    None when the row records no adjoining program): that outcome is applied
+    as recorded, nothing is drawn, and a run in which the recorded program is
+    not where the row says is refused.
+
+    Returns the record kept on the fault point's result, or None when the cut
+    has no adjacent program.
+    """
+    global _adjacent_torn_word_record
+    _adjacent_torn_word_record = None
+    if not globals().get('mram_torn_word_adjacent', False):
+        return None
+    if backend.get('kind') != 'mram':
+        raise Exception(
+            'fault_sweep.mram_torn_word_adjacent requires a memory-mapped MRAM '
+            'backend; {} is not one'.format(backend.get('backend_sysbus_name'))
+        )
+    replaying_record = recorded != 'unset'
+    if replaying_record and not isinstance(recorded, dict):
+        return None
+    if not replaying_record and len(mram_torn_word_choices or ()) < 2:
+        raise Exception(
+            'fault_sweep.mram_torn_word_adjacent requires at least two '
+            'mram_torn_word modes'
+        )
+    bus_base = int(backend.get('bus_base') or 0)
+    calibration_trace = None
+    live_previous = {}
+    if live_events is not None:
+        write_events = []
+        for event in live_events:
+            live_index = int(event['write_index'])
+            live_intended = bytearray.fromhex(str(event['intended_bytes']))
+            write_events.append((
+                live_index,
+                int(event['offset']),
+                sum(
+                    int(live_intended[byte_index]) << (8 * byte_index)
+                    for byte_index in range(len(live_intended))
+                ),
+                int(event['program_width']),
+            ))
+            live_previous[live_index] = event['pre_program_bytes']
+            if event.get('faulted'):
+                # Programs after the interrupted one are firmware running on
+                # past a cut that does not stop the CPU; the cut's state was
+                # taken before them.
+                break
+        if replaying_record:
+            pair = None
+            for event in write_events:
+                if (
+                    int(event[0]) == int(recorded['write_index'])
+                    and fmt_u32(bus_base + int(event[1])) == recorded['address']
+                    and int(event[3]) == int(recorded['width'])
+                ):
+                    pair = (event, None)
+            if pair is None:
+                raise Exception(
+                    'the replayed run has no program {} at {} (width {}) to tear; '
+                    'the report row records {!r}'.format(
+                        recorded.get('write_index'), recorded.get('address'),
+                        recorded.get('width'), recorded
+                    )
+                )
+        else:
+            if live_erases is None:
+                raise Exception(
+                    'fault_sweep.mram_torn_word_adjacent requires the erases of '
+                    'the faulted run to place them among its programs'
+                )
+            pair = adjacent_program_before_cut(
+                write_events,
+                [
+                    (
+                        int(erase['flash_offset']),
+                        int(erase['writes_at_this_point']),
+                        int(erase['erase_size']),
+                    )
+                    for erase in live_erases
+                ],
+                fault_at,
+            )
+    else:
+        trace_path = globals().get('program_trace_file_path') or ''
+        if write_events is None or previous_bytes is None:
+            if not trace_path or not os.path.exists(trace_path):
+                raise Exception(
+                    'fault_sweep.mram_torn_word_adjacent requires the calibration '
+                    'program trace'
+                )
+            calibration_trace = _cached_mram_program_trace_data(trace_path)
+        if write_events is None:
+            write_events = [
+                (
+                    int(event['write_index']),
+                    int(event['offset']),
+                    int(event['value']),
+                    int(event['width']),
+                )
+                for event in calibration_trace
+            ]
+        erase_events = globals().get('erase_trace_loaded')
+        if erase_events is None:
+            erase_path = globals().get('erase_trace_file_path') or ''
+            erase_events = (
+                load_erase_trace_data(erase_path, require_replay_metadata=True)
+                if erase_path and os.path.exists(erase_path)
+                else ()
+            )
+        pair = adjacent_program_before_cut(write_events, erase_events, fault_at)
+    if pair is None:
+        return None
+    previous_event = pair[0]
+    if live_events is not None:
+        # What the unit held before its program, as the faulted run saw it.
+        previous_bytes = bytes(bytearray.fromhex(
+            str(live_previous[int(previous_event[0])])
+        ))
+    if previous_bytes is None:
+        width = int(previous_event[3])
+        pre_value = None
+        for event in calibration_trace:
+            if int(event['write_index']) == int(previous_event[0]):
+                pre_value = int(event['pre_program_value'])
+                break
+        if pre_value is None:
+            raise Exception(
+                'calibration program trace has no write {}'.format(previous_event[0])
+            )
+        previous_bytes = bytes(bytearray(
+            (pre_value >> (8 * byte_index)) & 0xFF for byte_index in range(width)
+        ))
+    if replaying_record:
+        mode = str(recorded['mode'])
+    else:
+        mode = adjacent_torn_word_mode(
+            mram_torn_word,
+            mram_torn_word_choices,
+            mram_torn_word_seed,
+            previous_event[0],
+        )
+    if mode == 'uncorrectable' and _mram_uncorrectable_target() is None:
+        raise Exception(
+            "an adjacent 'uncorrectable' word requires an MRAM peripheral with "
+            'uncorrectable word tracking; {} lacks it'.format(
+                backend.get('backend_sysbus_name')
+            )
+        )
+    applied = apply_adjacent_torn_program(
+        image,
+        uncorrectable_offsets,
+        previous_event,
+        previous_bytes,
+        mode,
+        int(getattr(backend['data'], 'EraseFill', 0xFF)),
+        mram_torn_word_seed,
+    )
+    _adjacent_torn_word_record = {
+        'mode': applied['mode'],
+        'write_index': applied['write_index'],
+        'address': fmt_u32(bus_base + applied['offset']),
+        'width': applied['width'],
+    }
+    return _adjacent_torn_word_record
+
+
+def _apply_live_mram_adjacent_torn_word(
+        fault_at, flash, uncorrectable_offsets, live_erases=None, recorded='unset'):
+    """Apply the adjoining program's outcome to a live cut's snapshot.
+
+    ``flash`` is the snapshot the memory model took at the cut. Returns the
+    image and the mark offsets the recovery boot starts from, or None when
+    the cut has no adjoining program. The programs come from the model's
+    record of this run; ``live_erases`` are the run's erases, and ``recorded``
+    is a report row's record for a debug replay.
+    """
+    data = backend['data']
+    if not hasattr(data, 'ProgramTraceToString'):
+        raise Exception(
+            'fault_sweep.mram_torn_word_adjacent requires a memory model that '
+            'records the programs of the faulted run; {} does not'.format(
+                backend.get('backend_sysbus_name')
+            )
+        )
+    image = bytearray(to_py_bytes(flash))
+    marks = set(int(off) for off in uncorrectable_offsets or ())
+    live_events = parse_mram_program_trace(
+        data.ProgramTraceToString(), int(data.Size), int(backend.get('bus_base') or 0)
+    )
+    if _apply_mram_adjacent_torn_word(
+            fault_at, image, marks, live_events=live_events,
+            live_erases=live_erases, recorded=recorded) is None:
+        return None
+    return image, sorted(marks)
+
+
 def _select_point_mram_torn_word(fault_at, fault_type=None):
     """Set the torn-word mode for one fault point when the run draws per cut.
 
@@ -1990,6 +2215,7 @@ def _select_point_mram_torn_word(fault_at, fault_type=None):
     startup stays in force).
     """
     global mram_torn_word
+    globals()['_adjacent_torn_word_record'] = None
     if not mram_torn_word_choices:
         return None
     kind_fn = globals().get('_operation_kind_for_fault_type')
@@ -2017,6 +2243,9 @@ def _record_point_mram_torn_word(result, mode):
     """Record a drawn torn-word mode on a fault point's result."""
     if mode is not None and isinstance(result, dict) and not result.get('is_control'):
         result['mram_torn_word'] = mode
+        adjacent = globals().get('_adjacent_torn_word_record')
+        if isinstance(adjacent, dict):
+            result['mram_torn_word_adjacent'] = dict(adjacent)
     return result
 
 def _require_mram_torn_word_support():
@@ -25470,7 +25699,14 @@ def run_execute_fault(
     cpu_ref.IsHalted = False
 
     reset_nvmc_for_sweep()
-    if replay_cross_check_expected is not None:
+    if replay_cross_check_expected is not None or (
+        globals().get('mram_torn_word_adjacent', False)
+        and backend['kind'] == 'mram'
+        and is_power_loss_fault
+        and not is_erase_fault
+    ):
+        # The adjoining-program outcome needs the erases of this run placed
+        # among its programs, so the run's operations are recorded for it too.
         replay_check_trace_context = _enable_replay_cross_check_live_trace()
 
     if is_erase_fault:
@@ -25794,6 +26030,30 @@ def run_execute_fault(
                         'status': 'disabled', 'reason': 'missing_trace_data'
                     }
                 log('fp={} writeback: WARNING no trace data; reconstruction refused and result will be incomplete'.format(fault_at))
+
+        _adjacent_fn = globals().get('_apply_mram_adjacent_torn_word')
+        if (
+            callable(_adjacent_fn)
+            and globals().get('mram_torn_word_adjacent', False)
+            and backend['kind'] == 'mram'
+            and is_power_loss_fault
+            and not is_erase_fault
+            and fault_snapshot_bytes is not None
+        ):
+            # The peripheral tore only the interrupted unit; the unit of the
+            # program before it is rewritten in the snapshot recovery boots from.
+            _adjacent_state = _apply_live_mram_adjacent_torn_word(
+                fault_at, fault_snapshot_bytes, fault_uncorrectable_offsets,
+                live_erases=(replay_check_live_trace or {}).get('erases'),
+            )
+            if _adjacent_state is not None:
+                _adjacent_image, fault_uncorrectable_offsets = _adjacent_state
+                fault_snapshot_bytes = bytes(_adjacent_image)
+                saved_flash = to_clr_bytes(_adjacent_image)
+                fault_uncorrectable_addresses = [
+                    fmt_u32(int(backend.get('bus_base') or 0) + int(off))
+                    for off in fault_uncorrectable_offsets
+                ]
 
         if replay_cross_check_expected is not None:
             check_status = _evaluate_replay_cross_check_live_cut(
@@ -30489,6 +30749,9 @@ def _build_trace_replay_power_loss_snapshot(
     mram_power_loss_torn = False
     mram_power_loss_width = 4
     fault_uncorrectable_offsets = []
+    # Bytes the unit of the last completed program held before that program,
+    # for fault_sweep.mram_torn_word_adjacent.
+    adjacent_previous_bytes = None
 
     for write_idx, flash_off, value, width in trace_events:
         if write_idx > target_cut + 1:
@@ -30505,6 +30768,10 @@ def _build_trace_replay_power_loss_snapshot(
             erase_idx += 1
 
         if write_idx <= target_cut:
+            if write_idx == target_cut:
+                adjacent_previous_bytes = bytes(
+                    flash_bytes[int(flash_off):int(flash_off) + int(width)]
+                )
             _trace_replay_write_value(flash_bytes, int(flash_off), int(value), int(width))
             if _live_uncorr:
                 _w_start = int(flash_off)
@@ -30597,7 +30864,23 @@ def _build_trace_replay_power_loss_snapshot(
         if (fault_injected and backend.get('kind') == 'mram')
         else writes_applied
     )
-    merged_uncorr = sorted(_live_uncorr | set(fault_uncorrectable_offsets))
+    merged_marks = set(_live_uncorr) | set(fault_uncorrectable_offsets)
+    _adjacent_fn = globals().get('_apply_mram_adjacent_torn_word')
+    if (
+        callable(_adjacent_fn)
+        and globals().get('mram_torn_word_adjacent', False)
+        and fault_injected
+        and backend.get('kind') == 'mram'
+        and adjacent_previous_bytes is not None
+    ):
+        _adjacent_fn(
+            fault_at,
+            flash_bytes,
+            merged_marks,
+            write_events=trace_events,
+            previous_bytes=adjacent_previous_bytes,
+        )
+    merged_uncorr = sorted(merged_marks)
     uncorr_addrs = [
         fmt_u32(int(flash_base_addr) + int(off)) for off in merged_uncorr
     ]
@@ -36958,7 +37241,14 @@ def _debug_verify_rebuilt_state(
                         actual_sha, exp_sha
                     )
                 )
-        if 'uncorrectable_words' in fault_snap and fault_snap['uncorrectable_words'] is not None:
+        marks_recorded = (
+            'uncorrectable_words' in fault_snap
+            and fault_snap['uncorrectable_words'] is not None
+        )
+        # A row lists its cut marks only when it has some. On a row of an
+        # adjacent-mode campaign the replay tears a second unit and no state
+        # identity is reported, so there a missing list is an empty one.
+        if marks_recorded or 'mram_torn_word_adjacent' in expected_payload:
             exp_marks = set(
                 int(str(item), 0)
                 for item in (fault_snap.get('uncorrectable_words') or ())
@@ -37435,7 +37725,49 @@ def _debug_has_cut_fired(cut_code, arm_meta, cpu_ref):
     return bool(was_fault_injected())
 
 
-def _debug_run_cut_segment(
+def _debug_run_cut_segment(*args, **kwargs):
+    """Run one cut of a debug replay and return the state recovery boots from.
+
+    With ``fault_sweep.mram_torn_word_adjacent`` the snapshot of a program cut
+    also takes the outcome the report row records for the adjoining program:
+    the recorded mode on the recorded unit, or nothing when the row records
+    none.  The row's record reaches the replay in its expected-state file.
+    """
+    snapshot, arm_meta = _debug_run_cut_segment_live(*args, **kwargs)
+    cut_at, cut_code = args[1], args[2]
+    if (
+        globals().get('mram_torn_word_adjacent', False)
+        and backend['kind'] == 'mram'
+        and str(cut_code or 'w').split(':', 1)[0] == 'w'
+        and isinstance(snapshot, dict)
+        and snapshot.get('flash') is not None
+    ):
+        expected_path = globals().get('debug_expected_state_file') or ''
+        expected_payload = {}
+        if expected_path and os.path.isfile(expected_path):
+            with open(expected_path, 'r') as stream:
+                expected_payload = json.loads(stream.read())
+        if 'mram_torn_word_adjacent' not in expected_payload:
+            raise Exception(
+                'a debug replay with fault_sweep.mram_torn_word_adjacent needs '
+                "the report row's record of the adjoining program"
+            )
+        adjacent_state = _apply_live_mram_adjacent_torn_word(
+            cut_at, snapshot['flash'], snapshot.get('uncorrectable_offsets'),
+            recorded=expected_payload['mram_torn_word_adjacent'],
+        )
+        if adjacent_state is not None:
+            adjacent_image, adjacent_offsets = adjacent_state
+            snapshot['flash'] = to_clr_bytes(adjacent_image)
+            snapshot['uncorrectable_offsets'] = list(adjacent_offsets)
+            snapshot['uncorrectable_addresses'] = [
+                fmt_u32(int(backend.get('bus_base') or 0) + int(off))
+                for off in adjacent_offsets
+            ]
+    return snapshot, arm_meta
+
+
+def _debug_run_cut_segment_live(
     cut_index, cut_at, cut_code, previous_snapshot, stop_at_this_cut=False,
     preceding_cuts=(),
 ):

@@ -1956,11 +1956,36 @@ def resolve_debug_target(
     _apply_recorded_torn_word_mode(
         target, None if _report_data is _UNREAD_REPORT else _report_data
     )
+    _require_adjacent_row(target)
     return _apply_sweep_update_trigger(
         target,
         None if _report_data is _UNREAD_REPORT else _report_data,
         effective_root,
         report_path=report,
+    )
+
+
+def _require_adjacent_row(target: DebugTarget) -> None:
+    """Refuse a program cut of an adjacent-mode campaign that has no row.
+
+    Whether the cut also tore the adjoining program, and in which mode, is
+    recorded on the row alone; without it a replay would complete that
+    program and an export would publish that state.
+    """
+    if (
+        target.is_control
+        or isinstance(target.row, dict)
+        or target.pre_recovery_state is not None
+        or target.checkpoint_snapshot is not None
+        or not getattr(target.profile.fault_sweep, "mram_torn_word_adjacent", False)
+        or not any(str(code) == "w" for _cut_at, code in target.cuts)
+    ):
+        return
+    raise DebugError(
+        f"cannot debug point {target.point_name!r} without its report row: with "
+        "fault_sweep.mram_torn_word_adjacent only the row records whether the cut "
+        "also tore the adjoining program; pass the audit report with --report, "
+        "and --point when more than one row matches"
     )
 
 
@@ -1998,20 +2023,6 @@ def _apply_recorded_torn_word_mode(target: DebugTarget, report_data: Any = None)
         return
     generic = str(row.get("torn_word") or "").strip().lower()
     mram = str(row.get("mram_torn_word") or "").strip().lower()
-    if (
-        not generic
-        and mram
-        and row.get("mram_torn_word_adjacent")
-        and mram in {mode for mode, _weight in fault_sweep.mram_torn_word_choices or ()}
-    ):
-        # The adjoining program's mode is drawn from the same list, so the
-        # list stays and the cut is pinned to its recorded mode.
-        kind = "erase" if target.fault_type_code in ("e", "a") else "program"
-        pinned = dict(fault_sweep.mram_torn_word_overrides or {})
-        pinned[(kind, int(target.fault_at))] = mram
-        fault_sweep.mram_torn_word_overrides = pinned
-        fault_sweep.cut_rotation = None
-        return
     if generic:
         fault_sweep.torn_word = generic
         fault_sweep.torn_word_explicit = True
@@ -2639,15 +2650,29 @@ def build_debug_robot_vars(
         f"DEBUG_EXPECTED_STATE_ID:{target.state_identity or ''}",
         f"DEBUG_STATE_SEARCH_GATED:{'true' if target.state_search_gated else 'false'}",
     ]
+    # With the adjacent mode the replay applies what the row records for the
+    # adjoining program, or nothing when the row records none; the cut's own
+    # mode is the profile's single mode by now, so nothing is drawn again.
+    replays_adjacent = bool(
+        isinstance(target.row, dict)
+        and not target.is_control
+        and getattr(target.profile.fault_sweep, "mram_torn_word_adjacent", False)
+    )
     if (
         target.pre_recovery_state is not None
         or target.checkpoint_snapshot is not None
         or target.expected_explanation is not None
+        or replays_adjacent
     ):
         expected_state_file = ready_file.parent / "debug_expected_state.json"
         expected_payload: dict[str, Any] = {
             "state_identity": target.state_identity,
         }
+        if replays_adjacent:
+            recorded_adjacent = target.row.get("mram_torn_word_adjacent")
+            expected_payload["mram_torn_word_adjacent"] = (
+                recorded_adjacent if isinstance(recorded_adjacent, dict) else None
+            )
         if target.pre_recovery_state is not None:
             expected_payload["pre_recovery_state"] = target.pre_recovery_state
         if target.checkpoint_snapshot is not None:
