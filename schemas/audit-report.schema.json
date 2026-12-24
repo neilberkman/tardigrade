@@ -2745,6 +2745,12 @@
           "x-stability": "stable",
           "additionalProperties": true
         },
+        "cut_rotation": {
+          "type": "object",
+          "description": "Cut rotation of this run: count, index, modes or scalar_mode, campaign_sha256, plan_sha256, and per operation kind its fault_type, every planned cut index (cuts) and the cuts this run took (selected), with operations_sha256, the digests of the calibrated programs and erases.",
+          "x-stability": "stable",
+          "additionalProperties": true
+        },
         "chain_corpus": {
           "type": "object",
           "description": "Recovery chain-corpus replay and update summary embedded under summary.chain_corpus.",

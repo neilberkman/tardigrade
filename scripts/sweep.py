@@ -70,6 +70,7 @@ from partial_staging import (
 from point_counts import merge_point_counts
 from profile_loader import (
     ProfileConfig,
+    ProfileError,
     format_profile_warnings_as_lines,
     load_profile,
 )
@@ -3512,6 +3513,11 @@ def run_multi_component_sweep(
             program_trace_file=program_trace_file,
             backend_name=comp_profile.flash_backend,
         )
+        if getattr(comp_profile.fault_sweep, "cut_rotation", None):
+            raise ProfileError(
+                "cut rotation is not supported for a multi-component profile; "
+                "rotate each component's own profile"
+            )
         component_plan = build_fault_plan(
             comp_profile,
             component_calibration,
@@ -3532,6 +3538,7 @@ def run_multi_component_sweep(
             or int(fault_step) != 1
             or max_cuts is not None
             or getattr(comp_profile.fault_sweep, "points", None)
+            or getattr(comp_profile.fault_sweep, "cut_rotation", None)
         )
         if comp_profile.expect.points and request_narrowed:
             unbounded_profile = copy.deepcopy(comp_profile)

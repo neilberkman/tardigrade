@@ -13,6 +13,39 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- `fault_sweep.cut_rotation: {count, index}` with the `tardigrade audit`
+  overrides `--rotation-count` and `--rotation-index`, and the
+  `tardigrade merge-cut-coverage` command (`scripts/fault_plan.py`,
+  `scripts/merge_cut_coverage.py`, `scripts/audit_bootloader.py`,
+  `scripts/debug_point.py`, `tardigrade/cli.py`). Run `index` of a
+  `count`-run rotation takes the cells (`power_loss` program cut or
+  `interrupted_erase` cut, torn-word mode) for which
+  `(cut position + mode position) % count == index`: each run takes a cut
+  under at most one mode, the runs share no cell, and together they take every
+  planned cut under every listed mode. The report records the slice under
+  `summary.cut_rotation` with a `plan_sha256` that covers the whole effective
+  profile and the contents of the files it names, the modes or the single
+  mode in force, every cut and every traced field of the calibrated
+  operations, but not the index. `merge-cut-coverage --output FILE
+  INPUT...` merges rotation reports and its own earlier summaries into
+  per-rotation sets of judged, missing and finding cells, and
+  `--require-complete` exits `1` while a cell is missing. Only a row of the
+  kind's own fault type at an assigned cut and mode, whose cut state was
+  rebuilt from the calibration trace, credits a cell; rows cut live are
+  counted in the run's `rows_cut_live`, and a summary whose `version` is not
+  `3` is refused and has to be merged again from its audit reports. The
+  rotation is refused for a plan holding any other fault mechanism, with
+  `--quick`, torn-word overrides, `sweep_strategy: distinct_states`,
+  recovery-state search, `marginal_operations`, state evaluation,
+  `--robot-var`, `--no-trace-replay`, `memory.retained_regions`,
+  `memory.vbat_present`, a memory backend whose cuts run live (refused by
+  the runtime before the first fault point), a kind of operation
+  calibration did not trace, an
+  erase trace that is incomplete or does not place its erases among the
+  writes, and multi-component profiles. `debug` and
+  `export-repro` replay a cut under the mode its report row records and
+  refuse a cut of a rotated run that has no row behind it, and a per-cut
+  mode map past 64 KiB reaches the emulator in a file.
 - `delivery` on `stimulus.queue_frame()`, `stimulus.queue_exchange()` and
   `stimulus_frames[]` entries, with `operation_symbol` and `after_operations`
   (`scripts/stimulus.py`, `scripts/profile_loader.py`,

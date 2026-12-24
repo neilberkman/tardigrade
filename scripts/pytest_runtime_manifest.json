@@ -66,6 +66,7 @@
     "tests/test_corpus_output_and_publication.py": 0.1,
     "tests/test_corpus_replay_completeness.py": 0.1,
     "tests/test_custom_memory_fault_tracker.py": 0.52,
+    "tests/test_cut_rotation_coverage.py": 8.2,
     "tests/test_debug_and_export_ergonomics.py": 0.39,
     "tests/test_debug_command.py": 1.11,
     "tests/test_debug_reset_entry.py": 2.02,

@@ -6762,6 +6762,133 @@ include that shared core once per shard. Each sharded run reports
 `shared_core_count`, `shard_exclusive_count`, and
 `sharding_scope: "tier3_only_shared_core"` in the heuristic summary.
 
+### Cut rotation across runs
+
+`--max-cuts`, `--fault-step` and `--quick` bound one run by sampling; the cuts
+between the samples are reached only by an unbounded run. A rotation instead
+divides the complete plan among `count` runs, so a campaign too large for one
+night is covered by a fixed number of them:
+
+<!-- docs-test: context=mram_platform -->
+```yaml
+fault_sweep:
+  mram_torn_word: [untouched, uncorrectable, corrupted]
+  cut_rotation: { count: 4, index: 0 } # index 0, 1, 2, 3 on successive runs
+```
+
+`--rotation-count` and `--rotation-index` override the profile, so a scheduled
+job can keep one profile and pass the run number. A cell is one `power_loss`
+program cut or `interrupted_erase` cut taken under one torn-word mode. With
+`position` the rank of a cut
+among its kind's planned cut indices and `mode_position` the rank of the mode
+in the profile's list (a profile with a single mode has one), the cell
+belongs to run `(position + mode_position) % count`. One run therefore takes
+a cut under at most one mode, no two runs share a cell, and the `count` runs
+together take every planned cut under every listed mode. With three modes and
+`count: 4`, each run takes three quarters of the cuts. Mode weights do not
+apply: the rotation gives every mode every cut. Nothing is drawn at random,
+so a run's slice depends only on the plan and its index.
+
+The rotation divides the plan the run would otherwise make, after the
+profile's sweep strategy, `fault_sweep.points`, `--fault-step`, the range
+options and `--max-cuts`. `count` must be at least the number of listed modes.
+The plan may hold only those two fault types: a plan with another mechanism
+(`bit_corruption` on the same programs, a `phase2_fault` pair, a chain of
+cuts, a non-operation fault) or with no cut at all is refused before any fault
+point runs, because its rows could not be credited to cells. The rotation is
+also refused with `--quick`, with torn-word overrides (it assigns every cut's
+mode), with `sweep_strategy: distinct_states`, with recovery-state search,
+which has its own [shards](#shards), with `marginal_operations` (a marginal
+operation completes and then decays, so its row is not a torn cut), outside
+`evaluation_mode: execute`, with `--robot-var` (a variable set outside the
+profile is not part of the rotation's identity), when calibration saved no
+trace for a kind of operation it divides, and for a multi-component profile,
+whose components each plan their own sweep. It is refused as well with
+`--no-trace-replay`, `memory.retained_regions` and `memory.vbat_present`,
+which make every cut run live: a rotated run is credited for the calibrated
+operations, and only a cut state rebuilt from the calibration trace is known
+to follow them. For the same reason the runtime stops a rotated run before
+its first fault point when the memory backend is one whose cuts it runs live
+(a command controller such as `nvm_ctrl`) or when no calibration trace
+reached it. These checks apply to the
+effective settings, after command-line overrides. The mode count is checked
+when the plan is built, which is after calibration unless a cached
+calibration is used.
+
+Each report records `summary.cut_rotation`: `count`, `index`, `modes` (or
+`scalar_mode`, the single mode in force when the profile lists none),
+`campaign_sha256`, `operations_sha256` for programs and for erases, per
+operation kind its `fault_type`, every planned cut index (`cuts`) and the cuts
+this run took (`selected`), and `plan_sha256`. `campaign_sha256` covers the whole effective profile as it
+stands after command-line overrides (stimulus, reset, fault and wear settings,
+seeds, boot cycles and the rest, including whether each volatile region
+states its reset contents) and the contents of every file the profile
+names: the firmware and images, setup scripts, hooks, probes, the platform
+and reset images. It leaves out the rotation index and the profile's own
+path, and it does not follow imports made by those scripts.
+`operations_sha256` covers every traced field of the calibrated operations:
+index, offset, value and width of each write, the exact program trace where
+the model exports one (address, width and the bytes before and after), and the
+offset, size and position among the writes of each erase. Both kinds are part
+of the identity whichever kind the rotation cuts, because an erase between two
+programs changes what a program cut leaves; a rotation is refused when
+calibration counted operations of a kind and saved no trace for it, when a
+trace holds fewer operations than the plan's highest cut, when the erase
+trace holds fewer erases than calibration counted or does not place each
+erase among the writes, and when an erase is placed after more writes than
+the program trace holds.
+`plan_sha256` covers both digests, the count, the modes or the single mode,
+the mechanism of each kind and every cut; it does not cover the index. A row
+of a rotated run records the mode that cut it also when the profile lists a
+single mode. Two runs belong to the same rotation when it matches, so
+runs of other firmware, of another single mode, or of a build whose writes
+moved are never merged into one rotation.
+
+`debug` and `export-repro` replay a cut of a rotated or list-mode report under
+the mode its row records, not under a mode drawn again from the reloaded
+profile. A `--reproduction` block passed with the report resolves to its row.
+A cut of a rotated run that has no row behind it (the block alone with a
+profile that sets `cut_rotation`, or a block the rotated report holds no
+single row for) is refused, because the rotation assigned its mode by the
+run's index. The per-cut mode map of a large plan is passed to the emulator
+in a file once it passes 64 KiB.
+
+`tardigrade merge-cut-coverage` builds the cumulative picture from those
+reports:
+
+```bash
+tardigrade merge-cut-coverage --output coverage.json night-*.json
+tardigrade merge-cut-coverage --output coverage.json coverage.json night-5.json
+```
+
+It accepts audit reports of rotation runs and summaries it wrote earlier, so
+a summary can be carried from run to run. For each rotation (one per
+`plan_sha256`) the summary gives `runs` and `missing_runs`, per kind and mode
+the number of cells `judged`, `missing` and with `findings`, and the cut
+indices behind those counts under `judged`, `findings`, `unjudged` and
+`missing`. Only a row of the kind's own fault type, at a cut and mode its run
+was assigned, credits a cell; any other row is counted in the run's
+`rows_outside_rotation`. A cell is judged when every such row in a run was cut
+and judged; a row that ended in an infrastructure failure, a timeout on its
+first boot or a skip leaves its cell under `unjudged` until a rerun of that
+index judges it. So does a row whose cut ran live instead of being rebuilt
+from the calibration trace (`signals.trace_replay_mode` other than `python`
+or `native`): nothing shows that the operations it interrupted were the
+calibrated ones. Such rows are counted in the run's `rows_cut_live`. A
+finding is a judged row whose `failure_category` is `fault_finding` or
+`invariant_violation`. Each entry of `runs` counts the
+cells of that slice that are judged and unjudged in the cumulative sets, so
+complementary reruns of one slice add up. `complete` is true when the set of
+cells minus the judged set is empty, and `--require-complete` makes the
+command exit `1` otherwise. Reports of different rotations in one merge are
+kept as separate entries. An input whose recorded identity does not match its
+`plan_sha256`, a summary that lists a cut, kind or mode outside its rotation,
+and a summary that lists a cell whose run is not among its `runs` are
+refused. So is a summary whose `version` is not `3`: nothing in it says its
+cells were judged on cuts rebuilt from the calibration trace, and it has to be
+merged again from its audit reports. A row that records another mode than its
+cell's, or none, and a row of a marginal operation do not credit a cell.
+
 ## Profile checklist
 
 Before submitting a profile:
@@ -7345,6 +7472,7 @@ Renode emulation clock settings.
 | `marginal_operations` | mapping | disabled | `evaluation_mode: execute` | Marginal flash program/erase retention-corruption campaign settings. |
 | `fault_handler_early_stop` | bool \| string \| mapping | `off` | always | Stop recovery early at provable self-branching fault handlers (`true`/`self_branch`), any fault handler entry (`any`), or explicit targets (`{mode, symbols, addresses}`). |
 | `skip_followup_on_terminal_fault` | bool | `false` | always | Skip follow-up cycles after cycle 0 hits lockup, erased-vector lockup, unmapped fetch, fault-handler early stop, or a provable self-branch with zero writes and erases. |
+| `cut_rotation` | mapping `{count, index}` | none | always | Run `index` of a `count`-run rotation over the planned program and erase cuts and the listed torn-word modes. |
 | `stimulus_early_stop` | bool \| string \| mapping | `off` | with `stimulus_frames` | Stop booting once stimulus exchanges complete (`off`, `immediate`, or `{mode, settle_s}`). |
 | `stimulus` | mapping | `{}` | always | Sweep-scoped stimulus completion requirements. |
 | `workers` | int \| `auto` \| mapping | none (CLI default) | always | Parallel worker count (`int`, `auto`, or sizing mapping). |
@@ -7651,6 +7779,13 @@ Renode emulation clock settings.
 | `flip_probability_in_cluster` | float (`0.0..1.0`) | `0.1` | `mode: clustered` | Bit-flip probability inside the cluster. |
 | `flip_probability_outside` | float (`0.0..1.0`) | `0.001` | `mode: clustered` | Bit-flip probability outside the cluster. |
 | `seed` | int (uint32) | `0` | `bit_corruption` in fault types | PRNG seed for clustered distribution. |
+
+### `fault_sweep.cut_rotation`
+
+| Key | Type | Default | Condition | Description |
+| --- | --- | --- | --- | --- |
+| `count` | int (>= 1) | required | always | Number of runs in the rotation; at least the number of listed torn-word modes. |
+| `index` | int (0..count-1) | required | always | Which run of the rotation this is. `--rotation-index` overrides it. |
 
 ### `fault_sweep.heuristic`
 

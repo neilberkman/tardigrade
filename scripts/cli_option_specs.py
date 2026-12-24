@@ -131,6 +131,11 @@ COMMAND_EXIT_STATUSES: Dict[str, Tuple[Tuple[str, str], ...]] = {
         ("1", "Merged corpus policy failed."),
         ("2", "Usage error, invalid/incomplete shard input, or shard mismatch."),
     ),
+    "merge-cut-coverage": (
+        ("0", "Summary written."),
+        ("1", "--require-complete and a merged rotation has cells that were not judged."),
+        ("2", "Usage error, unreadable input, or an input that is not a rotated audit report or cut-coverage summary."),
+    ),
     "corpus": (
         ("0", "Subcommand succeeded."),
         ("1", "Guarded publication, merge, or supersession refused (see subcommand --help)."),

@@ -1716,14 +1716,16 @@ mram_torn_word_choices = _parse_mram_torn_word_choices(
 )
 
 
-def _parse_torn_word_point_modes(text):
-    if not str(text or '').strip():
-        return {}
-    try:
-        decoded = base64.b64decode(str(text).strip()).decode('utf-8')
-        payload = json.loads(decoded)
-    except Exception as exc:
-        raise Exception('torn_word_point_modes_b64 is malformed: {}'.format(exc))
+def _parse_torn_word_point_modes(text, payload=None):
+    """Decode the per-cut mode map; ``payload`` is a map already decoded from a file."""
+    if payload is None:
+        if not str(text or '').strip():
+            return {}
+        try:
+            decoded = base64.b64decode(str(text).strip()).decode('utf-8')
+            payload = json.loads(decoded)
+        except Exception as exc:
+            raise Exception('torn_word_point_modes_b64 is malformed: {}'.format(exc))
     if not isinstance(payload, dict):
         raise Exception('torn_word_point_modes_b64 must decode to a mapping')
     parsed = {}
@@ -3041,6 +3043,16 @@ def _load_runtime_json_payload(b64_variable, file_variable, label, expected_type
         raise RuntimeError('{} configuration must be {}'.format(label, expected_label))
     return payload
 
+
+if get_optional_var('torn_word_point_modes_file', '').strip():
+    # A map too large for the command line arrives in a verified file.
+    torn_word_point_modes = _parse_torn_word_point_modes(
+        '',
+        payload=_load_runtime_json_payload(
+            'torn_word_point_modes_b64', 'torn_word_point_modes_file',
+            'torn-word point modes'
+        ),
+    )
 
 phase2_state_search = _load_runtime_json_payload(
     'phase2_state_search_b64', 'phase2_state_search_file', 'phase2 state search'
@@ -39716,6 +39728,23 @@ def _execute_main_dispatch():
             and vbat_present_config is None
         )
 
+        if (
+            not use_trace_replay
+            and get_optional_var('require_trace_replay', 'false').strip().lower() == 'true'
+        ):
+            # A rotated run is credited for the calibrated operations, which
+            # only a cut state rebuilt from the calibration trace is known to
+            # follow. Refuse before any fault point runs.
+            raise RuntimeError(
+                'cut rotation requires every cut state to be rebuilt from the '
+                'calibration trace, and this run would execute its cuts live '
+                '(backend kind {}, evaluation mode {}, calibration trace {})'.format(
+                    backend['kind'],
+                    evaluation_mode,
+                    'present' if trace_source_exists else 'missing',
+                )
+            )
+
         if use_trace_replay:
             run_fn = run_trace_replay_fault
             if (trace_file_bin_path and _os.path.exists(trace_file_bin_path)
@@ -40065,9 +40094,20 @@ def _apply_audit_session_request(cmd, req):
             )
             or {}
         )
-    if 'torn_word_point_modes_b64' in _SESSION_VAR_OVERRIDES:
+    if 'torn_word_point_modes_file' in _SESSION_VAR_OVERRIDES and 'torn_word_point_modes_b64' not in _SESSION_VAR_OVERRIDES:
+        _SESSION_VAR_OVERRIDES['torn_word_point_modes_b64'] = ''
+    elif 'torn_word_point_modes_b64' in _SESSION_VAR_OVERRIDES and 'torn_word_point_modes_file' not in _SESSION_VAR_OVERRIDES:
+        _SESSION_VAR_OVERRIDES['torn_word_point_modes_file'] = ''
+    if 'torn_word_point_modes_b64' in _SESSION_VAR_OVERRIDES or 'torn_word_point_modes_file' in _SESSION_VAR_OVERRIDES:
         torn_word_point_modes = _parse_torn_word_point_modes(
-            get_optional_var('torn_word_point_modes_b64', '')
+            '',
+            payload=(
+                _load_runtime_json_payload(
+                    'torn_word_point_modes_b64', 'torn_word_point_modes_file',
+                    'torn-word point modes'
+                )
+                or {}
+            ),
         )
     if 'trace_replay_cross_check_every' in _SESSION_VAR_OVERRIDES:
         trace_replay_cross_check_every = get_optional_int_var(
