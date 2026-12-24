@@ -710,6 +710,51 @@ with `auto`; only retained subranges are removed from them. A profile that uses
 only an explicit list keeps the previous clearing, reporting, and
 Robot-variable behavior.
 
+A volatile range resets to zero. Memory that stands in for registers whose
+hardware reset value is not zero can name what a reset leaves instead:
+
+```yaml
+memory:
+  sram: { start: 0x20000000, end: 0x20020000 }
+  volatile_regions:
+    - auto
+    - { name: status_latches, base: 0x21000000, size: 0x40, fill: 0xFF }
+    - { name: config_shadow, base: 0x21000100, size: 0x40, fill_file: fixtures/config_shadow_reset.bin }
+```
+
+`fill` is one byte written across the region. `fill_file` is a file whose
+bytes are written from the region base; it holds at least one byte and at most
+the region size, and never more than 4096 bytes. Bytes past the end of the file
+take `fill`. The path resolves like the profile's other input files. A region
+with a fill must lie outside `memory.sram`, which always resets to zero. Both
+keys default to the zero fill, and both apply wherever the region is cleared: the
+power-on reset that starts a point, the reset after a cut, and every follow-up
+boot cycle. With `auto`, an explicit entry is how a discovered range gets a
+fill: the entry stays authoritative over its bytes and discovery adds only the
+rest of the mapping, zero-filled. A piece left after subtracting a retained
+range keeps the fill of the bytes it covers, also a piece that lies past the
+end of a short image. `resolved_volatile_regions` records `fill` on every
+region and piece that states reset contents and `fill_data` (the file's bytes
+in hex) where an image reaches it; a standalone reproducer bundle writes the
+same contents and applies the same rule to `retained_regions` bytes (kept
+across a warm reset, their own fill after the power-loss cut), and
+`scripts/reset_domain.py` emits the fill for its reset include.
+
+A region that sets `fill` or `fill_file` states its reset contents for every
+byte it covers, also when the fill is an explicit `0` and also for the bytes
+after a short image; a region that omits both keeps the zero clear and the
+judgment it always had. A profile is refused when such a region covers
+`success_criteria.marker_address` (or a phase's marker) in whole or in part
+and every marker byte it writes equals the corresponding byte of
+`marker_value`, because the reset alone could then satisfy the marker. For a
+marker that such a region overlaps, the runtime also reads the marker after
+every reset of a fault point, once the retained bytes are back in place. A
+match on any of those resets is recorded in
+`signals.recovery_marker_written_by_reset` (`reset_kind` names the reset) and
+makes the row inconclusive, whatever a later reset leaves. A marker that
+cannot be read after one of those resets makes the row inconclusive in the
+same way (`recovery_marker_clear_unverified`).
+
 At the first recovery boundary for each point, tardigrade verifies that clearing
 removed any preexisting matching value from a marker inside one of these
 volatile ranges. If the value still matches after the clear, the point is
@@ -6880,6 +6925,8 @@ Renode emulation clock settings.
 | `base` | int (address) | required | always | Base address of the volatile region. |
 | `size` | int (bytes) | required | always | Size of the volatile region in bytes. |
 | `name` | string | none | always | Optional label for the region. |
+| `fill` | int (0..255) | `0` | always | Byte written across the region before a recovery or follow-up boot, in place of zero. |
+| `fill_file` | string (path) | none | always | File whose bytes are written from the region base before a recovery or follow-up boot; at most the region size and 4096 bytes. Bytes past the file take `fill`. |
 
 ### `memory.retained_regions[]`
 

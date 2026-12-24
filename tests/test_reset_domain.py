@@ -218,3 +218,19 @@ def test_reset_setup_refuses_persistent_slot(tmp_path):
 
     with pytest.raises(ProfileError, match="persistent slot"):
         reset_setup(profile)
+
+
+def test_reset_setup_gives_volatile_regions_their_reset_fill(tmp_path):
+    (tmp_path / "regs.bin").write_bytes(bytes([0x01, 0x01, 0x80]))
+    profile = profile_with(tmp_path, """  volatile_regions:
+    - {base: 0x21000000, size: 8, fill: 0xff, fill_file: regs.bin}
+    - {base: 0x22000000, size: 4}""")
+    from reset_domain import reset_setup
+
+    assert reset_setup(profile).splitlines()[3:] == [
+        "powerDomain AddRetainedRegion 0x20000000 0x2000 0x0",
+        "powerDomain AddRetainedRegion 0x21000000 0x2 0x1",
+        "powerDomain AddRetainedRegion 0x21000002 0x1 0x80",
+        "powerDomain AddRetainedRegion 0x21000003 0x5 0xff",
+        "powerDomain AddRetainedRegion 0x22000000 0x4 0x0",
+    ]

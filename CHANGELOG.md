@@ -13,6 +13,23 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- `fill` and `fill_file` on `memory.volatile_regions[]` entries
+  (`scripts/profile_loader.py`, `scripts/run_runtime_fault_sweep.py`,
+  `scripts/export_repro.py`, `scripts/reset_domain.py`). A volatile region is
+  cleared to zero before the power-on reset of a point, the reset after a cut
+  and every follow-up boot; `fill` names one byte to write instead, and
+  `fill_file` a file whose bytes are written from the region base (1 byte up
+  to the region size, at most 4096 bytes), the remaining bytes taking `fill`.
+  Both default to the zero fill. An explicit entry keeps its fill when it is
+  mixed with `auto` or split around a retained range,
+  `resolved_volatile_regions` records `fill` on every region and piece that
+  states reset contents (an explicit zero and the bytes after a short image
+  included) and `fill_data` where an image reaches it, and reproducer bundles
+  and the reset-domain include write the same contents. A profile is refused when a filled region writes bytes of
+  a success marker's expected value, a fault point in which any reset left
+  the marker matched is reported as inconclusive
+  (`recovery_marker_written_by_reset`), and a bundle keeps `retained_regions`
+  bytes across a warm reset and writes their fill after the power-loss cut.
 - `failed_search_bound` shard delta status and `--allow-bounded-search` on
   `tardigrade corpus merge` and `tardigrade corpus publish-shard`
   (`scripts/audit_bootloader.py`, `scripts/chain_corpus.py`,

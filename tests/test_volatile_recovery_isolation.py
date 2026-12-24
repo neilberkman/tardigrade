@@ -851,3 +851,651 @@ def test_batched_phase1_cut_matches_single_cut_after_ram_populating_recovery(
     isolated = run_cuts([1])
     assert batched[1] == isolated[1]
     assert batched[1][0][:4] == b"\x00\x00\x00\x00"
+
+
+def _fill_profile(tmp_path, fields, *, strict=False):
+    base = FIXTURE / "profile.yaml"
+    text = base.read_text().replace("memory:\n", "memory:\n" + fields + "\n")
+    path = tmp_path / "profile.yaml"
+    path.write_text(text)
+    return load_profile(path, strict=strict)
+
+
+def _decoded_volatile_payload(profile):
+    variables = dict(item.split(":", 1) for item in profile.robot_vars(ROOT))
+    return json.loads(base64.b64decode(variables["VOLATILE_REGIONS_B64"]))
+
+
+def _decode_runtime_volatile_regions(payload):
+    """Run the runtime's own decoding of the volatile-region Robot variable."""
+    source = RUNTIME.read_text(encoding="utf-8")
+    start = source.index("volatile_regions_b64 = get_optional_var(")
+    end = source.index("retained_regions = []", start)
+    namespace = {
+        "base64": base64,
+        "binascii": __import__("binascii"),
+        "json": json,
+        "get_optional_var": lambda _name, _default="": base64.b64encode(
+            json.dumps(payload).encode("utf-8")
+        ).decode("ascii"),
+        "volatile_regions": [],
+    }
+    exec(compile(source[start:end], str(RUNTIME), "exec"), namespace)
+    return namespace["volatile_regions"]
+
+
+def _clear_with_fill(monkeypatch, regions, retained=(), reset_kind="power_loss"):
+    class _Array:
+        @staticmethod
+        def CreateInstance(_byte_type, size):
+            return bytearray(size)
+
+    monkeypatch.setitem(
+        sys.modules, "System", SimpleNamespace(Array=_Array, Byte=object())
+    )
+    memory: dict[int, int] = {}
+
+    def write_bytes(data, address):
+        memory.update((address + i, value) for i, value in enumerate(bytes(data)))
+
+    namespace = {
+        "bus": SimpleNamespace(
+            WriteBytes=write_bytes,
+            ReadBytes=lambda address, size: bytes(
+                memory.get(address + i, 0x77) for i in range(size)
+            ),
+        ),
+        "fmt_u32": lambda value: "0x{:08X}".format(value),
+        "log": lambda message: None,
+        "to_py_bytes": bytes,
+        "volatile_regions": regions,
+        "retained_regions": list(retained),
+        "_current_boot_reset_kind": reset_kind,
+    }
+    _load_runtime_functions(("_clear_volatile_memory",), namespace)[
+        "_clear_volatile_memory"
+    ]()
+    return memory
+
+
+def test_volatile_region_fill_byte_replaces_zero_on_clear(tmp_path, monkeypatch):
+    profile = _fill_profile(
+        tmp_path,
+        """  volatile_regions:
+    - {name: status_regs, base: 0x21000000, size: 12, fill: 0xFF}
+    - {name: plain, base: 0x22000000, size: 8}""",
+    )
+    payload = _decoded_volatile_payload(profile)
+    assert payload == [
+        {"name": "status_regs", "base": 0x21000000, "size": 12, "fill": 0xFF},
+        {"name": "plain", "base": 0x22000000, "size": 8},
+    ]
+
+    memory = _clear_with_fill(monkeypatch, _decode_runtime_volatile_regions(payload))
+
+    assert [memory[0x21000000 + i] for i in range(12)] == [0xFF] * 12
+    assert [memory[0x22000000 + i] for i in range(8)] == [0] * 8
+
+
+def test_volatile_region_fill_file_writes_image_then_fill(tmp_path, monkeypatch):
+    image = bytes([0x10, 0x00, 0xA5, 0x5A, 0x01])
+    (tmp_path / "reset_image.bin").write_bytes(image)
+    profile = _fill_profile(
+        tmp_path,
+        """  volatile_regions:
+    - {name: regs, base: 0x21000000, size: 8, fill: 0xEE, fill_file: reset_image.bin}""",
+    )
+    payload = _decoded_volatile_payload(profile)
+    assert payload == [
+        {
+            "name": "regs",
+            "base": 0x21000000,
+            "size": 8,
+            "fill": 0xEE,
+            "fill_data": image.hex(),
+        }
+    ]
+
+    memory = _clear_with_fill(monkeypatch, _decode_runtime_volatile_regions(payload))
+
+    assert bytes(memory[0x21000000 + i] for i in range(8)) == image + b"\xEE" * 3
+
+
+def test_volatile_region_without_fill_keeps_previous_payload_and_zero(tmp_path, monkeypatch):
+    profile = _fill_profile(
+        tmp_path,
+        """  volatile_regions:
+    - {name: second_bank, base: 0x21000000, size: 16}""",
+    )
+    payload = _decoded_volatile_payload(profile)
+    assert payload == [{"name": "second_bank", "base": 0x21000000, "size": 16}]
+    regions = _decode_runtime_volatile_regions(payload)
+    assert regions == [
+        {"name": "second_bank", "base": 0x21000000, "size": 16, "source": "explicit"}
+    ]
+    memory = _clear_with_fill(monkeypatch, regions)
+    assert [memory[0x21000000 + i] for i in range(16)] == [0] * 16
+
+
+def test_volatile_fill_survives_auto_resolution_split_by_retained_bytes(monkeypatch):
+    declared = [
+        {
+            "name": "regs",
+            "base": 0x21000000,
+            "size": 8,
+            "source": "explicit",
+            "fill": 0x11,
+            "fill_data": "a0a1a2a3a4a5",
+        }
+    ]
+    retained = [{"name": "keep", "base": 0x21000002, "size": 2, "fill": 0}]
+    functions = _load_runtime_functions(
+        (
+            "_subtract_address_ranges",
+            "_bootloader_elf_load_regions",
+            "_same_peripheral",
+            "_persistent_mapped_memory_objects",
+            "_resolve_auto_volatile_regions",
+            "_volatile_regions_report",
+        ),
+        {"struct": __import__("struct")},
+    )
+    resolved = functions["_resolve_auto_volatile_regions"](
+        declared,
+        retained,
+        FIXTURE / "firmware.elf",
+        {"data": SimpleNamespace(), "bus_base": 0x10000000, "bus_size": 0x2000},
+        discovered_regions=[],
+    )
+    assert resolved == [
+        {
+            "name": "regs@0x21000000",
+            "base": 0x21000000,
+            "size": 2,
+            "source": "explicit",
+            "fill": 0x11,
+            "fill_data": "a0a1",
+        },
+        {
+            "name": "regs@0x21000004",
+            "base": 0x21000004,
+            "size": 4,
+            "source": "explicit",
+            "fill": 0x11,
+            "fill_data": "a4a5",
+        },
+    ]
+    functions["_volatile_regions_report"].__globals__["volatile_regions"] = resolved
+    assert functions["_volatile_regions_report"]() == resolved
+
+    memory = _clear_with_fill(
+        monkeypatch, resolved, retained=retained, reset_kind="warm"
+    )
+    # Retained bytes are read back and rewritten on a warm reset (0x77 here).
+    assert bytes(memory[0x21000000 + i] for i in range(8)) == bytes(
+        [0xA0, 0xA1, 0x77, 0x77, 0xA4, 0xA5, 0x11, 0x11]
+    )
+
+
+@pytest.mark.parametrize(
+    "fields, message",
+    [
+        ("  volatile_regions: [{base: 0x21000000, size: 4, fill: 256}]", "fill"),
+        ("  volatile_regions: [{base: 0x21000000, size: 4, fill: true}]", "fill"),
+        ("  volatile_regions: [{base: 0x21000000, size: 4, fill_file: ''}]", "fill_file"),
+        ("  volatile_regions: [{base: 0x21000000, size: 4, fill_bytes: [1]}]", "unknown"),
+        (
+            "  volatile_regions: [{name: latch, base: 0x20001000, size: 4, fill: 1}]",
+            "latch sets a reset fill but overlaps memory.sram",
+        ),
+    ],
+)
+def test_invalid_volatile_region_fill_is_refused(tmp_path, fields, message):
+    with pytest.raises(ProfileError, match=message):
+        _fill_profile(tmp_path, fields)
+
+
+def test_volatile_fill_file_must_exist_and_fit_the_region(tmp_path):
+    missing = _fill_profile(
+        tmp_path,
+        "  volatile_regions: [{base: 0x21000000, size: 4, fill_file: absent.bin}]",
+    )
+    with pytest.raises(ProfileError, match="fill_file"):
+        missing.robot_vars(ROOT)
+
+    (tmp_path / "big.bin").write_bytes(bytes(5))
+    oversized = _fill_profile(
+        tmp_path,
+        "  volatile_regions: [{base: 0x21000000, size: 4, fill_file: big.bin}]",
+    )
+    with pytest.raises(ProfileError, match=r"expected 1\.\.4"):
+        oversized.robot_vars(ROOT)
+
+    (tmp_path / "empty.bin").write_bytes(b"")
+    empty = _fill_profile(
+        tmp_path,
+        "  volatile_regions: [{base: 0x21000000, size: 4, fill_file: empty.bin}]",
+    )
+    with pytest.raises(ProfileError, match=r"expected 1\.\.4"):
+        empty.robot_vars(ROOT)
+
+
+def test_strict_profile_refuses_fill_file_outside_the_checkout(tmp_path):
+    with pytest.raises(ProfileError, match="relative path"):
+        _fill_profile(
+            tmp_path,
+            "  volatile_regions: [{base: 0x21000000, size: 4, fill_file: ../x.bin}]",
+            strict=True,
+        )
+
+
+def _marker_fill_profile(tmp_path, region, files=()):
+    for name, data in files:
+        (tmp_path / name).write_bytes(data)
+    text = (FIXTURE / "profile.yaml").read_text()
+    text = text.replace("memory:\n", "memory:\n  volatile_regions:\n    - " + region + "\n")
+    assert "marker_address: 0x20000100" in text and "marker_value: 0x5A1ECA1B" in text
+    text = text.replace("marker_address: 0x20000100", "marker_address: 0x20010004")
+    path = tmp_path / "profile.yaml"
+    path.write_text(text)
+    return load_profile(path)
+
+
+@pytest.mark.parametrize(
+    ("region", "files"),
+    [
+        # Image bytes alone spell the marker value at its address.
+        (
+            "{name: latch, base: 0x20010000, size: 16, fill_file: reset.bin}",
+            [("reset.bin", bytes(4) + bytes.fromhex("1BCA1E5A"))],
+        ),
+        # The image ends inside the marker; the fill byte supplies the rest.
+        (
+            "{name: latch, base: 0x20010000, size: 16, fill: 0x5A, fill_file: reset.bin}",
+            [("reset.bin", bytes(4) + bytes.fromhex("1BCA1E"))],
+        ),
+    ],
+)
+def test_reset_contents_equal_to_the_success_marker_are_refused(tmp_path, region, files):
+    profile = _marker_fill_profile(tmp_path, region, files)
+    with pytest.raises(ProfileError, match="a reset alone would satisfy the marker"):
+        profile.robot_vars(ROOT)
+
+
+def test_reset_fill_byte_equal_to_every_marker_byte_is_refused(tmp_path):
+    text = (FIXTURE / "profile.yaml").read_text()
+    text = text.replace(
+        "memory:\n",
+        "memory:\n  volatile_regions:\n"
+        "    - {name: latch, base: 0x20010000, size: 4, fill: 0xFF}\n",
+    )
+    text = text.replace("marker_address: 0x20000100", "marker_address: 0x20010000")
+    text = text.replace("marker_value: 0x5A1ECA1B", "marker_value: 0xFFFFFFFF")
+    path = tmp_path / "profile.yaml"
+    path.write_text(text)
+    with pytest.raises(ProfileError, match="a reset alone would satisfy the marker"):
+        load_profile(path).robot_vars(ROOT)
+
+
+def test_reset_contents_that_differ_from_the_success_marker_load(tmp_path):
+    profile = _marker_fill_profile(
+        tmp_path,
+        "{name: latch, base: 0x20010000, size: 16, fill: 0x5A, fill_file: reset.bin}",
+        [("reset.bin", bytes(4) + bytes.fromhex("1BCA1F"))],
+    )
+    assert any(
+        item.startswith("VOLATILE_REGIONS_B64:") for item in profile.robot_vars(ROOT)
+    )
+
+
+def _marker_reset_rig(monkeypatch, regions, marker_address, marker_value, retained=()):
+    """The runtime's reset and marker functions on a byte-addressed bus."""
+
+    class _Array:
+        @staticmethod
+        def CreateInstance(_byte_type, size):
+            return bytearray(size)
+
+    monkeypatch.setitem(sys.modules, "System", SimpleNamespace(Array=_Array, Byte=object()))
+    memory: dict[int, int] = {}
+    failing_word_reads = []
+
+    def read_word(address):
+        if failing_word_reads:
+            raise RuntimeError(failing_word_reads.pop())
+        return int.from_bytes(bytes(memory.get(address + i, 0) for i in range(4)), "little")
+
+    bus = SimpleNamespace(
+        WriteBytes=lambda data, address: memory.update(
+            (address + i, value) for i, value in enumerate(bytes(data))
+        ),
+        ReadBytes=lambda address, size: bytes(memory.get(address + i, 0) for i in range(size)),
+        ReadDoubleWord=read_word,
+    )
+    namespace = {
+        "_recovery_marker_precondition": None,
+        "_recovery_marker_reset_evidence": None,
+        "as_int": int,
+        "bus": bus,
+        "fmt_u32": lambda value: "0x{:08X}".format(value),
+        "log": lambda message: None,
+        "to_py_bytes": bytes,
+        "success_marker_addr": marker_address,
+        "success_marker_value": marker_value,
+        "volatile_regions": regions,
+        "retained_regions": list(retained),
+        "_current_boot_reset_kind": "power_loss",
+    }
+    functions = _load_runtime_functions(
+        (
+            "_clear_volatile_memory",
+            "_capture_recovery_marker_precondition",
+            "_verify_recovery_marker_cleared",
+            "_note_recovery_marker_after_reset",
+            "_apply_recovery_marker_precondition",
+        ),
+        namespace,
+    )
+
+    def reset(kind):
+        namespace["_current_boot_reset_kind"] = kind
+        functions["_capture_recovery_marker_precondition"]()
+        functions["_clear_volatile_memory"]()
+        functions["_verify_recovery_marker_cleared"]()
+
+    def judge():
+        signals = {"marker_ok": True}
+        outcome, _fault_class, fields = functions["_apply_recovery_marker_precondition"](
+            signals, "success", "recoverable", True
+        )
+        return outcome, fields.get("error_kind"), signals
+
+    def write_word(address, value):
+        bus.WriteBytes(value.to_bytes(4, "little"), address)
+
+    return SimpleNamespace(
+        reset=reset, judge=judge, write_word=write_word, bus=bus,
+        fail_next_word_read=lambda: failing_word_reads.append("bus read failed"),
+    )
+
+
+def test_reset_that_writes_the_marker_makes_the_point_inconclusive(monkeypatch):
+    marker_address = 0x20010000
+    rig = _marker_reset_rig(
+        monkeypatch,
+        _decode_runtime_volatile_regions(
+            [{"name": "latch", "base": marker_address, "size": 4, "fill": 0xFF}]
+        ),
+        marker_address,
+        0xFFFFFFFF,
+    )
+    rig.write_word(marker_address, 0)
+
+    rig.reset("power_loss")
+
+    outcome, error_kind, signals = rig.judge()
+    assert (outcome, error_kind) == ("infra_error", "recovery_marker_written_by_reset")
+    assert signals["recovery_marker_written_by_reset"] == {
+        "address": "0x20010000",
+        "expected": "0xFFFFFFFF",
+        "actual_after_reset": "0xFFFFFFFF",
+        "reset_kind": "power_loss",
+    }
+
+
+def test_reset_fill_over_part_of_the_marker_is_caught(tmp_path, monkeypatch):
+    # The filled region covers the low two bytes; the rest read zero.
+    for regions in (
+        "    - {name: latch, base: 0x20010000, size: 2, fill: 0xFF}\n",
+        "    - auto\n    - {name: latch, base: 0x20010000, size: 2, fill: 0xFF}\n",
+    ):
+        text = (FIXTURE / "profile.yaml").read_text()
+        text = text.replace("memory:\n", "memory:\n  volatile_regions:\n" + regions)
+        text = text.replace("marker_address: 0x20000100", "marker_address: 0x20010000")
+        text = text.replace("marker_value: 0x5A1ECA1B", "marker_value: 0x0000FFFF")
+        path = tmp_path / "profile.yaml"
+        path.write_text(text)
+        with pytest.raises(ProfileError, match="write 2 byte.s. of success_criteria.marker_value"):
+            load_profile(path).robot_vars(ROOT)
+
+    marker_address = 0x20010000
+    rig = _marker_reset_rig(
+        monkeypatch,
+        _decode_runtime_volatile_regions(
+            [{"name": "latch", "base": marker_address, "size": 2, "fill": 0xFF}]
+        ),
+        marker_address,
+        0x0000FFFF,
+    )
+    rig.write_word(marker_address, 0)
+    rig.reset("power_loss")
+    assert rig.judge()[:2] == ("infra_error", "recovery_marker_written_by_reset")
+
+
+def test_warm_reset_that_completes_the_marker_from_retained_bytes_is_kept(monkeypatch):
+    marker_address = 0x20010000
+    rig = _marker_reset_rig(
+        monkeypatch,
+        _decode_runtime_volatile_regions(
+            [{"name": "latch", "base": marker_address, "size": 4, "fill": 0xFF}]
+        ),
+        marker_address,
+        0x7777FFFF,
+        retained=[{"name": "kept", "base": marker_address + 2, "size": 2, "fill": 0x44}],
+    )
+
+    # The reset after the cut fills the retained bytes: no match yet.
+    rig.reset("power_loss")
+    assert int(rig.bus.ReadDoubleWord(marker_address)) == 0x4444FFFF
+    assert rig.judge()[:2] == ("success", None)
+
+    # Firmware leaves 0x7777 in the retained bytes and never writes the rest;
+    # the warm reset alone then completes the expected word.
+    rig.write_word(marker_address, 0x77770000)
+    rig.reset("warm")
+    assert int(rig.bus.ReadDoubleWord(marker_address)) == 0x7777FFFF
+    outcome, error_kind, signals = rig.judge()
+    assert (outcome, error_kind) == ("infra_error", "recovery_marker_written_by_reset")
+    assert signals["recovery_marker_written_by_reset"]["reset_kind"] == "warm"
+
+    # A later reset that does not produce the value leaves the record standing.
+    rig.write_word(marker_address, 0)
+    rig.reset("power_loss")
+    assert rig.judge()[:2] == ("infra_error", "recovery_marker_written_by_reset")
+
+
+def test_reset_of_an_unfilled_region_is_judged_as_before(monkeypatch):
+    marker_address = 0x20000100
+    rig = _marker_reset_rig(
+        monkeypatch,
+        [{"name": "sram", "base": 0x20000000, "size": 0x1000}],
+        marker_address,
+        0x5A1ECA1B,
+    )
+    rig.write_word(marker_address, 0)
+    rig.reset("power_loss")
+    assert rig.judge() == ("success", None, {"marker_ok": True})
+
+
+def _zero_fill_profile(tmp_path, region, marker_value):
+    text = (FIXTURE / "profile.yaml").read_text()
+    text = text.replace("memory:\n", "memory:\n  volatile_regions:\n    - " + region + "\n")
+    text = text.replace("marker_address: 0x20000100", "marker_address: 0x20010000")
+    text = text.replace("marker_value: 0x5A1ECA1B", "marker_value: " + marker_value)
+    path = tmp_path / "profile.yaml"
+    path.write_text(text)
+    return load_profile(path)
+
+
+def test_explicit_zero_fill_states_reset_contents_and_an_omitted_key_does_not(
+    tmp_path, monkeypatch
+):
+    marker_address = 0x20010000
+    retained = [{"name": "kept", "base": marker_address + 2, "size": 2, "fill": 0x44}]
+
+    # Four zero bytes written over a marker whose value is zero.
+    with pytest.raises(ProfileError, match="a reset alone would satisfy the marker"):
+        _zero_fill_profile(
+            tmp_path, "{name: latch, base: 0x20010000, size: 4, fill: 0}", "0x00000000"
+        ).robot_vars(ROOT)
+
+    # The zero bytes the region writes are bytes of this marker value too.
+    with pytest.raises(ProfileError, match="write 2 byte.s. of success_criteria.marker_value"):
+        _zero_fill_profile(
+            tmp_path, "{name: latch, base: 0x20010000, size: 2, fill: 0}", "0x77770000"
+        ).robot_vars(ROOT)
+
+    explicit = _decoded_volatile_payload(
+        _zero_fill_profile(
+            tmp_path, "{name: latch, base: 0x20010000, size: 2, fill: 0}", "0x5A1ECA1B"
+        )
+    )
+    omitted = _decoded_volatile_payload(
+        _zero_fill_profile(tmp_path, "{name: latch, base: 0x20010000, size: 2}", "0x77770000")
+    )
+    assert explicit == [{"name": "latch", "base": marker_address, "size": 2, "fill": 0}]
+    assert omitted == [{"name": "latch", "base": marker_address, "size": 2}]
+
+    def warm_reset_outcome(payload):
+        rig = _marker_reset_rig(
+            monkeypatch,
+            _decode_runtime_volatile_regions(payload),
+            marker_address,
+            0x77770000,
+            retained=retained,
+        )
+        rig.reset("power_loss")
+        assert int(rig.bus.ReadDoubleWord(marker_address)) == 0x44440000
+        assert rig.judge()[:2] == ("success", None)
+        # Firmware leaves 0x7777 in the retained bytes and other data below;
+        # the warm reset alone then produces the expected word.
+        rig.write_word(marker_address, 0x77771234)
+        rig.reset("warm")
+        assert int(rig.bus.ReadDoubleWord(marker_address)) == 0x77770000
+        return rig.judge()[:2]
+
+    wide = [{"name": "latch", "base": marker_address, "size": 4, "fill": 0}]
+    assert warm_reset_outcome(wide) == ("infra_error", "recovery_marker_written_by_reset")
+    # A region that states no reset contents keeps the judgment it always had.
+    assert warm_reset_outcome([{"name": "latch", "base": marker_address, "size": 4}]) == (
+        "success", None,
+    )
+
+
+def _short_image_profile(tmp_path, latch_fields):
+    (tmp_path / "image.bin").write_bytes(bytes([1, 0, 0, 0]))
+    text = (FIXTURE / "profile.yaml").read_text()
+    text = text.replace(
+        "memory:\n",
+        "memory:\n"
+        "  volatile_regions:\n"
+        "    - auto\n"
+        "    - {name: latch, base: 0x20010000, size: 12" + latch_fields + "}\n"
+        "  retained_regions:\n"
+        "    - {name: pre, base: 0x20010004, size: 4, fill: 0}\n"
+        "    - {name: kept, base: 0x2001000A, size: 2, fill: 0x44}\n",
+    )
+    text = text.replace("marker_address: 0x20000100", "marker_address: 0x20010008")
+    text = text.replace("marker_value: 0x5A1ECA1B", "marker_value: 0x77770000")
+    path = tmp_path / "profile.yaml"
+    path.write_text(text)
+    return load_profile(path)
+
+
+@pytest.mark.parametrize(
+    ("latch_fields", "expected"),
+    [
+        (", fill: 0, fill_file: image.bin", ("infra_error", "recovery_marker_written_by_reset")),
+        (", fill_file: image.bin", ("infra_error", "recovery_marker_written_by_reset")),
+        # A region that states no reset contents keeps the judgment it had.
+        ("", ("success", None)),
+    ],
+)
+def test_short_reset_image_keeps_its_marker_check_on_the_zero_tail_under_auto_discovery(
+    tmp_path, monkeypatch, latch_fields, expected
+):
+    # The image covers the first four bytes of the region. Retained ranges
+    # split the rest, and the marker starts in a piece the image does not
+    # reach: its low half resets to zero, its high half is retained.
+    marker_address = 0x20010008
+    profile = _short_image_profile(tmp_path, latch_fields)
+    variables = dict(item.split(":", 1) for item in profile.robot_vars(ROOT))
+    assert variables["VOLATILE_REGIONS_AUTO"] == "true"
+    retained = json.loads(base64.b64decode(variables["RETAINED_REGIONS_B64"]))
+    declared = _decode_runtime_volatile_regions(_decoded_volatile_payload(profile))
+
+    functions = _load_runtime_functions(
+        (
+            "_subtract_address_ranges",
+            "_bootloader_elf_load_regions",
+            "_same_peripheral",
+            "_persistent_mapped_memory_objects",
+            "_resolve_auto_volatile_regions",
+            "_volatile_regions_report",
+        ),
+        {"struct": __import__("struct")},
+    )
+    resolved = functions["_resolve_auto_volatile_regions"](
+        declared,
+        retained,
+        FIXTURE / "firmware.elf",
+        {"data": SimpleNamespace(), "bus_base": 0x10000000, "bus_size": 0x2000},
+        discovered_regions=[
+            {"name": "sram", "base": 0x20000000, "size": 0x2000, "peripheral": object()}
+        ],
+    )
+    latch_pieces = [piece for piece in resolved if piece["name"].startswith("latch")]
+    assert [(piece["base"], piece["size"]) for piece in latch_pieces] == [
+        (0x20010000, 4),
+        (0x20010008, 2),
+    ]
+    rig = _marker_reset_rig(
+        monkeypatch, resolved, marker_address, 0x77770000, retained=retained
+    )
+    rig.reset("power_loss")
+    assert int(rig.bus.ReadDoubleWord(marker_address)) == 0x44440000
+    assert rig.judge()[:2] == ("success", None)
+    # Firmware leaves 0x7777 in the retained half; the warm reset then writes
+    # the zero half and the word reads as the expected value.
+    rig.write_word(marker_address, 0x77771234)
+    rig.reset("warm")
+    assert int(rig.bus.ReadDoubleWord(marker_address)) == 0x77770000
+    assert rig.judge()[:2] == expected
+    # Every piece of a region that states reset contents says so, also the
+    # one past the end of the image; the report rows carry the same.
+    assert ["fill" in piece for piece in latch_pieces] == [bool(latch_fields)] * 2
+    functions["_volatile_regions_report"].__globals__["volatile_regions"] = resolved
+    assert functions["_volatile_regions_report"]() == resolved
+
+
+def test_marker_that_cannot_be_read_after_a_reset_keeps_the_point_inconclusive(monkeypatch):
+    marker_address = 0x20010000
+    rig = _marker_reset_rig(
+        monkeypatch,
+        _decode_runtime_volatile_regions(
+            [{"name": "latch", "base": marker_address, "size": 4, "fill": 0xFF}]
+        ),
+        marker_address,
+        0x7777FFFF,
+        retained=[{"name": "kept", "base": marker_address + 2, "size": 2, "fill": 0x44}],
+    )
+    rig.reset("power_loss")
+    assert rig.judge()[:2] == ("success", None)
+
+    rig.write_word(marker_address, 0x77771234)
+    rig.fail_next_word_read()  # the read that follows the warm reset fails once
+    rig.reset("warm")
+    assert int(rig.bus.ReadDoubleWord(marker_address)) == 0x7777FFFF
+
+    outcome, error_kind, signals = rig.judge()
+    assert (outcome, error_kind) == ("infra_error", "recovery_marker_clear_unverified")
+    assert signals["recovery_marker_written_by_reset"] == {
+        "address": "0x20010000",
+        "expected": "0x7777FFFF",
+        "reset_kind": "warm",
+        "read_error": "bus read failed",
+    }
+    # A later reset that reads back cleanly does not withdraw it.
+    rig.write_word(marker_address, 0)
+    rig.reset("power_loss")
+    assert rig.judge()[:2] == ("infra_error", "recovery_marker_clear_unverified")

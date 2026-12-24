@@ -258,6 +258,8 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
             _f("base", "int (address)", "required", "always", "Base address of the volatile region."),
             _f("size", "int (bytes)", "required", "always", "Size of the volatile region in bytes."),
             _f("name", "string", "none", "always", "Optional label for the region."),
+            _f("fill", "int (0..255)", "`0`", "always", "Byte written across the region before a recovery or follow-up boot, in place of zero."),
+            _f("fill_file", "string (path)", "none", "always", "File whose bytes are written from the region base before a recovery or follow-up boot; at most the region size and 4096 bytes. Bytes past the file take `fill`."),
         ),
     ),
     SectionSpec(

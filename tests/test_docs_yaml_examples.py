@@ -471,6 +471,12 @@ def _collect_paths(data: Dict[str, Any]) -> Set[str]:
         if isinstance(nvs, dict):
             _add(nvs.get("snapshot"))
 
+        mem = prof.get("memory")
+        vol = mem.get("volatile_regions") if isinstance(mem, dict) else None
+        for region in vol if isinstance(vol, list) else []:
+            if isinstance(region, dict):
+                _add(region.get("fill_file"))
+
         res = prof.get("residual_image")
         if isinstance(res, dict):
             _add(res.get("prior_image"))
