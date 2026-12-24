@@ -2703,6 +2703,9 @@ invariant_config:
       fault_record_paths: [crash_log]
       fault_record_patterns:
         crash_log: "^fault:"
+    failed_boots:
+      check_untouched: true
+      paths: [counters]
     control:
       require_initial_cycle_change: true
       cycle_states:
@@ -2809,6 +2812,42 @@ the cycle-0/cycle-1 exception. Pattern keys must also appear in
 clean control. A successful first boot does not activate these exceptions.
 Runner infrastructure failures and timeouts never activate them either.
 
+A row whose final boot is not `success` is not judged by default: the paths
+the control rewrote have no settled value until a boot succeeds.
+`failed_boots: {check_untouched: true}` keeps judging the untouched part of
+the reference on such a row, on every boot cycle it recorded, whatever each
+cycle's outcome. Untouched has the meaning it has on a successful row: a
+tracked leaf whose `before` and `after` references are equal, a `verify_only`
+integrity leaf whose category is `untouched`, and an unexpected leaf that
+`extra_path_categories` does not classify as `rewritten`. The set therefore
+comes from the clean control running the same operation, not from the write
+addresses of the interrupted operation or from a list of memory regions: a
+store may move a record it did not change, which alters bytes but not the
+probed value, and the probe is what maps storage to paths. Each untouched leaf
+must be present and hold its reference value. The exceptions follow each
+boot's own stage and outcome, as on a successful row. A `repeat` rule of `any`
+or `append_only` applies from the first repeat boot and not to the cut boot. A
+`verify_only` leaf must satisfy its predicate, and a `tolerated` value is
+accepted on the cut boot only. A `first_boot_fault.fault_record_paths` leaf
+may take a fault record on a boot that itself failed (not on a boot that
+succeeded, timed out or hit a runner infrastructure failure), and later boots
+may keep that exact value. Rewritten paths, `tolerated_states` and `repeat`
+progression are not evaluated. A follow-up boot that never started because the
+point's budget ran out is not judged. A boot that ran without returning probe
+state is listed in `failed_boots.unobserved_cycles` when another boot of the
+row has a violation, and is an invariant evaluation error when none has. A
+leaf the probe did not return is reported with phase
+`missing`, so the probe has to read these paths from persistent memory instead
+of asking the firmware; `paths` (dotted prefixes or shell-style patterns)
+limits the check to the leaves a failed boot can still expose, and a pattern
+that matches no untouched reference leaf is an invariant evaluation error.
+A cycle record marked `infrastructure_error` is skipped, as is a row marked
+so. Violations use stage `cut` for cycle `0` and `repeat` for later cycles,
+carry `cycle` and `boot_outcome`, take the `untouched` finding code and check
+name, and record the judged cycles and checked paths under
+`details.failed_boots`. The option changes nothing on a row whose final boot
+succeeds.
+
 The optional `control` mapping makes reference construction fail closed.
 `baseline` accepts one phase assertion or a list of assertions for distinct
 update-sequence phases. `clean_state` checks every non-fault setup phase
@@ -2822,7 +2861,8 @@ comparisons remain exact across the full leaf. Fault rows also validate declared
 `baseline` entries, clean-phase `clean_state` entries, and
 `forbidden_reference_paths` against their own `update_sequence.phase_records`
 even when the final recovery boot outcome is not `"success"` (only post-fault
-boot-cycle comparisons are skipped when the final recovery boot fails).
+boot-cycle comparisons are skipped when the final recovery boot fails, and
+`failed_boots.check_untouched` keeps the untouched ones).
 `fault_site` checks an optional
 named phase (including the fault-injection phase) or the top-level control row
 for an allowed outcome and an inclusive address range (`{start, end}` or

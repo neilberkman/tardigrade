@@ -13,6 +13,21 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- `failed_boots` on `invariant_config.reference_state_atomicity`
+  (`scripts/invariants.py`, `scripts/profile_loader.py`). A faulted row whose
+  final boot is not `success` was not judged at all. With
+  `failed_boots: {check_untouched: true}` the invariant judges the untouched
+  part of the reference on every recorded boot cycle of such a row: tracked
+  leaves the clean control left unchanged, `verify_only` integrity leaves
+  categorized `untouched`, and unexpected leaves not classified `rewritten`.
+  A missing leaf is a violation with phase `missing`; optional `paths` limits
+  the check to named leaves. Violations take the `untouched` finding code and
+  check name and record `details.failed_boots`. `repeat` rules apply from the
+  first repeat boot, a fault record is accepted only from a boot that itself
+  failed, a follow-up boot that never started is not judged, and a boot
+  without probe state does not hide a violation on another boot. Rewritten
+  paths are still not judged on such a row, and the default
+  (`check_untouched: false`) keeps the previous skip.
 - `fill` and `fill_file` on `memory.volatile_regions[]` entries
   (`scripts/profile_loader.py`, `scripts/run_runtime_fault_sweep.py`,
   `scripts/export_repro.py`, `scripts/reset_domain.py`). A volatile region is

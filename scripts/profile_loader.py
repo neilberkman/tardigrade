@@ -16163,7 +16163,7 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
             "must_change", "tolerated", "tolerated_states", "ignore",
             "finding_code", "finding_codes", "repeat", "accept", "verify_only",
             "check_names", "extra_path_categories", "first_boot_fault", "control",
-            "forbidden_reference_paths",
+            "forbidden_reference_paths", "failed_boots",
         }
     )
     if unknown:
@@ -16471,6 +16471,39 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                 )
             )
         repeat_modes[path.strip()] = mode
+    failed_boots = raw.get("failed_boots")
+    if failed_boots is not None:
+        failed_context = context + ".failed_boots"
+        if not isinstance(failed_boots, dict):
+            raise ProfileError("{}: expected mapping".format(failed_context))
+        unknown = sorted(
+            str(key) for key in set(failed_boots) - {"check_untouched", "paths"}
+        )
+        if unknown:
+            raise ProfileError(
+                "{}: unknown field(s): {}".format(failed_context, ", ".join(unknown))
+            )
+        if not isinstance(failed_boots.get("check_untouched", False), bool):
+            raise ProfileError(
+                "{}.check_untouched: expected boolean".format(failed_context)
+            )
+        failed_paths = _reference_atomicity_path_list(
+            failed_boots.get("paths"), failed_context + ".paths"
+        )
+        if failed_paths and not failed_boots.get("check_untouched", False):
+            raise ProfileError(
+                "{}.paths: requires check_untouched: true".format(failed_context)
+            )
+        overlap_ignored = sorted(
+            path for path in failed_paths
+            if any(path == item or path.startswith(item + ".") for item in ignored)
+        )
+        if overlap_ignored:
+            raise ProfileError(
+                "{}.paths: path(s) also ignored: {}".format(
+                    failed_context, ", ".join(overlap_ignored)
+                )
+            )
     first_boot_fault = raw.get("first_boot_fault")
     if first_boot_fault is not None:
         first_context = context + ".first_boot_fault"
