@@ -69,6 +69,7 @@ from renode_runner import (  # noqa: E402
 )
 from report_formats import explain_saved_run, saved_run  # noqa: E402
 from report_points import Point, ReportRun, point_cuts, point_label, wire_point  # noqa: E402
+from report_points import reproduction as _row_reproduction  # noqa: E402
 from result_checks import annotate_result_checks  # noqa: E402
 from sweep import (  # noqa: E402
     _cleanup_generated_robot_vars,
@@ -2027,6 +2028,18 @@ def _resolve_debug_target(
                 point_name=selected_pt.name,
                 point_kind=selected_pt.kind,
             )
+            reported = _target_for_reported_reproduction(
+                spec,
+                selected_pt.component,
+                report_data,
+                report_path,
+                profile=profile,
+                elf=elf,
+                canonical_stop=canonical_stop,
+                repo_root=repo_root,
+            )
+            if reported is not None:
+                return reported
             prof_path = _resolve_profile_path(
                 explicit_profile=profile,
                 report_profile_path=report_profile_path,
@@ -2092,6 +2105,18 @@ def _resolve_debug_target(
             point_name=wrapper_name,
             point_kind=wrapper_kind,
         )
+        reported = _target_for_reported_reproduction(
+            spec,
+            wrapper_comp,
+            report_data,
+            report_path,
+            profile=profile,
+            elf=elf,
+            canonical_stop=canonical_stop,
+            repo_root=repo_root,
+        )
+        if reported is not None:
+            return reported
         prof_path = _resolve_profile_path(
             explicit_profile=profile,
             report_profile_path=report_profile_path,
@@ -2236,6 +2261,32 @@ def _resolve_debug_target(
             _validate_stop_at_compatibility(target, canonical_stop)
             return target
 
+    run_obj, all_points = _audit_report_points(
+        report_data, report_path, repo_root, profile=profile, elf=elf
+    )
+    selected_pt = _select_point_from_candidates(
+        all_points, point_selector=point, state_selector=state
+    )
+    return _target_from_report_point(
+        run_obj,
+        selected_pt,
+        report_data,
+        report_path,
+        profile=profile,
+        elf=elf,
+        canonical_stop=canonical_stop,
+        repo_root=repo_root,
+    )
+
+def _audit_report_points(
+    report_data: Any,
+    report_path: Path,
+    repo_root: Path,
+    *,
+    profile: Path | None,
+    elf: Path | None,
+) -> tuple[ReportRun, list[Point]]:
+    """The saved run of an audit report and the points a selector can name."""
     try:
         run_obj: ReportRun = saved_run(
             report_data,
@@ -2269,9 +2320,109 @@ def _resolve_debug_target(
                     selector={"FAULT_AT": "-1"},
                 ),
             )
-    selected_pt = _select_point_from_candidates(
-        all_points, point_selector=point, state_selector=state
+    return run_obj, all_points
+
+
+def _reproduction_identity(spec: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        bool(spec["is_control"]),
+        int(spec["fault_at"]),
+        str(spec["fault_type_code"]),
+        tuple((int(cut_at), str(cut_code)) for cut_at, cut_code in spec["cuts"]),
     )
+
+
+def _report_point_for_reproduction(
+    all_points: list[Point],
+    spec: dict[str, Any],
+    component: str | None,
+) -> Point | None:
+    """The one point of the report whose own reproduction block is ``spec``.
+
+    None when no point carries the block, or more than one does: the block
+    alone then does not say which row's evidence applies.
+    """
+    wanted = _reproduction_identity(spec)
+    matches = []
+    for candidate in all_points:
+        if candidate.component != component or candidate.kind in AUXILIARY_UNSUPPORTED_KINDS:
+            continue
+        # The block a report prints for the point: its selector, or the one
+        # derived from its row.
+        block = candidate.selector
+        if not block and isinstance(candidate.row, dict):
+            block = _row_reproduction(candidate.row)
+        if not isinstance(block, dict):
+            continue
+        try:
+            candidate_spec = _parse_reproduction_dict(
+                block,
+                point_name=candidate.name,
+                point_kind=candidate.kind,
+            )
+        except DebugError:
+            continue
+        if _reproduction_identity(candidate_spec) == wanted:
+            matches.append(candidate)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _target_for_reported_reproduction(
+    spec: dict[str, Any],
+    component: str | None,
+    report_data: Any,
+    report_path: Path | None,
+    *,
+    profile: Path | None,
+    elf: Path | None,
+    canonical_stop: str,
+    repo_root: Path,
+) -> DebugTarget | None:
+    """Resolve a reproduction block against the audit report passed with it.
+
+    A block copied from a report names one of that report's rows. Resolved to
+    the row, the replay and the export read the same evidence as with
+    ``--point``. None when the report is not an audit report or does not hold
+    exactly one row for the block.
+    """
+    if report_path is None or not isinstance(report_data, dict):
+        return None
+    if _is_state_search_checkpoint(report_data):
+        return None
+    if _extract_sarif_points(report_data) or report_data.get("version") == "2.1.0":
+        return None
+    try:
+        run_obj, all_points = _audit_report_points(
+            report_data, report_path, repo_root, profile=profile, elf=elf
+        )
+    except DebugError:
+        return None
+    selected_pt = _report_point_for_reproduction(all_points, spec, component)
+    if selected_pt is None:
+        return None
+    return _target_from_report_point(
+        run_obj,
+        selected_pt,
+        report_data,
+        report_path,
+        profile=profile,
+        elf=elf,
+        canonical_stop=canonical_stop,
+        repo_root=repo_root,
+    )
+
+
+def _target_from_report_point(
+    run_obj: ReportRun,
+    selected_pt: Point,
+    report_data: Any,
+    report_path: Path,
+    *,
+    profile: Path | None,
+    elf: Path | None,
+    canonical_stop: str,
+    repo_root: Path,
+) -> DebugTarget:
     row = selected_pt.row
     if selected_pt.component and isinstance((row.get("per_component") or {}).get(selected_pt.component), dict):
         row = row["per_component"][selected_pt.component]

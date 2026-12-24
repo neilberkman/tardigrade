@@ -1464,3 +1464,652 @@ def test_independent_runtime_boot_trees_clear_local_setup_and_stimulus() -> None
                 and node.func.id == "_begin_tree_fn"
             ]
             assert len(calls) >= 2  # Entry plus clean-update-to-fault transition.
+
+
+# --- delivery modes ----------------------------------------------------------
+
+
+class _DeliveryRig:
+    """A StimulusAPI on recorded hooks, as the runtime installs them."""
+
+    def __init__(self, busy=None, reset_kind="power_on"):
+        self.sent: list[bytes] = []
+        self.hooks: dict[str, object] = {}
+        self.busy = busy
+        kwargs = {}
+        if busy is not None:
+            kwargs["operation_busy_provider"] = lambda: self.busy["value"]
+        self.api = StimulusAPI(
+            peripheral_resolver=lambda _name: self.sent.append,
+            hook_installer=self._install,
+            hook_remover=self._remove,
+            boot_index_provider=lambda: 0,
+            reset_kind_provider=lambda: reset_kind,
+            **kwargs
+        )
+
+    def _install(self, symbol, callback):
+        self.hooks[symbol] = callback
+        return symbol
+
+    def _remove(self, token):
+        self.hooks.pop(token, None)
+
+    def hit(self, symbol):
+        self.hooks[symbol]()
+
+
+def _accept(expected):
+    return lambda response: True if response == expected else None
+
+
+def test_idle_delivery_waits_for_the_previous_response_and_reports_no_modes() -> None:
+    rig = _DeliveryRig()
+    rig.api.queue_frame("uart", b"one", idle_symbol="idle", response_predicate=_accept(b"r1"))
+    rig.api.queue_frame("uart", b"two", idle_symbol="idle", response_predicate=_accept(b"r2"))
+
+    rig.hit("idle")
+    assert rig.sent == [b"one"]
+    assert "idle" not in rig.hooks  # nothing to release until the response
+
+    rig.api.observe_response(b"r1")
+    rig.hit("idle")
+    assert rig.sent == [b"one", b"two"]
+    status = rig.api.status()
+    assert "delivery_modes" not in status
+    assert all("delivery" not in event for event in rig.api.report())
+
+
+def test_back_to_back_frame_follows_without_waiting_for_the_response() -> None:
+    rig = _DeliveryRig()
+    rig.api.queue_frame("uart", b"one", idle_symbol="idle", response_predicate=_accept(b"r1"))
+    rig.api.queue_frame(
+        "uart", b"two", idle_symbol="idle", quiet_gap=5,
+        line_idle=lambda: False, response_predicate=_accept(b"r2"),
+        delivery="back_to_back",
+    )
+    rig.api.queue_frame("uart", b"three", idle_symbol="idle", delivery="back_to_back")
+
+    rig.hit("idle")
+
+    assert rig.sent == [b"one", b"two", b"three"]
+    delivered = [event for event in rig.api.report() if event["status"] == "delivered"]
+    assert [event.get("delivery") for event in delivered] == [
+        None, "back_to_back", "back_to_back",
+    ]
+    status = rig.api.status()
+    assert status["delivery_modes"] == {
+        "idle": 1, "back_to_back": 2, "during_operation": 0,
+    }
+    assert status["pending"] == 2
+    assert rig.api.status("all")["delivery_modes"] == status["delivery_modes"]
+
+
+def test_overlapping_requests_take_one_response_each_in_order() -> None:
+    rig = _DeliveryRig()
+    rig.api.queue_frame("uart", b"one", response_predicate=lambda r: r == b"ok")
+    rig.api.queue_frame(
+        "uart", b"two", response_predicate=lambda r: r == b"ok",
+        delivery="back_to_back",
+    )
+    assert rig.sent == [b"one", b"two"]
+
+    assert rig.api.observe_response(b"ok") == [1]
+    assert rig.api.status()["completed"] == 1
+    assert rig.api.observe_response(b"ok") == [2]
+    assert rig.api.status()["all_completed"] is True
+
+
+def test_during_operation_frame_is_sent_when_the_operation_symbol_is_reached() -> None:
+    rig = _DeliveryRig()
+    rig.api.queue_frame("uart", b"write", idle_symbol="idle", response_predicate=_accept(b"done"))
+    rig.api.queue_frame(
+        "uart", b"read", idle_symbol="idle",
+        delivery="during_operation", operation_symbol="nvm_program",
+        after_operations=1,
+    )
+    # The operation hook is armed only once the frame before it has been sent.
+    assert "nvm_program" not in rig.hooks
+
+    rig.hit("idle")
+    assert rig.sent == [b"write"]
+    assert "nvm_program" in rig.hooks
+
+    rig.hit("nvm_program")  # let pass (after_operations=1)
+    assert rig.sent == [b"write"]
+    rig.hit("nvm_program")
+    assert rig.sent == [b"write", b"read"]
+    assert "nvm_program" not in rig.hooks
+
+    event = [e for e in rig.api.report() if e["status"] == "delivered"][-1]
+    assert event["delivery"] == "during_operation"
+    assert event["operation"] == {"source": "symbol", "symbol": "nvm_program"}
+    assert rig.api.status()["delivery_modes"] == {
+        "idle": 1, "back_to_back": 0, "during_operation": 1,
+    }
+
+
+def test_during_operation_frame_is_sent_when_an_idle_hit_finds_the_memory_busy() -> None:
+    rig = _DeliveryRig(busy={"value": False})
+    rig.api.queue_frame("uart", b"write", idle_symbol="idle", response_predicate=_accept(b"done"))
+    rig.api.queue_frame("uart", b"read", idle_symbol="idle", delivery="during_operation")
+
+    rig.hit("idle")
+    rig.hit("idle")
+    assert rig.sent == [b"write"]  # memory idle: nothing in progress
+
+    rig.busy["value"] = True
+    rig.hit("idle")
+    assert rig.sent == [b"write", b"read"]
+    event = [e for e in rig.api.report() if e["status"] == "delivered"][-1]
+    assert event["delivery"] == "during_operation"
+    assert event["operation"] == {"source": "busy"}
+
+
+def test_during_operation_frame_left_unsent_fails_stimulus_status() -> None:
+    rig = _DeliveryRig(busy={"value": False})
+    rig.api.queue_frame("uart", b"read", idle_symbol="idle", delivery="during_operation")
+    rig.hit("idle")
+
+    status = rig.api.status()
+    assert rig.sent == []
+    assert status["failed"] is True
+    assert status["errors"] == [{"id": 1, "label": None, "kind": "undelivered"}]
+    assert status["delivery_modes"] == {
+        "idle": 0, "back_to_back": 0, "during_operation": 0,
+    }
+
+
+def test_operation_count_restarts_after_a_machine_reset() -> None:
+    boot = {"index": 0}
+    rig = _DeliveryRig()
+    rig.api._boot_index = lambda: boot["index"]
+    rig.api.queue_frame(
+        "uart", b"read", boot_index=1, idle_symbol="idle",
+        delivery="during_operation", operation_symbol="nvm_program",
+        after_operations=1,
+    )
+    assert rig.hooks == {}
+
+    rig.api.begin_machine_reset("warm")
+    boot["index"] = 1
+    rig.api.after_machine_reset()
+    rig.hit("nvm_program")
+    assert rig.sent == []
+    rig.hit("nvm_program")
+    assert rig.sent == [b"read"]
+
+
+def test_exchange_steps_can_be_sent_back_to_back() -> None:
+    rig = _DeliveryRig()
+    session_bytes: list[bytes] = []
+
+    class _Uart:
+        def WriteChar(self, value):
+            session_bytes.append(bytes(bytearray([int(value) & 0xFF])))
+
+    uart = _Uart()
+    rig.api._resolve_peripheral = lambda _spec: uart
+    rig.api.queue_exchange(
+        uart,
+        [b"A\n", {"frame": b"B\n", "delivery": "back_to_back"}, b"C\n"],
+        match_response=[b"a", b"b", b"c"],
+        paced=False,
+        label="burst",
+    )
+
+    assert b"".join(session_bytes) == b"A\nB\n"
+    status = rig.api.status()
+    assert status["delivery_modes"] == {
+        "idle": 1, "back_to_back": 1, "during_operation": 0,
+    }
+    assert status["exchanges"][0]["pending_steps"] == 3
+
+
+def _exchange_rig(**rig_kwargs):
+    rig = _DeliveryRig(**rig_kwargs)
+    session_bytes: list[bytes] = []
+
+    class _Uart:
+        def WriteChar(self, value):
+            session_bytes.append(bytes(bytearray([int(value) & 0xFF])))
+
+    uart = _Uart()
+    rig.api._resolve_peripheral = lambda _spec: uart
+    return rig, uart, session_bytes
+
+
+def test_response_does_not_release_a_step_waiting_for_its_memory_operation() -> None:
+    rig, uart, session_bytes = _exchange_rig()
+    rig.api.queue_exchange(
+        uart,
+        [
+            b"W",
+            {
+                "frame": b"R",
+                "delivery": "during_operation",
+                "operation_symbol": "nvm",
+                "after_operations": 2,
+            },
+        ],
+        idle_symbol="idle",
+        paced=False,
+        match_response=[b"ok", b"read"],
+    )
+
+    rig.hit("idle")
+    # The default response handoff answers W before any hit of the symbol.
+    rig.api.observe_response(b"ok")
+
+    assert b"".join(session_bytes) == b"W"
+    assert "nvm" in rig.hooks
+    assert rig.api.status()["delivery_modes"] == {
+        "idle": 1, "back_to_back": 0, "during_operation": 0,
+    }
+
+    rig.hit("nvm")
+    rig.hit("nvm")
+    assert b"".join(session_bytes) == b"W"
+    rig.hit("nvm")
+    assert b"".join(session_bytes) == b"WR"
+    delivered = [event for event in rig.api.report() if event["status"] == "delivered"]
+    assert delivered[-1]["delivery"] == "during_operation"
+    assert delivered[-1]["operation"] == {"source": "symbol", "symbol": "nvm"}
+    assert "handoff" not in delivered[-1]
+    assert rig.api.status()["delivery_modes"] == {
+        "idle": 1, "back_to_back": 0, "during_operation": 1,
+    }
+
+
+def test_frame_whose_producer_sends_nothing_is_not_counted_as_sent() -> None:
+    rig = _DeliveryRig()
+    rig.api.queue_frame("uart", b"one", idle_symbol="idle", response_predicate=_accept(b"r1"))
+    rig.api.queue_frame("uart", lambda: None, idle_symbol="idle", delivery="back_to_back")
+    rig.api.queue_frame(
+        "uart", b"", idle_symbol="idle", delivery="back_to_back", skip_empty=True
+    )
+    rig.api.queue_frame("uart", b"four", idle_symbol="idle", delivery="back_to_back")
+
+    rig.hit("idle")
+
+    assert rig.sent == [b"one", b"four"]
+    statuses = [event["status"] for event in rig.api.report()]
+    assert statuses == ["delivered", "skipped", "skipped", "delivered"]
+    assert rig.api.status()["delivery_modes"] == {
+        "idle": 1, "back_to_back": 1, "during_operation": 0,
+    }
+
+
+def test_echoes_of_overlapping_requests_are_consumed_once_each() -> None:
+    rig = _DeliveryRig()
+    strict = lambda response: response == b"ok"  # anything else is a rejection
+    rig.api.queue_frame(
+        "uart", b"W", idle_symbol="idle", skip_echo=True, response_predicate=strict,
+        label="write",
+    )
+    rig.api.queue_frame(
+        "uart", b"R", idle_symbol="idle", skip_echo=True, response_predicate=strict,
+        delivery="back_to_back", label="read",
+    )
+    rig.hit("idle")
+    assert rig.sent == [b"W", b"R"]
+
+    # Both frames are pending when each echo arrives.
+    rig.api.observe_response(b"W")
+    rig.api.observe_response(b"R")
+
+    events = [
+        (event["status"], event.get("label"))
+        for event in rig.api.report()
+        if event["status"] != "delivered"
+    ]
+    assert events == [("echo_skipped", "write"), ("echo_skipped", "read")]
+
+    first, second = (item["id"] for item in rig.api._queued)
+    assert rig.api.observe_response(b"ok") == [first]
+    assert rig.api.observe_response(b"ok") == [second]
+    assert rig.api.status()["pending"] == 0
+
+
+def test_operation_hook_honors_the_required_previous_reset_kind() -> None:
+    rig = _DeliveryRig()
+    rig.api.queue_frame(
+        "uart", b"x", idle_symbol="idle",
+        delivery="during_operation", operation_symbol="nvm",
+        require_previous_reset_kind="warm",
+    )
+
+    # The operation symbol is reached before the idle hook ever runs; the
+    # boot followed a power-on reset, not the warm reset the frame requires.
+    rig.hit("nvm")
+
+    assert rig.sent == []
+    assert [(event["status"], event["reason"]) for event in rig.api.report()] == [
+        (
+            "reset_cancelled",
+            "previous reset kind mismatch: required warm, observed power_on",
+        )
+    ]
+
+
+_RESET_MISMATCH = (
+    "reset_cancelled",
+    "previous reset kind mismatch: required warm, observed power_on",
+)
+
+
+def _frame_events(rig):
+    """(frame, status) of every delivery and cancellation, in order."""
+    labels = {int(item["id"]): item.get("label") for item in rig.api._queued}
+    return [
+        (labels[event["id"]], event["status"])
+        for event in rig.api.report()
+        if event["status"] in ("delivered", "reset_cancelled")
+    ]
+
+
+@pytest.mark.parametrize("reset_kind", ["power_on", "warm"])
+def test_frame_queued_behind_a_sent_one_keeps_its_required_previous_reset_kind(
+    reset_kind,
+) -> None:
+    rig = _DeliveryRig(reset_kind=reset_kind)
+    rig.api.queue_frame(
+        "uart", b"A", idle_symbol="idle", label="A", response_predicate=_accept(b"ok")
+    )
+    rig.hit("idle")
+    assert rig.sent == [b"A"]
+
+    # Queued after the idle hook ran, so no pump has looked at them yet: the
+    # response to A hands off to B, and C follows B back-to-back.
+    rig.api.queue_frame("uart", b"B", idle_symbol="idle", label="B", handoff="response")
+    rig.api.queue_frame(
+        "uart", b"C", idle_symbol="idle", label="C",
+        delivery="back_to_back", require_previous_reset_kind="warm",
+    )
+    rig.api.observe_response(b"ok")
+
+    if reset_kind == "warm":
+        assert rig.sent == [b"A", b"B", b"C"]
+        assert _frame_events(rig) == [("A", "delivered"), ("B", "delivered"), ("C", "delivered")]
+        return
+    # C is cancelled when the response arrives, before B is handed off.
+    assert rig.sent == [b"A", b"B"]
+    assert _frame_events(rig) == [
+        ("A", "delivered"), ("C", "reset_cancelled"), ("B", "delivered"),
+    ]
+    cancelled, = [e for e in rig.api.report() if e["status"] == "reset_cancelled"]
+    assert (cancelled["status"], cancelled["reason"]) == _RESET_MISMATCH
+    assert rig.api.status()["pending"] == 0
+
+
+@pytest.mark.parametrize("reset_kind", ["power_on", "warm"])
+def test_frame_queued_by_a_running_producer_keeps_its_required_previous_reset_kind(
+    reset_kind,
+) -> None:
+    rig = _DeliveryRig(reset_kind=reset_kind)
+
+    def produce():
+        # The successor does not exist until the frame before it is produced.
+        rig.api.queue_frame(
+            "uart", b"C", idle_symbol="idle", label="C",
+            delivery="back_to_back", require_previous_reset_kind="warm",
+        )
+        rig.api.queue_frame("uart", b"D", idle_symbol="idle", label="D", delivery="back_to_back")
+        return b"B"
+
+    rig.api.queue_frame("uart", produce, idle_symbol="idle", label="B")
+    rig.hit("idle")
+
+    if reset_kind == "warm":
+        assert rig.sent == [b"B", b"C", b"D"]
+        return
+    # C is cancelled before a byte of it is written, and the frame behind it
+    # is still sent.
+    assert rig.sent == [b"B", b"D"]
+    assert _frame_events(rig) == [
+        ("B", "delivered"), ("C", "reset_cancelled"), ("D", "delivered"),
+    ]
+
+
+@pytest.mark.parametrize("queue_on_every_call", [False, True])
+@pytest.mark.parametrize("reset_kind", ["power_on", "warm"])
+@pytest.mark.parametrize(
+    "release", ["queued_without_idle_symbol", "held_until_boot", "idle_symbol"]
+)
+def test_producer_that_queues_a_frame_sends_its_own_frame_once(
+    release, reset_kind, queue_on_every_call
+) -> None:
+    rig = _DeliveryRig(reset_kind=reset_kind)
+    # Without an idle symbol a frame is sent as soon as it may go, so queueing
+    # one pumps the FIFO at once, also from inside a producer of that FIFO.
+    options = {"idle_symbol": "idle"} if release == "idle_symbol" else {}
+    calls = []
+
+    def produce():
+        calls.append("B")
+        if queue_on_every_call or len(calls) == 1:
+            rig.api.queue_frame(
+                "uart", b"C", label="C", delivery="back_to_back",
+                require_previous_reset_kind="warm", **options
+            )
+        return b"B"
+
+    if release == "held_until_boot":
+        # As the runtime queues declared frames: held, released, then the boot.
+        rig.api.hold_delivery()
+    rig.api.queue_frame(
+        "uart", b"A", label="A", response_predicate=_accept(b"ok"), **options
+    )
+    rig.api.queue_frame("uart", produce, label="B", delivery="back_to_back", **options)
+    if release == "held_until_boot":
+        rig.api.release_delivery()
+        rig.api.after_machine_reset()
+    if release == "idle_symbol":
+        rig.hit("idle")
+    rig.api.observe_response(b"ok")
+
+    warm = reset_kind == "warm"
+    assert calls == ["B"]
+    assert rig.sent == ([b"A", b"B", b"C"] if warm else [b"A", b"B"])
+    # One delivery per frame id, and the mode counts agree with the bytes.
+    assert _frame_events(rig) == [
+        ("A", "delivered"), ("B", "delivered"),
+        ("C", "delivered" if warm else "reset_cancelled"),
+    ]
+    status = rig.api.status()
+    assert status["delivered"] == len(rig.sent)
+    assert status["delivery_modes"] == {
+        "idle": 1, "back_to_back": 2 if warm else 1, "during_operation": 0,
+    }
+    assert status["pending"] == 0
+
+
+def test_producer_that_queues_a_plain_frame_runs_once() -> None:
+    # No delivery mode, no idle symbol: the frame at the head of its FIFO is
+    # produced while it is still the next frame to send.
+    rig = _DeliveryRig()
+    calls = []
+
+    def produce():
+        calls.append("B")
+        rig.api.queue_frame("uart", b"C", label="C")
+        return b"B"
+
+    rig.api.queue_frame("uart", produce, label="B")
+
+    assert calls == ["B"]
+    assert rig.sent == [b"B", b"C"]
+    assert _frame_events(rig) == [("B", "delivered"), ("C", "delivered")]
+    assert "delivery_modes" not in rig.api.status()
+
+
+@pytest.mark.parametrize("first_frame", ["returns_none", "empty_skipped", "reset_mismatch"])
+def test_operation_hook_moves_to_the_next_frame_when_the_first_is_not_sent(first_frame) -> None:
+    rig = _DeliveryRig()
+    first = {
+        "returns_none": {"frame": lambda: None},
+        "empty_skipped": {"frame": b"", "skip_empty": True},
+        "reset_mismatch": {"frame": b"X", "require_previous_reset_kind": "warm"},
+    }[first_frame]
+    operation = {"delivery": "during_operation"}
+    if first_frame == "reset_mismatch":
+        # With an idle symbol a queued frame is not looked at until a hook runs.
+        operation["idle_symbol"] = "idle"
+
+    def operation_hooks():
+        return sorted(set(rig.hooks) - {"idle"})
+
+    def queue_both():
+        rig.api.queue_frame(
+            "uart", first.pop("frame"), label="X", operation_symbol="program",
+            **dict(operation, **first)
+        )
+        rig.api.queue_frame("uart", b"Y", label="Y", operation_symbol="erase", **operation)
+
+    if first_frame == "reset_mismatch":
+        # Queued by a producer that an operation runs, after the boot's own
+        # reset check: the mismatch is found when `program` is reached.
+        def start():
+            queue_both()
+            return b"S"
+
+        rig.api.queue_frame("uart", start, label="S", operation_symbol="start", **operation)
+        rig.hit("start")
+        assert rig.sent == [b"S"]
+    else:
+        rig.api.hold_delivery()
+        queue_both()
+        rig.api.release_delivery()
+        rig.api.after_machine_reset()
+    assert operation_hooks() == ["program"]
+
+    # The first frame's operation is reached and nothing is sent for it. The
+    # frame behind it waits for another operation, whose hook has to be there.
+    rig.hit("program")
+    assert b"X" not in rig.sent and b"Y" not in rig.sent
+    assert operation_hooks() == ["erase"]
+    rig.hit("erase")
+    assert rig.sent[-1] == b"Y"
+    assert rig.hooks == {}
+    assert rig.api.status()["pending"] == 0
+
+
+def test_operation_hook_moves_on_after_a_frame_is_sent() -> None:
+    rig = _DeliveryRig()
+    operation = {"delivery": "during_operation"}
+    rig.api.hold_delivery()
+    rig.api.queue_frame("uart", b"X", operation_symbol="program", **operation)
+    rig.api.queue_frame("uart", b"Y", operation_symbol="erase", **operation)
+    rig.api.release_delivery()
+    rig.api.after_machine_reset()
+
+    assert sorted(rig.hooks) == ["program"]
+    rig.hit("program")
+    assert rig.sent == [b"X"] and sorted(rig.hooks) == ["erase"]
+    rig.hit("erase")
+    assert rig.sent == [b"X", b"Y"] and rig.hooks == {}
+
+
+def test_response_handoff_skips_a_frame_whose_required_previous_reset_kind_differs() -> None:
+    rig = _DeliveryRig()
+    calls = []
+    rig.api.queue_frame(
+        "uart", b"A", idle_symbol="idle", label="A", response_predicate=_accept(b"ok")
+    )
+    rig.hit("idle")
+
+    def restricted():
+        calls.append("B")
+        return b"B"
+
+    rig.api.queue_frame(
+        "uart", restricted, idle_symbol="idle", label="B",
+        handoff="response", require_previous_reset_kind="warm",
+    )
+    rig.api.queue_frame("uart", b"D", idle_symbol="idle", label="D", handoff="response")
+    rig.api.observe_response(b"ok")
+
+    # The restricted frame's producer never runs; the handoff goes to the
+    # next frame that may be sent on this boot.
+    assert calls == []
+    assert rig.sent == [b"A", b"D"]
+    assert _frame_events(rig) == [
+        ("A", "delivered"), ("B", "reset_cancelled"), ("D", "delivered"),
+    ]
+    assert rig.api.report()[-1].get("handoff") == "response"
+
+
+def test_exchange_step_overrides_operation_options_without_repeating_delivery() -> None:
+    rig, uart, session_bytes = _exchange_rig()
+    rig.api.queue_exchange(
+        uart,
+        [{"frame": b"R", "operation_symbol": "erase", "after_operations": 2}],
+        delivery="during_operation",
+        operation_symbol="program",
+        paced=False,
+        match_response=[b"read"],
+    )
+
+    assert sorted(rig.hooks) == ["erase"]
+    rig.hit("erase")
+    rig.hit("erase")
+    assert session_bytes == []
+    rig.hit("erase")
+    assert b"".join(session_bytes) == b"R"
+
+    # A step that leaves during_operation does not inherit the exchange's
+    # operation options; one that sets them under another mode is refused.
+    other, other_uart, other_bytes = _exchange_rig()
+    other.api.queue_exchange(
+        other_uart,
+        [b"A", {"frame": b"B", "delivery": "back_to_back"}],
+        delivery="during_operation",
+        operation_symbol="program",
+        paced=False,
+        match_response=[b"a", b"b"],
+    )
+    other.hit("program")
+    assert b"".join(other_bytes) == b"AB"
+    refused, refused_uart, _bytes = _exchange_rig()
+    with pytest.raises(Exception, match="require delivery='during_operation'"):
+        refused.api.queue_exchange(
+            refused_uart,
+            [{"frame": b"B", "delivery": "back_to_back", "operation_symbol": "erase"}],
+            delivery="during_operation",
+            operation_symbol="program",
+            paced=False,
+        )
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"delivery": "eager"}, "delivery must be one of"),
+        ({"operation_symbol": "nvm_program"}, "require delivery='during_operation'"),
+        ({"delivery": "back_to_back", "after_operations": 1}, "require delivery"),
+        ({"delivery": "during_operation"}, "requires an operation_symbol"),
+        (
+            {"delivery": "during_operation", "idle_symbol": "idle"},
+            "exposes a busy state",
+        ),
+        (
+            {"delivery": "during_operation", "idle_symbol": "idle", "after_operations": 2},
+            "after_operations requires an operation_symbol",
+        ),
+        (
+            {"delivery": "during_operation", "operation_symbol": "f", "after_operations": -1},
+            "non-negative integer",
+        ),
+    ],
+)
+def test_invalid_delivery_options_are_refused(options, message) -> None:
+    rig = _DeliveryRig()
+    with pytest.raises(Exception, match=message):
+        rig.api.queue_frame("uart", b"x", **options)
+    assert rig.api.status()["expected"] == 0
+
+
+def test_busy_polling_refuses_a_backend_without_a_busy_state() -> None:
+    rig = _DeliveryRig(busy={"value": None})
+    with pytest.raises(Exception, match="exposes a busy state"):
+        rig.api.queue_frame("uart", b"x", idle_symbol="idle", delivery="during_operation")

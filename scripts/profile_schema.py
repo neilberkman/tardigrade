@@ -1381,6 +1381,9 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
             _f("quiet_gap", "int (>= 1)", "`1`", "always", "Idle iterations waited between consecutive frames."),
             _f("not_before_tick", "int (>= 0)", "none", "with `stimulus_tick_counter_symbol`", "Minimum firmware tick value before delivering frames."),
             _f("handoff", "mapping", "none", "with `stimulus_scheduler_state_symbol`", "Scheduler handoff trigger configuration."),
+            _f("delivery", "string", "`idle`", "always", "What releases each frame once the frame before it is handled: `idle` (idle hook, idle line and `quiet_gap`), `back_to_back` (as soon as the previous frame is sent), or `during_operation` (a memory operation is observed)."),
+            _f("operation_symbol", "string", "none", "with `delivery: during_operation`", "ELF symbol whose execution marks a memory operation in progress. Without it the idle hook polls the memory backend's busy state."),
+            _f("after_operations", "int (>= 0)", "`0`", "with `operation_symbol`", "Hits of `operation_symbol` to let pass before the frame is sent."),
         ),
     ),
     SectionSpec(

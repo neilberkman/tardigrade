@@ -238,6 +238,23 @@ def resolve_export_target(
         )
 
     row = target.row or {}
+    if getattr(target.profile.memory, "flash_timing", None) and _row_has_busy_released_frame(row):
+        raise ExportReproError(
+            f"cannot export point {target.point_name!r}: a stimulus frame was "
+            "released by the memory busy state under memory.flash_timing, and a "
+            "bundle does not apply that operation timing"
+        )
+    if target.row is None and _profile_can_release_frame_on_busy(target.profile):
+        # Only the row records how a frame was released. A reproduction block
+        # without the report, or one the report holds no single row for,
+        # leaves that unknown.
+        raise ExportReproError(
+            f"cannot export point {target.point_name!r} without its report row: "
+            "under memory.flash_timing this profile can release a stimulus frame "
+            "on the memory busy state, a bundle does not apply that operation "
+            "timing, and only the row records whether one was; pass the audit "
+            "report with --report, and --point when more than one row matches"
+        )
     raw_outcome = str(row.get("boot_outcome") or target.expected_outcome or "").strip()
     if raw_outcome in ("pending_shard_merge", "checkpoint_pending"):
         if target.pre_recovery_state is None and target.checkpoint_snapshot is None:
@@ -2226,6 +2243,61 @@ def _reproducer_runtime_script_values(
     )
 
 
+def _recorded_initial_reset_kind(target: DebugTarget) -> str:
+    """The reset before the boot a bundle reproduces, as the report row records it."""
+    row = target.row if isinstance(target.row, dict) else {}
+    role = row.get("boot_role") if isinstance(row.get("boot_role"), dict) else {}
+    for value in (role.get("reset_kind"), row.get("initial_reset_kind")):
+        if value in ("power_loss", "power_on", "warm", "firmware_requested"):
+            return str(value)
+    return "power_loss"
+
+
+def _profile_can_release_frame_on_busy(profile: Any) -> bool:
+    """Whether a run of the profile can send a frame because the memory was busy.
+
+    That takes ``memory.flash_timing`` and a frame delivered
+    ``during_operation``: one the profile or a phase declares, or one a setup
+    script or a boot-cycle hook queues, which cannot be told from the profile.
+    """
+    if not getattr(profile.memory, "flash_timing", None):
+        return False
+    holders = [profile, getattr(profile, "fault_sweep", None)]
+    holders.extend(getattr(profile, "update_sequence", None) or ())
+    holders.extend(getattr(profile, "initial_states", None) or ())
+    for holder in holders:
+        # Both kinds of script are handed the stimulus API.
+        if getattr(holder, "setup_script", None) or getattr(holder, "boot_cycle_hook", None):
+            return True
+        for frame in getattr(holder, "stimulus_frames", None) or ():
+            if isinstance(frame, dict) and frame.get("delivery") == "during_operation":
+                return True
+    return False
+
+
+def _row_has_busy_released_frame(row: Any) -> bool:
+    """Whether a boot of the row sent a frame because the memory backend was busy."""
+    pending = [row]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            operation = node.get("operation")
+            if (
+                node.get("status") == "delivered"
+                and isinstance(operation, dict)
+                and operation.get("source") == "busy"
+            ):
+                return True
+            # A row without boot-cycle records keeps the stimulus status only.
+            sources = node.get("operation_sources")
+            if isinstance(sources, dict) and sources.get("busy"):
+                return True
+            pending.extend(v for v in node.values() if isinstance(v, (dict, list)))
+        elif isinstance(node, list):
+            pending.extend(v for v in node if isinstance(v, (dict, list)))
+    return False
+
+
 def _reported_volatile_regions(target: DebugTarget) -> list[dict[str, Any]] | None:
     """Return the runtime-resolved volatile map recorded by an auto profile."""
     if not getattr(target.profile.memory, "volatile_regions_auto", False):
@@ -2569,6 +2641,7 @@ def _build_recovery_config_dict(
             else {}
         ),
         "volatile_regions": exported_volatile_regions,
+        "initial_reset_kind": _recorded_initial_reset_kind(target),
         "retained_regions": [
             {
                 "base": "0x{:08X}".format(int(region.base)),
@@ -2830,6 +2903,33 @@ def _subtract_bundle_ranges(base, size, exclusions):
                 next_pieces.append((ex_end, end))
         pieces = next_pieces
     return [(start, end - start) for start, end in pieces if end > start]
+
+
+def _bundle_operation_in_progress(backend_dev, controller=None):
+    """Whether the memory backend has a program or erase in progress (None: unknown).
+
+    Probes what the sweep runtime probes: the data peripheral, its ``Nvm`` and
+    the profile's separate controller.
+    """
+    candidates = [backend_dev]
+    if backend_dev is not None:
+        candidates.append(getattr(backend_dev, 'Nvm', None))
+    candidates.append(controller)
+    known = False
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        probe = getattr(candidate, 'IsWriteInProgress', None)
+        if callable(probe):
+            known = True
+            if bool(probe()):
+                return True
+        for attr in ('WriteInProgress', 'EraseInProgress'):
+            if hasattr(candidate, attr):
+                known = True
+                if bool(getattr(candidate, attr)):
+                    return True
+    return False if known else None
 
 
 def _reset_bundle_volatile_region(bus, vreg):
@@ -3685,8 +3785,11 @@ def run_standalone_reproducer():
         m_ref, rcfg, backend_dev, nvm_base, nvm_size
     ))
     retained_regions = [dict(region) for region in rcfg.get('retained_regions') or ()]
-    # The reproduced boot follows the power-loss cut.
-    _reset_bundle_volatile_memory(bus, volatile_regions, retained_regions, 'power_loss')
+    # The reproduced boot follows the reset the report row recorded (the
+    # power-loss cut unless it says otherwise). The same kind resets the RAM
+    # and is what setup scripts and stimulus see.
+    initial_reset_kind = str(rcfg.get('initial_reset_kind') or 'power_loss')
+    _reset_bundle_volatile_memory(bus, volatile_regions, retained_regions, initial_reset_kind)
     boot_role = {
         'phase': 'recovery',
         'generation': 1,
@@ -3696,7 +3799,7 @@ def run_standalone_reproducer():
         'preceding_cut': (meta.get('cuts') or [None])[-1],
         'preceding_cuts': list(meta.get('cuts') or ()),
         'cut': (meta.get('cuts') or [None])[-1],
-        'reset_kind': 'power_on',
+        'reset_kind': initial_reset_kind,
         'cycle': 0,
     }
 
@@ -3742,6 +3845,14 @@ def run_standalone_reproducer():
         default_tick_counter=(rcfg.get('stimulus_tick_counter_symbol') or None),
         default_scheduler_gate=(rcfg.get('stimulus_scheduler_state_symbol') or None),
         time_provider=lambda: _read_machine_virtual_s(m_ref),
+        operation_busy_provider=lambda: _bundle_operation_in_progress(
+            backend_dev,
+            (
+                _resolve_peripheral(m_ref, rcfg.get('nvm_controller'))
+                if rcfg.get('nvm_controller')
+                else None
+            ),
+        ),
     )
 
     # Reload ELF and any base images for slow/scrubbed backends before applying persistent state
@@ -3886,7 +3997,7 @@ def run_standalone_reproducer():
         'resolve_symbols': resolve_symbols,
         'boot_role': boot_role,
         'boot_index': 0,
-        'boot_previous_reset_kind': 'power_on',
+        'boot_previous_reset_kind': initial_reset_kind,
         'setup_args': dict(rcfg.get('setup_args') or {}),
     })
 
@@ -3905,6 +4016,9 @@ def run_standalone_reproducer():
                 not_before_tick=group.get('not_before_tick'),
                 handoff=group.get('handoff'),
                 label='profile:recovery:{}'.format(group_index),
+                delivery=group.get('delivery'),
+                operation_symbol=group.get('operation_symbol'),
+                after_operations=int(group.get('after_operations', 0) or 0),
             )
         if setup_rel:
             _repro_on_recovery = bool(rcfg.get('setup_on_recovery', True))

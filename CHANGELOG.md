@@ -13,6 +13,41 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- `delivery` on `stimulus.queue_frame()`, `stimulus.queue_exchange()` and
+  `stimulus_frames[]` entries, with `operation_symbol` and `after_operations`
+  (`scripts/stimulus.py`, `scripts/profile_loader.py`,
+  `scripts/run_runtime_fault_sweep.py`, reproducer bundles). `idle`, the
+  default, is the existing pacing. `back_to_back` sends a frame as soon as the
+  frame before it in its FIFO has been sent, without waiting for a response,
+  the idle hook, an idle line or `quiet_gap`. `during_operation` sends it when
+  a memory operation is observed after that: the CPU reaches
+  `operation_symbol` (after `after_operations` earlier hits), or, without a
+  symbol, an idle-hook hit finds the memory backend busy.
+  `stimulus.observe_memory_operation()` reports an operation from a script.
+  Delivery events record `delivery` and `operation`, and `stimulus_status`
+  gains `delivery_modes` (frames sent per release path) on a boot that queued
+  a non-default mode. A `during_operation` frame is released only by its
+  operation, not by a response handoff, and `require_previous_reset_kind`
+  applies on every release path, checked when the frame is released, so a
+  frame queued behind one already sent or by a running producer is cancelled
+  like any other. A producer that queues frames runs once and its own frame
+  is sent once, also when the queued frame has no idle symbol (a plain frame
+  queued that way used to run the producer again), and a `during_operation`
+  frame that is skipped or cancelled hands the operation hook on to the next
+  frame. When several frames of one FIFO await
+  responses together, one response completes at most one of them, and an echo
+  is dropped once, for the frame it repeats. A bundle reads the busy state of
+  the profile's separate controller as the runtime does; `export-repro`
+  refuses a row whose frame was released by the busy state under
+  `memory.flash_timing`, which `stimulus_status.operation_sources` records
+  also on a row without boot-cycle records. A `--reproduction` block passed
+  to `debug` or `export-repro` with its audit report resolves to the report's
+  row when exactly one row carries the block, so both read the row's
+  evidence as with `--point`; without such a row `export-repro` refuses a
+  profile that sets `memory.flash_timing` and declares a `during_operation`
+  frame or runs a setup script or a boot-cycle hook. A bundle's first boot
+  uses the reset kind its report row recorded for RAM, boot role and
+  stimulus.
 - `fault_sweep.report_uncorrectable_marks`
   (`scripts/result_checks.py`, `scripts/run_runtime_fault_sweep.py`,
   `scripts/success_checks.py`, `scripts/export_repro.py`,

@@ -6180,6 +6180,34 @@ def _stimulus_emulated_time_s():
     return None
 
 
+def _stimulus_operation_in_progress():
+    """Whether the persistent-memory backend has a program or erase in progress.
+
+    Returns None when no object of the backend exposes a busy state.
+    """
+    data = backend.get('data') if isinstance(backend, dict) else None
+    candidates = [
+        data,
+        getattr(data, 'Nvm', None) if data is not None else None,
+        backend.get('controller') if isinstance(backend, dict) else None,
+    ]
+    known = False
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        probe = getattr(candidate, 'IsWriteInProgress', None)
+        if callable(probe):
+            known = True
+            if bool(probe()):
+                return True
+        for attr in ('WriteInProgress', 'EraseInProgress'):
+            if hasattr(candidate, attr):
+                known = True
+                if bool(getattr(candidate, attr)):
+                    return True
+    return False if known else None
+
+
 stimulus = StimulusAPI(
     peripheral_resolver=_stimulus_peripheral,
     hook_installer=_install_stimulus_symbol_hook,
@@ -6191,6 +6219,7 @@ stimulus = StimulusAPI(
     default_scheduler_gate=(stimulus_scheduler_state_symbol or None),
     reset_generation_provider=_stimulus_reset_generation,
     time_provider=_stimulus_emulated_time_s,
+    operation_busy_provider=_stimulus_operation_in_progress,
 )
 stimulus_api = stimulus
 _declarative_stimulus_runs = set()
@@ -6221,6 +6250,10 @@ def _queue_declarative_stimulus_frames(phase_key='profile'):
             'handoff': group.get('handoff'),
             'label': 'profile:{}:{}'.format(phase_key, group_index),
         }
+        if group.get('delivery'):
+            options['delivery'] = group.get('delivery')
+            options['operation_symbol'] = group.get('operation_symbol')
+            options['after_operations'] = int(group.get('after_operations', 0) or 0)
         queued.extend(
             stimulus.queue_frames(
                 str(group.get('peripheral') or ''),

@@ -2325,8 +2325,99 @@ gap. The scheduler and `not_before_tick` gates still apply; if either blocks
 the handoff, normal idle-hook pacing resumes. The delivery event records
 `handoff: response` when this path is used.
 
+Idle pacing never sends a frame while the firmware is still handling the one
+before it, so a request that arrives during a persistent-memory write is
+outside what it can produce. `delivery` selects what releases a frame once it
+is next in its FIFO:
+
+- `idle` (default): the pacing above. The frame before it has completed, the
+  idle hook has run with the line idle, and `quiet_gap` has elapsed.
+- `back_to_back`: the frame before it has been sent. The frame follows at
+  once, without waiting for that frame's response, the idle hook, an idle line
+  or the quiet gap. A first frame in its FIFO is sent at the first idle-hook
+  hit (immediately without an idle symbol).
+- `during_operation`: the frame before it has been sent and a memory operation
+  is observed. With `operation_symbol` the observation is the CPU reaching
+  that symbol, for example the driver routine that programs a word or waits
+  for the part to become ready; `after_operations: N` lets the first `N` hits
+  pass. Without a symbol the frame needs an `idle_symbol`, and an idle-hook
+  hit that finds the selected memory backend busy (`WriteInProgress`,
+  `EraseInProgress` or `IsWriteInProgress()` on the backend, its `Nvm` or its
+  controller) sends it. A backend reports busy across emulated time only while
+  an operation takes time, for example with `memory.flash_timing`; where
+  operations are instantaneous, name a symbol. Queueing the busy-polled form
+  on a backend that exposes no busy state is refused.
+  `stimulus.observe_memory_operation()` lets a setup script report an
+  operation it detects by other means. A `during_operation` frame is released
+  only by its operation: a response to the frame before it (the `response`
+  handoff of an exchange) does not send it. A symbol hit shows that the CPU
+  reached that routine, not that the hardware was busy at that instant; the
+  busy-polled form reads the busy state itself.
+
+The scheduler gate, `not_before_tick` and `require_previous_reset_kind` apply
+in every mode, whichever hook releases the frame. The reset requirement is
+checked when a frame is released, so it also holds for a frame queued behind
+one already sent and for a frame the producer of the frame before it queues:
+such a frame is cancelled (`reset_cancelled`) before its producer runs or a
+byte is written, and the frames behind it go on. When a `during_operation`
+frame is skipped or cancelled at its operation, the hook of the next frame's
+`operation_symbol` is installed as it is after a frame is sent. With
+`back_to_back` or `during_operation`, several frames of one FIFO can await
+their responses together; each response then completes at most one of them,
+the oldest whose `response_predicate` does not return `None`. With
+`skip_echo`, a response that repeats one of the waiting frames is dropped as
+that frame's echo and is not offered to the others. The same keys
+are accepted by `stimulus.queue_exchange(...)` (for every step, or on one
+request given as a mapping) and by `stimulus_frames` entries. A step mapping
+overrides each key on its own: a step may change `operation_symbol` or
+`after_operations` under the exchange's `during_operation`, and a step that
+sets another `delivery` does not inherit the exchange's operation keys.
+
+```yaml
+stimulus_frames:
+  - peripheral: sysbus.uart0
+    frames: ["write"]
+    idle_symbol: line_idle
+  - peripheral: sysbus.uart0
+    frames: ["read"]
+    idle_symbol: line_idle
+    delivery: during_operation
+    operation_symbol: nvm_program_word
+    after_operations: 2
+```
+
+A delivery event of such a frame records `delivery`, and for
+`during_operation` an `operation` mapping with `source` (`symbol`, `busy` or
+`observed`) and the symbol. A boot that queued at least one frame with a
+non-default mode adds `delivery_modes` to its `stimulus_status` (in boot-cycle
+records, report rows and `stimulus.status()`): the number of frames whose
+bytes were sent by each release path,
+`{"idle": 1, "back_to_back": 0, "during_operation": 1}`. A frame released by
+idle pacing or a response handoff counts under `idle` whatever mode it was
+queued with, and a frame whose callable sent nothing is not counted. A boot
+without the key used idle pacing for every frame. A `during_operation` frame
+whose operation never comes stays undelivered and fails `stimulus_completion`
+like any other unsent frame. Beside `delivery_modes` the status records
+`operation_sources`, the number of `during_operation` frames released by each
+source (`symbol`, `busy`, `observed`); a row without boot-cycle records keeps
+the status and not the events. A reproducer bundle reads the busy state from
+the same objects, including the profile's separate controller, and runs the
+platform's own operation timing; it does not apply `memory.flash_timing`, so
+`export-repro` refuses a row in which a frame was released by the busy state
+under that option. Only the row records that release. A `--reproduction`
+block passed with its audit report is resolved to the report's row and judged
+like `--point`; a block with no single row behind it (no report, no row for
+it, or several) is refused when the profile sets `memory.flash_timing` and
+declares a `during_operation` frame or runs a setup script or a boot-cycle
+hook, either of which could queue one. A bundle's first boot uses the reset kind the report row recorded (the
+power-loss cut unless the row says otherwise) for its RAM reset, its boot
+role and `require_previous_reset_kind` alike.
+
 Frame data may be a callable; it is evaluated immediately before delivery, so
-the frame can use state learned from earlier responses. If a callable returns
+the frame can use state learned from earlier responses. A callable may queue
+further frames: it runs once, its own frame is sent first, and the frames it
+queued follow in their own modes, also when they have no idle symbol and
+queueing them pumps the FIFO at once. If a callable returns
 `None` (or empty bytes under `skip_empty=True`), the frame is skipped cleanly
 without leaving an unanswered `response_predicate` pending. Set
 `require_previous_reset_kind="firmware_requested"` (or another reset kind) to
@@ -7954,6 +8045,9 @@ Renode emulation clock settings.
 | `quiet_gap` | int (>= 1) | `1` | always | Idle iterations waited between consecutive frames. |
 | `not_before_tick` | int (>= 0) | none | with `stimulus_tick_counter_symbol` | Minimum firmware tick value before delivering frames. |
 | `handoff` | mapping | none | with `stimulus_scheduler_state_symbol` | Scheduler handoff trigger configuration. |
+| `delivery` | string | `idle` | always | What releases each frame once the frame before it is handled: `idle` (idle hook, idle line and `quiet_gap`), `back_to_back` (as soon as the previous frame is sent), or `during_operation` (a memory operation is observed). |
+| `operation_symbol` | string | none | with `delivery: during_operation` | ELF symbol whose execution marks a memory operation in progress. Without it the idle hook polls the memory backend's busy state. |
+| `after_operations` | int (>= 0) | `0` | with `operation_symbol` | Hits of `operation_symbol` to let pass before the frame is sent. |
 
 ### `known_findings`
 

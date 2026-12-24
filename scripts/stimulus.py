@@ -432,6 +432,7 @@ class StimulusAPI:
         reset_generation_provider=None,
         time_provider=None,
         default_response_timeout_s=None,
+        operation_busy_provider=None,
     ):
         self._resolve_peripheral = peripheral_resolver
         self._install_hook = hook_installer
@@ -443,6 +444,11 @@ class StimulusAPI:
         self._default_scheduler_gate = default_scheduler_gate
         self._reset_generation = reset_generation_provider
         self._time_provider = time_provider
+        # Callable returning True while the persistent-memory backend has a
+        # program or erase in progress, False when it is idle, and None when
+        # the backend exposes no busy state.
+        self._operation_busy = operation_busy_provider
+        self._operation_hooks = {}
         self._default_response_timeout_s = (
             self._validate_response_timeout(default_response_timeout_s)
             if default_response_timeout_s is not None
@@ -748,7 +754,27 @@ class StimulusAPI:
         skip_empty=False,
         owner=None,
         skip_echo=False,
+        delivery=None,
+        operation_symbol=None,
+        after_operations=0,
     ):
+        """Queue one frame for ``boot_index`` (default: the current boot).
+
+        ``delivery`` selects what releases the frame once it is next in its
+        FIFO (frames sharing a boot and idle symbol):
+
+        - ``"idle"`` (default): the preceding frame has completed, the idle
+          hook has run with the line idle, and ``quiet_gap`` has elapsed.
+        - ``"back_to_back"``: the preceding frame has been sent. The frame
+          follows it at once, without waiting for its response, the idle
+          hook, the quiet gap or an idle line.
+        - ``"during_operation"``: the preceding frame has been sent and a
+          memory operation is observed: the CPU reaches ``operation_symbol``
+          (``after_operations`` earlier hits are let pass), or, without a
+          symbol, an idle-hook hit finds the memory backend busy.
+
+        The scheduler gate and ``not_before_tick`` apply in every mode.
+        """
         self._enter_timing()
         try:
             return self._queue_frame_impl(
@@ -770,9 +796,54 @@ class StimulusAPI:
                 skip_empty=skip_empty,
                 owner=owner,
                 skip_echo=skip_echo,
+                delivery=delivery,
+                operation_symbol=operation_symbol,
+                after_operations=after_operations,
             )
         finally:
             self._exit_timing()
+
+    DELIVERY_MODES = ("idle", "back_to_back", "during_operation")
+
+    def _validate_delivery(
+        self, delivery, operation_symbol, after_operations, idle_symbol
+    ):
+        mode = str(delivery or "").strip().lower() or "idle"
+        if mode not in self.DELIVERY_MODES:
+            raise StimulusError(
+                "delivery must be one of {}".format(", ".join(self.DELIVERY_MODES))
+            )
+        op_symbol = str(operation_symbol or "").strip() or None
+        if isinstance(after_operations, bool):
+            raise StimulusError("after_operations must be a non-negative integer")
+        try:
+            skipped = int(after_operations or 0)
+        except (TypeError, ValueError):
+            raise StimulusError("after_operations must be a non-negative integer")
+        if skipped < 0:
+            raise StimulusError("after_operations must be a non-negative integer")
+        if mode != "during_operation":
+            if op_symbol is not None or skipped:
+                raise StimulusError(
+                    "operation_symbol and after_operations require "
+                    "delivery='during_operation'"
+                )
+            return mode, None, 0
+        if op_symbol is None:
+            if skipped:
+                raise StimulusError("after_operations requires an operation_symbol")
+            if not idle_symbol:
+                raise StimulusError(
+                    "delivery='during_operation' requires an operation_symbol, "
+                    "or an idle_symbol whose hook polls the memory busy state"
+                )
+            busy = self._operation_busy
+            if busy is None or not callable(busy) or busy() is None:
+                raise StimulusError(
+                    "delivery='during_operation' without an operation_symbol "
+                    "requires a memory backend that exposes a busy state"
+                )
+        return mode, op_symbol, skipped
 
     def _queue_frame_impl(
         self,
@@ -794,6 +865,9 @@ class StimulusAPI:
         skip_empty=False,
         owner=None,
         skip_echo=False,
+        delivery=None,
+        operation_symbol=None,
+        after_operations=0,
     ):
         target_boot = self.boot_index if boot_index is None else int(boot_index)
         if target_boot < 0:
@@ -836,6 +910,9 @@ class StimulusAPI:
             except TypeError:
                 raise StimulusError("owner must be hashable")
         validated_timeout = self._validate_response_timeout(response_timeout_s)
+        delivery_mode, op_symbol, skipped_operations = self._validate_delivery(
+            delivery, operation_symbol, after_operations, symbol
+        )
         frame_id = self._next_id
         self._next_id += 1
         item = {
@@ -873,13 +950,20 @@ class StimulusAPI:
             "echo_response": None,
             "require_previous_reset_kind": required_reset,
             "handoff": normalized_handoff,
+            "delivery": delivery_mode,
+            "operation_symbol": op_symbol,
+            "after_operations": skipped_operations,
+            "operations_seen": 0,
         }
         self._queued.append(item)
         queue_observer = self._queue_observer
         if queue_observer is not None and callable(queue_observer):
             queue_observer(int(target_boot), int(frame_id))
         if not symbol and target_boot == self.boot_index:
-            self.pump(None)
+            # Until nothing more can go: a producer of this FIFO may have
+            # queued frames while its own pump was put off.
+            while self.pump(None) is not None:
+                pass
         self._refresh_idle_hooks()
         return frame_id
 
@@ -972,6 +1056,9 @@ class StimulusAPI:
         skip_empty=False,
         owner=None,
         skip_echo=None,
+        delivery=None,
+        operation_symbol=None,
+        after_operations=0,
     ):
         """Queue a declarative sequential request/response UART exchange.
 
@@ -989,6 +1076,13 @@ class StimulusAPI:
         most one response is dropped per sent frame. ``skip_echo=None`` (the
         default) uses the session default set on :class:`UartSession`, which
         is off; a request given as a mapping may set its own ``skip_echo``.
+
+        ``delivery``, ``operation_symbol`` and ``after_operations`` apply to
+        every step as in :meth:`queue_frame`; a request given as a mapping
+        may set its own. A ``back_to_back`` or ``during_operation`` step is
+        sent while the step before it may still await its response, and each
+        response then completes at most one waiting step, the oldest whose
+        matcher does not return ``None``.
         """
         if owner is not None:
             try:
@@ -1062,6 +1156,9 @@ class StimulusAPI:
                 step_timeout_s = response_timeout_s
                 step_skip_empty = skip_empty
                 step_skip_echo = exchange_skip_echo
+                step_delivery = delivery
+                step_operation_symbol = operation_symbol
+                step_after_operations = after_operations
                 step_matcher = (
                     per_step_matchers[idx]
                     if per_step_matchers is not None
@@ -1095,6 +1192,20 @@ class StimulusAPI:
                         step_skip_empty = bool(step["skip_empty"])
                     if "skip_echo" in step:
                         step_skip_echo = bool(step["skip_echo"])
+                    if "delivery" in step:
+                        step_delivery = step["delivery"]
+                        if (
+                            str(step_delivery or "").strip().lower()
+                            != "during_operation"
+                        ):
+                            # The exchange's operation options qualify its
+                            # own during_operation mode, not this step's.
+                            step_operation_symbol = None
+                            step_after_operations = 0
+                    if "operation_symbol" in step:
+                        step_operation_symbol = step["operation_symbol"]
+                    if "after_operations" in step:
+                        step_after_operations = step["after_operations"]
                 elif (
                     isinstance(step, tuple)
                     and len(step) == 2
@@ -1127,6 +1238,9 @@ class StimulusAPI:
                     skip_empty=step_skip_empty,
                     owner=owner,
                     skip_echo=step_skip_echo,
+                    delivery=step_delivery,
+                    operation_symbol=step_operation_symbol,
+                    after_operations=step_after_operations,
                 )
                 frame_ids.append(fid)
         finally:
@@ -1156,6 +1270,20 @@ class StimulusAPI:
 
         self._hook_callbacks[symbol] = on_idle
         self._hooks[symbol] = self._install_hook(symbol, on_idle)
+
+    def _ensure_operation_hook(self, symbol):
+        if symbol in self._operation_hooks:
+            return
+
+        def on_operation(*_args, **_kwargs):
+            self.observe_memory_operation(source="symbol", symbol=symbol)
+
+        self._operation_hooks[symbol] = self._install_hook(symbol, on_operation)
+
+    def _remove_operation_hooks(self, keep=()):
+        for symbol in list(self._operation_hooks):
+            if symbol not in keep:
+                self._remove_hook(self._operation_hooks.pop(symbol))
 
     def _read_value(self, value):
         if callable(value):
@@ -1451,22 +1579,42 @@ class StimulusAPI:
         for _token, _key, callback in list(self._boot_callbacks):
             callback(boot_index, reset_kind)
 
-    def _cancel_reset_kind_mismatches(self, boot_index):
+    def _cancel_reset_kind_mismatch(self, item):
+        """Cancel ``item`` when the boot did not follow the reset it requires."""
+        required = item.get("require_previous_reset_kind")
         actual = self.previous_reset_kind
+        if required is None or required == actual:
+            return False
+        self._cancel_item(
+            item,
+            "previous reset kind mismatch: required {}, observed {}".format(
+                required, actual
+            ),
+            intentional=True,
+        )
+        return True
+
+    def _cancel_reset_kind_mismatches(self, boot_index):
         for item in self._queued:
-            required = item.get("require_previous_reset_kind")
+            if item.get("boot_index") == boot_index:
+                self._cancel_reset_kind_mismatch(item)
+
+    def _producer_running(self, boot_index, idle_symbol):
+        """Whether a frame of this FIFO is inside its producer right now.
+
+        Until the producer returns, that frame is still the next one of its
+        FIFO and is not marked sent. A pump the producer sets off, by queueing
+        a frame without an idle symbol for instance, must neither run the
+        producer again nor send the frames behind it first.
+        """
+        for item in self._queued:
             if (
-                item.get("boot_index") == boot_index
-                and required is not None
-                and required != actual
+                item.get("producing")
+                and item.get("boot_index") == boot_index
+                and item.get("idle_symbol") == idle_symbol
             ):
-                self._cancel_item(
-                    item,
-                    "previous reset kind mismatch: required {}, observed {}".format(
-                        required, actual
-                    ),
-                    intentional=True,
-                )
+                return True
+        return False
 
     def _first_pending_item(self, current_boot, idle_symbol):
         for item in self._queued:
@@ -1477,6 +1625,139 @@ class StimulusAPI:
             if not self._item_complete(item):
                 return item
         return None
+
+    def _next_undelivered_item(self, current_boot, idle_symbol):
+        """First frame of a FIFO that has not been sent (cancelled ones skipped)."""
+        for item in self._queued:
+            if item.get("boot_index") != current_boot:
+                continue
+            if item.get("idle_symbol") != idle_symbol:
+                continue
+            if not item.get("delivered") and not self._item_complete(item):
+                return item
+        return None
+
+    def _overlap_candidate(self, current_boot, idle_symbol):
+        """The next unsent frame when it may overlap the frames sent before it."""
+        item = self._next_undelivered_item(current_boot, idle_symbol)
+        if item is None or item.get("delivery", "idle") == "idle":
+            return None
+        return item
+
+    def _overlap_gates_open(self, item):
+        """Scheduler and earliest-tick gates, which every delivery mode keeps."""
+        scheduler_gate = item.get("scheduler_gate")
+        if scheduler_gate is not None:
+            scheduler_value = self._read_value(scheduler_gate)
+            running_value = item.get("scheduler_running_value")
+            scheduler_running = (
+                bool(scheduler_value)
+                if running_value is None
+                else scheduler_value == running_value
+            )
+            if not scheduler_running:
+                return False
+        not_before = item.get("not_before_tick")
+        if not_before is not None:
+            current_tick = int(self._read_value(item.get("tick_counter")))
+            if current_tick < int(not_before):
+                return False
+            item["last_tick"] = current_tick
+        return True
+
+    def _deliver_back_to_back(self, current_boot, idle_symbol):
+        """Send every frame that follows the last sent one back-to-back."""
+        delivered = []
+        while True:
+            item = self._overlap_candidate(current_boot, idle_symbol)
+            if (
+                item is None
+                or item.get("delivery") != "back_to_back"
+                or not self._overlap_gates_open(item)
+            ):
+                return delivered
+            if self._deliver_one(item, delivery="back_to_back"):
+                delivered.append(int(item["id"]))
+
+    def observe_memory_operation(self, source=None, symbol=None):
+        """Release frames queued with ``delivery='during_operation'``.
+
+        The runtime calls this when the CPU reaches a frame's
+        ``operation_symbol`` (``source='symbol'``) and when an idle-hook hit
+        finds the memory backend busy (``source='busy'``, with the hook's
+        idle symbol). A script that detects an operation by other means may
+        call it without arguments. Returns the ids of the frames sent.
+        """
+        self._enter_timing()
+        try:
+            return self._observe_memory_operation_impl(source=source, symbol=symbol)
+        finally:
+            self._exit_timing()
+
+    def _observe_memory_operation_impl(self, source=None, symbol=None):
+        if self._delivery_hold_depth or self._reset_pending:
+            return []
+        current_boot = self.boot_index
+        events_before = len(self._events)
+        # The same boot checks the idle pump makes before it delivers.
+        self._notify_boot()
+        self._cancel_reset_kind_mismatches(current_boot)
+        delivered = []
+        seen_queues = []
+        for queued in list(self._queued):
+            if queued.get("boot_index") != current_boot:
+                continue
+            idle_symbol = queued.get("idle_symbol")
+            if idle_symbol in seen_queues:
+                continue
+            seen_queues.append(idle_symbol)
+            if self._producer_running(current_boot, idle_symbol):
+                continue
+            item = self._overlap_candidate(current_boot, idle_symbol)
+            if item is None or item.get("delivery") != "during_operation":
+                continue
+            op_symbol = item.get("operation_symbol")
+            if source == "symbol" and op_symbol != symbol:
+                continue
+            if source == "busy" and (op_symbol is not None or idle_symbol != symbol):
+                continue
+            if not self._overlap_gates_open(item):
+                continue
+            if int(item.get("operations_seen", 0)) < int(item.get("after_operations", 0)):
+                item["operations_seen"] = int(item.get("operations_seen", 0)) + 1
+                continue
+            operation = {"source": str(source or "observed")}
+            if op_symbol is not None:
+                operation["symbol"] = op_symbol
+            if self._deliver_one(
+                item, delivery="during_operation", operation=operation
+            ):
+                delivered.append(int(item["id"]))
+            delivered.extend(self._deliver_back_to_back(current_boot, idle_symbol))
+        if len(self._events) != events_before:
+            # A frame that was sent, skipped or cancelled moves its FIFO on,
+            # and the next frame may wait for another operation's hook.
+            self._refresh_idle_hooks()
+            last_event = self._events[-1] if self._events else None
+            self._maybe_notify_boot_complete(current_boot, last_event)
+        return delivered
+
+    def _pump_overlap(self, current_boot, idle_symbol):
+        """Send frames that need not wait for the head frame's response."""
+        delivered = self._deliver_back_to_back(current_boot, idle_symbol)
+        item = self._overlap_candidate(current_boot, idle_symbol)
+        if (
+            item is not None
+            and item.get("delivery") == "during_operation"
+            and item.get("operation_symbol") is None
+            and idle_symbol is not None
+            and self._operation_busy is not None
+            and bool(self._operation_busy())
+        ):
+            delivered.extend(
+                self._observe_memory_operation_impl(source="busy", symbol=idle_symbol)
+            )
+        return delivered
 
     def _reset_next_frame_tracking(self, item):
         seen = False
@@ -1502,6 +1783,7 @@ class StimulusAPI:
                 self._remove_hook(token)
             self._hooks.clear()
             self._hook_callbacks.clear()
+            self._remove_operation_hooks()
             return
         current_boot = self.boot_index
         symbols = set(
@@ -1517,6 +1799,26 @@ class StimulusAPI:
             # delivered; later frames remain FIFO-blocked until its response.
             if item is not None and not item.get("delivered"):
                 required.add(symbol)
+            elif self._overlap_candidate(current_boot, symbol) is not None:
+                # A frame that may overlap the head's pending response is
+                # released from this hook (gates, or the memory busy state).
+                required.add(symbol)
+        operation_symbols = set()
+        for queue_symbol in set(
+            item.get("idle_symbol")
+            for item in self._queued
+            if item.get("boot_index") == current_boot
+        ):
+            candidate = self._overlap_candidate(current_boot, queue_symbol)
+            if (
+                candidate is not None
+                and candidate.get("delivery") == "during_operation"
+                and candidate.get("operation_symbol") is not None
+            ):
+                operation_symbols.add(str(candidate["operation_symbol"]))
+        self._remove_operation_hooks(keep=operation_symbols)
+        for symbol in sorted(operation_symbols):
+            self._ensure_operation_hook(symbol)
         for symbol in list(self._hooks):
             if symbol not in required:
                 self._remove_hook(self._hooks.pop(symbol))
@@ -1570,14 +1872,33 @@ class StimulusAPI:
             return None
         current_boot = self.boot_index
         self._notify_boot()
+        if self._producer_running(current_boot, idle_symbol):
+            # The delivery that called the producer drains this FIFO itself
+            # once the producer has returned.
+            return None
         self._cancel_reset_kind_mismatches(current_boot)
         item = self._first_pending_item(current_boot, idle_symbol)
         if item is None:
             self._refresh_idle_hooks()
             return None
         if item.get("delivered"):
+            overlapped = self._pump_overlap(current_boot, idle_symbol)
             self._reset_next_frame_tracking(item)
             self._refresh_idle_hooks()
+            if overlapped:
+                last_event = self._events[-1] if self._events else None
+                self._maybe_notify_boot_complete(current_boot, last_event)
+                return overlapped[0]
+            return None
+        if item.get("delivery", "idle") != "idle":
+            # The head frame has no predecessor to wait for: back-to-back
+            # sends it at this pump, during-operation on a busy backend.
+            overlapped = self._pump_overlap(current_boot, idle_symbol)
+            self._refresh_idle_hooks()
+            if overlapped:
+                last_event = self._events[-1] if self._events else None
+                self._maybe_notify_boot_complete(current_boot, last_event)
+                return overlapped[0]
             return None
         if idle_symbol is None:
             self._deliver(item)
@@ -1651,6 +1972,22 @@ class StimulusAPI:
         self._last_progress_at_s[key] = float(now_t)
 
     def _deliver(self, item, handoff=None):
+        """Send ``item``, then every frame queued back-to-back behind it."""
+        self._deliver_one(item, handoff=handoff)
+        self._deliver_back_to_back(int(item["boot_index"]), item.get("idle_symbol"))
+
+    def _deliver_one(self, item, handoff=None, delivery=None, operation=None):
+        """Send one frame; return True when its bytes were written.
+
+        ``delivery`` names the path that released the frame when it was not
+        ordinary pacing or a response handoff.
+        """
+        # Every release path ends here. A frame queued after the last pump,
+        # or by the producer of the frame before it, has not been through
+        # the pump's check, so it is made before the producer runs or a byte
+        # is written.
+        if self._cancel_reset_kind_mismatch(item):
+            return False
         raw_peripheral = item["peripheral"]
         is_uart_session = isinstance(raw_peripheral, UartSession)
         peripheral = (
@@ -1662,17 +1999,19 @@ class StimulusAPI:
         if callable(source):
             prev_active = self._active_producer_item
             self._active_producer_item = item
+            item["producing"] = True
             try:
                 produced = source()
             except StimulusExchangeFailure as exc:
                 self._record_producer_failure(
                     item, str(exc) or "exchange_failed"
                 )
-                return
+                return False
             finally:
+                item["producing"] = False
                 self._active_producer_item = prev_active
             if item.get("producer_failed"):
-                return
+                return False
             if produced is None:
                 item["delivered"] = True
                 item["response_skipped"] = True
@@ -1686,7 +2025,7 @@ class StimulusAPI:
                         "reason": "callable returned None",
                     }
                 )
-                return
+                return False
             frame = _frame_bytes(produced)
             if item.get("skip_empty") and len(frame) == 0:
                 item["delivered"] = True
@@ -1701,7 +2040,7 @@ class StimulusAPI:
                         "reason": "empty frame skipped",
                     }
                 )
-                return
+                return False
         else:
             frame = _frame_bytes(source)
             if item.get("skip_empty") and len(frame) == 0:
@@ -1717,7 +2056,7 @@ class StimulusAPI:
                         "reason": "empty frame skipped",
                     }
                 )
-                return
+                return False
         if peripheral is None:
             raise StimulusError("stimulus peripheral was not found")
         writer = None
@@ -1755,6 +2094,10 @@ class StimulusAPI:
         }
         if handoff is not None:
             event["handoff"] = str(handoff)
+        if delivery is not None:
+            event["delivery"] = str(delivery)
+        if operation is not None:
+            event["operation"] = dict(operation)
         item["delivered"] = True
         item["delivered_at_s"] = self._current_time_s()
         if item.get("skip_echo"):
@@ -1780,6 +2123,11 @@ class StimulusAPI:
             item["echo_response"] = None
             del self._events[event_index:]
             raise
+        # The path that put the bytes on the line, for delivery_modes.
+        item["released_by"] = str(delivery) if delivery is not None else "idle"
+        if operation is not None:
+            item["released_operation_source"] = str(operation.get("source") or "observed")
+        return True
 
     def _skip_echo_response(self, item, response):
         """Drop one response that repeats the frame ``item`` just sent."""
@@ -1808,6 +2156,13 @@ class StimulusAPI:
 
     def _response_handoff(self, completed_item):
         """Deliver the next eligible response-handoff frame in this FIFO."""
+        if self._producer_running(
+            int(completed_item["boot_index"]), completed_item.get("idle_symbol")
+        ):
+            return None
+        # Frames queued since the last pump have not been checked yet; a
+        # cancelled one must not stand in for the frame behind it.
+        self._cancel_reset_kind_mismatches(int(completed_item["boot_index"]))
         item = self._first_pending_item(
             int(completed_item["boot_index"]), completed_item.get("idle_symbol")
         )
@@ -1815,6 +2170,9 @@ class StimulusAPI:
             item is None
             or item.get("delivered")
             or item.get("handoff") != "response"
+            # A during_operation frame waits for its memory operation; the
+            # response to the frame before it does not release it.
+            or item.get("delivery") == "during_operation"
         ):
             return None
         scheduler_gate = item.get("scheduler_gate")
@@ -1875,9 +2233,12 @@ class StimulusAPI:
         matched = []
         completed = []
         current_boot = self.boot_index
-        for item in self._queued:
-            predicate = item.get("response_predicate")
-            if (
+        # Frames sent back-to-back or during an operation can await their
+        # responses together; one response then answers the oldest of them.
+        answered_queues = []
+
+        def awaiting_response(item):
+            return not (
                 item.get("boot_index") != current_boot
                 or not item["delivered"]
                 or item["response_matched"]
@@ -1886,15 +2247,32 @@ class StimulusAPI:
                 or item.get("response_skipped")
                 or item.get("cancelled")
                 or item.get("producer_failed")
-                or predicate is None
+                or item.get("response_predicate") is None
                 or not self._item_matches_response_source(item, source)
+            )
+
+        # An echo belongs to one sent frame. It is consumed once per FIFO,
+        # before any waiting frame of that FIFO is offered the response.
+        echoed_queues = []
+        for item in self._queued:
+            if (
+                awaiting_response(item)
+                and item.get("idle_symbol") not in echoed_queues
+                and self._skip_echo_response(item, response)
             ):
-                continue
-            if self._skip_echo_response(item, response):
+                echoed_queues.append(item.get("idle_symbol"))
+        for item in self._queued:
+            predicate = item.get("response_predicate")
+            if (
+                not awaiting_response(item)
+                or item.get("idle_symbol") in answered_queues
+                or item.get("idle_symbol") in echoed_queues
+            ):
                 continue
             verdict = predicate(response)
             if verdict is None:
                 continue
+            answered_queues.append(item.get("idle_symbol"))
             if bool(verdict):
                 item["response_matched"] = True
                 self._record_queue_progress(item)
@@ -1968,11 +2346,13 @@ class StimulusAPI:
             self._remove_hook(token)
         self._hooks.clear()
         self._hook_callbacks.clear()
+        self._remove_operation_hooks()
         self._detach_uart_sessions(reset_rx=True)
         for item in self._queued:
             if not item["delivered"]:
                 item["quiet_ticks"] = 0
                 item["last_tick"] = None
+                item["operations_seen"] = 0
 
     def after_machine_reset(self):
         self._enter_timing()
@@ -2281,7 +2661,40 @@ class StimulusAPI:
         }
         if failure_reason is not None:
             out["reason"] = failure_reason
+        delivery_modes = self._delivery_modes(boot_items)
+        if delivery_modes is not None:
+            out["delivery_modes"] = delivery_modes
+            out["operation_sources"] = self._operation_sources(boot_items)
         return out
+
+    @staticmethod
+    def _operation_sources(items):
+        """What released each ``during_operation`` frame: counts per source.
+
+        The status keeps this when the delivery events themselves are not
+        carried into a result, as on a row without boot-cycle records.
+        """
+        counts = {}
+        for item in items:
+            source = item.get("released_operation_source")
+            if item.get("delivered") and source:
+                counts[source] = counts.get(source, 0) + 1
+        return counts
+
+    def _delivery_modes(self, items):
+        """Sent-frame counts per delivery mode, or None when every frame is idle-paced.
+
+        The key is absent from a boot that queued only ``idle`` frames, so its
+        absence means idle pacing throughout.
+        """
+        if all(item.get("delivery", "idle") == "idle" for item in items):
+            return None
+        counts = dict((mode, 0) for mode in self.DELIVERY_MODES)
+        for item in items:
+            released_by = item.get("released_by")
+            if item.get("delivered") and released_by in counts:
+                counts[released_by] += 1
+        return counts
 
     def status(self, boot_index=None):
         """Return structured per-boot (or 'all' boots) stimulus completion status."""
@@ -2370,6 +2783,10 @@ class StimulusAPI:
             }
             if first_failure_reason is not None:
                 out["reason"] = first_failure_reason
+            delivery_modes = self._delivery_modes(self._queued)
+            if delivery_modes is not None:
+                out["delivery_modes"] = delivery_modes
+                out["operation_sources"] = self._operation_sources(self._queued)
             return out
         target_boot = self.boot_index if boot_index is None else int(boot_index)
         return self._status_for_boot(target_boot)
