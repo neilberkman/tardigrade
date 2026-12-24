@@ -696,6 +696,55 @@ def test_bundle_carries_retained_regions_and_recorded_reset_bytes(tmp_path):
     ]
 
 
+@pytest.mark.parametrize(
+    ("row_fields", "expected"),
+    [
+        ({"boot_role": {"reset_kind": "power_loss", "cycle": 0}}, "power_loss"),
+        ({"initial_reset_kind": "warm"}, "warm"),
+        ({}, "power_loss"),
+    ],
+)
+def test_bundle_boots_from_the_reset_kind_the_row_recorded(tmp_path, row_fields, expected):
+    profile = _write_profile(tmp_path)
+    report, state_id = _write_report(tmp_path, profile, row_overrides=row_fields)
+    bundle = tmp_path / "bundle"
+
+    export_reproducer(
+        report=report, state=state_id[:12], output=bundle, repo_root=ROOT
+    )
+
+    recovery = json.loads(
+        (bundle / "state/persistent_state.json").read_text(encoding="utf-8")
+    )["recovery_config"]
+    assert recovery["initial_reset_kind"] == expected
+
+    # A frame bound to that reset is delivered under the role the bundle
+    # builds from it, and cancelled under the power-on label it used before.
+    from stimulus import StimulusAPI
+
+    def sent_under(reset_kind):
+        sent = []
+        hooks = {}
+        api = StimulusAPI(
+            peripheral_resolver=lambda _name: sent.append,
+            hook_installer=lambda symbol, callback: hooks.setdefault(symbol, callback) and symbol,
+            hook_remover=lambda token: hooks.pop(token, None),
+            boot_index_provider=lambda: 0,
+            reset_kind_provider=lambda: reset_kind,
+        )
+        api.queue_frame(
+            "uart", b"x", delivery="during_operation", operation_symbol="nvm",
+            require_previous_reset_kind=expected,
+        )
+        if "nvm" in hooks:  # a cancelled frame leaves no hook behind
+            hooks["nvm"]()
+        return sent
+
+    assert sent_under(recovery["initial_reset_kind"]) == [b"x"]
+    if expected != "power_on":
+        assert sent_under("power_on") == []
+
+
 def test_bundle_stages_runtime_imports_and_explicit_support_tree(tmp_path):
     (tmp_path / "framing.py").write_text("FRAME = 'aa'\n", encoding="utf-8")
     (tmp_path / "pacer.py").write_text(

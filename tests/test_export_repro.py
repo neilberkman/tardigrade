@@ -1787,6 +1787,371 @@ def test_bundle_resets_volatile_region_to_its_fill_and_image() -> None:
     ]
 
 
+def test_bundle_reads_the_busy_state_of_a_separate_controller() -> None:
+    import ast
+
+    tree = ast.parse(export_repro._render_reproduce_recovery_py())
+    body = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_bundle_operation_in_progress"
+    ]
+    namespace: dict[str, object] = {}
+    exec(compile(ast.Module(body=body, type_ignores=[]), "reproducer", "exec"), namespace)
+    busy = namespace["_bundle_operation_in_progress"]
+
+    data_idle = types.SimpleNamespace(WriteInProgress=False)
+    assert busy(data_idle) is False
+    assert busy(data_idle, types.SimpleNamespace(EraseInProgress=True)) is True
+    assert busy(types.SimpleNamespace(), types.SimpleNamespace()) is None
+
+    script = export_repro._render_reproduce_recovery_py()
+    assert "_resolve_peripheral(m_ref, rcfg.get('nvm_controller'))" in script
+
+
+def _busy_released_stimulus_api():
+    """A stimulus API that released one frame on the memory busy state."""
+    from stimulus import StimulusAPI
+
+    hooks: dict[str, object] = {}
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: (lambda _frame: None),
+        hook_installer=lambda symbol, callback: hooks.setdefault(symbol, callback) and symbol,
+        hook_remover=lambda token: hooks.pop(token, None),
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+        operation_busy_provider=lambda: True,
+    )
+    api.queue_frame("uart", b"x", idle_symbol="idle", delivery="during_operation")
+    hooks["idle"]()
+    return api
+
+
+def test_export_refuses_a_frame_released_by_busy_state_under_flash_timing(tmp_path):
+    from profile_loader import load_profile
+
+    api = _busy_released_stimulus_api()
+    assert api.report()[0]["operation"] == {"source": "busy"}
+    # A single-boot row keeps the status and drops the events.
+    status = api.status()
+    assert status["delivery_modes"]["during_operation"] == 1
+    assert status["operation_sources"] == {"busy": 1}
+    assert export_repro._row_has_busy_released_frame({"stimulus_status": status}) is True
+    assert export_repro._row_has_busy_released_frame(
+        {"stimulus_status": dict(status, operation_sources={"symbol": 1})}
+    ) is False
+
+    def report_for(profile_path):
+        report_path = _make_pr3011_report_with_explanation(tmp_path)
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        report["profile_path"] = str(profile_path)
+        row = next(r for r in report["runtime_sweep_results"] if r.get("fault_at") == 3)
+        row["stimulus_status"] = status
+        report_path.write_text(json.dumps(report), encoding="utf-8")
+        return report_path
+
+    # Without memory.flash_timing a bundle runs the platform's own timing.
+    export_reproducer(
+        report=report_for(PR3011_PROFILE), point="3,0",
+        output=tmp_path / "out_platform_timing", repo_root=ROOT,
+    )
+
+    # The same profile with operation timing set where a profile sets it.
+    timed = yaml.safe_load(PR3011_PROFILE.read_text(encoding="utf-8"))
+    timed["memory"]["flash_timing"] = {"program_us": 6, "erase_us": 850}
+    timed["platform"] = str((ROOT / timed["platform"]).resolve())
+    timed["bootloader"]["elf"] = str((ROOT / timed["bootloader"]["elf"]).resolve())
+    for name, rel in list((timed.get("images") or {}).items()):
+        timed["images"][name] = str((ROOT / rel).resolve())
+    timed_path = tmp_path / "timed.yaml"
+    timed_path.write_text(yaml.safe_dump(timed), encoding="utf-8")
+    assert load_profile(timed_path, repo_root=ROOT).memory.flash_timing
+    with pytest.raises(ExportReproError, match="released by the memory busy state"):
+        export_reproducer(
+            report=report_for(timed_path), point="3,0",
+            output=tmp_path / "out_busy", repo_root=ROOT,
+        )
+
+
+def _idle_released_stimulus_api():
+    """A stimulus API that sent one frame from the idle hook."""
+    from stimulus import StimulusAPI
+
+    hooks: dict[str, object] = {}
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: (lambda _frame: None),
+        hook_installer=lambda symbol, callback: hooks.setdefault(symbol, callback) and symbol,
+        hook_remover=lambda token: hooks.pop(token, None),
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+    )
+    api.queue_frame("uart", b"x", idle_symbol="idle")
+    hooks["idle"]()
+    return api
+
+
+def _pr3011_profile_variant(
+    tmp_path, name, *, timing=True, stimulus_frames=None, boot_cycle_hook=None, phase_hook=None,
+):
+    data = yaml.safe_load(PR3011_PROFILE.read_text(encoding="utf-8"))
+    if timing:
+        data["memory"]["flash_timing"] = {"program_us": 6, "erase_us": 850}
+    if stimulus_frames is not None:
+        data["stimulus_frames"] = stimulus_frames
+    if boot_cycle_hook is not None:
+        data["fault_sweep"]["boot_cycles"] = 2
+        data["fault_sweep"]["boot_cycle_hook"] = str(boot_cycle_hook)
+    if phase_hook is not None:
+        data["update_sequence"] = [
+            {"name": "install", "fault_injection": True, "boot_cycles": 2,
+             "boot_cycle_hook": str(phase_hook)},
+        ]
+    data["platform"] = str((ROOT / data["platform"]).resolve())
+    data["bootloader"]["elf"] = str((ROOT / data["bootloader"]["elf"]).resolve())
+    for image, rel in list((data.get("images") or {}).items()):
+        data["images"][image] = str((ROOT / rel).resolve())
+    path = tmp_path / name
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    return path
+
+
+def _pr3011_report_for(
+    tmp_path, name, profile_path, statuses=None, single_cut_rows=(), boot_cycles=None,
+):
+    """The explained report on ``profile_path``.
+
+    ``statuses`` maps fault_at to a stimulus status and ``boot_cycles`` maps it
+    to the boot-cycle records of its row.
+    """
+    folder = tmp_path / name
+    folder.mkdir()
+    report_path = _make_pr3011_report_with_explanation(folder)
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["profile_path"] = str(profile_path)
+    for fault_at in single_cut_rows:
+        report["runtime_sweep_results"].append({
+            "fault_at": fault_at,
+            "fault_requested": fault_at,
+            "fault_type": "w",
+            "fault_injected": True,
+            "fault_address": "0x00033FE8",
+            "boot_outcome": "success",
+            "boot_slot": "exec",
+            "fault_class": "recoverable",
+            "actual_writes": 389,
+            "signals": {"marker_ok": True},
+        })
+    for row in report["runtime_sweep_results"]:
+        status = (statuses or {}).get(row.get("fault_at"))
+        if status is not None and row.get("fault_type") in ("w", "p2"):
+            row["stimulus_status"] = status
+        cycles = (boot_cycles or {}).get(row.get("fault_at"))
+        if cycles is not None and row.get("fault_type") == "w":
+            row["boot_cycles"] = cycles
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    return report_path, report
+
+
+def test_export_by_reproduction_block_reads_the_busy_evidence_of_the_report_row(tmp_path):
+    import report_points
+
+    busy = _busy_released_stimulus_api().status()
+    idle = _idle_released_stimulus_api().status()
+    assert "operation_sources" not in idle
+    timed = _pr3011_profile_variant(tmp_path, "timed.yaml")
+
+    # Row 205 is a single cut released on the busy state, row 206 one sent
+    # from the idle hook; the two-cut row at 3 is busy as well.
+    report_path, report = _pr3011_report_for(
+        tmp_path, "report", timed, statuses={3: busy, 205: busy, 206: idle},
+        single_cut_rows=(205, 206),
+    )
+    rows = {row["fault_at"]: row for row in report["runtime_sweep_results"]}
+    blocks = {at: json.dumps(report_points.reproduction(rows[at])) for at in (3, 205, 206)}
+    assert json.loads(blocks[205]) == {"FAULT_POINTS_CSV": "205", "FAULT_TYPE_CSV": "w"}
+
+    # The same report, the same rows: the point selector and the row's own
+    # reproduction block are refused alike.
+    for selector in (
+        {"point": "3,0"}, {"reproduction": blocks[3]},
+        {"point": "w[205]"}, {"reproduction": blocks[205]},
+    ):
+        with pytest.raises(ExportReproError, match="released by the memory busy state"):
+            resolve_export_target(report=report_path, repo_root=ROOT, **selector)
+
+    # A SARIF document made from the report, passed as the reproduction with
+    # the report, names the same row.
+    from debug_point import saved_run
+    from report_sarif import sarif_report
+
+    run = saved_run(report, report_path, ROOT, profile_path=None, elf=None, explain=False)
+    sarif_path = tmp_path / "report.sarif"
+    sarif_path.write_text(json.dumps(sarif_report([run], ROOT)), encoding="utf-8")
+    for selector in ({}, {"point": "3,0"}):
+        with pytest.raises(ExportReproError, match="released by the memory busy state"):
+            resolve_export_target(
+                report=report_path, reproduction=sarif_path, repo_root=ROOT, **selector
+            )
+
+    # The idle-only row exports by either selector, with its row attached.
+    by_point = resolve_export_target(report=report_path, point="w[206]", repo_root=ROOT)
+    by_block = resolve_export_target(
+        report=report_path, reproduction=blocks[206], repo_root=ROOT
+    )
+    assert by_point.row["fault_at"] == 206
+    assert by_block.row == by_point.row
+    assert (by_block.fault_at, by_block.cuts) == (by_point.fault_at, by_point.cuts)
+
+
+def test_export_without_the_report_row_is_refused_when_a_frame_could_be_released_on_busy(
+    tmp_path,
+):
+    frame = {
+        "peripheral": "uart", "frames": [[120]], "boot_index": 0,
+        "delivery": "during_operation", "idle_symbol": "idle",
+    }
+    block = json.dumps({"FAULT_POINTS_CSV": "205", "FAULT_TYPE_CSV": "w"})
+    timed_busy = _pr3011_profile_variant(tmp_path, "timed_busy.yaml", stimulus_frames=[frame])
+
+    # No report at all: nothing records how the frame was released.
+    with pytest.raises(ExportReproError, match="without its report row"):
+        resolve_export_target(reproduction=block, profile=timed_busy, repo_root=ROOT)
+    # A report that holds no row for the block.
+    no_row, _ = _pr3011_report_for(tmp_path, "no_row", timed_busy)
+    with pytest.raises(ExportReproError, match="without its report row"):
+        resolve_export_target(report=no_row, reproduction=block, repo_root=ROOT)
+    # A report in which two rows carry the block.
+    two_rows, _ = _pr3011_report_for(tmp_path, "two_rows", timed_busy, single_cut_rows=(205, 205))
+    with pytest.raises(ExportReproError, match="without its report row"):
+        resolve_export_target(report=two_rows, reproduction=block, repo_root=ROOT)
+
+    # Without operation timing, or with idle delivery only, there is no
+    # busy release to miss and the block resolves as it did.
+    untimed = _pr3011_profile_variant(
+        tmp_path, "untimed.yaml", timing=False, stimulus_frames=[frame]
+    )
+    idle_only = _pr3011_profile_variant(
+        tmp_path, "timed_idle.yaml",
+        stimulus_frames=[{k: v for k, v in frame.items() if k != "delivery"}],
+    )
+    for profile_path in (untimed, idle_only):
+        target = resolve_export_target(reproduction=block, profile=profile_path, repo_root=ROOT)
+        assert target.row is None and target.fault_at == 205
+
+
+def _boot_cycle_hook_release(tmp_path, name, *, delivery=None, busy=False):
+    """A boot-cycle hook that queues one frame, run as the runtime runs it.
+
+    Returns the hook path, the frames the peripheral received, and the
+    stimulus status and boot-cycle record the runtime builds for that boot.
+    """
+    import ast
+
+    from stimulus import StimulusAPI
+
+    hook = tmp_path / (name + "_hook.py")
+    hook.write_text(
+        "stimulus.queue_frame('uart', b'x', boot_index=boot_index, idle_symbol='idle'{})\n".format(
+            ", delivery={!r}".format(delivery) if delivery else ""
+        ),
+        encoding="utf-8",
+    )
+    sent: list[bytes] = []
+    hooks: dict[str, object] = {}
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: sent.append,
+        hook_installer=lambda symbol, callback: hooks.setdefault(symbol, callback) and symbol,
+        hook_remover=lambda token: hooks.pop(token, None),
+        boot_index_provider=lambda: 1,
+        reset_kind_provider=lambda: "warm",
+        operation_busy_provider=lambda: busy,
+    )
+    runtime = SCRIPTS_DIR / "run_runtime_fault_sweep.py"
+    wanted = {
+        "run_boot_cycle_hook", "_set_monitor_hook_var", "_probe_memory_context",
+        "ProbeMemory", "build_cycle_record", "collect_semantic_state", "load_state_probe",
+    }
+    nodes = [
+        node for node in ast.parse(runtime.read_text(encoding="utf-8")).body
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted
+    ]
+    assert {node.name for node in nodes} == wanted
+    namespace: dict[str, object] = {
+        "json": json,
+        "boot_cycle_hook": str(hook),
+        "monitor": types.SimpleNamespace(Parse=lambda _command: None),
+        "bus": object(),
+        "backend": {},
+        "success_vtor_slot": "exec",
+        "resolve_symbol": lambda _name: 0,
+        "resolve_symbols": lambda _names: {},
+        "stimulus": api,
+        "state_probe": "",
+        "_state_probe_collect": None,
+        "log": lambda _message: None,
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(runtime), "exec"), namespace)
+    namespace["run_boot_cycle_hook"](1, [])
+    hooks["idle"]()
+    record = namespace["build_cycle_record"](1, "success", "exec", {"marker_ok": True})
+    return hook, sent, api.status("all"), record
+
+
+def test_export_without_the_report_row_is_refused_when_a_boot_cycle_hook_could_release_on_busy(
+    tmp_path,
+):
+    block = json.dumps({"FAULT_POINTS_CSV": "205", "FAULT_TYPE_CSV": "w"})
+    hook, sent, status, record = _boot_cycle_hook_release(
+        tmp_path, "busy", delivery="during_operation", busy=True
+    )
+    # The hook's frame went out on the memory busy state, and the runtime's
+    # own record of that boot says so.
+    assert sent == [b"x"]
+    assert status["operation_sources"] == {"busy": 1}
+    assert record["stimulus_status"]["operation_sources"] == {"busy": 1}
+    timed = _pr3011_profile_variant(tmp_path, "timed_hook.yaml", boot_cycle_hook=hook)
+
+    def report(name, rows):
+        return _pr3011_report_for(
+            tmp_path, name, timed, statuses={205: status},
+            single_cut_rows=rows, boot_cycles={205: [record]},
+        )[0]
+
+    # One row behind the block: its recorded release refuses the export.
+    one_row = report("one_row", (205,))
+    for selector in ({"point": "w[205]"}, {"reproduction": block}):
+        with pytest.raises(ExportReproError, match="released by the memory busy state"):
+            resolve_export_target(report=one_row, repo_root=ROOT, **selector)
+    # No report, a report without the row, and a report with the row twice
+    # leave the release unknown; the hook could have queued the frame.
+    with pytest.raises(ExportReproError, match="without its report row"):
+        resolve_export_target(reproduction=block, profile=timed, repo_root=ROOT)
+    for name, rows in (("no_row", ()), ("two_rows", (205, 205))):
+        with pytest.raises(ExportReproError, match="without its report row"):
+            resolve_export_target(report=report(name, rows), reproduction=block, repo_root=ROOT)
+    # The hook of the faulted update phase is handed the same API.
+    phased = _pr3011_profile_variant(tmp_path, "timed_phase_hook.yaml", phase_hook=hook)
+    with pytest.raises(ExportReproError, match="without its report row"):
+        resolve_export_target(reproduction=block, profile=phased, repo_root=ROOT)
+
+    # A hook that queues an idle frame: the row that records the idle release
+    # exports by its block, and without operation timing no row is needed.
+    idle_hook, idle_sent, idle_status, idle_record = _boot_cycle_hook_release(tmp_path, "idle")
+    assert idle_sent == [b"x"] and "operation_sources" not in idle_status
+    timed_idle = _pr3011_profile_variant(tmp_path, "timed_idle_hook.yaml", boot_cycle_hook=idle_hook)
+    idle_report, _ = _pr3011_report_for(
+        tmp_path, "idle_row", timed_idle, statuses={205: idle_status},
+        single_cut_rows=(205,), boot_cycles={205: [idle_record]},
+    )
+    target = resolve_export_target(report=idle_report, reproduction=block, repo_root=ROOT)
+    assert target.row["boot_cycles"] == [idle_record]
+    untimed = _pr3011_profile_variant(
+        tmp_path, "untimed_hook.yaml", timing=False, boot_cycle_hook=hook
+    )
+    target = resolve_export_target(reproduction=block, profile=untimed, repo_root=ROOT)
+    assert target.row is None and target.fault_at == 205
+
+
 def test_bundle_keeps_or_refills_retained_bytes_inside_a_filled_region() -> None:
     import ast
 
@@ -1824,7 +2189,12 @@ def test_bundle_keeps_or_refills_retained_bytes_inside_a_filled_region() -> None
     assert run("power_on") == bytes([0xEE, 0xEE, 0x00, 0x00, 0xEE, 0xEE, 0xEE, 0xEE])
 
     script = export_repro._render_reproduce_recovery_py()
-    assert "_reset_bundle_volatile_memory(bus, volatile_regions, retained_regions, 'power_loss')" in script
+    # One recorded kind resets the RAM and is what setup and stimulus see.
+    assert "initial_reset_kind = str(rcfg.get('initial_reset_kind') or 'power_loss')" in script
+    assert "_reset_bundle_volatile_memory(bus, volatile_regions, retained_regions, initial_reset_kind)" in script
+    assert "'reset_kind': initial_reset_kind," in script
+    assert "'boot_previous_reset_kind': initial_reset_kind," in script
+    assert "'reset_kind': 'power_on'" not in script
     assert "_reset_bundle_volatile_memory(bus, volatile_regions, retained_regions, 'warm')" in script
 
 

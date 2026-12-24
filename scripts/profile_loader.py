@@ -13343,7 +13343,8 @@ def _parse_stimulus_frames(raw: Any, context: str) -> List[Dict[str, Any]]:
         raise ProfileError("{}: expected non-empty list".format(context))
     allowed = {
         "peripheral", "boot_index", "frames", "idle_symbol", "quiet_gap",
-        "not_before_tick", "handoff",
+        "not_before_tick", "handoff", "delivery", "operation_symbol",
+        "after_operations",
     }
     parsed: List[Dict[str, Any]] = []
     for index, entry in enumerate(entries):
@@ -13406,6 +13407,54 @@ def _parse_stimulus_frames(raw: Any, context: str) -> List[Dict[str, Any]]:
         }
         if handoff is not None:
             parsed_item["handoff"] = handoff
+        delivery = str(entry.get("delivery") or "").strip().lower() or None
+        if delivery not in (None, "idle", "back_to_back", "during_operation"):
+            raise ProfileError(
+                "{}.delivery: expected idle, back_to_back, or during_operation".format(
+                    item_context
+                )
+            )
+        operation_symbol = entry.get("operation_symbol")
+        if operation_symbol is not None:
+            if not isinstance(operation_symbol, str) or not operation_symbol.strip():
+                raise ProfileError(
+                    "{}.operation_symbol: expected non-empty string".format(item_context)
+                )
+            operation_symbol = operation_symbol.strip()
+        after_operations = entry.get("after_operations")
+        if after_operations is not None:
+            after_operations = _parse_int(
+                after_operations, item_context + ".after_operations"
+            )
+            if after_operations < 0:
+                raise ProfileError(
+                    "{}.after_operations: expected non-negative integer".format(
+                        item_context
+                    )
+                )
+        if delivery != "during_operation":
+            if operation_symbol is not None or after_operations:
+                raise ProfileError(
+                    "{}: operation_symbol and after_operations require "
+                    "delivery: during_operation".format(item_context)
+                )
+        elif operation_symbol is None:
+            if after_operations:
+                raise ProfileError(
+                    "{}.after_operations requires operation_symbol".format(item_context)
+                )
+            if not idle_symbol:
+                raise ProfileError(
+                    "{}: delivery: during_operation requires operation_symbol "
+                    "or idle_symbol".format(item_context)
+                )
+        # Entries without the keys keep the payload they had before.
+        if delivery not in (None, "idle"):
+            parsed_item["delivery"] = delivery
+        if operation_symbol is not None:
+            parsed_item["operation_symbol"] = operation_symbol
+        if after_operations:
+            parsed_item["after_operations"] = after_operations
         parsed.append(parsed_item)
     return parsed
 

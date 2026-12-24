@@ -229,6 +229,10 @@ exact `gdb` command with the profile's ELF (automatically loading `symbols_elf`
 or `firmware_elf` when declared separately from `bootloader.elf`, and using
 `--gdb` if you want to override the GDB executable) and port, and
 keeps Renode running until the debugger detaches or `--timeout` expires.
+A `--reproduction` block passed together with the audit report it came from
+is resolved to that report's row when exactly one row carries the block, and
+is then replayed and verified like `--point`; `export-repro` resolves it the
+same way.
 
 ### GDB port
 

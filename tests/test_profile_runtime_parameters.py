@@ -7,6 +7,7 @@ import ast
 import base64
 import json
 import sys
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -473,3 +474,143 @@ def test_invalid_runtime_parameter_types_are_rejected(
     )
     with pytest.raises(ProfileError, match=match):
         load_profile(path, repo_root=ROOT, strict=True)
+
+
+_DELIVERY_FRAMES = (
+    "stimulus_frames:\n"
+    "  - peripheral: sysbus.uart0\n"
+    "    boot_index: 0\n"
+    "    frames: [[1]]\n"
+    "    idle_symbol: line_idle\n"
+    "  - peripheral: sysbus.uart0\n"
+    "    boot_index: 0\n"
+    "    frames: [[2]]\n"
+    "    idle_symbol: line_idle\n"
+    "    delivery: back_to_back\n"
+    "  - peripheral: sysbus.uart0\n"
+    "    boot_index: 0\n"
+    "    frames: [[3]]\n"
+    "    idle_symbol: line_idle\n"
+    "    delivery: during_operation\n"
+    "    operation_symbol: nvm_program_word\n"
+    "    after_operations: 1\n"
+)
+_DEFAULT_FRAMES = (
+    "stimulus_frames:\n  - peripheral: sysbus.uart0\n"
+    "    boot_index: 1\n    frames: [[170]]\n    quiet_gap: 0\n"
+)
+
+
+def _write_frames_profile(tmp_path: Path, frames_yaml: str):
+    source = _BASE_YAML.format(name="delivery", frames="[1]", layout='"x"')
+    assert source.count(_DEFAULT_FRAMES) == 1
+    path = tmp_path / "delivery.yaml"
+    path.write_text(source.replace(_DEFAULT_FRAMES, frames_yaml), encoding="utf-8")
+    (tmp_path / "shared.resc").write_text("# setup\n", encoding="utf-8")
+    (tmp_path / "probe.py").write_text(
+        "def collect_state(bus, monitor, context): return {}\n", encoding="utf-8"
+    )
+    return load_profile(path, repo_root=ROOT, strict=True)
+
+
+def test_declarative_frames_carry_their_delivery_mode_to_the_queue(tmp_path: Path) -> None:
+    profile = _write_frames_profile(tmp_path, _DELIVERY_FRAMES)
+    frames = profile.stimulus_frames
+    assert "delivery" not in frames[0]
+    assert frames[1]["delivery"] == "back_to_back"
+    assert {
+        key: frames[2][key]
+        for key in ("delivery", "operation_symbol", "after_operations")
+    } == {
+        "delivery": "during_operation",
+        "operation_symbol": "nvm_program_word",
+        "after_operations": 1,
+    }
+
+    callbacks = {}
+    delivered: list[bytes] = []
+    api = StimulusAPI(
+        peripheral_resolver=lambda _name: delivered.append,
+        hook_installer=lambda symbol, callback: callbacks.setdefault(symbol, callback),
+        hook_remover=lambda token: [
+            callbacks.pop(key) for key in [k for k, v in callbacks.items() if v is token]
+        ],
+        boot_index_provider=lambda: 0,
+        reset_kind_provider=lambda: "power_on",
+    )
+    namespace = {
+        "json": json,
+        "stimulus": api,
+        "declarative_stimulus_frames": frames,
+        "_declarative_stimulus_runs": set(),
+    }
+    _exec_functions(
+        SCRIPTS / "run_runtime_fault_sweep.py",
+        {"_queue_declarative_stimulus_frames"},
+        namespace,
+    )
+    namespace["_queue_declarative_stimulus_frames"]("profile")
+
+    callbacks["line_idle"]()
+    assert delivered == [b"\x01", b"\x02"]
+    callbacks["nvm_program_word"]()
+    assert delivered == [b"\x01", b"\x02"]
+    callbacks["nvm_program_word"]()
+    assert delivered == [b"\x01", b"\x02", b"\x03"]
+    assert [event.get("delivery") for event in api.report()] == [
+        None, "back_to_back", "during_operation",
+    ]
+    assert api.status()["delivery_modes"] == {
+        "idle": 1, "back_to_back": 1, "during_operation": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    "extra,match",
+    [
+        ("    delivery: eager\n", "delivery: expected idle, back_to_back, or during_operation"),
+        ("    operation_symbol: nvm_program_word\n", "require delivery: during_operation"),
+        ("    delivery: during_operation\n", "requires operation_symbol or idle_symbol"),
+        (
+            "    delivery: during_operation\n    idle_symbol: line_idle\n"
+            "    after_operations: 2\n",
+            "after_operations requires operation_symbol",
+        ),
+        (
+            "    delivery: during_operation\n    operation_symbol: f\n"
+            "    after_operations: -1\n",
+            "after_operations: expected non-negative integer",
+        ),
+    ],
+)
+def test_invalid_declarative_delivery_is_rejected(tmp_path: Path, extra: str, match: str) -> None:
+    frames_yaml = (
+        "stimulus_frames:\n  - peripheral: sysbus.uart0\n    frames: [[1]]\n" + extra
+    )
+    with pytest.raises(ProfileError, match=match):
+        _write_frames_profile(tmp_path, frames_yaml)
+
+
+@pytest.mark.parametrize(
+    "backend,expected",
+    [
+        ({"data": SimpleNamespace()}, None),
+        ({"data": SimpleNamespace(WriteInProgress=False)}, False),
+        ({"data": SimpleNamespace(Nvm=SimpleNamespace(IsWriteInProgress=lambda: True))}, True),
+        (
+            {
+                "data": SimpleNamespace(WriteInProgress=False),
+                "controller": SimpleNamespace(EraseInProgress=True),
+            },
+            True,
+        ),
+    ],
+)
+def test_runtime_reads_the_memory_busy_state_from_the_backend(backend, expected) -> None:
+    namespace = {"backend": backend}
+    _exec_functions(
+        SCRIPTS / "run_runtime_fault_sweep.py",
+        {"_stimulus_operation_in_progress"},
+        namespace,
+    )
+    assert namespace["_stimulus_operation_in_progress"]() is expected
