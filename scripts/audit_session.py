@@ -76,6 +76,8 @@ _SESSION_BATCH_OVERRIDE_KEYS = frozenset((
     "STATE_PROBE_CONFIG_B64",
     "STATE_PROBE_CONFIG_FILE",
     "TORN_WORD_POINT_MODES_B64",
+    "TORN_WORD_POINT_MODES_FILE",
+    "REQUIRE_TRACE_REPLAY",
     "TRACE_REPLAY_CROSS_CHECK_EVERY",
     "TRACE_REPLAY_CROSS_CHECK_CUTS_B64",
     "HEURISTIC_TRACE_REQUIRED",
@@ -147,6 +149,7 @@ def _extract_var_overrides(
                 "SETUP_ARGS_FILE",
                 "STIMULUS_FRAMES_FILE",
                 "STATE_PROBE_CONFIG_FILE",
+                "TORN_WORD_POINT_MODES_FILE",
             ):
                 overrides[upper.lower()] = _resolve_path_str(value)
             else:
@@ -302,6 +305,7 @@ def _build_reconfigure_payload(
         "SETUP_ARGS_FILE",
         "STIMULUS_FRAMES_FILE",
         "STATE_PROBE_CONFIG_FILE",
+        "TORN_WORD_POINT_MODES_FILE",
         "SUCCESS_CRITERIA_OVERRIDES_FILE",
         "STATE_SEARCH_CHECKPOINT",
         "STATE_SEARCH_RESUME",

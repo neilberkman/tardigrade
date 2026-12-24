@@ -146,7 +146,12 @@ from calibration_cache import (
     load_calibration,
     save_calibration,
 )
-from fault_plan import CalibrationInputs, FaultPlan, build_fault_plan
+from fault_plan import (
+    CalibrationInputs,
+    FaultPlan,
+    build_fault_plan,
+    cut_rotation_kind,
+)
 from fault_types import (
     EXECUTE_ONLY_FAULT_TYPES,
     TRACE_COVERAGE_FAULT_TYPES,
@@ -1873,6 +1878,24 @@ def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
         help="Override fault_sweep.phase2_fault.state_search.shard_index.",
     )
     parser.add_argument(
+        "--rotation-count",
+        type=int,
+        default=None,
+        help=(
+            "Override fault_sweep.cut_rotation.count: the number of runs that "
+            "together take every program and erase cut under every torn-word mode."
+        ),
+    )
+    parser.add_argument(
+        "--rotation-index",
+        type=int,
+        default=None,
+        help=(
+            "Override fault_sweep.cut_rotation.index: which run of the rotation "
+            "this is (0 to count-1)."
+        ),
+    )
+    parser.add_argument(
         "--replay-only",
         action="store_true",
         help="Override fault_sweep.phase2_fault.state_search.replay_only=true (sets samples=0).",
@@ -2095,6 +2118,16 @@ def validate_parsed_args(
         and args.shard_index >= args.shard_count
     ):
         parser.error("--shard-index must be less than --shard-count")
+    if args.rotation_count is not None and args.rotation_count < 1:
+        parser.error("--rotation-count must be positive")
+    if args.rotation_index is not None and args.rotation_index < 0:
+        parser.error("--rotation-index must be non-negative")
+    if (
+        args.rotation_count is not None
+        and args.rotation_index is not None
+        and args.rotation_index >= args.rotation_count
+    ):
+        parser.error("--rotation-index must be less than --rotation-count")
     if args.fault_step < 1:
         parser.error("--fault-step must be at least 1")
     from env_options import (
@@ -2532,6 +2565,46 @@ def _apply_cli_profile_overrides(
             )
         search.shard_count = new_count
         search.shard_index = new_index
+    rotation_count = getattr(args, "rotation_count", None)
+    rotation_index = getattr(args, "rotation_index", None)
+    if rotation_count is not None or rotation_index is not None:
+        configured = fs.cut_rotation or {}
+        new_rotation_count = (
+            int(rotation_count) if rotation_count is not None else configured.get("count")
+        )
+        if new_rotation_count is None:
+            raise ProfileError(
+                "--rotation-index requires --rotation-count or "
+                "fault_sweep.cut_rotation.count"
+            )
+        new_rotation_index = (
+            int(rotation_index)
+            if rotation_index is not None
+            else int(configured.get("index", 0))
+        )
+        if new_rotation_count < 1 or not 0 <= new_rotation_index < new_rotation_count:
+            raise ProfileError(
+                "effective cut rotation index ({}) must be in [0, {})".format(
+                    new_rotation_index, new_rotation_count
+                )
+            )
+        fs.cut_rotation = {
+            "count": int(new_rotation_count),
+            "index": int(new_rotation_index),
+        }
+    if profile.is_multi_component and (
+        fs.cut_rotation
+        or any(
+            getattr(getattr(component, "fault_sweep", None), "cut_rotation", None)
+            for component in profile.multi_component.components
+        )
+    ):
+        # Each component plans its own sweep and its report nests the rows
+        # per component, so neither the slice nor its coverage would carry.
+        raise ProfileError(
+            "cut rotation is not supported for a multi-component profile; "
+            "rotate each component's own profile"
+        )
     if replay_only and plan_only:
         raise ProfileError("--replay-only and --plan-only cannot both be enabled")
     if replay_only:
@@ -2673,6 +2746,8 @@ _FAULT_PHASE_ONLY_CALIBRATION_ROBOT_VARS = frozenset((
     "TORN_WORD_CHOICES",
     "TORN_WORD_EXPLICIT",
     "TORN_WORD_POINT_MODES_B64",
+    "TORN_WORD_POINT_MODES_FILE",
+    "REQUIRE_TRACE_REPLAY",
     "TORN_WORD_SEED",
     "TRACE_REPLAY_CROSS_CHECK_CUTS_B64",
     "TRACE_REPLAY_CROSS_CHECK_EVERY",
@@ -3661,6 +3736,10 @@ def _build_fuzz_audit_command(
         cmd.extend(["--shard-count", str(args.shard_count)])
     if getattr(args, "shard_index", None) is not None:
         cmd.extend(["--shard-index", str(args.shard_index)])
+    if getattr(args, "rotation_count", None) is not None:
+        cmd.extend(["--rotation-count", str(args.rotation_count)])
+    if getattr(args, "rotation_index", None) is not None:
+        cmd.extend(["--rotation-index", str(args.rotation_index)])
     if getattr(args, "replay_only", False):
         cmd.append("--replay-only")
     if getattr(args, "plan_only", False):
@@ -3827,6 +3906,32 @@ def _preflight_nonempty_chain_corpus(args, profile, repo_root, previous=None) ->
     )
 
 
+def _record_rotation_scalar_mode(
+    rows: List[Dict[str, Any]],
+    profile: ProfileConfig,
+    cut_rotation_summary: Optional[Dict[str, Any]],
+) -> None:
+    """Record the single torn-word mode in force on each row of a rotated run.
+
+    A run without a mode list draws nothing per cut, so its rows would not say
+    which mode cut them: a later debug or export would take the profile's
+    mode, and the coverage merge could not tell one single mode from another.
+    """
+    scalar_mode = (cut_rotation_summary or {}).get("scalar_mode")
+    if not scalar_mode:
+        return
+    mode_field = (
+        "torn_word" if profile.fault_sweep.torn_word_explicit else "mram_torn_word"
+    )
+    for row in rows:
+        if (
+            isinstance(row, dict)
+            and not row.get("is_control")
+            and cut_rotation_kind(row.get("fault_type")) is not None
+        ):
+            row.setdefault(mode_field, str(scalar_mode))
+
+
 def _validate_pre_calibration_profile(
     profile: ProfileConfig,
     repo_root: Path,
@@ -3846,6 +3951,34 @@ def _validate_pre_calibration_profile(
         raise ProfileError(str(exc)) from exc
     if profile.memory.flash_wear and (eval_mode != "execute" or no_control):
         raise ProfileError("flash wear requires an execute control")
+    if getattr(profile.fault_sweep, "cut_rotation", None):
+        # Checked on the effective settings, after command-line overrides.
+        if eval_mode != "execute":
+            raise ProfileError(
+                "cut rotation requires evaluation mode 'execute': state "
+                "evaluation does not apply the torn-word mode of a cut"
+            )
+        if list(getattr(args, "robot_var", None) or ()):
+            raise ProfileError(
+                "cut rotation cannot be combined with --robot-var: a variable "
+                "set outside the profile is not part of the rotation's identity"
+            )
+        # A rotated run is credited for the calibrated operations, which only
+        # a cut state rebuilt from the calibration trace is known to follow.
+        # These settings make every cut run live instead.
+        live_cuts = None
+        if getattr(args, "no_trace_replay", False):
+            live_cuts = "--no-trace-replay"
+        elif getattr(profile.memory, "retained_regions", None):
+            live_cuts = "memory.retained_regions"
+        elif getattr(profile.memory, "vbat_present", None) is not None:
+            live_cuts = "memory.vbat_present"
+        if live_cuts is not None:
+            raise ProfileError(
+                "cut rotation is not supported with {}: its cuts run live, and a "
+                "live cut cannot be checked against the calibrated operations "
+                "the rotation is credited for".format(live_cuts)
+            )
     try:
         _preflight_nonempty_chain_corpus(args, profile, repo_root, previous)
     except (ValueError, ChainCorpusError) as exc:
@@ -5858,6 +5991,7 @@ def _main_single(
             or int(args.fault_step) != 1
             or args.max_cuts is not None
             or getattr(profile.fault_sweep, "points", None)
+            or getattr(profile.fault_sweep, "cut_rotation", None)
         )
         if profile.expect.points and request_narrowed:
             unbounded_profile = copy.deepcopy(profile)
@@ -5972,6 +6106,16 @@ def _main_single(
         heuristic_summary = plan.heuristic_summary
         first_cut_states_summary = getattr(plan, "first_cut_states_summary", None)
         swap_progress_summary = getattr(plan, "swap_progress_summary", None)
+        cut_rotation_summary = getattr(plan, "cut_rotation_summary", None)
+        if cut_rotation_summary is not None:
+            # The settings known to make cuts run live were refused before
+            # calibration; whether this backend's cuts are rebuilt from the
+            # trace is known only to the runtime, which refuses the run here.
+            robot_vars = [
+                item for item in robot_vars
+                if not item.startswith("REQUIRE_TRACE_REPLAY:")
+            ]
+            robot_vars.append("REQUIRE_TRACE_REPLAY:true")
         security_state_erase_summary = getattr(plan, "security_state_erase_summary", None)
         clustered_bit_count = plan.clustered_bit_count
         multi_fault_plan: Optional[MultiFaultPlan] = None
@@ -6189,6 +6333,7 @@ def _main_single(
                             )
                         )
                     row[mode_field] = planned_mode
+        _record_rotation_scalar_mode(sweep_results, profile, cut_rotation_summary)
 
         wear_evidence = next((row["flash_wear"] for row in sweep_results if "flash_wear" in row), None)
         if wear_evidence is not None:
@@ -7138,6 +7283,8 @@ def _main_single(
         payload["summary"]["ownership_layout"] = ownership_plan
         if swap_progress_summary is not None:
             payload["summary"]["swap_progress_inference"] = swap_progress_summary
+        if cut_rotation_summary is not None:
+            payload["summary"]["cut_rotation"] = cut_rotation_summary
         if profile.persistent_state_layout is not None:
             payload["summary"]["persistent_state_layout"] = analyze_persistent_state_layout(
                 profile.persistent_state_layout

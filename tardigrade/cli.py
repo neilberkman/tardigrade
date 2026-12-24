@@ -987,6 +987,16 @@ def build_arg_parser(runner: str | None = None) -> argparse.ArgumentParser:
     )
     merge.add_argument("shards", nargs="+", type=Path, metavar="SHARD.json", help="Sharded recovery state-search report JSON files to merge.")
     merge.add_argument("--output", required=True, type=Path, help="Output path for the merged state-search report JSON.")
+    merge_coverage = commands.add_parser(
+        "merge-cut-coverage",
+        help="merge the cut coverage of rotated audit runs",
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_command_epilog("merge-cut-coverage", env_command=""),
+    )
+    merge_coverage.add_argument("inputs", nargs="+", type=Path, metavar="INPUT.json", help="Audit reports of cut-rotation runs, or cut-coverage summaries written by this command.")
+    merge_coverage.add_argument("--output", required=True, type=Path, help="Output path for the cumulative cut-coverage summary JSON.")
+    merge_coverage.add_argument("--require-complete", action="store_true", help="Exit 1 unless every cell of every merged rotation has been judged.")
     corpus = commands.add_parser(
         "corpus",
         help="manage recovery-chain corpus files",
@@ -1285,6 +1295,7 @@ def build_arg_parser(runner: str | None = None) -> argparse.ArgumentParser:
         "bisect": bisect_parser,
         "report": report,
         "merge-state-search": merge,
+        "merge-cut-coverage": merge_coverage,
         "corpus": corpus,
         "debug": debug,
         "export-repro": export_repro,
@@ -1652,6 +1663,16 @@ def main(argv=None):
                 )
             )
             return int(bool(merged["summary"].get("chain_corpus", {}).get("policy_failure")))
+        if args.command == "merge-cut-coverage":
+            sys.path.insert(0, str(RUNTIME / "scripts"))
+            from merge_cut_coverage import CutCoverageError, merge_files, render_text
+            try:
+                merged = merge_files(args.inputs, args.output)
+            except CutCoverageError as exc:
+                print("error: {}".format(exc), file=sys.stderr)
+                return 2
+            print(render_text(merged))
+            return int(bool(args.require_complete and not merged["complete"]))
         if args.command == "corpus":
             sys.path.insert(0, str(RUNTIME / "scripts"))
             from chain_corpus import (

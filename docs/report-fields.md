@@ -143,6 +143,7 @@ Structured verdict status and per-campaign summary sections.
 | `fuzz_crash` | object | `diagnostic` | no | — | Summary for fuzzer crash regression campaigns. |
 | `ownership_layout` | object | `stable` | no | — | Whole-device flash/MRAM ownership assessment summary. |
 | `geometry_preflight` | object | `stable` | no | — | Compiled ELF flash-map geometry preflight result. |
+| `cut_rotation` | object | `stable` | no | — | Cut rotation of this run: count, index, modes or scalar_mode, campaign_sha256, plan_sha256, and per operation kind its fault_type, every planned cut index (cuts) and the cuts this run took (selected), with operations_sha256, the digests of the calibrated programs and erases. |
 | `chain_corpus` | object | `stable` | no | — | Recovery chain-corpus replay and update summary embedded under summary.chain_corpus. |
 | `trigger_discovery` | object | `diagnostic` | no | — | Update-trigger auto-discovery summary. |
 | `authorization_review` | object | `diagnostic` | no | — | Authorization-review trace analysis summary. |

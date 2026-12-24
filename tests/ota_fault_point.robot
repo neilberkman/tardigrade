@@ -75,6 +75,8 @@ ${TORN_WORD_SEED}              0
 ${TORN_WORD_CHOICES}           ${EMPTY}
 ${TORN_WORD_EXPLICIT}          false
 ${TORN_WORD_POINT_MODES_B64}   ${EMPTY}
+${TORN_WORD_POINT_MODES_FILE}  ${EMPTY}
+${REQUIRE_TRACE_REPLAY}        false
 ${MARGINAL_OPERATIONS_B64}     ${EMPTY}
 ${INCLUDE_ERASE_FAULT_POINTS}    false
 ${TRACE_REPLAY_CROSS_CHECK_EVERY}    100
@@ -403,6 +405,8 @@ Run Runtime Fault Point
     Execute Command    $torn_word_choices="${TORN_WORD_CHOICES}"
     Execute Command    $torn_word_explicit="${TORN_WORD_EXPLICIT}"
     Execute Command    $torn_word_point_modes_b64="${TORN_WORD_POINT_MODES_B64}"
+    Execute Command    $torn_word_point_modes_file="${TORN_WORD_POINT_MODES_FILE}"
+    Execute Command    $require_trace_replay="${REQUIRE_TRACE_REPLAY}"
     Execute Command    $marginal_operations_b64="${MARGINAL_OPERATIONS_B64}"
     Execute Command    $include_erase_fault_points="${INCLUDE_ERASE_FAULT_POINTS}"
     Execute Command    $trace_replay_cross_check_every="${TRACE_REPLAY_CROSS_CHECK_EVERY}"

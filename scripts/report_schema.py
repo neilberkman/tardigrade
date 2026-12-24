@@ -1202,6 +1202,7 @@ def build_audit_report_schema() -> Dict[str, Any]:
                     "fuzz_crash": _prop("object", "Summary for fuzzer crash regression campaigns.", stability="diagnostic", additionalProperties=True),
                     "ownership_layout": _prop("object", "Whole-device flash/MRAM ownership assessment summary.", stability="stable", additionalProperties=True),
                     "geometry_preflight": _prop("object", "Compiled ELF flash-map geometry preflight result.", stability="stable", additionalProperties=True),
+                    "cut_rotation": _prop("object", "Cut rotation of this run: count, index, modes or scalar_mode, campaign_sha256, plan_sha256, and per operation kind its fault_type, every planned cut index (cuts) and the cuts this run took (selected), with operations_sha256, the digests of the calibrated programs and erases.", stability="stable", additionalProperties=True),
                     "chain_corpus": _chain_corpus_report_summary_schema(),
                     "trigger_discovery": _prop("object", "Update-trigger auto-discovery summary.", stability="diagnostic", additionalProperties=True),
                     "authorization_review": _prop("object", "Authorization-review trace analysis summary.", stability="diagnostic", additionalProperties=True),

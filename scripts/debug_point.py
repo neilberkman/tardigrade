@@ -1953,12 +1953,79 @@ def resolve_debug_target(
         repo_root=effective_root,
         _report_data=_report_data,
     )
+    _apply_recorded_torn_word_mode(
+        target, None if _report_data is _UNREAD_REPORT else _report_data
+    )
     return _apply_sweep_update_trigger(
         target,
         None if _report_data is _UNREAD_REPORT else _report_data,
         effective_root,
         report_path=report,
     )
+
+
+def _apply_recorded_torn_word_mode(target: DebugTarget, report_data: Any = None) -> None:
+    """Replay a single cut under the torn-word mode its report row records.
+
+    The mode of a cut drawn from a list comes from the plan that made the
+    report: the seed, a cut rotation slice or command-line overrides. The
+    reloaded profile cannot recover that choice, so the recorded mode becomes
+    the profile's single mode for this replay and for an exported bundle.
+    A cut of a rotated run cannot be replayed without its row: the rotation
+    assigned its mode by the run's index.
+    """
+    row = target.row
+    if target.is_control or len(target.cuts) > 1:
+        return
+    fault_sweep = target.profile.fault_sweep
+    if not isinstance(row, dict):
+        summary = report_data.get("summary") if isinstance(report_data, dict) else None
+        rotated = getattr(fault_sweep, "cut_rotation", None) or (
+            isinstance(summary, dict) and summary.get("cut_rotation")
+        )
+        if (
+            rotated
+            and target.cuts
+            and target.pre_recovery_state is None
+            and target.checkpoint_snapshot is None
+        ):
+            raise DebugError(
+                f"cannot debug point {target.point_name!r} without its report row: "
+                "a cut rotation assigned the torn-word mode of each cut by the "
+                "run's index, and only the row records it; pass the audit report "
+                "with --report, and --point when more than one row matches"
+            )
+        return
+    generic = str(row.get("torn_word") or "").strip().lower()
+    mram = str(row.get("mram_torn_word") or "").strip().lower()
+    if (
+        not generic
+        and mram
+        and row.get("mram_torn_word_adjacent")
+        and mram in {mode for mode, _weight in fault_sweep.mram_torn_word_choices or ()}
+    ):
+        # The adjoining program's mode is drawn from the same list, so the
+        # list stays and the cut is pinned to its recorded mode.
+        kind = "erase" if target.fault_type_code in ("e", "a") else "program"
+        pinned = dict(fault_sweep.mram_torn_word_overrides or {})
+        pinned[(kind, int(target.fault_at))] = mram
+        fault_sweep.mram_torn_word_overrides = pinned
+        fault_sweep.cut_rotation = None
+        return
+    if generic:
+        fault_sweep.torn_word = generic
+        fault_sweep.torn_word_explicit = True
+        fault_sweep.torn_word_choices = ()
+        fault_sweep.mram_torn_word_choices = ()
+        fault_sweep.mram_torn_word_explicit = False
+    elif mram:
+        fault_sweep.mram_torn_word = mram
+        fault_sweep.mram_torn_word_choices = ()
+        fault_sweep.torn_word_choices = ()
+        fault_sweep.torn_word_explicit = False
+    else:
+        return
+    fault_sweep.cut_rotation = None
 
 
 def _resolve_debug_target(
@@ -2595,6 +2662,24 @@ def build_debug_robot_vars(
         overlay.append(f"DEBUG_EXPECTED_STATE_FILE:{expected_state_file}")
     if target.include_erase_fault_points:
         overlay.append("INCLUDE_ERASE_FAULT_POINTS:true")
+    fault_sweep = target.profile.fault_sweep
+    pinned_modes = (
+        fault_sweep.torn_word_overrides
+        if fault_sweep.torn_word_explicit
+        else fault_sweep.mram_torn_word_overrides
+    ) or {}
+    if pinned_modes and not target.is_control:
+        encoded = base64.b64encode(
+            json.dumps(
+                {
+                    "{}:{}".format(kind, int(point)): str(mode)
+                    for (kind, point), mode in pinned_modes.items()
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).decode("ascii")
+        overlay.append("TORN_WORD_POINT_MODES_B64:{}".format(encoded))
     return merge_robot_vars(fault_vars, overlay), base_vars
 
 

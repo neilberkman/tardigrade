@@ -26,6 +26,7 @@ across commands.
 | [`tardigrade bisect`](#tardigrade-bisect) | find a change in a repeated point verdict |
 | [`tardigrade report`](#tardigrade-report) | render or rejudge saved audit JSON reports |
 | [`tardigrade merge-state-search`](#tardigrade-merge-state-search) | merge recovery state search shard reports |
+| [`tardigrade merge-cut-coverage`](#tardigrade-merge-cut-coverage) | merge the cut coverage of rotated audit runs |
 | [`tardigrade corpus`](#tardigrade-corpus) | manage recovery-chain corpus files |
 | [`tardigrade debug`](#tardigrade-debug) | open a failing point or state in a Renode GDB session |
 | [`tardigrade export-repro`](#tardigrade-export-repro) | export a failing point or state as a standalone reproducer bundle |
@@ -145,6 +146,8 @@ option against the caller's working directory):
 | `--torn-word-mode` | string repeatable | `[]` | `value` | Override the profile's torn-word mode (repeatable or comma-separated, for example --torn-word-mode untouched or --torn-word-mode untouched,corrupted). |
 | `--shard-count` | int | — | `count` | Override fault_sweep.phase2_fault.state_search.shard_count. |
 | `--shard-index` | int | — | `count` | Override fault_sweep.phase2_fault.state_search.shard_index. |
+| `--rotation-count` | int | — | `count` | Override fault_sweep.cut_rotation.count: the number of runs that together take every program and erase cut under every torn-word mode. |
+| `--rotation-index` | int | — | `count` | Override fault_sweep.cut_rotation.index: which run of the rotation this is (0 to count-1). |
 | `--replay-only` | flag | `false` | `flag` | Override fault_sweep.phase2_fault.state_search.replay_only=true (sets samples=0). |
 | `--plan-only` | flag | `false` | `flag` | Override fault_sweep.phase2_fault.state_search.plan_only=true. |
 | `--max-batch-points` | int | — | `count` | Maximum fault points per Renode batch session (0 = auto; default from OTA_MAX_BATCH_POINTS or 0). For execute mode without trace replay, auto defaults to 4. |
@@ -261,6 +264,22 @@ merge recovery state search shard reports.
 - `0`: Shard reports merged cleanly.
 - `1`: Merged corpus policy failed.
 - `2`: Usage error, invalid/incomplete shard input, or shard mismatch.
+
+## `tardigrade merge-cut-coverage`
+
+merge the cut coverage of rotated audit runs.
+
+| Option | Type / Choices | Default | Role | Description |
+| --- | --- | --- | --- | --- |
+| `INPUT.json` (positional) | path nargs=+ | — | `positional` | Audit reports of cut-rotation runs, or cut-coverage summaries written by this command. |
+| `--output` | required path | — | `output_path` | Output path for the cumulative cut-coverage summary JSON. |
+| `--require-complete` | flag | `false` | `flag` | Exit 1 unless every cell of every merged rotation has been judged. |
+
+**Exit statuses:**
+
+- `0`: Summary written.
+- `1`: --require-complete and a merged rotation has cells that were not judged.
+- `2`: Usage error, unreadable input, or an input that is not a rotated audit report or cut-coverage summary.
 
 ## `tardigrade corpus`
 
@@ -529,6 +548,7 @@ Boolean variables accept `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`
 | `tardigrade bisect` | `0`: Unique first-changed commit found.; `2`: Usage error, invalid input, or inconclusive bisection.; `130`: Interrupted (repeat command to resume). |
 | `tardigrade report` | `0`: Report rendered, summarized, or rejudged cleanly.; `1`: --markdown-summary --fail-on-error saw a failing report, or --rejudge failed verdict assertions.; `2`: Usage error, mode/option conflict, or missing/malformed input report or profile. |
 | `tardigrade merge-state-search` | `0`: Shard reports merged cleanly.; `1`: Merged corpus policy failed.; `2`: Usage error, invalid/incomplete shard input, or shard mismatch. |
+| `tardigrade merge-cut-coverage` | `0`: Summary written.; `1`: --require-complete and a merged rotation has cells that were not judged.; `2`: Usage error, unreadable input, or an input that is not a rotated audit report or cut-coverage summary. |
 | `tardigrade corpus merge` | `0`: Corpus merged and written cleanly.; `1`: Refused by corpus integrity, policy, or unreadable delta (writes refused --summary when requested).; `2`: Usage error, missing --working/--output/--profile, or conflicting paths. |
 | `tardigrade corpus publish-shard` | `0`: Shard delta(s) published, or exploration-only delta(s) validated without write.; `1`: Refused by provenance, policy, write failure, or invalid delta.; `2`: Usage error, missing --working/--profile, or conflicting paths. |
 | `tardigrade corpus supersede` | `0`: Protected entry superseded cleanly.; `1`: Refused (missing entry, invalid keys, ineligible source, or write failure).; `2`: Usage error or conflicting paths. |

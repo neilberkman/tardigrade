@@ -3778,6 +3778,7 @@ class FaultSweepConfig:
         "marginal_operations",
         "fault_handler_early_stop",
         "skip_followup_on_terminal_fault",
+        "cut_rotation",
         "stimulus_early_stop",
         "workers",
         "max_workers",
@@ -3874,6 +3875,7 @@ class FaultSweepConfig:
         marginal_operations: Optional["MarginalOperationsConfig"] = None,
         fault_handler_early_stop: Optional[Dict[str, Any]] = None,
         skip_followup_on_terminal_fault: bool = False,
+        cut_rotation: Optional[Dict[str, int]] = None,
         stimulus_early_stop: Optional[Dict[str, Any]] = None,
         workers: Optional[Union[int, str, Dict[str, Any]]] = None,
         max_workers: Optional[int] = None,
@@ -4096,6 +4098,9 @@ class FaultSweepConfig:
             else {"mode": "off", "symbols": [], "addresses": []}
         )
         self.skip_followup_on_terminal_fault = bool(skip_followup_on_terminal_fault)
+        # {"count": M, "index": N}: this run is run N of an M-run rotation
+        # over the planned program and erase cuts; None runs every cut.
+        self.cut_rotation = dict(cut_rotation) if cut_rotation else None
         self.stimulus_early_stop = (
             dict(stimulus_early_stop)
             if isinstance(stimulus_early_stop, dict)
@@ -10404,6 +10409,7 @@ def _parse_fault_sweep(
                 raw.get("skip_followup_on_terminal_fault", False),
                 "fault_sweep.skip_followup_on_terminal_fault",
             ),
+            cut_rotation=_parse_cut_rotation(raw.get("cut_rotation")),
             stimulus_early_stop=_parse_stimulus_early_stop(
                 raw.get("stimulus_early_stop")
             ),
@@ -13333,6 +13339,35 @@ def _parse_boot_cycle_hook_spec(
         else (not eff_mutates)
     )
     return hook_path, eff_mutates, eff_skip
+
+
+def _parse_cut_rotation(raw: Any) -> Optional[Dict[str, int]]:
+    """Parse ``fault_sweep.cut_rotation`` into ``{"count": M, "index": N}``."""
+    context = "fault_sweep.cut_rotation"
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ProfileError("{}: expected mapping with count and index".format(context))
+    unknown = sorted(str(key) for key in set(raw) - {"count", "index"})
+    if unknown:
+        raise ProfileError(
+            "{}: unknown field(s): {}".format(context, ", ".join(unknown))
+        )
+    values = {}
+    for key in ("count", "index"):
+        value = _require(raw, key, context)
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ProfileError("{}.{}: expected integer".format(context, key))
+        values[key] = int(value)
+    if values["count"] < 1:
+        raise ProfileError("{}.count: expected integer >= 1".format(context))
+    if not 0 <= values["index"] < values["count"]:
+        raise ProfileError(
+            "{}.index: expected integer in [0, count), got {} of {}".format(
+                context, values["index"], values["count"]
+            )
+        )
+    return values
 
 
 def _parse_stimulus_frames(raw: Any, context: str) -> List[Dict[str, Any]]:

@@ -7,10 +7,12 @@ points + type codes to sweep.  Extracted from audit_bootloader.main().
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from fault_inject import apply_clustered_distribution
 from fault_types import FAULT_TYPE_NAME_TO_CODE, operation_kind_for_fault_type
@@ -80,6 +82,7 @@ class FaultPlan:
     pre_sample_strategy: Optional[str] = None
     pre_sample_write_points: Optional[Tuple[int, ...]] = None
     pre_sample_erase_points: Optional[Tuple[int, ...]] = None
+    cut_rotation_summary: Optional[Dict[str, Any]] = None
 
 
 @dataclasses.dataclass
@@ -718,6 +721,306 @@ def assign_operation_cut_modes(
         else:
             append(None)
     return result
+
+
+# The fault mechanism a rotation divides for each operation kind. A cell is a
+# power-loss cut of one program or erase; other mechanisms on the same
+# operation do not apply a torn-word outcome and have no cell.
+CUT_ROTATION_FAULT_TYPES = {"program": "w", "erase": "e"}
+_CUT_ROTATION_KIND_BY_CODE = {
+    "w": "program",
+    "power_loss": "program",
+    "e": "erase",
+    "interrupted_erase": "erase",
+}
+
+
+def cut_rotation_kind(fault_type: Any) -> Optional[str]:
+    """The operation kind of a fault type a rotation divides, else None."""
+    return _CUT_ROTATION_KIND_BY_CODE.get(str(fault_type or "").strip().lower())
+
+
+def cut_rotation_plan_digest(
+    count: int,
+    modes: Sequence[str],
+    cuts_by_kind: Mapping[str, Sequence[int]],
+    *,
+    scalar_mode: Optional[str] = None,
+    campaign_sha256: Optional[str] = None,
+    operations_by_kind: Optional[Mapping[str, Optional[str]]] = None,
+) -> str:
+    """Identify a rotation by the campaign it divides, never by its index.
+
+    The digest covers the run count, the listed modes (or the single mode in
+    force), the campaign's firmware and inputs, the mechanism of each kind,
+    every planned cut, and the digest of every operation calibration traced,
+    programs and erases alike whichever kind the plan cuts: an erase between
+    two programs changes what a program cut leaves.
+    """
+    operations_by_kind = operations_by_kind or {}
+    material = {
+        "format": 2,
+        "count": int(count),
+        "modes": [str(mode) for mode in modes],
+        "scalar_mode": None if modes or scalar_mode is None else str(scalar_mode),
+        "campaign_sha256": None if campaign_sha256 is None else str(campaign_sha256),
+        "fault_types": {
+            str(kind): CUT_ROTATION_FAULT_TYPES[str(kind)] for kind in sorted(cuts_by_kind)
+        },
+        "kinds": {
+            str(kind): [int(point) for point in cuts_by_kind[kind]]
+            for kind in sorted(cuts_by_kind)
+        },
+        "operations_sha256": {
+            str(kind): (
+                None
+                if operations_by_kind.get(kind) is None
+                else str(operations_by_kind[kind])
+            )
+            for kind in sorted(CUT_ROTATION_FAULT_TYPES)
+        },
+    }
+    return hashlib.sha256(
+        json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def cut_rotation_campaign_sha256(
+    profile: ProfileConfig, repo_root: Optional[Path]
+) -> str:
+    """Digest of everything the runs of one rotation must share.
+
+    The material is the whole effective profile, as it stands after
+    command-line overrides, and the contents of every file it names: the
+    firmware and images, setup scripts, hooks, probes, the platform and reset
+    images. The rotation index and the profile's own location are left out.
+    """
+    from calibration_cache import _normalize_cache_value
+
+    config = _normalize_cache_value(profile)
+    for local in ("profile_path", "resolved_base_profiles"):
+        config.pop(local, None)
+    fault_sweep = config.get("fault_sweep")
+    if isinstance(fault_sweep, dict) and isinstance(fault_sweep.get("cut_rotation"), dict):
+        fault_sweep["cut_rotation"] = {"count": fault_sweep["cut_rotation"].get("count")}
+    memory = getattr(profile, "memory", None)
+    # Settings the profile objects keep outside their public fields.
+    config["memory_word_wear"] = _normalize_cache_value(getattr(memory, "word_wear", None))
+    config["volatile_fill_files"] = [
+        getattr(region, "fill_file", None)
+        for region in getattr(memory, "volatile_regions", None) or ()
+    ]
+    # A region that states its reset contents is judged differently from one
+    # that omits them, also when both reset to zero.
+    config["volatile_reset_contents_stated"] = [
+        bool(getattr(region, "has_reset_contents", False))
+        for region in getattr(memory, "volatile_regions", None) or ()
+    ]
+
+    names: List[str] = []
+    pending: List[Any] = [config]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            pending.extend(node.values())
+        elif isinstance(node, list):
+            pending.extend(node)
+        elif isinstance(node, str) and node and len(node) < 4096 and "\n" not in node:
+            names.append(node)
+    files: Dict[str, str] = {}
+    for name in sorted(set(names)):
+        resolved = Path(
+            profile.resolve_path(repo_root, name) if repo_root is not None else name
+        )
+        try:
+            is_file = resolved.is_file()
+        except OSError:
+            is_file = False
+        if not is_file:
+            continue
+        file_digest = hashlib.sha256()
+        with open(resolved, "rb") as stream:
+            for chunk in iter(lambda: stream.read(1 << 20), b""):
+                file_digest.update(chunk)
+        files[name] = file_digest.hexdigest()
+    if str(profile.bootloader_elf or "") not in files:
+        raise ProfileError(
+            "cut rotation cannot identify the campaign: bootloader ELF {} is not "
+            "a file".format(profile.bootloader_elf)
+        )
+    material = {"config": config, "files": files}
+    return hashlib.sha256(
+        json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def rotate_operation_cuts(
+    entries: List[Tuple[int, str]],
+    *,
+    count: int,
+    index: int,
+    modes: Sequence[str] = (),
+    scalar_mode: Optional[str] = None,
+    campaign_sha256: Optional[str] = None,
+    operations: Optional[Mapping[str, Optional[str]]] = None,
+) -> Tuple[List[Tuple[int, str]], List[Optional[str]], Dict[str, Any]]:
+    """Select run ``index`` of a ``count``-run rotation over operation cuts.
+
+    A cell is one power-loss program cut or interrupted erase taken under one
+    torn-word mode. With ``position`` the rank of the cut among its kind's
+    planned cut indices and ``mode_position`` the rank of the mode in
+    ``modes`` (one implicit mode when the profile lists none), the cell
+    belongs to run ``(position + mode_position) % count``. Each run therefore
+    takes a cut under at most one mode, no two runs share a cell, and the
+    ``count`` runs together take every cut under every mode.
+
+    A plan that holds any other fault mechanism, a compound cut or no cut at
+    all is refused: its rows could not be credited to cells.
+
+    Returns the kept entries, the mode of each kept entry (``None`` without a
+    mode list), and the summary recorded in the report.
+    """
+    count = int(count)
+    index = int(index)
+    mode_list = [str(mode) for mode in modes]
+    mode_count = max(1, len(mode_list))
+    if count < 1 or not 0 <= index < count:
+        raise ProfileError(
+            "cut rotation index must be in [0, count), got index {} of {}".format(
+                index, count
+            )
+        )
+    if count < mode_count:
+        raise ProfileError(
+            "cut rotation count ({}) must be at least the number of torn-word "
+            "modes ({}), so one run takes a cut under at most one mode".format(
+                count, mode_count
+            )
+        )
+    kinds = [cut_rotation_kind(fault_type) for _point, fault_type in entries]
+    unsupported = sorted(
+        {str(fault_type) for (_point, fault_type), kind in zip(entries, kinds) if kind is None}
+    )
+    if unsupported:
+        raise ProfileError(
+            "cut rotation divides power_loss program cuts and interrupted_erase "
+            "cuts only; the plan also holds fault type(s) {}".format(
+                ", ".join(unsupported[:8])
+            )
+        )
+    points_by_kind: Dict[str, set] = {}
+    for (point, _fault_type), kind in zip(entries, kinds):
+        points_by_kind.setdefault(str(kind), set()).add(int(point))
+    if not points_by_kind:
+        raise ProfileError(
+            "cut rotation has no power_loss program cut or interrupted_erase cut to divide"
+        )
+    cuts_by_kind = {kind: sorted(points) for kind, points in points_by_kind.items()}
+    operations_by_kind = {
+        kind: (operations or {}).get(kind) for kind in sorted(CUT_ROTATION_FAULT_TYPES)
+    }
+    positions = {
+        kind: {point: rank for rank, point in enumerate(points)}
+        for kind, points in cuts_by_kind.items()
+    }
+    kept: List[Tuple[int, str]] = []
+    kept_modes: List[Optional[str]] = []
+    selected: Dict[str, set] = {kind: set() for kind in cuts_by_kind}
+    for entry, kind in zip(entries, kinds):
+        point = int(entry[0])
+        mode_position = (index - positions[kind][point]) % count
+        if mode_position >= mode_count:
+            continue
+        kept.append(entry)
+        kept_modes.append(mode_list[mode_position] if mode_list else None)
+        selected[kind].add(point)
+    effective_scalar = None if mode_list or scalar_mode is None else str(scalar_mode)
+    summary = {
+        "count": count,
+        "index": index,
+        "modes": mode_list,
+        "scalar_mode": effective_scalar,
+        "campaign_sha256": campaign_sha256,
+        "plan_sha256": cut_rotation_plan_digest(
+            count,
+            mode_list,
+            cuts_by_kind,
+            scalar_mode=effective_scalar,
+            campaign_sha256=campaign_sha256,
+            operations_by_kind=operations_by_kind,
+        ),
+        "operations_sha256": dict(operations_by_kind),
+        "kinds": {
+            kind: {
+                "fault_type": CUT_ROTATION_FAULT_TYPES[kind],
+                "cuts": list(cuts_by_kind[kind]),
+                "selected": sorted(selected[kind]),
+            }
+            for kind in sorted(cuts_by_kind)
+        },
+    }
+    return kept, kept_modes, summary
+
+
+def _cut_rotation_operation_digests(
+    calibration: "CalibrationInputs",
+) -> Tuple[Dict[str, Optional[str]], Dict[str, int], List[Optional[int]]]:
+    """Digest and number of the calibrated programs and of the erases.
+
+    Programs are taken from the write trace (index, offset, value, width) and
+    from the exact program trace (address, width and the bytes before and
+    after); erases from the erase trace (offset, size and their position
+    among the writes). A kind none of whose traces calibration saved has no
+    digest, unless calibration counted no operation of that kind at all. The
+    third value is the position of each traced erase among the writes, None
+    where the trace does not give one.
+    """
+    from trace_utils import (
+        load_clean_erase_trace,
+        load_clean_write_trace,
+        load_exact_program_trace,
+    )
+
+    def saved(path: Any) -> Optional[str]:
+        return str(path) if path and os.path.isfile(str(path)) else None
+
+    def digest(material: Any) -> str:
+        return hashlib.sha256(
+            json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+    digests: Dict[str, Optional[str]] = {"program": None, "erase": None}
+    counts: Dict[str, int] = {"program": 0, "erase": 0}
+    write_trace = saved(getattr(calibration, "trace_file", None))
+    program_trace = saved(getattr(calibration, "program_trace_file", None))
+    if write_trace or program_trace:
+        writes = load_clean_write_trace(write_trace) if write_trace else None
+        programs = load_exact_program_trace(program_trace) if program_trace else None
+        digests["program"] = digest({"writes": writes, "programs": programs})
+        counts["program"] = max(len(writes or ()), len(programs or ()))
+    elif int(getattr(calibration, "max_writes", 0) or 0) == 0:
+        digests["program"] = digest({"writes": [], "programs": None})
+    erase_positions: List[Optional[int]] = []
+    erase_trace = saved(getattr(calibration, "erase_trace_file", None))
+    if erase_trace:
+        erases = load_clean_erase_trace(erase_trace)
+        digests["erase"] = digest(erases)
+        counts["erase"] = len(erases)
+        erase_positions = [entry.get("writes_at_this_point") for entry in erases]
+    elif int(getattr(calibration, "total_erases", 0) or 0) == 0:
+        digests["erase"] = digest([])
+    return digests, counts, erase_positions
+
+
+def _configured_scalar_torn_word(profile: ProfileConfig) -> Optional[str]:
+    """The single torn-word mode in force when the profile lists none."""
+    fault_sweep = profile.fault_sweep
+    if getattr(fault_sweep, "torn_word_explicit", False):
+        value = getattr(fault_sweep, "torn_word", None)
+    else:
+        value = getattr(fault_sweep, "mram_torn_word", None)
+    text = str(value or "").strip().lower()
+    return text or None
 
 
 def _configured_torn_word_plan(
@@ -2375,6 +2678,125 @@ def build_fault_plan(
             pre_sample_erase_points=pre_sample_erase_points,
         )
 
+    cut_rotation = getattr(profile.fault_sweep, "cut_rotation", None)
+    cut_rotation_summary: Optional[Dict[str, Any]] = None
+    rotation_modes: Optional[List[Optional[str]]] = None
+    if cut_rotation:
+        if quick:
+            raise ProfileError(
+                "cut rotation cannot be combined with --quick: a quick run "
+                "samples three cuts per family and has no rotation to divide"
+            )
+        if mode_overrides:
+            raise ProfileError(
+                "cut rotation assigns the torn-word mode of every cut; remove "
+                "the torn-word overrides or the rotation"
+            )
+        if distinct_states_requested:
+            raise ProfileError(
+                "cut rotation is not supported with sweep_strategy: distinct_states"
+            )
+        if profile.fault_sweep.phase2_fault.state_search.enabled:
+            raise ProfileError(
+                "cut rotation does not apply to recovery-state search; use "
+                "state_search.shard_count and shard_index"
+            )
+        if getattr(profile.fault_sweep.marginal_operations, "enabled", False):
+            raise ProfileError(
+                "cut rotation is not supported with fault_sweep.marginal_operations: "
+                "a marginal operation completes and then decays, so its row is "
+                "not a cut taken under a torn-word mode"
+            )
+        if str(profile.fault_sweep.evaluation_mode or "").strip().lower() == "state":
+            raise ProfileError(
+                "cut rotation requires evaluation_mode 'execute': state "
+                "evaluation does not apply the torn-word mode of a cut"
+            )
+        (
+            rotation_operation_digests,
+            rotation_operation_counts,
+            rotation_erase_positions,
+        ) = _cut_rotation_operation_digests(calibration)
+        rotated, rotation_modes, cut_rotation_summary = rotate_operation_cuts(
+            list(
+                zip(
+                    fault_points,
+                    fault_types_list
+                    if fault_types_list is not None
+                    else ["w"] * len(fault_points),
+                )
+            ),
+            count=int(cut_rotation["count"]),
+            index=int(cut_rotation["index"]),
+            modes=[mode for mode, _weight in mode_choices],
+            scalar_mode=_configured_scalar_torn_word(profile),
+            campaign_sha256=cut_rotation_campaign_sha256(profile, repo_root),
+            operations=rotation_operation_digests,
+        )
+        untraced = sorted(
+            kind
+            for kind, value in cut_rotation_summary["operations_sha256"].items()
+            if value is None
+        )
+        if untraced:
+            # Without the trace the plan's identity could not tell two builds
+            # apart whose operations moved or changed. That holds for a kind
+            # the plan does not cut as well: an erase between two programs
+            # changes what a program cut leaves.
+            raise ProfileError(
+                "cut rotation needs the calibration trace of the {} operations "
+                "of the campaign, and calibration saved none".format(
+                    " and ".join(untraced)
+                )
+            )
+        for kind, entry in cut_rotation_summary["kinds"].items():
+            if entry["cuts"] and max(entry["cuts"]) >= rotation_operation_counts[kind]:
+                raise ProfileError(
+                    "cut rotation plans {} cut {} but the calibration trace holds "
+                    "{} {} operation(s)".format(
+                        kind, max(entry["cuts"]), rotation_operation_counts[kind], kind
+                    )
+                )
+        # The erase history is part of the identity whichever kind is cut, so
+        # the saved trace has to hold every erase calibration counted, each
+        # placed among the writes, and no later than the traced programs
+        # reach. A shorter file would hash as a campaign that erases less.
+        counted_erases = int(getattr(calibration, "total_erases", 0) or 0)
+        if rotation_operation_counts["erase"] < counted_erases:
+            raise ProfileError(
+                "cut rotation needs the whole erase history: the calibration "
+                "trace holds {} erase operation(s) and calibration counted {}".format(
+                    rotation_operation_counts["erase"], counted_erases
+                )
+            )
+        if any(position is None for position in rotation_erase_positions):
+            raise ProfileError(
+                "cut rotation needs the position of every traced erase among the "
+                "writes, and the calibration erase trace does not record it"
+            )
+        if rotation_erase_positions and (
+            max(rotation_erase_positions) > rotation_operation_counts["program"]
+        ):
+            raise ProfileError(
+                "cut rotation cannot place the traced erases: one comes after {} "
+                "write(s) and the calibration trace holds {} program "
+                "operation(s)".format(
+                    max(rotation_erase_positions), rotation_operation_counts["program"]
+                )
+            )
+        fault_points = [point for point, _fault_type in rotated]
+        if fault_types_list is not None:
+            fault_types_list = [fault_type for _point, fault_type in rotated]
+        print(
+            "Cut rotation {} of {}: {} runtime fault points for '{}'.".format(
+                cut_rotation_summary["index"],
+                cut_rotation_summary["count"],
+                len(fault_points),
+                profile.name,
+            ),
+            file=sys.stderr,
+        )
+
     effective_ft_list = (
         list(fault_types_list)
         if fault_types_list is not None
@@ -2382,7 +2804,9 @@ def build_fault_plan(
     )
 
     torn_word_modes = None
-    if mode_choices:
+    if mode_choices and rotation_modes is not None:
+        torn_word_modes = rotation_modes
+    elif mode_choices:
         torn_word_modes = assign_operation_cut_modes(
             list(zip(fault_points, effective_ft_list)),
             choices=mode_choices,
@@ -2587,4 +3011,5 @@ def build_fault_plan(
         pre_sample_strategy=pre_sample_strategy,
         pre_sample_write_points=pre_sample_write_points,
         pre_sample_erase_points=pre_sample_erase_points,
+        cut_rotation_summary=cut_rotation_summary,
     )

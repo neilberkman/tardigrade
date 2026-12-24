@@ -543,6 +543,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
             _f("marginal_operations", "mapping", "disabled", "`evaluation_mode: execute`", "Marginal flash program/erase retention-corruption campaign settings."),
             _f("fault_handler_early_stop", "bool | string | mapping", "`off`", "always", "Stop recovery early at provable self-branching fault handlers (`true`/`self_branch`), any fault handler entry (`any`), or explicit targets (`{mode, symbols, addresses}`)."),
             _f("skip_followup_on_terminal_fault", "bool", "`false`", "always", "Skip follow-up cycles after cycle 0 hits lockup, erased-vector lockup, unmapped fetch, fault-handler early stop, or a provable self-branch with zero writes and erases."),
+            _f("cut_rotation", "mapping `{count, index}`", "none", "always", "Run `index` of a `count`-run rotation over the planned program and erase cuts and the listed torn-word modes."),
             _f("stimulus_early_stop", "bool | string | mapping", "`off`", "with `stimulus_frames`", "Stop booting once stimulus exchanges complete (`off`, `immediate`, or `{mode, settle_s}`)."),
             _f("stimulus", "mapping", "`{}`", "always", "Sweep-scoped stimulus completion requirements."),
             _f("workers", "int | `auto` | mapping", "none (CLI default)", "always", "Parallel worker count (`int`, `auto`, or sizing mapping)."),
@@ -909,6 +910,15 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
             _f("flip_probability_in_cluster", "float (`0.0..1.0`)", "`0.1`", "`mode: clustered`", "Bit-flip probability inside the cluster."),
             _f("flip_probability_outside", "float (`0.0..1.0`)", "`0.001`", "`mode: clustered`", "Bit-flip probability outside the cluster."),
             _f("seed", "int (uint32)", "`0`", "`bit_corruption` in fault types", "PRNG seed for clustered distribution."),
+        ),
+    ),
+    SectionSpec(
+        section_id="fault_sweep.cut_rotation",
+        path="fault_sweep.cut_rotation",
+        title="`fault_sweep.cut_rotation`",
+        fields=(
+            _f("count", "int (>= 1)", "required", "always", "Number of runs in the rotation; at least the number of listed torn-word modes."),
+            _f("index", "int (0..count-1)", "required", "always", "Which run of the rotation this is. `--rotation-index` overrides it."),
         ),
     ),
     SectionSpec(
