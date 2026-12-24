@@ -13,6 +13,20 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- `fault_sweep.report_uncorrectable_marks`
+  (`scripts/result_checks.py`, `scripts/run_runtime_fault_sweep.py`,
+  `scripts/success_checks.py`, `scripts/export_repro.py`,
+  `scripts/profile_loader.py`). With it, `uncorrectable_marks` is written
+  beside every `uncorrectable_words_remaining` list: in a row's `signals`, in
+  each boot-cycle record, in `phase2_fault.recovery_boot_signals`, in each
+  chain cut's `recovery_boot_signals`, and in reproducer bundle output. Each
+  entry gives the address of an uncorrectable-word mark that survived the
+  boot, `regions` (every named persistent region containing it, smallest
+  first: `slot:`, `range:`, `partition:`, `metadata:`, `persistent:`, `nvs`,
+  `bootloader`) and `region` (the first of them, or `null` for a mark outside
+  all named regions). The remaining-marks list is then also recorded when
+  marks survive a boot whose own cut marked no word. Off by default: without
+  the option reports are unchanged.
 - `failed_boots` on `invariant_config.reference_state_atomicity`
   (`scripts/invariants.py`, `scripts/profile_loader.py`). A faulted row whose
   final boot is not `success` was not judged at all. With

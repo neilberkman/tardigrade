@@ -78,6 +78,7 @@ ${TORN_WORD_POINT_MODES_B64}   ${EMPTY}
 ${MARGINAL_OPERATIONS_B64}     ${EMPTY}
 ${INCLUDE_ERASE_FAULT_POINTS}    false
 ${TRACE_REPLAY_CROSS_CHECK_EVERY}    100
+${REPORT_UNCORRECTABLE_MARKS}    false
 ${TRACE_REPLAY_CROSS_CHECK_CUTS_B64}    ${EMPTY}
 ${HEURISTIC_TRACE_REQUIRED}    false
 ${CALIBRATION_TRACE_REQUIRED}  false
@@ -405,6 +406,7 @@ Run Runtime Fault Point
     Execute Command    $marginal_operations_b64="${MARGINAL_OPERATIONS_B64}"
     Execute Command    $include_erase_fault_points="${INCLUDE_ERASE_FAULT_POINTS}"
     Execute Command    $trace_replay_cross_check_every="${TRACE_REPLAY_CROSS_CHECK_EVERY}"
+    Execute Command    $report_uncorrectable_marks="${REPORT_UNCORRECTABLE_MARKS}"
     Execute Command    $trace_replay_cross_check_cuts_b64="${TRACE_REPLAY_CROSS_CHECK_CUTS_B64}"
     Execute Command    $calibration_stop_address="${CALIBRATION_STOP_ADDRESS}"
     Execute Command    $calibration_stop_on_success="${CALIBRATION_STOP_ON_SUCCESS}"

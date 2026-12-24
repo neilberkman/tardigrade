@@ -23,6 +23,7 @@ from fault_classification import (
 from fault_inject import FaultResult, decode_multi_fault_sequence
 from fault_types import operation_kind_for_fault_type
 from invariants import resolve_invariants, run_invariants
+from success_checks import uncorrectable_mark_entries
 
 if TYPE_CHECKING:
     # Annotations only: a reproducer bundle carries this module without the loader.
@@ -141,6 +142,60 @@ def _resolve_uncorrectable_cut_address(result: Dict[str, Any]) -> Optional[int]:
     if cut_address is not None and fault_address != cut_address:
         return None
     return fault_address
+
+
+def _named_persistent_regions(profile: ProfileConfig) -> List[Tuple[int, int, str]]:
+    """Named persistent address ranges of a profile as (start, end, id)."""
+    regions: List[Tuple[int, int, str]] = []
+    plan = getattr(profile, "ownership_plan", None)
+    if isinstance(plan, dict):
+        for region in plan.get("regions") or ():
+            regions.append(
+                (int(region["start"]), int(region["end"]), str(region["id"]))
+            )
+    memory = getattr(profile, "memory", None)
+    for region in getattr(memory, "persistent_ranges", None) or ():
+        if region.name:
+            regions.append(
+                (
+                    int(region.base),
+                    int(region.base) + int(region.size),
+                    "range:{}".format(region.name),
+                )
+            )
+    return regions
+
+
+def _annotate_uncorrectable_marks(
+    result: Dict[str, Any], profile: ProfileConfig
+) -> None:
+    """List every surviving uncorrectable-word mark with the regions holding it.
+
+    The sweep records the address of every mark left after a boot in
+    ``uncorrectable_words_remaining``: in the row's signals, in each boot
+    cycle's, and in the recovery-boot signals nested under a phase-two fault
+    or a chain cut. ``uncorrectable_marks`` is written beside each such list
+    and pairs every address with the named persistent regions that contain
+    it, smallest first; a mark outside every named region has
+    ``region: null``.
+    """
+    regions = _named_persistent_regions(profile)
+    pending: List[Any] = [result]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            remaining = node.get("uncorrectable_words_remaining")
+            if isinstance(remaining, list) and remaining:
+                node["uncorrectable_marks"] = uncorrectable_mark_entries(
+                    remaining, regions
+                )
+            pending.extend(
+                value for value in node.values() if isinstance(value, (dict, list))
+            )
+        elif isinstance(node, list):
+            pending.extend(
+                value for value in node if isinstance(value, (dict, list))
+            )
 
 
 def _annotate_uncorrectable_cut_word(result: Dict[str, Any]) -> None:
@@ -1689,7 +1744,12 @@ def annotate_result_checks(
     for candidate in results:
         if candidate.get("is_control"):
             control_result = candidate
+    report_marks = bool(
+        getattr(profile.fault_sweep, "report_uncorrectable_marks", False)
+    )
     for result in results:
+        if report_marks:
+            _annotate_uncorrectable_marks(result, profile)
         signals = result.get("signals")
         if isinstance(signals, dict) and signals.get("matched_image") is not None:
             result["matched_image"] = signals.get("matched_image")

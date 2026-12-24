@@ -536,6 +536,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
             _f("allow_followup_timeout", "bool", "`false`", "always", "Allow follow-up boot cycles to time out without failing the point."),
             _f("points", "list<string | int>", "`[]`", "always", "Explicit single-fault point IDs or write indices to test."),
             _f("trace_replay_cross_check_every", "int (>= 0)", "`100`", "always", "Interval for live cross-checking trace-replayed points (`0` disables)."),
+            _f("report_uncorrectable_marks", "bool", "`false`", "always", "List every uncorrectable-word mark that survives a boot, including marks the cut did not make, with the named regions holding each (`signals.uncorrectable_marks`)."),
             _f("trace_replay_cross_check", "bool | mapping", "derived from `trace_replay_cross_check_every`", "always", "Structured cross-check schedule (`false` or `{first, last, every_sampled, every}`)."),
             _f("driver_functions", "list<string>", "`[]`", "always", "Driver function names stripped from call chains (merged with top-level `driver_functions`)."),
             _f("recovery_coverage", "mapping", "disabled", "`evaluation_mode: execute`", "Recovery code-coverage tracking configuration."),
