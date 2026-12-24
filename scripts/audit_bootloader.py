@@ -254,6 +254,7 @@ from profile_loader import (
     load_profile,
     load_profile_raw,
     validate_profile_runtime_inputs,
+    validate_word_wear_campaign,
 )
 from process_cleanup import (
     PGID_REGISTRY_ENV,
@@ -3952,6 +3953,34 @@ def _validate_pre_calibration_profile(
         raise ProfileError(str(exc)) from exc
     if profile.memory.flash_wear and (eval_mode != "execute" or no_control):
         raise ProfileError("flash wear requires an execute control")
+    if getattr(profile.memory, "word_wear", None) and eval_mode != "execute":
+        # The profile's own mode was checked at load; this is the effective one.
+        raise ProfileError(
+            "memory.word_wear requires evaluation mode 'execute': state "
+            "evaluation does not execute the programs that wear a word"
+        )
+    # The command line can change the fault types and add a rotation after
+    # the profile was validated, and a variable can reach the runtime without
+    # passing any of the profile's checks.
+    validate_word_wear_campaign(profile)
+    user_robot_vars = [str(item) for item in (getattr(args, "robot_var", None) or ())]
+    # Robot Framework resolves a variable name without regard to case, spaces
+    # or underscores, so WORDWEAR and "word wear" set the same variable.
+    if any(
+        "".join(
+            ch for ch in item.split(":", 1)[0].lower() if ch != "_" and not ch.isspace()
+        ) == "wordwear"
+        for item in user_robot_vars
+    ):
+        raise ProfileError(
+            "WORD_WEAR cannot be set with --robot-var: set memory.word_wear in "
+            "the profile, where its combinations are checked"
+        )
+    if getattr(profile.memory, "word_wear", None) and user_robot_vars:
+        raise ProfileError(
+            "memory.word_wear cannot be combined with --robot-var: a variable "
+            "set outside the profile is not covered by the checks wear needs"
+        )
     if getattr(profile.fault_sweep, "mram_torn_word_adjacent", False):
         # Checked on the effective settings: the command line can replace the
         # mode list and the evaluation mode after the profile was validated.

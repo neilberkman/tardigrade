@@ -24,6 +24,43 @@ Create OTP Machine
     Execute Command    mach create
     Execute Command    machine LoadPlatformDescription @${CURDIR}/../platforms/cortex_m0_otp.repl
 
+Create MRAM Machine
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/NVMemoryController.cs"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescription @${CURDIR}/../platforms/cortex_m0_mram.repl
+    Execute Command    mram ProgramAddressBase 0x10100000
+
+Load Word Reader Program
+    # Reset_Handler @ 0x10000040 reads 0x10100004 and stores 1 at 0x20000100;
+    # HardFault_Handler @ 0x10000060 stores 0xFA017003 there instead.
+    Execute Command    python "b=monitor.Machine.SystemBus; b.WriteDoubleWord(0x10000000, 0x20002000); b.WriteDoubleWord(0x10000004, 0x10000041); b.WriteDoubleWord(0x10000008, 0x10000061); b.WriteDoubleWord(0x1000000C, 0x10000061); b.WriteDoubleWord(0x00000000, 0x20002000); b.WriteDoubleWord(0x00000004, 0x10000041); b.WriteDoubleWord(0x00000008, 0x10000061); b.WriteDoubleWord(0x0000000C, 0x10000061)"
+    Execute Command    python "b=monitor.Machine.SystemBus; code=[(0x40,0x4804),(0x42,0x6801),(0x44,0xF3BF),(0x46,0x8F4F),(0x48,0xF3BF),(0x4A,0x8F6F),(0x4C,0x4A02),(0x4E,0x2301),(0x50,0x6013),(0x52,0xE7FE),(0x54,0x0004),(0x56,0x1010),(0x58,0x0100),(0x5A,0x2000),(0x60,0x4A02),(0x62,0x4B03),(0x64,0x6013),(0x66,0xE7FE),(0x68,0xBF00),(0x6A,0xBF00),(0x6C,0x0100),(0x6E,0x2000),(0x70,0x7003),(0x72,0xFA01)]; [b.WriteWord(0x10000000+o, v) for o,v in code]; [b.WriteWord(o, v) for o,v in code]"
+
+Run Word Reader Program
+    Execute Command    sysbus WriteDoubleWord 0x20000100 0
+    Execute Command    cpu SP 0x20002000
+    Execute Command    cpu PC 0x10000041
+    Execute Command    emulation RunFor "0.005"
+    ${marker}=         Execute Command    sysbus ReadDoubleWord 0x20000100
+    RETURN    ${marker}
+
+Create MRAM Tracker Machine With Triple Store Program
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/MappedMRAMTracker.cs"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescription @${CURDIR}/../platforms/cortex_m0_self_update.repl
+    Execute Command    mramTracker ProgramAddressBase 0x10100000
+    # Reset_Handler @ 0x40 stores 0x55 to 0x10100008 three times, reads it back
+    # and stores 1 at 0x20000100; HardFault_Handler @ 0x60 stores 0xFA017003.
+    Execute Command    python "b=monitor.Machine.SystemBus; b.WriteDoubleWord(0x0, 0x20002000); b.WriteDoubleWord(0x4, 0x00000041); b.WriteDoubleWord(0x8, 0x00000061); b.WriteDoubleWord(0xC, 0x00000061)"
+    Execute Command    python "b=monitor.Machine.SystemBus; code=[(0x40,0x4805),(0x42,0x2155),(0x44,0x6001),(0x46,0x6001),(0x48,0x6001),(0x4A,0x6802),(0x4C,0x4B03),(0x4E,0x2101),(0x50,0x6019),(0x52,0xE7FE),(0x54,0xBF00),(0x56,0xBF00),(0x58,0x0008),(0x5A,0x1010),(0x5C,0x0100),(0x5E,0x2000),(0x60,0x4B02),(0x62,0x4903),(0x64,0x6019),(0x66,0xE7FE),(0x68,0xBF00),(0x6A,0xBF00),(0x6C,0x0100),(0x6E,0x2000),(0x70,0x7003),(0x72,0xFA01)]; [b.WriteWord(o, v) for o,v in code]"
+    Execute Command    cpu SP 0x20002000
+    Execute Command    cpu PC 0x00000041
+
 Read Normalized Bool
     [Arguments]    ${command}
     ${raw}=             Execute Command    ${command}
@@ -31,6 +68,31 @@ Read Normalized Bool
     ${text}=            Strip String    ${text}
     ${text}=            Convert To Lower Case    ${text}
     RETURN    ${text}
+
+Put A Controller Clock On The Worn MRAM Word
+    # One program of the word at offset 0x200, then a separate controller that
+    # shares the memory goes into timed write mode, after wear was armed, as a
+    # script can put it: from here the controller's clock completes programs.
+    Create MRAM Machine
+    Load Word Reader Program
+    Execute Command    mram WordSize 4
+    Execute Command    mram ConfigureWordWear 1 1
+    Execute Command    sysbus WriteDoubleWord 0x10100200 0x11111111
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/NRF52NVMC.cs"
+    Execute Command    machine LoadPlatformDescriptionFromString "ctl: Miscellaneous.NRF52NVMC @ sysbus 0x4001e000 { Nvm: mram; NvmBaseAddress: 0x10100000 }"
+    Execute Command    ctl OperationTiming Typical
+    Execute Command    sysbus WriteDoubleWord 0x4001e504 1
+
+Worn MRAM Word After The Controller Clock Ran
+    # The stored word, its program count and its mark, after 5 ms of CPU time.
+    ${queued}=         Execute Command    sysbus ReadDoubleWord 0x10100200
+    Should Be Equal As Numbers    ${queued}    0x11111111
+    ${marker}=         Run Word Reader Program
+    Should Be Equal As Numbers    ${marker}    1
+    ${summary}=        Execute Command    python "m=monitor.Machine['sysbus.mram']; b=monitor.Machine.SystemBus; print('%08X|%d|%s' % (int(b.ReadDoubleWord(0x10100200)), int(m.WordWearCount(0x200)), str(m.IsWordUncorrectable(0x200)).lower()))"
+    ${summary}=        Strip String    ${summary}
+    RETURN    ${summary}
 
 *** Test Cases ***
 NVM Persists Across Reset
@@ -726,3 +788,359 @@ Read Set Tracker Blind Write Mask And Unmasked Read Semantics
     ${cpu_case}=       Execute Command    python "t=monitor.Machine['sysbus.mram'].ReadSetTracker; print('%s|%s|%s' % (str(t.Complete).lower(), '|'.join(t.ReadSpansToString().strip().splitlines()), '|'.join(t.WriteSpansToString().strip().splitlines())))"
     ${cpu_case}=       Strip String    ${cpu_case}
     Should Be Equal As Strings    ${cpu_case}    true||256:8
+
+NVMemory Word Wear Makes A Word Correctable Then Uncorrectable By Program Count
+    Create MRAM Machine
+    Load Word Reader Program
+    ${enabled_default}=    Read Normalized Bool    mram WordWearEnabled
+    Should Be Equal As Strings    ${enabled_default}    false
+    Execute Command    mram ConfigureWordWear 2 3
+
+    # Programs 1 and 2 of word 0 leave it healthy.
+    Execute Command    sysbus WriteQuadWord 0x10100000 0x1111111111111111
+    Execute Command    sysbus WriteQuadWord 0x10100000 0x2222222222222222
+    ${count_2}=        Execute Command    mram WordWearCount 0
+    ${corr_2}=         Read Normalized Bool    mram IsWordCorrectable 0
+    ${uncorr_2}=       Read Normalized Bool    mram IsWordUncorrectable 0
+    Should Be Equal As Numbers    ${count_2}    2
+    Should Be Equal As Strings    ${corr_2}    false
+    Should Be Equal As Strings    ${uncorr_2}    false
+
+    # Program 3 passes the correctable count: a CPU read still returns the
+    # data without a fault and is counted as corrected.
+    Execute Command    sysbus WriteQuadWord 0x10100000 0x3333333333333333
+    ${corr_3}=         Read Normalized Bool    mram IsWordCorrectable 0
+    ${uncorr_3}=       Read Normalized Bool    mram IsWordUncorrectable 0
+    Should Be Equal As Strings    ${corr_3}    true
+    Should Be Equal As Strings    ${uncorr_3}    false
+    ${tool_read}=      Execute Command    sysbus ReadDoubleWord 0x10100004
+    ${reads_tool}=     Execute Command    mram WordWearCorrectableReads
+    Should Be Equal As Numbers    ${tool_read}    0x33333333
+    Should Be Equal As Numbers    ${reads_tool}    0
+    ${marker_ok}=      Run Word Reader Program
+    ${reads_cpu}=      Execute Command    mram WordWearCorrectableReads
+    ${faults_ok}=      Execute Command    mram UncorrectableReadCount
+    Should Be Equal As Numbers    ${marker_ok}    1
+    Should Be Equal As Numbers    ${reads_cpu}    1
+    Should Be Equal As Numbers    ${faults_ok}    0
+
+    # Program 4 passes the uncorrectable count: the word is marked and a CPU
+    # read takes the fault handler.
+    Execute Command    sysbus WriteQuadWord 0x10100000 0x4444444444444444
+    ${corr_4}=         Read Normalized Bool    mram IsWordCorrectable 0
+    ${uncorr_4}=       Read Normalized Bool    mram IsWordUncorrectable 0
+    ${worn}=           Execute Command    mram WordWearToString
+    Should Be Equal As Strings    ${corr_4}    false
+    Should Be Equal As Strings    ${uncorr_4}    true
+    Should Contain     ${worn}    0:4:uncorrectable
+
+    # Another word has its own count.
+    Execute Command    sysbus WriteQuadWord 0x10100008 0x5555555555555555
+    ${other_count}=    Execute Command    mram WordWearCount 8
+    ${other_uncorr}=   Read Normalized Bool    mram IsWordUncorrectable 8
+    Should Be Equal As Numbers    ${other_count}    1
+    Should Be Equal As Strings    ${other_uncorr}    false
+
+    # A worn word stays worn when programmed again, and a reset keeps the count.
+    Execute Command    sysbus WriteQuadWord 0x10100000 0x6666666666666666
+    ${uncorr_5}=       Read Normalized Bool    mram IsWordUncorrectable 0
+    Should Be Equal As Strings    ${uncorr_5}    true
+    Execute Command    mram Reset
+    ${count_reset}=    Execute Command    mram WordWearCount 0
+    Should Be Equal As Numbers    ${count_reset}    5
+
+    # Clearing the wear starts a new device life.
+    Execute Command    mram ClearWordWear
+    Execute Command    mram ClearUncorrectableWords
+    ${count_clear}=    Execute Command    mram WordWearCount 0
+    Should Be Equal As Numbers    ${count_clear}    0
+    Execute Command    sysbus WriteQuadWord 0x10100000 0x7777777777777777
+    ${uncorr_new}=     Read Normalized Bool    mram IsWordUncorrectable 0
+    Should Be Equal As Strings    ${uncorr_new}    false
+
+NVMemory Word Worn Past The Uncorrectable Count Faults A CPU Read
+    Create MRAM Machine
+    Load Word Reader Program
+    Execute Command    mram ConfigureWordWear 1 1
+    Execute Command    sysbus WriteQuadWord 0x10100000 0x1111111111111111
+    ${uncorr_1}=       Read Normalized Bool    mram IsWordUncorrectable 0
+    Should Be Equal As Strings    ${uncorr_1}    false
+    Execute Command    sysbus WriteQuadWord 0x10100000 0x2222222222222222
+    ${uncorr_2}=       Read Normalized Bool    mram IsWordUncorrectable 0
+    Should Be Equal As Strings    ${uncorr_2}    true
+    # Tooling reads still return the stored bytes.
+    ${tool_read}=      Execute Command    sysbus ReadDoubleWord 0x10100004
+    Should Be Equal As Numbers    ${tool_read}    0x22222222
+    ${marker_fault}=   Run Word Reader Program
+    ${faults_worn}=    Execute Command    mram UncorrectableReadCount
+    ${corrected}=      Execute Command    mram WordWearCorrectableReads
+    Should Be Equal As Numbers    ${marker_fault}    0xFA017003
+    Should Be Equal As Numbers    ${faults_worn}    1
+    Should Be Equal As Numbers    ${corrected}    0
+
+NVMemory Word Wear Does Not Count An Interrupted Program
+    Create MRAM Machine
+    Execute Command    mram ConfigureWordWear 1 1
+    Execute Command    mram FaultAtWordWrite 2
+    Execute Command    sysbus WriteQuadWord 0x10100000 0x1111111111111111
+    ${count_done}=     Execute Command    mram WordWearCount 0
+    Should Be Equal As Numbers    ${count_done}    1
+    # The second program of the word is the cut: it does not complete, so the
+    # word stays at one program and wear does not mark it.
+    Execute Command    sysbus WriteQuadWord 0x10100000 0x2222222222222222
+    ${fired}=          Read Normalized Bool    mram FaultEverFired
+    ${count_cut}=      Execute Command    mram WordWearCount 0
+    ${worn}=           Execute Command    mram WordWearToString
+    Should Be Equal As Strings    ${fired}    true
+    Should Be Equal As Numbers    ${count_cut}    1
+    Should Not Contain    ${worn}    uncorrectable
+
+NVMemory Word Wear Does Not Count A Faulting Read As Corrected
+    Create MRAM Machine
+    Load Word Reader Program
+    Execute Command    mram ConfigureWordWear 1 3
+    Execute Command    sysbus WriteQuadWord 0x10100000 0x1111111111111111
+    Execute Command    sysbus WriteQuadWord 0x10100000 0x2222222222222222
+    ${corr}=           Read Normalized Bool    mram IsWordCorrectable 0
+    Should Be Equal As Strings    ${corr}    true
+    # The word is in its corrected range and also carries a torn mark, as
+    # after an interrupted uncorrectable program: the read faults.
+    Execute Command    mram MarkWordUncorrectable 0
+    ${marker}=         Run Word Reader Program
+    ${corrected}=      Execute Command    mram WordWearCorrectableReads
+    ${faults}=         Execute Command    mram UncorrectableReadCount
+    Should Be Equal As Numbers    ${marker}    0xFA017003
+    Should Be Equal As Numbers    ${faults}    1
+    Should Be Equal As Numbers    ${corrected}    0
+
+NVMemory Word Wear Does Not Count A Bulk Image Copy
+    Create MRAM Machine
+    Execute Command    mram ConfigureWordWear 1 1
+    Execute Command    sysbus WriteQuadWord 0x10100000 0x1111111111111111
+    # Tooling restores an image over both words with one bulk copy, as a cold
+    # recovery does while tracking is active.
+    Execute Command    python "import System; m=monitor.Machine['sysbus.mram']; d=System.Array[System.Byte]([0x22]*16); m.WriteBytes(0, d, 0, 16)"
+    ${copied}=         Execute Command    sysbus ReadDoubleWord 0x10100008
+    ${count_0}=        Execute Command    mram WordWearCount 0
+    ${count_8}=        Execute Command    mram WordWearCount 8
+    ${worn}=           Execute Command    mram WordWearToString
+    Should Be Equal As Numbers    ${copied}    0x22222222
+    Should Be Equal As Numbers    ${count_0}    1
+    Should Be Equal As Numbers    ${count_8}    0
+    Should Not Contain    ${worn}    uncorrectable
+
+NVMemory Word Wear Does Not Count A Bulk Image Copy Completed By The Operation Clock
+    Create MRAM Machine
+    Load Word Reader Program
+    Execute Command    mram ConfigureWordWear 1 1
+    Execute Command    sysbus WriteQuadWord 0x10100000 0x1111111111111111
+    # A program delay set on the model after wear was armed, as a setup script
+    # or a boot-cycle hook can set it. The copy returns at once and its two
+    # words complete one after the other on the model's operation clock.
+    Execute Command    mram WriteLatencyMicros 1
+    Execute Command    python "import System; m=monitor.Machine['sysbus.mram']; d=System.Array[System.Byte]([0x22]*16); m.WriteBytes(0, d, 0, 16)"
+    ${queued}=         Execute Command    sysbus ReadDoubleWord 0x10100008
+    Should Not Be Equal As Numbers    ${queued}    0x22222222
+    # The CPU runs for 5 ms of emulated time; both words complete in it.
+    ${marker}=         Run Word Reader Program
+    # Second word, count of each word, mark on the first: neither completion
+    # is a firmware program, so word 0 stays at its one program, unmarked.
+    ${summary}=        Execute Command    python "m=monitor.Machine['sysbus.mram']; b=monitor.Machine.SystemBus; print('%08X|%d|%d|%s' % (int(b.ReadDoubleWord(0x10100008)), int(m.WordWearCount(0)), int(m.WordWearCount(8)), str(m.IsWordUncorrectable(0)).lower()))"
+    ${summary}=        Strip String    ${summary}
+    Should Be Equal As Numbers    ${marker}    1
+    Should Be Equal As Strings    ${summary}    22222222|1|0|false
+
+NVMemory Word Wear Does Not Count A Bulk Image Copy Completed By A Controller Clock
+    Put A Controller Clock On The Worn MRAM Word
+    # Tooling copies one aligned word. The controller completes it later,
+    # after the copy has returned; it is still not a firmware program.
+    Execute Command    python "import System; m=monitor.Machine['sysbus.mram']; d=System.Array[System.Byte]([0x22]*4); m.WriteBytes(0x200, d, 0, 4)"
+    ${summary}=        Worn MRAM Word After The Controller Clock Ran
+    Should Be Equal As Strings    ${summary}    22222222|1|false
+
+NVMemory Word Wear Counts A Program Completed By A Controller Clock
+    Put A Controller Clock On The Worn MRAM Word
+    # The same word programmed through the bus, as firmware programs it: the
+    # second completed program wears the word.
+    Execute Command    sysbus WriteDoubleWord 0x10100200 0x22222222
+    ${summary}=        Worn MRAM Word After The Controller Clock Ran
+    Should Be Equal As Strings    ${summary}    22222222|2|true
+
+NVMemory Word Wear Stops Counting At A Cut Until The Fault Is Cleared
+    Create MRAM Machine
+    Execute Command    mram ConfigureWordWear 1 1
+    Execute Command    mram MramTornWordMode "uncorrectable"
+    Execute Command    mram FaultAtWordWrite 2
+    Execute Command    sysbus WriteQuadWord 0x10100000 0x1111111111111111
+    # The second program is the cut; it marks its word and leaves the CPU
+    # running, and the firmware programs the first word once more.
+    Execute Command    sysbus WriteQuadWord 0x10100008 0x2222222222222222
+    Execute Command    sysbus WriteQuadWord 0x10100000 0x3333333333333333
+    ${fired}=          Read Normalized Bool    mram FaultEverFired
+    ${count_cut}=      Execute Command    mram WordWearCount 0
+    ${worn_cut}=       Execute Command    mram WordWearToString
+    Should Be Equal As Strings    ${fired}    true
+    Should Be Equal As Numbers    ${count_cut}    1
+    Should Not Contain    ${worn_cut}    0:2:uncorrectable
+    # A reset the firmware makes in the faulted run does not resume counting.
+    Execute Command    mram Reset
+    Execute Command    sysbus WriteQuadWord 0x10100000 0x3333333333333333
+    ${count_reset}=    Execute Command    mram WordWearCount 0
+    Should Be Equal As Numbers    ${count_reset}    1
+    # Tooling clears the fault for the recovery boot; programs count again.
+    Execute Command    mram FaultAtWordWrite 0x7FFFFFFFFFFFFFFF
+    Execute Command    mram FaultEverFired false
+    Execute Command    mram Reset
+    Execute Command    sysbus WriteQuadWord 0x10100000 0x4444444444444444
+    ${count_after}=    Execute Command    mram WordWearCount 0
+    Should Be Equal As Numbers    ${count_after}    2
+
+NVMemory Without Word Wear Never Wears A Word
+    Create MRAM Machine
+    FOR    ${index}    IN RANGE    8
+        Execute Command    sysbus WriteQuadWord 0x10100000 0x0101010101010101
+    END
+    ${count}=          Execute Command    mram WordWearCount 0
+    ${uncorr}=         Read Normalized Bool    mram IsWordUncorrectable 0
+    ${worn}=           Execute Command    mram WordWearToString
+    Should Be Equal As Numbers    ${count}    0
+    Should Be Equal As Strings    ${uncorr}    false
+    Should Be Empty    ${worn.strip()}
+
+MappedMRAMTracker Word Wear Marks A Unit Past The Uncorrectable Count And Faults The Read
+    Create MRAM Tracker Machine With Triple Store Program
+    Execute Command    mramTracker ConfigureWordWear 1 2
+    Execute Command    emulation RunFor "0.005"
+    ${marker}=         Execute Command    sysbus ReadDoubleWord 0x20000100
+    ${count}=          Execute Command    mramTracker WordWearCount 8
+    ${uncorr}=         Read Normalized Bool    mramTracker IsWordUncorrectable 8
+    ${faults}=         Execute Command    mramTracker UncorrectableReadCount
+    ${worn}=           Execute Command    mramTracker WordWearToString
+    Should Be Equal As Numbers    ${marker}    0xFA017003
+    Should Be Equal As Numbers    ${count}    3
+    Should Be Equal As Strings    ${uncorr}    true
+    Should Be Equal As Numbers    ${faults}    1
+    Should Contain     ${worn}    0:3:uncorrectable
+
+MappedMRAMTracker Word Wear Counts A Corrected Read Before The Uncorrectable Count
+    Create MRAM Tracker Machine With Triple Store Program
+    Execute Command    mramTracker ConfigureWordWear 2 5
+    Execute Command    emulation RunFor "0.005"
+    ${marker}=         Execute Command    sysbus ReadDoubleWord 0x20000100
+    ${corr}=           Read Normalized Bool    mramTracker IsWordCorrectable 8
+    ${uncorr}=         Read Normalized Bool    mramTracker IsWordUncorrectable 8
+    ${corrected}=      Execute Command    mramTracker WordWearCorrectableReads
+    ${faults}=         Execute Command    mramTracker UncorrectableReadCount
+    Should Be Equal As Numbers    ${marker}    1
+    Should Be Equal As Strings    ${corr}    true
+    Should Be Equal As Strings    ${uncorr}    false
+    Should Be Equal As Numbers    ${corrected}    1
+    Should Be Equal As Numbers    ${faults}    0
+
+MappedMRAMTracker Word Wear Stops Counting Corrected Reads At A Cut
+    Create MRAM Tracker Machine With Triple Store Program
+    Execute Command    mramTracker ConfigureWordWear 1 5
+    Execute Command    mramTracker MramTornWordMode "untouched"
+    Execute Command    mramTracker WriteFaultMode 0
+    Execute Command    mramTracker TotalWordWrites 0
+    Execute Command    mramTracker FaultAtWordWrite 3
+    # Two stores complete, so the unit is in its corrected range; the third
+    # is the cut. Nothing stops the CPU here, and its read-back of the unit
+    # after the cut must stay out of the count.
+    Execute Command    emulation RunFor "0.005"
+    ${fired}=          Read Normalized Bool    mramTracker FaultEverFired
+    ${count}=          Execute Command    mramTracker WordWearCount 8
+    ${corrected}=      Execute Command    mramTracker WordWearCorrectableReads
+    Should Be Equal As Strings    ${fired}    true
+    Should Be Equal As Numbers    ${count}    2
+    Should Be Equal As Numbers    ${corrected}    0
+
+MappedMRAMTracker Without Word Wear Never Wears A Unit
+    Create MRAM Tracker Machine With Triple Store Program
+    Execute Command    emulation RunFor "0.005"
+    ${marker}=         Execute Command    sysbus ReadDoubleWord 0x20000100
+    ${count}=          Execute Command    mramTracker WordWearCount 8
+    ${uncorr}=         Read Normalized Bool    mramTracker IsWordUncorrectable 8
+    Should Be Equal As Numbers    ${marker}    1
+    Should Be Equal As Numbers    ${count}    0
+    Should Be Equal As Strings    ${uncorr}    false
+
+CustomMemoryFaultTracker Word Wear Marks A Unit Past The Uncorrectable Count And Faults The Read
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/CustomMemoryFaultTracker.cs"
+    Execute Command    include "${CURDIR}/fixtures/custom_memory_tracker/MinimalCustomMemory.cs"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescriptionFromString "cpu: CPU.CortexM @ sysbus { cpuType: \\"cortex-m4\\"; nvic: nvic }; nvic: IRQControllers.NVIC @ sysbus 0xE000E000 { -> cpu@0 }; boot: Memory.MappedMemory @ sysbus 0x00000000 { size: 0x1000 }; customMem: Memory.MinimalCustomMemory @ sysbus 0x10100000 { size: 0x2000; eraseFill: 0xFF }; tracker: Miscellaneous.CustomMemoryFaultTracker @ sysbus 0x40000000 { TargetPeripheral: customMem; FlashBaseAddress: 0x10100000; FlashSize: 0x2000; ProgramUnitSize: 4; EraseFill: 0xFF }; ram: Memory.MappedMemory @ sysbus 0x20000000 { size: 0x2000 }"
+    # Reset_Handler @ 0x40 stores 0x55 to 0x10100100 three times, reads it back
+    # and stores 1 at 0x20000100; the fault handler @ 0x60 stores 0xFA017003.
+    Execute Command    python "b=monitor.Machine.SystemBus; b.WriteDoubleWord(0x0, 0x20002000); b.WriteDoubleWord(0x4, 0x00000041); b.WriteDoubleWord(0x8, 0x00000061); b.WriteDoubleWord(0xC, 0x00000061); b.WriteDoubleWord(0x14, 0x00000061)"
+    Execute Command    python "b=monitor.Machine.SystemBus; code=[(0x40,0x4805),(0x42,0x2155),(0x44,0x6001),(0x46,0x6001),(0x48,0x6001),(0x4A,0x6802),(0x4C,0x4B03),(0x4E,0x2101),(0x50,0x6019),(0x52,0xE7FE),(0x54,0xBF00),(0x56,0xBF00),(0x58,0x0100),(0x5A,0x1010),(0x5C,0x0100),(0x5E,0x2000),(0x60,0x4B02),(0x62,0x4903),(0x64,0x6019),(0x66,0xE7FE),(0x68,0xBF00),(0x6A,0xBF00),(0x6C,0x0100),(0x6E,0x2000),(0x70,0x7003),(0x72,0xFA01)]; [b.WriteWord(o, v) for o,v in code]"
+    Execute Command    cpu Reset
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; c=monitor.Machine['sysbus.cpu']; t.CutCpu=c; t.ConfigureWordWear(1, 2)"
+    Execute Command    emulation RunFor "0.005"
+    ${summary}=        Execute Command    python "t=monitor.Machine['sysbus.tracker']; b=monitor.Machine.SystemBus; print('%08X|%d|%s|%d|%s' % (int(b.ReadDoubleWord(0x20000100)), int(t.WordWearCount(0x100)), str(t.IsWordUncorrectable(0x100)).lower(), int(t.UncorrectableReadCount), str(t.WordWearToString()).strip()))"
+    ${summary}=        Strip String    ${summary}
+    Should Be Equal As Strings    ${summary}    FA017003|3|true|1|256:3:uncorrectable
+
+CustomMemoryFaultTracker Word Wear Counts A Corrected Read Before The Uncorrectable Count
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/CustomMemoryFaultTracker.cs"
+    Execute Command    include "${CURDIR}/fixtures/custom_memory_tracker/MinimalCustomMemory.cs"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescriptionFromString "cpu: CPU.CortexM @ sysbus { cpuType: \\"cortex-m4\\"; nvic: nvic }; nvic: IRQControllers.NVIC @ sysbus 0xE000E000 { -> cpu@0 }; boot: Memory.MappedMemory @ sysbus 0x00000000 { size: 0x1000 }; customMem: Memory.MinimalCustomMemory @ sysbus 0x10100000 { size: 0x2000; eraseFill: 0xFF }; tracker: Miscellaneous.CustomMemoryFaultTracker @ sysbus 0x40000000 { TargetPeripheral: customMem; FlashBaseAddress: 0x10100000; FlashSize: 0x2000; ProgramUnitSize: 4; EraseFill: 0xFF }; ram: Memory.MappedMemory @ sysbus 0x20000000 { size: 0x2000 }"
+    Execute Command    python "b=monitor.Machine.SystemBus; b.WriteDoubleWord(0x0, 0x20002000); b.WriteDoubleWord(0x4, 0x00000041); b.WriteDoubleWord(0x8, 0x00000061); b.WriteDoubleWord(0xC, 0x00000061); b.WriteDoubleWord(0x14, 0x00000061)"
+    Execute Command    python "b=monitor.Machine.SystemBus; code=[(0x40,0x4805),(0x42,0x2155),(0x44,0x6001),(0x46,0x6001),(0x48,0x6001),(0x4A,0x6802),(0x4C,0x4B03),(0x4E,0x2101),(0x50,0x6019),(0x52,0xE7FE),(0x54,0xBF00),(0x56,0xBF00),(0x58,0x0100),(0x5A,0x1010),(0x5C,0x0100),(0x5E,0x2000),(0x60,0x4B02),(0x62,0x4903),(0x64,0x6019),(0x66,0xE7FE),(0x68,0xBF00),(0x6A,0xBF00),(0x6C,0x0100),(0x6E,0x2000),(0x70,0x7003),(0x72,0xFA01)]; [b.WriteWord(o, v) for o,v in code]"
+    Execute Command    cpu Reset
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; c=monitor.Machine['sysbus.cpu']; t.CutCpu=c; t.ConfigureWordWear(2, 5)"
+    Execute Command    emulation RunFor "0.005"
+    ${summary}=        Execute Command    python "t=monitor.Machine['sysbus.tracker']; b=monitor.Machine.SystemBus; print('%08X|%d|%s|%s|%d|%d' % (int(b.ReadDoubleWord(0x20000100)), int(t.WordWearCount(0x100)), str(t.IsWordCorrectable(0x100)).lower(), str(t.IsWordUncorrectable(0x100)).lower(), int(t.WordWearCorrectableReads), int(t.UncorrectableReadCount)))"
+    ${summary}=        Strip String    ${summary}
+    Should Be Equal As Strings    ${summary}    00000001|3|true|false|1|0
+
+CustomMemoryFaultTracker Word Wear Does Not Count A Read That Faults On The Next Unit
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/CustomMemoryFaultTracker.cs"
+    Execute Command    include "${CURDIR}/fixtures/custom_memory_tracker/MinimalCustomMemory.cs"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescriptionFromString "cpu: CPU.CortexM @ sysbus { cpuType: \\"cortex-m4\\"; nvic: nvic }; nvic: IRQControllers.NVIC @ sysbus 0xE000E000 { -> cpu@0 }; boot: Memory.MappedMemory @ sysbus 0x00000000 { size: 0x1000 }; customMem: Memory.MinimalCustomMemory @ sysbus 0x10100000 { size: 0x2000; eraseFill: 0xFF }; tracker: Miscellaneous.CustomMemoryFaultTracker @ sysbus 0x40000000 { TargetPeripheral: customMem; FlashBaseAddress: 0x10100000; FlashSize: 0x2000; ProgramUnitSize: 2; EraseFill: 0xFF }; ram: Memory.MappedMemory @ sysbus 0x20000000 { size: 0x2000 }"
+    # Units are two bytes wide. Reset_Handler @ 0x40 stores a halfword to
+    # 0x10100100 twice, then reads the word there, one access over that unit
+    # and the next; it stores 1 at 0x20000100, and the fault handler @ 0x60
+    # stores 0xFA017003 there.
+    Execute Command    python "b=monitor.Machine.SystemBus; b.WriteDoubleWord(0x0, 0x20002000); b.WriteDoubleWord(0x4, 0x00000041); b.WriteDoubleWord(0x8, 0x00000061); b.WriteDoubleWord(0xC, 0x00000061); b.WriteDoubleWord(0x14, 0x00000061)"
+    Execute Command    python "b=monitor.Machine.SystemBus; code=[(0x40,0x4805),(0x42,0x2155),(0x44,0x8001),(0x46,0x8001),(0x48,0xBF00),(0x4A,0x6802),(0x4C,0x4B03),(0x4E,0x2101),(0x50,0x6019),(0x52,0xE7FE),(0x54,0xBF00),(0x56,0xBF00),(0x58,0x0100),(0x5A,0x1010),(0x5C,0x0100),(0x5E,0x2000),(0x60,0x4B02),(0x62,0x4903),(0x64,0x6019),(0x66,0xE7FE),(0x68,0xBF00),(0x6A,0xBF00),(0x6C,0x0100),(0x6E,0x2000),(0x70,0x7003),(0x72,0xFA01)]; [b.WriteWord(o, v) for o,v in code]"
+    Execute Command    cpu Reset
+    # The unit at 0x100 ends in its corrected range; the next unit is marked.
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; c=monitor.Machine['sysbus.cpu']; t.CutCpu=c; t.ConfigureWordWear(1, 3); t.MarkWordUncorrectable(0x102)"
+    Execute Command    emulation RunFor "0.005"
+    ${summary}=        Execute Command    python "t=monitor.Machine['sysbus.tracker']; b=monitor.Machine.SystemBus; print('%08X|%d|%s|%d|%d' % (int(b.ReadDoubleWord(0x20000100)), int(t.WordWearCount(0x100)), str(t.IsWordCorrectable(0x100)).lower(), int(t.UncorrectableReadCount), int(t.WordWearCorrectableReads)))"
+    ${summary}=        Strip String    ${summary}
+    Should Be Equal As Strings    ${summary}    FA017003|2|true|1|0
+
+CustomMemoryFaultTracker Word Wear Stops Counting Corrected Reads At A Cut
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/CustomMemoryFaultTracker.cs"
+    Execute Command    include "${CURDIR}/fixtures/custom_memory_tracker/MinimalCustomMemory.cs"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescriptionFromString "cpu: CPU.CortexM @ sysbus { cpuType: \\"cortex-m4\\"; nvic: nvic }; nvic: IRQControllers.NVIC @ sysbus 0xE000E000 { -> cpu@0 }; boot: Memory.MappedMemory @ sysbus 0x00000000 { size: 0x1000 }; customMem: Memory.MinimalCustomMemory @ sysbus 0x10100000 { size: 0x2000; eraseFill: 0xFF }; tracker: Miscellaneous.CustomMemoryFaultTracker @ sysbus 0x40000000 { TargetPeripheral: customMem; FlashBaseAddress: 0x10100000; FlashSize: 0x2000; ProgramUnitSize: 4; EraseFill: 0xFF }; ram: Memory.MappedMemory @ sysbus 0x20000000 { size: 0x2000 }"
+    # Reset_Handler @ 0x40 stores 0x55 to 0x10100100 three times, reads it back
+    # and stores 1 at 0x20000100; the fault handler @ 0x60 stores 0xFA017003.
+    Execute Command    python "b=monitor.Machine.SystemBus; b.WriteDoubleWord(0x0, 0x20002000); b.WriteDoubleWord(0x4, 0x00000041); b.WriteDoubleWord(0x8, 0x00000061); b.WriteDoubleWord(0xC, 0x00000061); b.WriteDoubleWord(0x14, 0x00000061)"
+    Execute Command    python "b=monitor.Machine.SystemBus; code=[(0x40,0x4805),(0x42,0x2155),(0x44,0x6001),(0x46,0x6001),(0x48,0x6001),(0x4A,0x6802),(0x4C,0x4B03),(0x4E,0x2101),(0x50,0x6019),(0x52,0xE7FE),(0x54,0xBF00),(0x56,0xBF00),(0x58,0x0100),(0x5A,0x1010),(0x5C,0x0100),(0x5E,0x2000),(0x60,0x4B02),(0x62,0x4903),(0x64,0x6019),(0x66,0xE7FE),(0x68,0xBF00),(0x6A,0xBF00),(0x6C,0x0100),(0x6E,0x2000),(0x70,0x7003),(0x72,0xFA01)]; [b.WriteWord(o, v) for o,v in code]"
+    Execute Command    cpu Reset
+    Execute Command    python "t=monitor.Machine['sysbus.tracker']; c=monitor.Machine['sysbus.cpu']; t.CutCpu=c; t.HaltOnCut=False; t.ConfigureWordWear(1, 5); t.MramTornWordMode='untouched'; t.WriteFaultMode=0; t.TotalWordWrites=0; t.FaultAtWordWrite=3"
+    # Two stores complete; the third is the cut. With the halt at the cut
+    # switched off the CPU runs on, and its read-back of the unit must stay
+    # out of the count.
+    Execute Command    emulation RunFor "0.005"
+    ${summary}=        Execute Command    python "t=monitor.Machine['sysbus.tracker']; print('%s|%d|%d' % (str(t.FaultEverFired).lower(), int(t.WordWearCount(0x100)), int(t.WordWearCorrectableReads)))"
+    ${summary}=        Strip String    ${summary}
+    Should Be Equal As Strings    ${summary}    true|2|0

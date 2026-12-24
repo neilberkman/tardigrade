@@ -198,6 +198,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
             _f("slots", "mapping<name, mapping>", "required", "always", "Named firmware image slots (`base`, `size`, optional `compiled_offset`)."),
             _f("flash_timing", "string | bool | mapping", "`off`", "`mode: runtime`, `evaluation_mode: execute`", "Datasheet flash program/erase timing model (`off`, `typical`, `maximum`, or `{program_us, erase_us}`)."),
             _f("flash_wear", "string | bool | mapping", "`off`", "`scenario: runtime`, `evaluation_mode: execute`", "Flash endurance tracking or wear-failure injection (`off` or `{mode, endurance_cycles, seed, cycles}`)."),
+            _f("word_wear", "string | bool | mapping", "`off`", "word-granular memory model, `evaluation_mode: execute`", "Wear of one program unit by its count of completed programs (`off` or `{correctable_after, uncorrectable_after}`). A campaign control, not a datasheet behaviour."),
             _f("bootloader_region", "mapping", "none", "always", "Bootloader flash region `{base, size}`."),
             _f("trace_address_map", "list<mapping>", "`[]`", "always", "Offset-to-address translation intervals for write/erase traces."),
             _f("erase_regions", "list<mapping>", "`[]`", "always", "Declared durable flash erase regions and sector sizes."),

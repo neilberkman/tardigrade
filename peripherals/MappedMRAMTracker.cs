@@ -172,6 +172,27 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
         }
         public int UncorrectableWordCount => uncorrectableWords.Count;
+
+        // Opt-in wear by completed programs per unit; see WordWear.
+        public WordWear WordWear { get; } = new WordWear();
+
+        public void ConfigureWordWear(uint correctableAfter, uint uncorrectableAfter)
+        {
+            WordWear.Configure(correctableAfter, uncorrectableAfter);
+            UpdateHooks();
+        }
+
+        public void ClearWordWear()
+        {
+            WordWear.Clear();
+            UpdateHooks();
+        }
+
+        public bool WordWearEnabled => WordWear.Enabled;
+        public ulong WordWearCorrectableReads => WordWear.CorrectableReads;
+        public uint WordWearCount(long offset) => WordWear.Count(AlignDown(offset, ProgramUnitSize));
+        public bool IsWordCorrectable(long offset) => WordWear.IsCorrectable(AlignDown(offset, ProgramUnitSize));
+        public string WordWearToString() => WordWear.WornToString();
         public bool LastFaultMarkedUncorrectable => lastFaultMarkedUncorrectable;
         public ulong UncorrectableReadCount => uncorrectableReadCount;
         public ulong LastUncorrectableReadWordAddress => lastUncorrectableReadWordAddress;
@@ -1055,6 +1076,20 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                         }
                     }
                 }
+                // After an interrupted operation the device is in its cut
+                // state until tooling clears the fault: reads do not count.
+                if(WordWear.CorrectableUnits > 0 && !AnyFaultFired && operation != MemoryOperation.InsnFetch)
+                {
+                    long wearOffset;
+                    if(TryResolveAddress((long)virtualAddress, out wearOffset))
+                    {
+                        WordWear.NoteCpuRead(
+                            wearOffset,
+                            Math.Max(1, (int)Math.Min(width == 0 ? 1u : width, (uint)sizeof(ulong))),
+                            ProgramUnitSize,
+                            uncorrectableWords.Contains);
+                    }
+                }
                 if(uncorrectableWords.Count == 0)
                 {
                     return;
@@ -1201,6 +1236,22 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     // full intended unit is its modeled post-program state.
                     postProgram = intended;
                     uncorrectableWords.Remove(unitOffset);
+                    if(WordWear.Enabled)
+                    {
+                        // A completed program counts toward the unit's wear;
+                        // past the uncorrectable count it is marked again
+                        // after every program.
+                        var correctableBefore = WordWear.CorrectableUnits;
+                        var worn = !AnyFaultFired && WordWear.RecordProgram(unitOffset);
+                        if(worn)
+                        {
+                            MarkWordUncorrectableInternal(unitOffset);
+                        }
+                        if(worn || WordWear.CorrectableUnits != correctableBefore)
+                        {
+                            UpdateHooks();
+                        }
+                    }
                 }
 
                 TraceTimes.Record(false, writeIndex);
@@ -1315,7 +1366,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             var writeTrackingActive = trackingStarted;
             var readObserving = (readObserver.Enabled && !readObserver.Observed)
                 || (readSetTracker.Enabled && readSetTracker.Complete);
-            var hookNeeded = writeTrackingActive || uncorrectableWords.Count > 0 || readObserving;
+            var hookNeeded = writeTrackingActive || uncorrectableWords.Count > 0 || readObserving
+                || WordWear.CorrectableUnits > 0;
             var cpus = machine.GetSystemBus(this).GetCPUs()
                 .OfType<ICPUWithMemoryAccessHooks>();
             foreach(var cpu in cpus)

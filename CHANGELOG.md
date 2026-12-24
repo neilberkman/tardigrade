@@ -13,6 +13,41 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- `memory.word_wear: {correctable_after, uncorrectable_after}`
+  (`peripherals/ITardigradeFaultInjectable.cs`,
+  `peripherals/NVMemoryController.cs`, `peripherals/MappedMRAMTracker.cs`,
+  `peripherals/CustomMemoryFaultTracker.cs`,
+  `scripts/run_runtime_fault_sweep.py`, `scripts/profile_loader.py`). The
+  word-granular memory models count the completed programs of every program
+  unit. Past `correctable_after` programs a CPU read of the unit is counted as
+  ECC-corrected; past `uncorrectable_after` the unit is marked uncorrectable
+  after every program, and a CPU read of it raises a bus error. Counts start
+  at zero at each fault point's baseline and carry across the cut, recovery
+  and follow-up boots. Rows record `word_wear` (`corrected_reads`,
+  `worn_units`). A profile with the option runs cut prefixes live instead of
+  by trace replay and without the cached machine shell. A read that faults
+  on a marked unit is not counted as corrected. Off by default; refused with
+  state evaluation (in the profile or on the command line),
+  `durability_model: writeback`, recovery-state search,
+  `sweep_strategy: distinct_states`, `memory.flash_wear`,
+  `memory.flash_timing`, operation timing set on the memory model itself
+  (`machine_properties` at load; the device, its controller, a separate
+  `nvm_controller`, a program clock set on the model and the platform's own
+  values at runtime, read again after every setup script and boot-cycle hook
+  and before a cold restore), multi-component profiles,
+  `fault_sweep.cut_rotation`, `--robot-var`, and anything other than a single
+  `power_loss` or `interrupted_erase` cut per point: other fault types (also
+  when a faulted `update_sequence` phase sets them), `phase2_fault`,
+  `metadata_fault`, `marginal_operations`, `multi_fault`, `hook_fault`,
+  `confirm_cycle`, `partial_staging` and `state_fuzzer`, checked at load,
+  before calibration, when the plan is built and when a fault list reaches
+  the runtime, at startup and on every batch of a persistent worker. A bulk
+  image copy by tooling does not count, also when a delay on the model or
+  the clock of a separate controller completes its programs after the copy
+  has returned, and
+  counting stops at a cut until the recovery boot. `export-repro` refuses
+  every point of a profile with the option. The counts are a campaign
+  control for a plausible failure mode, not a datasheet behaviour.
 - `fault_sweep.mram_torn_word_adjacent` (`scripts/recovery_state.py`,
   `scripts/run_runtime_fault_sweep.py`, `scripts/profile_loader.py`). With
   it, an MRAM `power_loss` program cut whose interrupted program directly
