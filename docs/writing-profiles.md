@@ -1149,9 +1149,12 @@ success_criteria:
   vtor_in_slot: exec
   boot_register_values:
     mpu_ctrl: 0x00000007 # MPU enabled, PRIVDEFENA, HFNMIENA
+
+invariants:
+  - boot_registers_match
 ```
 
-Registers are captured at VTOR detection time. The `boot_registers_match` invariant compares against expected values.
+Registers are captured at VTOR detection time and saved in the row as `signals.boot_register_snapshot`. The comparison with the expected values is made by the `boot_registers_match` invariant, on rows whose `boot_outcome` is `success`, so list it under `invariants`. `tardigrade report --rejudge` makes the same comparison on the saved snapshot.
 
 #### Pre-writes for banked registers
 

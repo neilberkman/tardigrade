@@ -492,20 +492,6 @@ def _validate_and_reapply_row(
                 )
             )
 
-    if sc.boot_register_values:
-        success_checks = signals.get("success_checks") or row.get("success_checks")
-        if (
-            "boot_register_values_ok" not in signals
-            and not (
-                isinstance(success_checks, dict)
-                and "boot_register_values" in success_checks
-            )
-        ):
-            raise RejudgeError(
-                "cannot rejudge {}: missing required field 'signals.boot_register_values_ok' "
-                "for success_criteria.boot_register_values".format(label)
-            )
-
     if sc.bootloader_integrity and booted:
         success_checks = signals.get("success_checks") or row.get("success_checks")
         if (
@@ -620,6 +606,21 @@ def _validate_and_reapply_row(
         elif outcome_norm in ("memory_checks_unmet", "criteria_unmet"):
             _sync_rejudged_outcome_fields(row, "success")
             outcome_norm = "success"
+
+    # The boot_registers_match invariant is what compares the expected register
+    # values, with signals.boot_register_snapshot and only on a row whose
+    # boot_outcome is success.  The outcome as rejudged above therefore decides
+    # whether the row has to hold the snapshot.
+    if (
+        sc.boot_register_values
+        and "boot_registers_match" in (profile.invariants or ())
+        and str(row.get("boot_outcome")) == "success"
+        and not isinstance(signals.get("boot_register_snapshot"), dict)
+    ):
+        raise RejudgeError(
+            "cannot rejudge {}: missing required field 'signals.boot_register_snapshot' "
+            "for success_criteria.boot_register_values".format(label)
+        )
     return outcome_norm != orig_outcome_norm
 
 
