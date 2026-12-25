@@ -87,8 +87,12 @@ def _build_saved_audit_report(
     profile_path: Path,
     *,
     fail_on_unclassified: bool = False,
+    rows: list | None = None,
 ) -> dict:
-    """Build a saved audit JSON report using the exact audit annotation/summary/verdict pipeline."""
+    """Build a saved audit JSON report using the exact audit annotation/summary/verdict pipeline.
+
+    ``rows`` replaces the default control and two cuts; the first row is the control.
+    """
     profile = load_profile(profile_path, repo_root=ROOT)
     control = {
         "is_control": True,
@@ -146,15 +150,17 @@ def _build_saved_audit_report(
             "expectations_met": True,
         },
     }
-    rows = [control, passing_cut, failing_cut]
+    if rows is None:
+        rows = [control, passing_cut, failing_cut]
+    cuts = rows[1:]
     annotate_result_checks(rows, profile, repo_root=ROOT)
     sweep_summary = summarize_runtime_sweep(
         rows,
         total_writes=4,
         profile=profile,
-        expected_fault_points=2,
+        expected_fault_points=len(cuts),
         expected_control_points=1,
-        planned_fault_types=["w", "w"],
+        planned_fault_types=["w"] * len(cuts),
         repo_root=ROOT,
     )
     verdict = compute_verdict(sweep_summary, profile.expect)
@@ -169,7 +175,7 @@ def _build_saved_audit_report(
         "profile_path": str(profile_path),
         "schema_version": 1,
         "calibrated_writes": 4,
-        "fault_points_tested": 2,
+        "fault_points_tested": len(cuts),
         "verdict": verdict,
         "expect": {
             "should_find_issues": profile.expect.should_find_issues,
@@ -179,8 +185,8 @@ def _build_saved_audit_report(
             "points": profile.expect.points,
         },
         "runtime_sweep_plan": [
-            {"fault_at": 0, "fault_type": "w", "torn_word_mode": None},
-            {"fault_at": 3, "fault_type": "w", "torn_word_mode": None},
+            {"fault_at": cut["fault_at"], "fault_type": "w", "torn_word_mode": None}
+            for cut in cuts
         ],
         "runtime_sweep_results": rows,
         "summary": {"runtime_sweep": sweep_summary},
@@ -785,6 +791,207 @@ def test_rejudge_can_add_a_policy_the_audit_did_not_run(run_stubbed_audit):
     again_exit, again = _rejudge_saved_report(profile_path, rejudged_path)
     assert again_exit == 1
     assert again["verdict"] == rejudged["verdict"]
+
+
+# ---------------------------------------------------------------------------
+# Boot register values are rejudged from the saved register snapshot
+# ---------------------------------------------------------------------------
+
+
+def _boot_register_profile(expected: int = 0x00000007, *, invariant: bool = True) -> dict:
+    # Registers are captured when the CPU runs, so the profile is an
+    # execute-mode one.
+    profile = _base_profile_dict()
+    del profile["invariant_config"]
+    profile.update(
+        name="boot_register_rejudge",
+        boot_registers=[{"address": 0xE000ED94, "name": "mpu_ctrl"}],
+        success_criteria={
+            "vtor_in_slot": "exec",
+            "boot_register_values": {"mpu_ctrl": expected},
+        },
+        invariants=["boot_registers_match"] if invariant else [],
+        expect={"should_find_issues": False},
+    )
+    return profile
+
+
+def _boot_register_rows(
+    outcomes: tuple = ("success", "success"),
+    captured: tuple = ("0x00000007", "0x00000007", "0x00000007"),
+) -> list:
+    """Control and cut rows; ``captured[i]`` is row i's register, None for no snapshot."""
+    rows = _live_rows(outcomes)
+    for row, value in zip(rows, captured, strict=True):
+        if row["boot_outcome"] == "success":
+            row["signals"]["vtor"] = "0x10100000"
+        if value is not None:
+            row["signals"]["boot_register_snapshot"] = {"mpu_ctrl": value}
+    return rows
+
+
+def _save_boot_register_audit(tmp_path: Path, profile_dict: dict, rows: list):
+    """Write the profile and the report its audit saves for ``rows``."""
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(
+        yaml.safe_dump(profile_dict, sort_keys=False), encoding="utf-8"
+    )
+    saved = _build_saved_audit_report(profile_path, rows=rows)
+    report_path = tmp_path / "report.json"
+    report_path.write_text(json.dumps(saved), encoding="utf-8")
+    return profile_path, report_path, saved
+
+
+def _invariant_violation_names(report: dict) -> list:
+    return [
+        [violation["name"] for violation in row.get("invariant_violations", [])]
+        for row in report["runtime_sweep_results"]
+    ]
+
+
+def test_rejudge_accepts_matching_boot_registers_as_the_audit_did(tmp_path: Path):
+    profile_path, report_path, saved = _save_boot_register_audit(
+        tmp_path, _boot_register_profile(), _boot_register_rows()
+    )
+    assert saved["verdict"].startswith("PASS")
+
+    rejudge_exit, rejudged = _rejudge_saved_report(profile_path, report_path)
+    assert rejudge_exit == 0
+    assert rejudged["verdict"].startswith(saved["verdict"])
+    assert _invariant_violation_names(rejudged) == [[], [], []]
+
+
+def test_rejudge_reports_the_boot_register_mismatch_the_audit_reported(tmp_path: Path):
+    profile_path, report_path, saved = _save_boot_register_audit(
+        tmp_path,
+        _boot_register_profile(),
+        _boot_register_rows(captured=("0x00000007", "0x00000007", "0x00000000")),
+    )
+    assert saved["verdict"].startswith("FAIL")
+    assert _invariant_violation_names(saved) == [[], [], ["boot_registers_match"]]
+
+    rejudge_exit, rejudged = _rejudge_saved_report(profile_path, report_path)
+    assert rejudge_exit == 1
+    assert rejudged["verdict"] == saved["verdict"]
+    assert _invariant_violation_names(rejudged) == _invariant_violation_names(saved)
+
+
+def test_rejudge_compares_saved_boot_registers_with_a_changed_expected_value(
+    tmp_path: Path,
+):
+    _profile_path, report_path, saved = _save_boot_register_audit(
+        tmp_path, _boot_register_profile(), _boot_register_rows()
+    )
+    assert saved["verdict"].startswith("PASS")
+
+    changed = tmp_path / "changed.yaml"
+    changed.write_text(
+        yaml.safe_dump(_boot_register_profile(expected=0x00000005), sort_keys=False),
+        encoding="utf-8",
+    )
+    rejudge_exit, rejudged = _rejudge_saved_report(changed, report_path)
+    assert rejudge_exit == 1
+    assert rejudged["verdict"].startswith("FAIL")
+    assert _invariant_violation_names(rejudged) == [["boot_registers_match"]] * 3
+    violation = rejudged["runtime_sweep_results"][1]["invariant_violations"][0]
+    assert violation["details"]["mismatches"] == [
+        {"register": "mpu_ctrl", "expected": "0x00000005", "actual": "0x00000007"}
+    ]
+
+
+def test_rejudge_refuses_a_booted_row_without_its_boot_register_snapshot(
+    tmp_path: Path, capsys
+):
+    profile_path, report_path, _saved = _save_boot_register_audit(
+        tmp_path,
+        _boot_register_profile(),
+        _boot_register_rows(captured=("0x00000007", "0x00000007", None)),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        _rejudge_saved_report(profile_path, report_path)
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "runtime_sweep_results[2]" in err
+    assert "missing required field 'signals.boot_register_snapshot'" in err
+    assert "success_criteria.boot_register_values" in err
+    assert not report_path.with_name("rejudged-" + report_path.name).exists()
+
+
+def test_rejudge_asks_no_boot_register_snapshot_of_a_row_that_did_not_boot(
+    tmp_path: Path,
+):
+    profile = _boot_register_profile()
+    profile["expect"] = {"should_find_issues": True}
+    profile_path, report_path, saved = _save_boot_register_audit(
+        tmp_path,
+        profile,
+        _boot_register_rows(
+            outcomes=("no_boot", "success"),
+            captured=("0x00000007", None, "0x00000007"),
+        ),
+    )
+    assert saved["verdict"].startswith("PASS")
+
+    rejudge_exit, rejudged = _rejudge_saved_report(profile_path, report_path)
+    assert rejudge_exit == 0
+    assert rejudged["verdict"].startswith(saved["verdict"])
+    assert _invariant_violation_names(rejudged) == [[], [], []]
+
+
+def test_rejudge_asks_for_the_boot_register_snapshot_of_a_row_it_makes_a_success_again(
+    tmp_path: Path, capsys
+):
+    profile_path, report_path, _saved = _save_boot_register_audit(
+        tmp_path,
+        _boot_register_profile(),
+        _boot_register_rows(captured=("0x00000007", "0x00000007", None)),
+    )
+    # The cut without a snapshot is first rejudged to a failed vtor check, so it
+    # is not a success and is not asked for its registers.
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["runtime_sweep_results"][2]["signals"]["vtor"] = "0x10102000"
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    rejudge_exit, unmet = _rejudge_saved_report(profile_path, report_path)
+    assert rejudge_exit == 1
+    assert [row["boot_outcome"] for row in unmet["runtime_sweep_results"]] == [
+        "success",
+        "success",
+        "criteria_unmet",
+    ]
+
+    # A profile that accepts either slot makes it a success again, and its
+    # registers are then judged.
+    either_slot = _boot_register_profile()
+    either_slot["success_criteria"]["vtor_in_slot"] = "any"
+    either_slot_path = tmp_path / "either_slot.yaml"
+    either_slot_path.write_text(
+        yaml.safe_dump(either_slot, sort_keys=False), encoding="utf-8"
+    )
+    unmet_path = report_path.with_name("rejudged-" + report_path.name)
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc_info:
+        _rejudge_saved_report(either_slot_path, unmet_path)
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "runtime_sweep_results[2]" in err
+    assert "missing required field 'signals.boot_register_snapshot'" in err
+
+
+def test_rejudge_asks_no_boot_register_snapshot_when_no_invariant_reads_it(
+    tmp_path: Path,
+):
+    profile_path, report_path, saved = _save_boot_register_audit(
+        tmp_path,
+        _boot_register_profile(invariant=False),
+        _boot_register_rows(captured=(None, None, None)),
+    )
+    assert saved["verdict"].startswith("PASS")
+
+    rejudge_exit, rejudged = _rejudge_saved_report(profile_path, report_path)
+    assert rejudge_exit == 0
+    assert rejudged["verdict"].startswith(saved["verdict"])
+    assert _invariant_violation_names(rejudged) == [[], [], []]
 
 
 _STATE_FUZZER = {

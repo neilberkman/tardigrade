@@ -1611,6 +1611,16 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- `tardigrade report --rejudge` rejudges a report whose profile sets
+  `success_criteria.boot_register_values` (`scripts/rejudge_report.py`). It
+  refused every such report, asking each row for
+  `signals.boot_register_values_ok`, which no audit writes. The
+  `boot_registers_match` invariant reads the registers a row saved in
+  `signals.boot_register_snapshot`, so the rejudge compares them with the
+  profile's expected values, including a value changed since the audit. A row
+  that the rejudge leaves with `boot_outcome: success` and that holds no
+  snapshot is refused by name when the profile lists `boot_registers_match`;
+  no other row is asked for one.
 - `order: best_first` state searches skip a recovery trace's filtered-out
   operations in one step. Each one was a separate scheduling step that ranked
   every open frame again, which used up `max_wall_time_s` on traces with many
