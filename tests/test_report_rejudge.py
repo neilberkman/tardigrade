@@ -798,7 +798,9 @@ def test_rejudge_can_add_a_policy_the_audit_did_not_run(run_stubbed_audit):
 # ---------------------------------------------------------------------------
 
 
-def _boot_register_profile(expected: int = 0x00000007, *, invariant: bool = True) -> dict:
+def _boot_register_profile(
+    expected: int = 0x00000007, *, invariants: tuple = ("boot_registers_match",)
+) -> dict:
     # Registers are captured when the CPU runs, so the profile is an
     # execute-mode one.
     profile = _base_profile_dict()
@@ -810,7 +812,7 @@ def _boot_register_profile(expected: int = 0x00000007, *, invariant: bool = True
             "vtor_in_slot": "exec",
             "boot_register_values": {"mpu_ctrl": expected},
         },
-        invariants=["boot_registers_match"] if invariant else [],
+        invariants=list(invariants),
         expect={"should_find_issues": False},
     )
     return profile
@@ -978,20 +980,52 @@ def test_rejudge_asks_for_the_boot_register_snapshot_of_a_row_it_makes_a_success
     assert "missing required field 'signals.boot_register_snapshot'" in err
 
 
-def test_rejudge_asks_no_boot_register_snapshot_when_no_invariant_reads_it(
-    tmp_path: Path,
+def test_rejudge_asks_for_the_boot_register_snapshot_under_the_strict_preset(
+    tmp_path: Path, capsys
 ):
-    profile_path, report_path, saved = _save_boot_register_audit(
+    _profile_path, report_path, _saved = _save_boot_register_audit(
         tmp_path,
-        _boot_register_profile(invariant=False),
-        _boot_register_rows(captured=(None, None, None)),
+        _boot_register_profile(),
+        _boot_register_rows(captured=("0x00000007", "0x00000007", None)),
     )
-    assert saved["verdict"].startswith("PASS")
+    # The preset runs boot_registers_match without naming it.  Its other
+    # invariants need write evidence these rows do not carry, so only the
+    # rejudge uses it.
+    strict = tmp_path / "strict.yaml"
+    strict.write_text(
+        yaml.safe_dump(_boot_register_profile(invariants=("strict",)), sort_keys=False),
+        encoding="utf-8",
+    )
 
-    rejudge_exit, rejudged = _rejudge_saved_report(profile_path, report_path)
-    assert rejudge_exit == 0
-    assert rejudged["verdict"].startswith(saved["verdict"])
-    assert _invariant_violation_names(rejudged) == [[], [], []]
+    with pytest.raises(SystemExit) as exc_info:
+        _rejudge_saved_report(strict, report_path)
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "runtime_sweep_results[2]" in err
+    assert "missing required field 'signals.boot_register_snapshot'" in err
+
+
+def test_rejudge_refuses_a_profile_whose_boot_register_values_no_invariant_compares(
+    tmp_path: Path, capsys
+):
+    _profile_path, report_path, _saved = _save_boot_register_audit(
+        tmp_path, _boot_register_profile(), _boot_register_rows()
+    )
+    uncompared = tmp_path / "uncompared.yaml"
+    uncompared.write_text(
+        yaml.safe_dump(_boot_register_profile(invariants=()), sort_keys=False),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        _rejudge_saved_report(uncompared, report_path)
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert (
+        "success_criteria.boot_register_values requires boot_registers_match "
+        "under invariants"
+    ) in err
+    assert not report_path.with_name("rejudged-" + report_path.name).exists()
 
 
 _STATE_FUZZER = {

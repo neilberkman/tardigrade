@@ -2997,6 +2997,17 @@ def validate_runtime_fault_mode_compat(profile: "ProfileConfig", eval_mode: str)
         raise RuntimeError(
             "success_criteria.approved_image_running requires evaluation_mode 'execute'."
         )
+    if (
+        getattr(
+            getattr(profile, "success_criteria", None), "boot_register_values", None
+        )
+        and str(eval_mode or "").strip().lower() != "execute"
+    ):
+        # The profile's own mode was checked at load; this is the effective one.
+        raise RuntimeError(
+            "success_criteria.boot_register_values requires evaluation_mode "
+            "'execute': state evaluation captures no boot register."
+        )
     if str(getattr(profile.fault_sweep, "mode", "runtime")) != "runtime":
         return
     if getattr(profile, "has_update_sequence", False) and str(eval_mode) != "execute":

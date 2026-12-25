@@ -395,7 +395,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
             _f("otadata_expect_scope", "string", "`always`", "with `otadata_expect`", "Scope where `otadata_expect` applies (`always`, `control`, `faulted`)."),
             _f("bootloader_integrity", "bool", "`false`", "always", "Verify bootloader flash bytes are unmodified after boot."),
             _f("config_checks", "list<mapping>", "`[]`", "always", "Post-boot memory/register configuration assertions."),
-            _f("boot_register_values", "mapping<name, int>", "`{}`", "with `boot_registers`", "Expected values for named `boot_registers`."),
+            _f("boot_register_values", "mapping<name, int>", "`{}`", "with `boot_registers` and the `boot_registers_match` invariant, in `evaluation_mode: execute`", "Expected values for named `boot_registers`, compared by the `boot_registers_match` invariant."),
             _f("max_reset_vector_offset", "int", "none", "always", "Maximum allowed offset of the reset vector from slot base."),
             _f("memory_checks", "list<mapping>", "`[]`", "always", "Post-boot word/halfword/byte memory comparison assertions."),
             _f("terminal_after_reset", "bool", "`false`", "`evaluation_mode: execute`", "Require execution to reach a terminal state after reset."),
