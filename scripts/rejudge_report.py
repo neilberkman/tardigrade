@@ -610,10 +610,10 @@ def _validate_and_reapply_row(
     # The boot_registers_match invariant is what compares the expected register
     # values, with signals.boot_register_snapshot and only on a row whose
     # boot_outcome is success.  The outcome as rejudged above therefore decides
-    # whether the row has to hold the snapshot.
+    # whether the row has to hold the snapshot.  A profile that sets the values
+    # loads only with that invariant selected, by name or by the strict preset.
     if (
         sc.boot_register_values
-        and "boot_registers_match" in (profile.invariants or ())
         and str(row.get("boot_outcome")) == "success"
         and not isinstance(signals.get("boot_register_snapshot"), dict)
     ):

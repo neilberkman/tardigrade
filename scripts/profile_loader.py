@@ -8740,6 +8740,83 @@ def _validate_image_scoped_checks(
             ))
 
 
+def _validate_boot_register_values(
+    profile: ProfileConfig,
+    top_level: SuccessCriteria,
+) -> None:
+    """Refuse expected boot register values that no row is compared with.
+
+    The ``boot_registers_match`` invariant makes the comparison, and no
+    success criterion does.  It reads the values from the one
+    ``success_criteria`` block a row is judged by: a component's block in a
+    multi-component profile, otherwise the profile's own, which an update
+    sequence has replaced with the block of its fault-injection phase.  The
+    row holds the registers that ``boot_registers`` names, captured when its
+    boot is executed.
+    """
+    components = (
+        list(profile.multi_component.components) if profile.is_multi_component else []
+    )
+    declared = [("success_criteria", top_level)]
+    declared.extend(
+        ("update_sequence[{}].success_criteria".format(index), phase.success_criteria)
+        for index, phase in enumerate(profile.update_sequence)
+        if phase.success_criteria is not top_level
+    )
+    declared.extend(
+        (
+            "multi_component.{}.success_criteria".format(component.name),
+            component.success_criteria,
+        )
+        for component in components
+    )
+    if components:
+        judged = [
+            (component.success_criteria, component.fault_sweep or profile.fault_sweep)
+            for component in components
+        ]
+        judged_by = (
+            "the rows of a multi_component profile are judged by each "
+            "component's success_criteria"
+        )
+    else:
+        judged = [(profile.success_criteria, profile.fault_sweep)]
+        judged_by = (
+            "the rows of an update_sequence profile are judged by the "
+            "success_criteria of its fault_injection phase"
+        )
+    captured = [register.name for register in profile.boot_registers]
+    for context, criteria in declared:
+        if not criteria.boot_register_values:
+            continue
+        field = context + ".boot_register_values"
+        fault_sweep = next(
+            (sweep for block, sweep in judged if block is criteria), None
+        )
+        if fault_sweep is None:
+            raise ProfileError(
+                "{} is compared with no row: {}".format(field, judged_by)
+            )
+        if not {"boot_registers_match", "strict"} & set(profile.invariants):
+            raise ProfileError(
+                "{} requires boot_registers_match under invariants: that "
+                "invariant makes the comparison".format(field)
+            )
+        for name in criteria.boot_register_values:
+            if name not in captured:
+                raise ProfileError(
+                    "{}.{}: no boot_registers entry has this name, so the "
+                    "register is never captured (boot_registers names: {})".format(
+                        field, name, ", ".join(captured) or "none"
+                    )
+                )
+        if fault_sweep.evaluation_mode != "execute":
+            raise ProfileError(
+                "{} requires fault_sweep.evaluation_mode 'execute': state "
+                "evaluation captures no boot register".format(field)
+            )
+
+
 def _parse_terminal_error_paths(raw: Optional[Any]) -> List[TerminalErrorPathConfig]:
     """Parse binary-driven terminal-error escape declarations."""
     try:
@@ -20057,6 +20134,7 @@ def _load_profile_after_header(
         profile.fault_sweep.fault_types = list(faulted_phase.fault_types)
 
     validate_word_wear_campaign(profile)
+    _validate_boot_register_values(profile, success_criteria)
 
     if "nvs_corruption" in profile.fault_sweep.fault_types:
         if profile.nvs_region is None:

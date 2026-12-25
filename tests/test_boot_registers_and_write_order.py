@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import copy
 import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -31,6 +34,8 @@ from profile_loader import (  # noqa: E402
 
 # Inline import of audit function
 from result_checks import check_write_order_constraints  # noqa: E402
+from audit_bootloader import _validate_pre_calibration_profile  # noqa: E402
+from sweep import validate_runtime_fault_mode_compat  # noqa: E402
 
 
 class BootRegistersProfileParsingTest(unittest.TestCase):
@@ -68,6 +73,8 @@ class BootRegistersProfileParsingTest(unittest.TestCase):
                   vtor_in_slot: exec
                   boot_register_values:
                     MPU_CTRL: 0x00000005
+                invariants:
+                  - boot_registers_match
                 expect:
                   should_find_issues: false
                 """,
@@ -964,6 +971,240 @@ class HookFaultMultiFaultWarningTest(unittest.TestCase):
                 "Should not warn when multi_fault is not enabled, "
                 "got: {}".format(msgs),
             )
+
+
+_REGISTER_TARGET = {
+    "platform": "platforms/cortex_m4_flash_fast.repl",
+    "bootloader": {
+        "elf": "examples/vulnerable_ota/firmware.elf",
+        "entry": 0x10000000,
+    },
+    "memory": {
+        "sram": {"start": 0x20000000, "end": 0x20020000},
+        "write_granularity": 4,
+        "slots": {
+            "exec": {"base": 0x10000000, "size": 0x2000},
+            "staging": {"base": 0x10002000, "size": 0x2000},
+        },
+    },
+    "images": {"staging": "examples/vulnerable_ota/firmware.bin"},
+}
+_EXPECTED_REGISTER = {"mpu_ctrl": 0x00000007}
+
+
+def _register_profile(**fields) -> dict:
+    """An execute-mode profile that captures ``mpu_ctrl`` and expects its value."""
+    profile = {
+        "schema_version": 1,
+        "name": "boot_register_values",
+        **copy.deepcopy(_REGISTER_TARGET),
+        "boot_registers": [{"address": 0xE000ED94, "name": "mpu_ctrl"}],
+        "success_criteria": {
+            "vtor_in_slot": "exec",
+            "boot_register_values": dict(_EXPECTED_REGISTER),
+        },
+        "invariants": ["boot_registers_match"],
+        "expect": {"should_find_issues": False},
+    }
+    profile.update(fields)
+    return profile
+
+
+def _sequence_profile(*, top=None, clean=None, faulted=None, **fields) -> dict:
+    """A two-phase update sequence; each argument is that block's register values."""
+
+    def criteria(values):
+        # A clean phase names the image it leaves in the exec slot.
+        block = {"vtor_in_slot": "exec", "expected_image": "staging"}
+        if values:
+            block["boot_register_values"] = dict(values)
+        return block
+
+    phases = [
+        {"name": "first_update", "fault_injection": False},
+        {"name": "second_update", "fault_injection": True},
+    ]
+    for phase, values in zip(phases, (clean, faulted), strict=True):
+        phase["images"] = {"staging": "examples/vulnerable_ota/firmware.bin"}
+        if values is not None:
+            phase["success_criteria"] = criteria(values)
+    return _register_profile(
+        success_criteria=criteria(top),
+        fault_sweep={
+            "mode": "runtime",
+            "evaluation_mode": "execute",
+            "fault_types": ["power_loss"],
+        },
+        update_sequence=phases,
+        **fields,
+    )
+
+
+def _component_profile(*, top=None, component=None, component_sweep=None, **fields) -> dict:
+    """Two components; ``component`` is the first one's register values."""
+
+    def criteria(values):
+        block = {"vtor_in_slot": "exec"}
+        if values:
+            block["boot_register_values"] = dict(values)
+        return block
+
+    components = [
+        {"name": name, **copy.deepcopy(_REGISTER_TARGET), "success_criteria": criteria(None)}
+        for name in ("mcu_a", "mcu_b")
+    ]
+    components[0]["success_criteria"] = criteria(component)
+    if component_sweep is not None:
+        components[0]["fault_sweep"] = component_sweep
+    return _register_profile(
+        success_criteria=criteria(top),
+        multi_component={"fault_matrix": "cross_product", "components": components},
+        **fields,
+    )
+
+
+class BootRegisterValuesComparedTest(unittest.TestCase):
+    """A profile that sets expected register values loads only when a row is compared with them."""
+
+    def _load(self, profile: dict):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "profile.yaml"
+            path.write_text(yaml.safe_dump(profile, sort_keys=False), encoding="utf-8")
+            return load_profile(path)
+
+    def _refused(self, profile: dict, message: str) -> None:
+        with self.assertRaisesRegex(ProfileError, message):
+            self._load(profile)
+
+    def test_values_load_with_the_invariant_a_captured_register_and_execute_mode(self) -> None:
+        profile = self._load(_register_profile())
+        self.assertEqual(profile.success_criteria.boot_register_values, _EXPECTED_REGISTER)
+        self.assertEqual(profile.fault_sweep.evaluation_mode, "execute")
+
+    def test_values_load_under_the_strict_preset(self) -> None:
+        profile = self._load(_register_profile(invariants=["strict"]))
+        self.assertEqual(profile.success_criteria.boot_register_values, _EXPECTED_REGISTER)
+
+    def test_values_are_refused_without_the_invariant(self) -> None:
+        for invariants in ([], ["slot_integrity"], ["default"]):
+            with self.subTest(invariants=invariants):
+                self._refused(
+                    _register_profile(invariants=invariants),
+                    r"^success_criteria\.boot_register_values requires "
+                    r"boot_registers_match under invariants",
+                )
+
+    def test_a_value_is_refused_when_no_boot_register_has_its_name(self) -> None:
+        profile = _register_profile()
+        profile["success_criteria"]["boot_register_values"]["mpu_rasr"] = 0x1700003F
+        self._refused(
+            profile,
+            r"^success_criteria\.boot_register_values\.mpu_rasr: no boot_registers "
+            r"entry has this name.*\(boot_registers names: mpu_ctrl\)",
+        )
+
+    def test_values_are_refused_without_boot_registers(self) -> None:
+        profile = _register_profile()
+        del profile["boot_registers"]
+        self._refused(
+            profile,
+            r"^success_criteria\.boot_register_values\.mpu_ctrl: no boot_registers "
+            r"entry has this name.*\(boot_registers names: none\)",
+        )
+
+    def test_values_are_refused_under_state_evaluation(self) -> None:
+        self._refused(
+            _register_profile(fault_sweep={"evaluation_mode": "state"}),
+            r"^success_criteria\.boot_register_values requires "
+            r"fault_sweep\.evaluation_mode 'execute'",
+        )
+
+    def test_values_are_refused_on_a_platform_that_defaults_to_state_evaluation(self) -> None:
+        profile = _register_profile(
+            platform="platforms/cortex_m0_nvm.repl", flash_backend="nvm_ctrl"
+        )
+        profile["memory"]["write_granularity"] = 8
+        self._refused(
+            profile,
+            r"^success_criteria\.boot_register_values requires "
+            r"fault_sweep\.evaluation_mode 'execute'",
+        )
+
+    def test_an_audit_switched_to_state_evaluation_is_refused(self) -> None:
+        profile = self._load(_register_profile())
+        validate_runtime_fault_mode_compat(profile, "execute")
+        with self.assertRaisesRegex(
+            ProfileError,
+            r"success_criteria\.boot_register_values requires evaluation_mode 'execute'",
+        ):
+            _validate_pre_calibration_profile(
+                profile, ROOT, eval_mode="state", strict=False
+            )
+
+    def test_an_update_sequence_compares_the_values_its_fault_phase_inherits(self) -> None:
+        profile = self._load(_sequence_profile(top=_EXPECTED_REGISTER))
+        self.assertEqual(profile.success_criteria.boot_register_values, _EXPECTED_REGISTER)
+        self._refused(
+            _sequence_profile(top=_EXPECTED_REGISTER, invariants=[]),
+            r"^success_criteria\.boot_register_values requires boot_registers_match",
+        )
+
+    def test_an_update_sequence_compares_the_values_of_its_fault_phase(self) -> None:
+        profile = self._load(_sequence_profile(clean={}, faulted=_EXPECTED_REGISTER))
+        self.assertEqual(profile.success_criteria.boot_register_values, _EXPECTED_REGISTER)
+        self._refused(
+            _sequence_profile(clean={}, faulted=_EXPECTED_REGISTER, invariants=[]),
+            r"^update_sequence\[1\]\.success_criteria\.boot_register_values requires "
+            r"boot_registers_match",
+        )
+
+    def test_values_in_a_clean_phase_of_an_update_sequence_are_refused(self) -> None:
+        self._refused(
+            _sequence_profile(clean=_EXPECTED_REGISTER),
+            r"^update_sequence\[0\]\.success_criteria\.boot_register_values is "
+            r"compared with no row: the rows of an update_sequence profile",
+        )
+
+    def test_top_level_values_are_refused_when_the_fault_phase_has_its_own_criteria(self) -> None:
+        self._refused(
+            _sequence_profile(top=_EXPECTED_REGISTER, faulted={}),
+            r"^success_criteria\.boot_register_values is compared with no row: "
+            r"the rows of an update_sequence profile",
+        )
+
+    def test_component_values_load_and_are_checked(self) -> None:
+        profile = self._load(_component_profile(component=_EXPECTED_REGISTER))
+        self.assertEqual(
+            profile.component_profiles()[0].success_criteria.boot_register_values,
+            _EXPECTED_REGISTER,
+        )
+        self._refused(
+            _component_profile(component=_EXPECTED_REGISTER, invariants=[]),
+            r"^multi_component\.mcu_a\.success_criteria\.boot_register_values "
+            r"requires boot_registers_match",
+        )
+        self._refused(
+            _component_profile(component=_EXPECTED_REGISTER, boot_registers=[]),
+            r"^multi_component\.mcu_a\.success_criteria\.boot_register_values"
+            r"\.mpu_ctrl: no boot_registers entry has this name",
+        )
+
+    def test_component_values_are_refused_under_the_components_state_evaluation(self) -> None:
+        self._refused(
+            _component_profile(
+                component=_EXPECTED_REGISTER,
+                component_sweep={"evaluation_mode": "state"},
+            ),
+            r"^multi_component\.mcu_a\.success_criteria\.boot_register_values "
+            r"requires fault_sweep\.evaluation_mode 'execute'",
+        )
+
+    def test_top_level_values_of_a_multi_component_profile_are_refused(self) -> None:
+        self._refused(
+            _component_profile(top=_EXPECTED_REGISTER),
+            r"^success_criteria\.boot_register_values is compared with no row: "
+            r"the rows of a multi_component profile",
+        )
 
 
 if __name__ == "__main__":

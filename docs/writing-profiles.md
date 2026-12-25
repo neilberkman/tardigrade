@@ -1156,6 +1156,13 @@ invariants:
 
 Registers are captured at VTOR detection time and saved in the row as `signals.boot_register_snapshot`. The comparison with the expected values is made by the `boot_registers_match` invariant, on rows whose `boot_outcome` is `success`, so list it under `invariants`. `tardigrade report --rejudge` makes the same comparison on the saved snapshot.
 
+A profile that sets `boot_register_values` is refused at load unless a row is compared with the values:
+
+- `invariants` lists `boot_registers_match`, or the `strict` preset, which includes it.
+- Each name under `boot_register_values` is the `name` of a `boot_registers` entry.
+- `fault_sweep.evaluation_mode` is `execute`. State evaluation does not execute the boot, so it captures no register, and `--evaluation-mode state` is refused for such a profile.
+- The values are in the `success_criteria` block the rows are judged by. With an `update_sequence` that is the block of the `fault_injection` phase: its own, or the top-level block when the phase has none. The registers of a clean phase are not compared, so values in a clean phase's own block are refused. In a `multi_component` profile it is each component's own block, compared under the top-level `invariants` and `boot_registers`.
+
 #### Pre-writes for banked registers
 
 Some registers (e.g., MPU_RBAR and MPU_RASR on ARMv6-M) are banked -- the value returned depends on which region MPU_RNR currently selects. Use `boot_register_pre_writes` to write specific values before the capture reads:
@@ -7507,7 +7514,7 @@ Renode emulation clock settings.
 | `otadata_expect_scope` | string | `always` | with `otadata_expect` | Scope where `otadata_expect` applies (`always`, `control`, `faulted`). |
 | `bootloader_integrity` | bool | `false` | always | Verify bootloader flash bytes are unmodified after boot. |
 | `config_checks` | list<mapping> | `[]` | always | Post-boot memory/register configuration assertions. |
-| `boot_register_values` | mapping<name, int> | `{}` | with `boot_registers` | Expected values for named `boot_registers`. |
+| `boot_register_values` | mapping<name, int> | `{}` | with `boot_registers` and the `boot_registers_match` invariant, in `evaluation_mode: execute` | Expected values for named `boot_registers`, compared by the `boot_registers_match` invariant. |
 | `max_reset_vector_offset` | int | none | always | Maximum allowed offset of the reset vector from slot base. |
 | `memory_checks` | list<mapping> | `[]` | always | Post-boot word/halfword/byte memory comparison assertions. |
 | `terminal_after_reset` | bool | `false` | `evaluation_mode: execute` | Require execution to reach a terminal state after reset. |

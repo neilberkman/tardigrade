@@ -1611,6 +1611,22 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- A profile that sets `success_criteria.boot_register_values` is refused at
+  load unless a row is compared with the values
+  (`scripts/profile_loader.py`). The `boot_registers_match` invariant makes
+  the comparison, on a row whose boot was executed, with the registers that
+  `boot_registers` names. An audit passed without comparing anything when the
+  profile did not select the invariant, declared no `boot_registers`, or ran
+  under state evaluation. Each is now a load error: the invariant has to be
+  listed by name or through the `strict` preset, each expected value has to
+  name a `boot_registers` entry, and `fault_sweep.evaluation_mode` has to be
+  `execute`, with `--evaluation-mode state` refused before calibration. Values
+  in a `success_criteria` block that no row is judged by are refused as well:
+  the own block of a clean `update_sequence` phase, the top-level block when
+  the fault-injection phase has its own, and the top-level block of a
+  `multi_component` profile. `tardigrade report --rejudge` asks a successful
+  row for its saved registers under the `strict` preset too; it asked only
+  when `boot_registers_match` was listed by name.
 - `tardigrade report --rejudge` rejudges a report whose profile sets
   `success_criteria.boot_register_values` (`scripts/rejudge_report.py`). It
   refused every such report, asking each row for
@@ -1619,8 +1635,7 @@ or a `Changelog: none` line in the PR description or commit message).
   `signals.boot_register_snapshot`, so the rejudge compares them with the
   profile's expected values, including a value changed since the audit. A row
   that the rejudge leaves with `boot_outcome: success` and that holds no
-  snapshot is refused by name when the profile lists `boot_registers_match`;
-  no other row is asked for one.
+  snapshot is refused by name; no other row is asked for one.
 - `order: best_first` state searches skip a recovery trace's filtered-out
   operations in one step. Each one was a separate scheduling step that ranked
   every open frame again, which used up `max_wall_time_s` on traces with many

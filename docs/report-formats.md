@@ -56,8 +56,7 @@ from `signals.vector_base`, `signals.vector_reset`, and `signals.vector_valid`.
 `boot_registers_match` invariant with each row's saved
 `signals.boot_register_snapshot`, so an expected value changed since the audit
 is judged against the registers the audit captured. A row that the rejudge
-leaves with `boot_outcome: success` has to hold the snapshot when the profile
-lists that invariant.
+leaves with `boot_outcome: success` has to hold the snapshot.
 When a re-evaluated `success_criteria` check flips a passing row to fail,
 `boot_outcome` (along with `initial_boot_outcome`, `final_boot_outcome`,
 `effective_outcome`, `fault_class`, and `summary.runtime_sweep.failure_outcomes`)
