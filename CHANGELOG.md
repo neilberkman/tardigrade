@@ -1611,6 +1611,18 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- `boot_registers_match` compares `success_criteria.boot_register_values`
+  with the registers of every boot a row recorded (`scripts/invariants.py`,
+  `scripts/rejudge_report.py`). With `fault_sweep.boot_cycles` above 1 each
+  boot saves its registers under `boot_cycles[].signals.boot_register_snapshot`,
+  and only those of the boot the row is judged by were compared, so a register
+  that was wrong on a follow-up boot passed. Each cycle whose own
+  `boot_outcome` is `success` is now compared. A wrong value that the row's
+  own boot did not have is reported with its cycle, as in `(boot cycle 1)`,
+  and `details.mismatches[].boot_cycles` lists the cycles a mismatch was read
+  on. `tardigrade report --rejudge` makes the same comparison and refuses a
+  successful cycle that holds no snapshot, naming
+  `boot_cycles[N].signals.boot_register_snapshot`.
 - A profile that sets `success_criteria.boot_register_values` is refused at
   load unless a row is compared with the values
   (`scripts/profile_loader.py`). The `boot_registers_match` invariant makes

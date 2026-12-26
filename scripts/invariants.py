@@ -1116,6 +1116,7 @@ def check_boot_registers_match(
     result: FaultResult,
     boot_register_values: Optional[Dict[str, int]] = None,
     result_signals: Optional[Dict[str, Any]] = None,
+    boot_cycles: Optional[Any] = None,
     **_: Any,
 ) -> None:
     """Check that boot-time register values match expected values.
@@ -1124,72 +1125,105 @@ def check_boot_registers_match(
     register addresses.  This invariant compares each captured value
     against the expected value from ``success_criteria.boot_register_values``.
 
-    Only runs when the device booted successfully and register snapshots
-    are present.
+    A row holds the registers of the boot it is judged by in its own signals
+    and, when it ran more than one boot, those of every boot in
+    ``boot_cycles``.  Each boot is compared when its outcome is success and
+    its snapshot is present.
     """
     if not boot_register_values:
         return
-    if result.boot_outcome != "success":
-        return
 
-    # The snapshot lives in signals.boot_register_snapshot.
-    snapshot = None
-    if isinstance(result_signals, dict):
-        snapshot = result_signals.get("boot_register_snapshot")
-    if not isinstance(snapshot, dict):
-        return
+    # (cycle, outcome, signals); cycle is None for the row's own signals.
+    boots: List[Tuple[Optional[int], Any, Any]] = [
+        (None, result.boot_outcome, result_signals)
+    ]
+    if isinstance(boot_cycles, list):
+        for index, record in enumerate(boot_cycles):
+            if not isinstance(record, dict):
+                continue
+            cycle = record.get("cycle")
+            boots.append((
+                cycle if isinstance(cycle, int) and not isinstance(cycle, bool) else index,
+                record.get("boot_outcome"),
+                record.get("signals"),
+            ))
 
+    # The row's own boot is also one of its cycle records, and successive
+    # boots usually read the same values, so each distinct mismatch is
+    # reported once with the cycles it was seen on.
+    found: Dict[Tuple[str, Optional[str]], Dict[str, Any]] = {}
+    for cycle, outcome, signals in boots:
+        if outcome != "success" or not isinstance(signals, dict):
+            continue
+        snapshot = signals.get("boot_register_snapshot")
+        if not isinstance(snapshot, dict):
+            continue
+        for reg_name, expected_val in boot_register_values.items():
+            actual_raw = snapshot.get(reg_name)
+            if actual_raw is None:
+                actual: Optional[str] = None
+                text = "{}: not captured".format(reg_name)
+            else:
+                try:
+                    actual_val = int(str(actual_raw), 0)
+                except (ValueError, TypeError):
+                    actual = str(actual_raw)
+                    text = "{}: unparseable value {!r}".format(reg_name, actual_raw)
+                else:
+                    if actual_val == expected_val:
+                        continue
+                    actual = "0x{:08X}".format(actual_val)
+                    text = "{}: expected 0x{:08X}, got 0x{:08X}".format(
+                        reg_name, expected_val, actual_val
+                    )
+            entry = found.setdefault(
+                (reg_name, actual),
+                {
+                    "text": text,
+                    "on_row": False,
+                    "cycles": [],
+                    "detail": {
+                        "register": reg_name,
+                        "expected": "0x{:08X}".format(expected_val),
+                        "actual": actual,
+                    },
+                },
+            )
+            if cycle is None:
+                entry["on_row"] = True
+            elif cycle not in entry["cycles"]:
+                entry["cycles"].append(cycle)
+
+    if not found:
+        return
     mismatches: List[str] = []
     details_mismatches: List[Dict[str, Any]] = []
-    for reg_name, expected_val in boot_register_values.items():
-        actual_raw = snapshot.get(reg_name)
-        if actual_raw is None:
-            mismatches.append("{}: not captured".format(reg_name))
-            details_mismatches.append({
-                "register": reg_name,
-                "expected": "0x{:08X}".format(expected_val),
-                "actual": None,
-            })
-            continue
-        try:
-            actual_val = int(str(actual_raw), 0)
-        except (ValueError, TypeError):
-            mismatches.append(
-                "{}: unparseable value {!r}".format(reg_name, actual_raw)
-            )
-            details_mismatches.append({
-                "register": reg_name,
-                "expected": "0x{:08X}".format(expected_val),
-                "actual": str(actual_raw),
-            })
-            continue
-        if actual_val != expected_val:
-            mismatches.append(
-                "{}: expected 0x{:08X}, got 0x{:08X}".format(
-                    reg_name, expected_val, actual_val
+    for entry in found.values():
+        text = entry["text"]
+        detail = dict(entry["detail"])
+        if entry["cycles"]:
+            detail["boot_cycles"] = list(entry["cycles"])
+            if not entry["on_row"]:
+                text += " (boot cycle{} {})".format(
+                    "s" if len(entry["cycles"]) > 1 else "",
+                    ", ".join(str(cycle) for cycle in entry["cycles"]),
                 )
+        mismatches.append(text)
+        details_mismatches.append(detail)
+    raise InvariantViolation(
+        invariant_name="boot_registers_match",
+        description=(
+            "Boot register mismatch after fault: {}".format(
+                "; ".join(mismatches)
             )
-            details_mismatches.append({
-                "register": reg_name,
-                "expected": "0x{:08X}".format(expected_val),
-                "actual": "0x{:08X}".format(actual_val),
-            })
-
-    if mismatches:
-        raise InvariantViolation(
-            invariant_name="boot_registers_match",
-            description=(
-                "Boot register mismatch after fault: {}".format(
-                    "; ".join(mismatches)
-                )
-            ),
-            result=result,
-            details={
-                "mismatches": details_mismatches,
-                "boot_outcome": result.boot_outcome,
-                "fault_at": result.fault_at,
-            },
-        )
+        ),
+        result=result,
+        details={
+            "mismatches": details_mismatches,
+            "boot_outcome": result.boot_outcome,
+            "fault_at": result.fault_at,
+        },
+    )
 
 
 def check_boot_target_matches_metadata(

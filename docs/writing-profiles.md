@@ -1156,6 +1156,8 @@ invariants:
 
 Registers are captured at VTOR detection time and saved in the row as `signals.boot_register_snapshot`. The comparison with the expected values is made by the `boot_registers_match` invariant, on rows whose `boot_outcome` is `success`, so list it under `invariants`. `tardigrade report --rejudge` makes the same comparison on the saved snapshot.
 
+With `fault_sweep.boot_cycles` above 1, each boot of a row saves its own snapshot under `boot_cycles[].signals`, and the invariant compares every one of them whose own `boot_outcome` is `success`. A wrong value that the row's own boot did not have is reported with the cycle it was read on, as in `mpu_ctrl: expected 0x00000007, got 0x00000005 (boot cycle 1)`, and `details.mismatches[].boot_cycles` lists the cycles for every mismatch.
+
 A profile that sets `boot_register_values` is refused at load unless a row is compared with the values:
 
 - `invariants` lists `boot_registers_match`, or the `strict` preset, which includes it.
@@ -1314,7 +1316,8 @@ or `control` — a static in-slot header `marker_address` without
 `boot_cycle_hook`, or the staging-only restriction of `image_hash` when an
 unconfirmed upgrade reverts to the initial `exec` image) are relaxed on
 follow-up cycles, and a skipped criterion never counts as held for post-success
-fault suppression.
+fault suppression. `boot_register_values` are compared with the registers of
+every cycle by the `boot_registers_match` invariant.
 
 See `examples/deliberate_crash_report/profile.yaml` and its companion variant
 profiles for complete examples.

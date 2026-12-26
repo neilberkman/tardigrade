@@ -33,7 +33,7 @@ from profile_loader import (  # noqa: E402
 )
 
 # Inline import of audit function
-from result_checks import check_write_order_constraints  # noqa: E402
+from result_checks import _evaluate_invariants, check_write_order_constraints  # noqa: E402
 from audit_bootloader import _validate_pre_calibration_profile  # noqa: E402
 from sweep import validate_runtime_fault_mode_compat  # noqa: E402
 
@@ -1209,3 +1209,163 @@ class BootRegisterValuesComparedTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _boot(cycle: int, outcome: str, mpu_ctrl: str | None) -> dict:
+    """One boot of a row as the runtime records it; ``mpu_ctrl`` None for no snapshot."""
+    signals = {"vtor": "0x10000000"}
+    if mpu_ctrl is not None:
+        signals["boot_register_snapshot"] = {"mpu_ctrl": mpu_ctrl}
+    return {"cycle": cycle, "boot_outcome": outcome, "boot_slot": "exec", "signals": signals}
+
+
+def _row_of_boots(*boots: dict, judged: int = 0) -> dict:
+    """A row whose own outcome and signals are those of ``boots[judged]``."""
+    own = boots[judged]
+    return {
+        "fault_at": 3,
+        "fault_type": "w",
+        "fault_injected": True,
+        "boot_outcome": own["boot_outcome"],
+        "boot_slot": own["boot_slot"],
+        "signals": dict(own["signals"]),
+        "boot_cycles": [dict(boot) for boot in boots],
+    }
+
+
+class BootRegisterValuesOnBootCyclesTest(unittest.TestCase):
+    """The expected values are compared with every boot a row recorded."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        profile = _register_profile(
+            fault_sweep={"mode": "runtime", "evaluation_mode": "execute", "boot_cycles": 3}
+        )
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "profile.yaml"
+            path.write_text(yaml.safe_dump(profile, sort_keys=False), encoding="utf-8")
+            cls.profile = load_profile(path)
+
+    def _violations(self, row: dict) -> list:
+        return _evaluate_invariants(row, self.profile)
+
+    def test_matching_registers_on_every_cycle_pass(self) -> None:
+        row = _row_of_boots(
+            _boot(0, "success", "0x00000007"),
+            _boot(1, "success", "0x00000007"),
+            _boot(2, "success", "0x00000007"),
+        )
+        self.assertEqual(self._violations(row), [])
+
+    def test_a_wrong_register_on_a_follow_up_cycle_is_a_violation(self) -> None:
+        row = _row_of_boots(
+            _boot(0, "success", "0x00000007"),
+            _boot(1, "success", "0x00000007"),
+            _boot(2, "success", "0x00000005"),
+        )
+        violations = self._violations(row)
+        self.assertEqual([v["name"] for v in violations], ["boot_registers_match"])
+        self.assertEqual(
+            violations[0]["description"],
+            "Boot register mismatch after fault: "
+            "mpu_ctrl: expected 0x00000007, got 0x00000005 (boot cycle 2)",
+        )
+        self.assertEqual(
+            violations[0]["details"]["mismatches"],
+            [{
+                "register": "mpu_ctrl",
+                "expected": "0x00000007",
+                "actual": "0x00000005",
+                "boot_cycles": [2],
+            }],
+        )
+
+    def test_a_follow_up_cycle_is_compared_when_the_first_boot_did_not_succeed(self) -> None:
+        row = _row_of_boots(
+            _boot(0, "no_boot", "0x00000000"),
+            _boot(1, "success", "0x00000005"),
+        )
+        violations = self._violations(row)
+        self.assertEqual([v["name"] for v in violations], ["boot_registers_match"])
+        self.assertIn("got 0x00000005 (boot cycle 1)", violations[0]["description"])
+        # The boot that did not succeed is not compared.
+        self.assertNotIn("0x00000000", violations[0]["description"])
+
+    def test_a_follow_up_cycle_that_did_not_succeed_is_not_compared(self) -> None:
+        row = _row_of_boots(
+            _boot(0, "success", "0x00000007"),
+            _boot(1, "no_boot", "0x00000000"),
+        )
+        self.assertEqual(self._violations(row), [])
+
+    def test_a_follow_up_cycle_without_a_snapshot_is_not_compared(self) -> None:
+        row = _row_of_boots(
+            _boot(0, "success", "0x00000007"),
+            _boot(1, "success", None),
+        )
+        self.assertEqual(self._violations(row), [])
+
+    def test_a_register_not_captured_on_a_follow_up_cycle_is_a_violation(self) -> None:
+        row = _row_of_boots(
+            _boot(0, "success", "0x00000007"),
+            _boot(1, "success", "0x00000007"),
+        )
+        row["boot_cycles"][1]["signals"]["boot_register_snapshot"] = {}
+        violations = self._violations(row)
+        self.assertEqual(
+            violations[0]["description"],
+            "Boot register mismatch after fault: mpu_ctrl: not captured (boot cycle 1)",
+        )
+
+    def test_the_same_wrong_value_on_every_boot_is_reported_once(self) -> None:
+        row = _row_of_boots(
+            _boot(0, "success", "0x00000005"),
+            _boot(1, "success", "0x00000005"),
+        )
+        violations = self._violations(row)
+        self.assertEqual(len(violations), 1)
+        self.assertEqual(
+            violations[0]["description"],
+            "Boot register mismatch after fault: mpu_ctrl: expected 0x00000007, got 0x00000005",
+        )
+        self.assertEqual(violations[0]["details"]["mismatches"][0]["boot_cycles"], [0, 1])
+
+    def test_different_wrong_values_are_each_reported(self) -> None:
+        row = _row_of_boots(
+            _boot(0, "success", "0x00000005"),
+            _boot(1, "success", "0x00000001"),
+            _boot(2, "success", "0x00000001"),
+        )
+        violations = self._violations(row)
+        self.assertEqual(
+            violations[0]["description"],
+            "Boot register mismatch after fault: "
+            "mpu_ctrl: expected 0x00000007, got 0x00000005; "
+            "mpu_ctrl: expected 0x00000007, got 0x00000001 (boot cycles 1, 2)",
+        )
+
+    def test_a_row_judged_by_its_last_boot_has_its_earlier_boots_compared(self) -> None:
+        row = _row_of_boots(
+            _boot(0, "success", "0x00000005"),
+            _boot(1, "success", "0x00000007"),
+            judged=1,
+        )
+        violations = self._violations(row)
+        self.assertEqual(
+            violations[0]["description"],
+            "Boot register mismatch after fault: "
+            "mpu_ctrl: expected 0x00000007, got 0x00000005 (boot cycle 0)",
+        )
+
+    def test_a_row_of_one_boot_reports_as_it_did(self) -> None:
+        row = _row_of_boots(_boot(0, "success", "0x00000005"))
+        del row["boot_cycles"]
+        violations = self._violations(row)
+        self.assertEqual(
+            violations[0]["description"],
+            "Boot register mismatch after fault: mpu_ctrl: expected 0x00000007, got 0x00000005",
+        )
+        self.assertEqual(
+            violations[0]["details"]["mismatches"],
+            [{"register": "mpu_ctrl", "expected": "0x00000007", "actual": "0x00000005"}],
+        )
