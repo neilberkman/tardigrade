@@ -1623,6 +1623,14 @@ or a `Changelog: none` line in the PR description or commit message).
   on. `tardigrade report --rejudge` makes the same comparison and refuses a
   successful cycle that holds no snapshot, naming
   `boot_cycles[N].signals.boot_register_snapshot`.
+- `success_criteria.terminal_after_reset`,
+  `success_criteria.allow_fault_after_success` and
+  `fault_sweep.calibration_stop.success_criteria` no longer accept
+  `boot_register_values` as the observable success check each of them
+  requires (`scripts/profile_loader.py`). The runtime does not read the
+  values while a boot runs; the `boot_registers_match` invariant compares
+  them afterwards. A profile that sets one of the three with no other
+  success check is refused at load with the option's existing message.
 - A profile that sets `success_criteria.boot_register_values` is refused at
   load unless a row is compared with the values
   (`scripts/profile_loader.py`). The `boot_registers_match` invariant makes

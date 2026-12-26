@@ -1158,6 +1158,8 @@ Registers are captured at VTOR detection time and saved in the row as `signals.b
 
 With `fault_sweep.boot_cycles` above 1, each boot of a row saves its own snapshot under `boot_cycles[].signals`, and the invariant compares every one of them whose own `boot_outcome` is `success`. A wrong value that the row's own boot did not have is reported with the cycle it was read on, as in `mpu_ctrl: expected 0x00000007, got 0x00000005 (boot cycle 1)`, and `details.mismatches[].boot_cycles` lists the cycles for every mismatch.
 
+The values are compared after a boot has been judged; no boot waits for them. `terminal_after_reset`, `allow_fault_after_success` and `fault_sweep.calibration_stop.success_criteria` each require a success check that the runtime evaluates while the boot runs, and `boot_register_values` is not accepted as that check.
+
 A profile that sets `boot_register_values` is refused at load unless a row is compared with the values:
 
 - `invariants` lists `boot_registers_match`, or the `strict` preset, which includes it.
