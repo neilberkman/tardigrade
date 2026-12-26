@@ -1005,6 +1005,64 @@ def test_rejudge_asks_for_the_boot_register_snapshot_under_the_strict_preset(
     assert "missing required field 'signals.boot_register_snapshot'" in err
 
 
+def _add_follow_up_cycle(row: dict, captured) -> None:
+    """Record a second successful boot on ``row``; ``captured`` None for no snapshot."""
+    follow_up = {"vtor": "0x10100000", "vtor_ok": True, "followup_cycle": 1}
+    if captured is not None:
+        follow_up["boot_register_snapshot"] = {"mpu_ctrl": captured}
+    row["boot_cycles"] = [
+        {
+            "cycle": 0,
+            "boot_outcome": row["boot_outcome"],
+            "boot_slot": row["boot_slot"],
+            "signals": dict(row["signals"]),
+        },
+        {"cycle": 1, "boot_outcome": "success", "boot_slot": "exec", "signals": follow_up},
+    ]
+
+
+def test_rejudge_reports_a_follow_up_cycle_register_mismatch_as_the_audit_did(
+    tmp_path: Path,
+):
+    rows = _boot_register_rows()
+    _add_follow_up_cycle(rows[2], "0x00000005")
+    profile_path, report_path, saved = _save_boot_register_audit(
+        tmp_path, _boot_register_profile(), rows
+    )
+    assert saved["verdict"].startswith("FAIL")
+    assert _invariant_violation_names(saved) == [[], [], ["boot_registers_match"]]
+
+    rejudge_exit, rejudged = _rejudge_saved_report(profile_path, report_path)
+    assert rejudge_exit == 1
+    assert rejudged["verdict"] == saved["verdict"]
+    assert _invariant_violation_names(rejudged) == _invariant_violation_names(saved)
+    violation = rejudged["runtime_sweep_results"][2]["invariant_violations"][0]
+    assert violation["description"].endswith(
+        "mpu_ctrl: expected 0x00000007, got 0x00000005 (boot cycle 1)"
+    )
+
+
+def test_rejudge_refuses_a_booted_follow_up_cycle_without_its_boot_register_snapshot(
+    tmp_path: Path, capsys
+):
+    rows = _boot_register_rows()
+    _add_follow_up_cycle(rows[2], None)
+    profile_path, report_path, _saved = _save_boot_register_audit(
+        tmp_path, _boot_register_profile(), rows
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        _rejudge_saved_report(profile_path, report_path)
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "runtime_sweep_results[2]" in err
+    assert (
+        "missing required field 'boot_cycles[1].signals.boot_register_snapshot'"
+    ) in err
+    assert "success_criteria.boot_register_values" in err
+    assert not report_path.with_name("rejudged-" + report_path.name).exists()
+
+
 def test_rejudge_refuses_a_profile_whose_boot_register_values_no_invariant_compares(
     tmp_path: Path, capsys
 ):

@@ -612,15 +612,31 @@ def _validate_and_reapply_row(
     # boot_outcome is success.  The outcome as rejudged above therefore decides
     # whether the row has to hold the snapshot.  A profile that sets the values
     # loads only with that invariant selected, by name or by the strict preset.
-    if (
-        sc.boot_register_values
-        and str(row.get("boot_outcome")) == "success"
-        and not isinstance(signals.get("boot_register_snapshot"), dict)
-    ):
-        raise RejudgeError(
-            "cannot rejudge {}: missing required field 'signals.boot_register_snapshot' "
-            "for success_criteria.boot_register_values".format(label)
-        )
+    # The invariant compares each of the row's boot cycles the same way, by the
+    # outcome the cycle recorded.
+    if sc.boot_register_values:
+        boots = [("signals", row.get("boot_outcome"), signals)]
+        cycles = row.get("boot_cycles")
+        if isinstance(cycles, list):
+            boots.extend(
+                (
+                    "boot_cycles[{}].signals".format(cycle_index),
+                    cycle.get("boot_outcome"),
+                    cycle.get("signals"),
+                )
+                for cycle_index, cycle in enumerate(cycles)
+                if isinstance(cycle, Mapping)
+            )
+        for field, outcome, boot_signals in boots:
+            if str(outcome) == "success" and not (
+                isinstance(boot_signals, Mapping)
+                and isinstance(boot_signals.get("boot_register_snapshot"), dict)
+            ):
+                raise RejudgeError(
+                    "cannot rejudge {}: missing required field "
+                    "'{}.boot_register_snapshot' for "
+                    "success_criteria.boot_register_values".format(label, field)
+                )
     return outcome_norm != orig_outcome_norm
 
 
