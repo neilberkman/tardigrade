@@ -1211,6 +1211,59 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class BootRegisterValuesDecideNoBootTest(unittest.TestCase):
+    """Expected register values are compared after a boot; they are not a check the boot waits for."""
+
+    def _load(self, profile: dict):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "profile.yaml"
+            path.write_text(yaml.safe_dump(profile, sort_keys=False), encoding="utf-8")
+            return load_profile(path)
+
+    def _profile(self, *, criteria: dict, sweep: dict | None = None) -> dict:
+        fault_sweep = {"mode": "runtime", "evaluation_mode": "execute"}
+        fault_sweep.update(sweep or {})
+        return _register_profile(
+            success_criteria={"boot_register_values": dict(_EXPECTED_REGISTER), **criteria},
+            fault_sweep=fault_sweep,
+        )
+
+    def test_register_values_alone_do_not_make_a_boot_terminal_after_reset(self) -> None:
+        with self.assertRaisesRegex(
+            ProfileError,
+            r"^success_criteria\.terminal_after_reset requires an observable "
+            r"success_criteria check$",
+        ):
+            self._load(self._profile(criteria={"terminal_after_reset": True}))
+        loaded = self._load(
+            self._profile(criteria={"terminal_after_reset": True, "vtor_in_slot": "exec"})
+        )
+        self.assertTrue(loaded.success_criteria.terminal_after_reset)
+
+    def test_register_values_alone_do_not_allow_a_fault_after_success(self) -> None:
+        with self.assertRaisesRegex(
+            ProfileError,
+            r"^success_criteria\.allow_fault_after_success requires an observable "
+            r"success_criteria check$",
+        ):
+            self._load(self._profile(criteria={"allow_fault_after_success": True}))
+        loaded = self._load(
+            self._profile(criteria={"allow_fault_after_success": True, "vtor_in_slot": "exec"})
+        )
+        self.assertTrue(loaded.success_criteria.allow_fault_after_success)
+
+    def test_register_values_alone_do_not_stop_calibration(self) -> None:
+        stop = {"calibration_stop": {"success_criteria": True}}
+        with self.assertRaisesRegex(
+            ProfileError,
+            r"^fault_sweep\.calibration_stop\.success_criteria requires an observable "
+            r"success_criteria check$",
+        ):
+            self._load(self._profile(criteria={}, sweep=stop))
+        loaded = self._load(self._profile(criteria={"vtor_in_slot": "exec"}, sweep=stop))
+        self.assertTrue(loaded.fault_sweep.calibration_stop.success_criteria)
+
+
 def _boot(cycle: int, outcome: str, mpu_ctrl: str | None) -> dict:
     """One boot of a row as the runtime records it; ``mpu_ctrl`` None for no snapshot."""
     signals = {"vtor": "0x10000000"}
