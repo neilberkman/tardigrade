@@ -1669,6 +1669,10 @@ or a `Changelog: none` line in the PR description or commit message).
   write all fail with the same diagnostic across readers. Replay requires
   erase timing, and cache reuse refuses decreasing erase write counts.
 
+- Planned `command_drop` and OTP points now count under `single_cut_program`
+  together with their results. An evaluated point of either type no longer
+  fails `fault_sweep.require_evaluated_points_per_kind` for a missing `other`
+  point (`scripts/point_counts.py`).
 - `boot_registers_match` compares `success_criteria.boot_register_values`
   with the registers of every boot a row recorded (`scripts/invariants.py`,
   `scripts/rejudge_report.py`). With `fault_sweep.boot_cycles` above 1 each
