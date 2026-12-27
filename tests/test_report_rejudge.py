@@ -608,14 +608,14 @@ def run_stubbed_audit(monkeypatch, tmp_path):
     the saved report is the one a live audit writes.
     """
 
-    def _run(profile_dict: dict, rows: list, *extra_argv: str, geometry=None):
+    def _run(profile_dict: dict, rows: list, *extra_argv: str, geometry=None, during_sweep=None):
         profile_path = tmp_path / "profile.yaml"
         profile_path.write_text(
             yaml.safe_dump(profile_dict, sort_keys=False), encoding="utf-8"
         )
         fault_rows = [row for row in rows if not row.get("is_control")]
         monkeypatch.setattr(audit_bootloader, "ensure_tool", lambda value: value)
-        monkeypatch.setattr(audit_bootloader, "_common_robot_vars", lambda *a, **k: [])
+        monkeypatch.setattr(audit_bootloader, "_common_robot_vars", lambda *a, **k: list(k.get("extra_robot_vars", ())))
         monkeypatch.setattr(
             audit_bootloader, "validate_runtime_fault_mode_compat", lambda *a, **k: None
         )
@@ -636,9 +636,11 @@ def run_stubbed_audit(monkeypatch, tmp_path):
                 clustered_bit_count=0,
             ),
         )
-        monkeypatch.setattr(
-            audit_bootloader, "run_runtime_sweep", lambda **k: copy.deepcopy(rows)
-        )
+        def sweep(**kwargs):
+            if during_sweep is not None:
+                during_sweep(rows, kwargs["robot_vars"])
+            return copy.deepcopy(rows)
+        monkeypatch.setattr(audit_bootloader, "run_runtime_sweep", sweep)
         monkeypatch.setattr(audit_bootloader, "annotate_clean_trace", lambda *a, **k: None)
         monkeypatch.setattr(
             audit_bootloader, "summarize_calibration_coverage", lambda *a, **k: {}
@@ -1420,3 +1422,140 @@ def test_rejudge_cli_keeps_recorded_notices_and_valid_report_field(tmp_path):
     assert rejudged['notices'] == original['notices']
     schema = build_audit_report_schema()['properties']['notices']
     compile_schema(schema)(rejudged['notices'])
+
+def _observed_load_records(path):
+    import ast
+    import hashlib
+    import os
+    source = ROOT / "scripts/run_runtime_fault_sweep.py"
+    tree = ast.parse(source.read_text())
+    node = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                and node.name == "image_load_provenance")
+    scope = {"observed_image_loads": {("staging", str(path), 0x10038000)},
+             "hashlib": hashlib, "os": os, "repo_root": str(ROOT),
+             "fmt_u32": lambda value: "0x{:08X}".format(value)}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), scope)
+    return scope["image_load_provenance"]()
+
+
+@pytest.mark.parametrize("change", ["different", "touch", "same_bytes", "identical_copy"])
+@pytest.mark.parametrize("run_kind", ["single", "component", "initial_state"])
+def test_input_sha256_compares_loaded_bytes_and_keeps_report_rows_and_notices(
+    tmp_path, monkeypatch, run_stubbed_audit, change, run_kind
+):
+    import hashlib
+    import os
+    image = tmp_path / "input.bin"
+    original = (ROOT / "examples/vulnerable_ota/firmware.bin").read_bytes()
+    image.write_bytes(original)
+    data = _live_profile_dict()
+    data["images"]["staging"] = str(image)
+    key = "images.staging"
+    if run_kind == "component":
+        component = {name: copy.deepcopy(data[name]) for name in
+                     ("name", "platform", "bootloader", "memory", "images", "success_criteria", "fault_sweep")}
+        component["name"] = "primary"
+        secondary = copy.deepcopy(component)
+        secondary["name"] = "secondary"
+        data["multi_component"] = {"components": [component, secondary]}
+        key = "multi_component.components[0].images.staging"
+    expected = hashlib.sha256(original).hexdigest()
+    data["input_sha256"] = {key: expected}
+    recorded_notices = []
+    def during(rows, variables):
+        from script_notices import NoticeRecorder
+        directory = dict(item.split(":", 1) for item in variables)["NOTICE_DIR"]
+        recorder = NoticeRecorder(directory)
+        recorder.record("pinned input loaded")
+        recorded_notices.append(recorder.summary)
+        if change == "different":
+            image.write_bytes(b"changed input")
+        elif change == "touch":
+            os.utime(image, (1, 1))
+        elif change == "same_bytes":
+            image.write_bytes(original)
+        else:
+            copy_path = image.with_suffix(".copy")
+            copy_path.write_bytes(original)
+            copy_path.replace(image)
+        rows[0]["image_loads"] = _observed_load_records(image)
+    if run_kind == "component":
+        def sweep(**kwargs):
+            rows = _live_rows()
+            if kwargs["profile_component_name"] == "primary":
+                during(rows, kwargs["robot_vars"])
+            return rows
+        import sweep as sweep_module
+        monkeypatch.setattr(sweep_module, "run_runtime_sweep", sweep)
+    options = ["--no-assert-verdict"]
+    if run_kind == "initial_state":
+        data["initial_states"] = [{"name": "selected"}]
+        options += ["--initial-state", "selected"]
+    status, profile_path, report_path = run_stubbed_audit(
+        data, _live_rows(), *options, during_sweep=during
+    )
+    saved = json.loads(report_path.read_text())
+    assert "input_digests" not in saved
+    from script_notices import merge_notices
+    assert saved["notices"] == merge_notices(*recorded_notices)
+    if run_kind == "component":
+        assert len(saved["combined_results"]) == 4
+    else:
+        assert len(saved["runtime_sweep_results"]) == 3
+    if change == "different":
+        assert status == 3
+        assert saved["verdict"].startswith("ERROR")
+        reason = saved["summary"]["verdict_causes"][-1]["reason"]
+        assert key in reason and str(image) in reason and expected in reason
+        assert hashlib.sha256(b"changed input").hexdigest() in reason
+    else:
+        assert status == 0, saved["verdict"]
+        assert saved["summary"].get("verdict_status") != "error"
+
+
+@pytest.mark.parametrize("evidence", ["matching", "different", "missing"])
+@pytest.mark.parametrize("per_component", [False, True])
+def test_rejudge_input_sha256_uses_saved_loads_without_hashing_firmware(
+    tmp_path, run_stubbed_audit, capsys, evidence, per_component
+):
+    import hashlib
+    image = tmp_path / "input.bin"
+    image.write_bytes((ROOT / "examples/vulnerable_ota/firmware.bin").read_bytes())
+    data = _live_profile_dict()
+    data["images"]["staging"] = str(image)
+    expected = hashlib.sha256(image.read_bytes()).hexdigest()
+    data["input_sha256"] = {"images.staging": expected}
+    rows = _live_rows()
+    records = _observed_load_records(image)
+    if evidence == "different":
+        image.write_bytes(b"other input")
+        records = _observed_load_records(image)
+        image.write_bytes((ROOT / "examples/vulnerable_ota/firmware.bin").read_bytes())
+    if evidence != "missing":
+        rows[0]["image_loads"] = records
+    status, profile_path, report_path = run_stubbed_audit(data, rows)
+    saved = json.loads(report_path.read_text())
+    if per_component:
+        saved["image_loads_by_component"] = {"primary": saved.pop("image_loads")}
+    report_path.write_text(json.dumps(saved))
+    image.unlink()
+    output = tmp_path / "rejudged.json"
+    command = ["report", "--rejudge", "--profile", str(profile_path),
+               "--repo-root", str(ROOT), str(report_path), "--output", str(output)]
+    if evidence == "different":
+        with pytest.raises(SystemExit) as refusal:
+            cli.main(command)
+        rc = refusal.value.code
+    else:
+        rc = cli.main(command)
+    stderr = capsys.readouterr().err
+    if evidence == "different":
+        assert rc == 2
+        assert not output.exists()
+        assert "input_sha256.images.staging" in stderr and "loaded " in stderr
+    else:
+        assert rc == 0, stderr
+        assert output.exists()
+        if evidence == "missing":
+            lines = [line for line in stderr.splitlines() if "pins not checked" in line]
+            assert len(lines) == 1 and "images.staging" in lines[0]

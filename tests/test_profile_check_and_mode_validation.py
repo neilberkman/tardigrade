@@ -965,3 +965,117 @@ def test_audit_check_only_refuses_older_calibration_cache_before_runner_lookup(t
     assert "unsupported calibration cache version 7; regenerate the cache" in result.stderr
     assert "not found" not in result.stderr
     assert not (tmp_path / "report.json").exists()
+
+@pytest.mark.parametrize("key", ["images.exec", "bootloader.elf", "symbols_elf",
+                                  "update_sequence[0].images.staging",
+                                  "multi_component.components[0].images.exec",
+                                  "multi_component.components[0].bootloader.elf"])
+def test_input_sha256_covers_declared_inputs_before_any_runner(tmp_path, key):
+    import hashlib
+    data = _base_profile()
+    data["symbols_elf"] = data["bootloader"]["elf"]
+    if key.startswith("update_sequence"):
+        data["update_sequence"] = [{"name": "install", "images": dict(data["images"]), "fault_injection": True}]
+    elif key.startswith("multi_component"):
+        component = {name: copy.deepcopy(data[name]) for name in
+                     ("name", "platform", "bootloader", "memory", "images", "success_criteria", "fault_sweep")}
+        component["name"] = "controller"
+        second = copy.deepcopy(component)
+        second["name"] = "secondary"
+        data["multi_component"] = {"components": [component, second]}
+    from input_digests import input_entries
+    entry = next(item for item in input_entries(data) if item["key"] == key)
+    actual = hashlib.sha256((ROOT / entry["path"]).read_bytes()).hexdigest()
+    data["input_sha256"] = {key: actual.upper()}
+    profile = _write_profile(tmp_path, data)
+    accepted = subprocess.run(_check_only_command(profile, "--renode-test", "absent-runner"),
+                              cwd=ROOT, capture_output=True, text=True)
+    assert accepted.returncode == 0, accepted.stderr
+    data["input_sha256"][key] = "0" * 64
+    _write_profile(tmp_path, data)
+    for command in (_check_only_command(profile),
+                    [sys.executable, "-m", "tardigrade.cli", "check", "--profile", str(profile), "--repo-root", str(ROOT)]):
+        refused = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+        assert refused.returncode == 2
+        assert "input_sha256." + key in refused.stderr
+        assert entry["path"] in refused.stderr
+        assert "expected " + "0" * 64 in refused.stderr
+        assert "actual " + actual in refused.stderr
+
+
+@pytest.mark.parametrize("value", [None, False, 123, "abc", "g" * 64, "a" * 63, "a" * 65])
+def test_input_sha256_rejects_non_hex_values_at_load(tmp_path, value):
+    data = _base_profile()
+    data["input_sha256"] = {"images.exec": value}
+    with pytest.raises(ProfileError, match="input_sha256.images.exec"):
+        load_profile(_write_profile(tmp_path, data), repo_root=ROOT)
+
+
+@pytest.mark.parametrize("key", ["images.generated", "setup_script", "multi_component.components[0].symbols_elf"])
+def test_input_sha256_refuses_entries_that_do_not_name_supported_files(tmp_path, key):
+    data = _base_profile()
+    data["input_sha256"] = {key: "0" * 64}
+    with pytest.raises(ProfileError, match="declared image or ELF file"):
+        load_profile(_write_profile(tmp_path, data), repo_root=ROOT, allow_unknown_keys=True)
+
+
+def test_input_sha256_follows_inherited_input_and_refuses_path_override(tmp_path):
+    import hashlib
+    base = tmp_path / "base"
+    child = tmp_path / "child"
+    base.mkdir()
+    child.mkdir()
+    image = base / "input.bin"
+    image.write_bytes((ROOT / "examples/vulnerable_ota/firmware.bin").read_bytes())
+    data = _base_profile()
+    data["images"]["staging"] = "input.bin"
+    data["input_sha256"] = {"images.staging": hashlib.sha256(image.read_bytes()).hexdigest()}
+    _write_profile(base, data, "base.yaml")
+    profile = _write_profile(child, {"base_profile": "../base/base.yaml", "name": "inherited"})
+    accepted = subprocess.run(_check_only_command(profile), cwd=ROOT, capture_output=True, text=True)
+    assert accepted.returncode == 0, accepted.stderr
+    replacement = child / "different.bin"
+    replacement.write_bytes(b"different content")
+    _write_profile(child, {"base_profile": "../base/base.yaml", "name": "inherited",
+                           "images": {"staging": "different.bin"}})
+    refused = subprocess.run(_check_only_command(profile), cwd=ROOT, capture_output=True, text=True)
+    assert refused.returncode == 2
+    assert "input_sha256.images.staging" in refused.stderr
+    assert "different.bin" in refused.stderr
+
+
+
+
+@pytest.mark.parametrize("variable,key", [("BOOTLOADER_ELF", "bootloader.elf"),
+    ("IMAGE_STAGING_PATH", "images.staging"), ("image staging path", "images.staging"),
+    ("SYMBOLS_ELF", "symbols_elf"), ("FIRMWARE_ELF", "firmware_elf"),
+    ("UPDATE_SEQUENCE_FILE", "update_sequence[0].images.staging")])
+def test_input_sha256_refuses_only_replacements_of_pinned_entries(tmp_path, variable, key):
+    import hashlib
+    from input_digests import input_entries
+    data = _base_profile()
+    data["symbols_elf"] = data["firmware_elf"] = data["bootloader"]["elf"]
+    data["update_sequence"] = [{"name": "install", "images": dict(data["images"]), "fault_injection": True}]
+    raw = next(entry["path"] for entry in input_entries(data) if entry["key"] == key)
+    data["input_sha256"] = {key: hashlib.sha256((ROOT / raw).read_bytes()).hexdigest()}
+    profile = _write_profile(tmp_path, data)
+    result = subprocess.run(_check_only_command(profile, "--robot-var", variable + ":replacement"),
+                            cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 2, result.stderr
+    assert "--robot-var " + variable in result.stderr
+    assert "input_sha256." + key in result.stderr
+    data["input_sha256"] = {}
+    _write_profile(tmp_path, data)
+    accepted = subprocess.run(_check_only_command(profile, "--robot-var", variable + ":replacement"),
+                              cwd=ROOT, capture_output=True, text=True)
+    assert accepted.returncode == 0, accepted.stderr
+
+
+def test_input_sha256_allows_replacing_an_unpinned_entry(tmp_path):
+    import hashlib
+    data = _base_profile()
+    data["input_sha256"] = {"bootloader.elf": hashlib.sha256((ROOT / data["bootloader"]["elf"]).read_bytes()).hexdigest()}
+    profile = _write_profile(tmp_path, data)
+    result = subprocess.run(_check_only_command(profile, "--robot-var", "IMAGE_STAGING_PATH:replacement"),
+                            cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr

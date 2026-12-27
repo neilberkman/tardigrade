@@ -218,3 +218,42 @@ the PC resolves to a function. `hottest_offsets` lists all ties for the maximum
 count. `updates_to_endurance` is null without an endurance rating. `cycles`
 contains upgrade and revert observations for repeat campaigns, and
 `first_failure` identifies the first worn operation, phase and cycle.
+
+## Digests of loaded firmware files
+
+`image_loads` lists distinct observed firmware file loads. Multi-component
+audits use `image_loads_by_component`, keyed by component name. Each entry
+holds `slot`, `path`, `sha256` and `address` when known. The runtime records
+paths and addresses at load time and hashes the files when it gathers load
+provenance for its results, after those loads. The digest describes the file as
+it is when provenance is gathered: a file rewritten between its load and that
+moment is recorded with its later contents. These file digests are separate
+from recovered slot-content hashes.
+
+A profile can state expected raw digests in `input_sha256`; see
+[writing profiles](writing-profiles.md#pinning-image-and-elf-contents).
+The audit checks each pin before calibration, then compares matching paths in
+these load records. A differing digest writes an ERROR report with
+its rows and an infrastructure verdict cause naming the key, path, expected
+and loaded digest; exit status is 3 even with `--no-assert-verdict`.
+Only digests are compared. Identical bytes with different timestamps or file
+metadata remain the same input.
+
+Symbol-only ELFs, unused phase images, original inputs replaced by generated
+staging paths and inputs absent from runtime records have only the preflight
+check. Plan-only and interrupted runs may have no load evidence.
+
+`image_loads` appears in single-profile audit JSON, including update-sequence
+and state-search runs and individual shard reports. Multi-component audit JSON
+uses `image_loads_by_component`. Initial-state matrix JSON copies the
+corresponding field into each `initial_state_results` entry. Raw worker results
+carry `image_loads` on result rows, which the audit aggregates. Partial search
+reports and JUnit, SARIF, HTML and Markdown outputs omit both fields.
+
+`report --rejudge` loads the profile, including symbol and image-header
+resolution. Comparing pins with the saved load records reads no firmware bytes.
+A differing recorded digest refuses rejudge with exit 2. Missing records do not
+refuse rejudge: one stderr warning lists all unchecked pin keys. Profiles
+without pins are rejudged without this digest comparison. Rejudge requires a
+`runtime_sweep_results` list; multi-component reports contain `combined_results`
+instead and cannot be rejudged.

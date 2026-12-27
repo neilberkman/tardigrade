@@ -1333,3 +1333,10 @@ def test_report_schema_version_guards_breaking_removals() -> None:
         mutated_snap["enums"]["summary.verdict_status"]
     )
     assert removed_enum == {"error"}
+
+
+@pytest.mark.parametrize("field", ["image_loads", "image_loads_by_component"])
+def test_load_record_reference_describes_file_digests(field):
+    description = report_schema.build_audit_report_schema()["properties"][field]["description"]
+    for name in ("slot", "path", "sha256", "address"):
+        assert name in description
