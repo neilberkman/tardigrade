@@ -826,6 +826,14 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- `audit`, `audit --check-only` and `check` report profile, asset and audit
+  option refusals as `PROFILE ERROR` (exit 2), including strict containment
+  failures. Runner and host failures and refusals based on saved calibration
+  caches, checkpoints or corpora report `INFRASTRUCTURE FAILURE` (exit 3).
+  Both check modes refuse a compiled flash-map mismatch with exit 2 even
+  with `--no-assert-verdict`. A full audit writes its report and exits 1,
+  or 0 with `--no-assert-verdict` (`docs/installed-command.md`).
+
 - Calibration cache schema version 8 requires recorded calibration notices,
   including an explicit empty aggregate. Earlier cache versions are refused
   with a regenerate message because their notice history is unknown

@@ -96,7 +96,8 @@ COMMAND_EXIT_STATUSES: Dict[str, Tuple[Tuple[str, str], ...]] = {
     ),
     "check": (
         ("0", "All supplied profiles passed pre-Renode validation."),
-        ("2", "Usage error or profile / runtime-input / corpus preflight refusal."),
+        ("2", "Usage error, invalid profile or input, or compiled flash-map mismatch."),
+        ("3", "Runner, host or saved corpus failure."),
     ),
     "init": (
         ("0", "Starter profile written (and clean control passed if --control was set)."),
@@ -105,9 +106,9 @@ COMMAND_EXIT_STATUSES: Dict[str, Tuple[Tuple[str, str], ...]] = {
     ),
     "audit": (
         ("0", "Audit passed all configured assertions."),
-        ("1", "Clean assertion, verdict, expectation, or corpus-policy failure."),
-        ("2", "Usage error, invalid environment variable, missing/invalid profile, or preflight refusal."),
-        ("3", "Infrastructure/runner failure, CLEAN CONTROL FAILED, INCONCLUSIVE, or incomplete evidence."),
+        ("1", "Clean assertion, verdict, expectation or corpus-policy failure, or reported flash-map mismatch."),
+        ("2", "Usage error, invalid environment variable, profile, input or option, or flash-map mismatch with --check-only."),
+        ("3", "Infrastructure failure (including saved cache, checkpoint or corpus), CLEAN CONTROL FAILED, INCONCLUSIVE or incomplete evidence."),
         ("124", "tardigrade audit --timeout hard-kill backstop expired before child exited."),
         ("128+N", "Interrupted by signal N (for example 130 on SIGINT)."),
     ),

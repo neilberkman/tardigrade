@@ -619,7 +619,7 @@ def test_item233_note_check_enforces_empty_corpus_refusal_without_modifying_delt
     assert tardigrade_cli.main(["check", "--profile", str(prof_path), "--repo-root", str(tmp_path)]) == 0
     capsys.readouterr()
 
-    # With --require-complete-state-search, check exits 2 with the audit's exact message and leaves prior delta intact.
+    # With --require-complete-state-search, check exits 3 with the audit's exact message and leaves prior delta intact.
     rc = tardigrade_cli.main(
         [
             "check",
@@ -631,7 +631,7 @@ def test_item233_note_check_enforces_empty_corpus_refusal_without_modifying_delt
         ]
     )
     captured = capsys.readouterr()
-    assert rc == 2
+    assert rc == 3
     assert "entries_available must be nonzero" in captured.err
     assert prior_delta.read_text(encoding="utf-8") == "schema_version: 2\n# prior shard evidence\n"
 
@@ -660,7 +660,7 @@ def test_item233_note_check_enforces_empty_corpus_refusal_without_modifying_delt
         replay_only=True,
     )
     rc_ro = tardigrade_cli.main(["check", "--profile", str(replay_only_prof), "--repo-root", str(tmp_path)])
-    assert rc_ro == 2
+    assert rc_ro == 3
     rc_ro_allow = tardigrade_cli.main(
         [
             "check",
