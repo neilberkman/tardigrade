@@ -6912,15 +6912,50 @@ python3 scripts/audit_bootloader.py \
     --output /tmp/mcuboot_cached.json
 ```
 
-The key covers the bootloader ELF and images by content, their entry and
-load addresses, the slot layout, write granularity, backend, fault types,
-pre-boot state and hash-bypass configuration. It also covers the content of
-the selected and tracked platform and setup files, runtime code, Robot suite,
-built-in and extra peripherals, and configured hook, probe, and invariant
-provider files. The resolved sweep and boot configuration and effective
-calibration Robot variables are included. The runner identity includes its
-available version and binary hashes, or the Docker image digest or locally
-resolved image ID. A mutable image tag must resolve to an image ID.
+The key covers the bootloader, firmware and symbol ELFs, images, snapshots,
+entry and load addresses, memory layout,
+pre-boot state, backend, calibration settings, trace requirements and
+effective calibration Robot variables.
+The runner identity includes its available version and binary hashes, or the
+Docker image digest or locally resolved image ID. A mutable image tag must
+resolve to an image ID. `audit --check-only` validates the cache without
+looking up the runner or comparing keys.
+
+The audit hashes the selected platform, its reset overlay and each local
+description reached through `using`, including files outside `platforms/`.
+It looks beside the including description first, then under the repository
+root. Monitor scripts use the working directory for relative `include`
+and `i` paths. Use an absolute path to select a specific local script.
+The runner identity covers named files supplied by the Renode installation.
+Unrelated platform descriptions and monitor scripts do not affect reuse.
+
+The key covers runtime code, peripheral sources and files referenced by
+the Robot suite, platform initialization, monitor scripts and setup scripts.
+It tracks included scripts, platform and image loads, `ApplySVD` files, local
+Python imports and literal Python file reads. For an `update_sequence` it
+includes images and setup scripts through the start of the fault-injection
+phase. Clean phases before that point run the state probe and can run
+boot-cycle hooks and cycle analysis. The key covers those scripts and their
+dependencies, including hooks inherited from the profile.
+
+Runs with the same calibration inputs and trace requirements can share a
+cache across fault selections. The key excludes the chain corpus, resume
+checkpoint, state-search settings, recovery coverage, per-point torn-word
+modes, probe configuration and per-fault success criteria, whether passed
+inline or by file. Hooks and probes used only after calibration, host-side
+invariant providers and the separate partial-staging image are also outside
+the key. Multi-component sweeps calibrate components separately without
+reading or writing this cache.
+
+The audit resolves monitor variables set by the suite and literal script
+assignments. If it encounters an unknown variable, a computed input path,
+a remote URL or Python it cannot parse, it names the source and construct,
+calibrates and skips cache reads and writes. With `--reuse-calibration-sha256`
+it refuses the run because it cannot verify a matching key.
+
+The audit does not execute user scripts when computing the key. Arbitrary
+code can hide dependencies, for example by passing a filename through a
+custom helper. Omit `--reuse-calibration` when those inputs can vary.
 
 Version 8 requires the recorded calibration notice aggregate, including when it
 is empty. Earlier versions are refused with a regenerate message; their missing
@@ -6929,8 +6964,9 @@ notice history is not treated as an empty set.
 Cache files use JSON schema version 8 with a 256 MiB input limit, bounded
 counters, per-artifact digests, and agreement checks between CSV and binary
 traces. Exact MRAM program traces and writeback barrier diagnostics are also
-validated. A missing unpinned cache or an explicitly trusted unsigned cache
-with a different key triggers fresh calibration and saves the new result.
+validated. A missing unpinned cache or a key mismatch on an authenticated
+or explicitly trusted unsigned cache triggers fresh calibration and saves
+the new result.
 The loader refuses invalid schemas or traces, caches that record a
 `RunFor` infrastructure error, and pinned caches that are missing or fail
 either the digest or key check. A valid cache bypasses calibration. The

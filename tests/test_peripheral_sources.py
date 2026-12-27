@@ -166,6 +166,22 @@ def test_alternatives_are_fine_until_something_has_to_choose(tmp_path):
     assert needed.platform_included == ("Legacy.cs", "New.cs")
 
 
+@pytest.mark.parametrize("using", ['using"child.repl"', 'using /* board */ "child.repl"'])
+def test_platform_descriptions_follow_using_without_a_space(tmp_path, using):
+    main = tmp_path / "main.repl"
+    child = tmp_path / "child.repl"
+    child.touch()
+    main.write_text(using + "\n")
+    assert platform_description_files(main, tmp_path) == [main, child]
+
+
+def test_platform_descriptions_ignore_commented_using(tmp_path):
+    main = tmp_path / "main.repl"
+    (tmp_path / "unused.repl").touch()
+    main.write_text('// using "unused.repl"\n/* using "unused.repl" */\n')
+    assert platform_description_files(main, tmp_path) == [main]
+
+
 def test_a_description_that_includes_a_missing_source_is_refused(tmp_path):
     _write(tmp_path, "Here.cs", "namespace N { public class Here { } }")
     sources = PeripheralSources.scan(tmp_path)

@@ -634,7 +634,7 @@ def compute_cache_key(
     Returns a hex SHA-256 digest.
     """
     payload = {
-        "key_format": 2,
+        "key_format": 3,
         "bootloader_elf_sha256": _file_sha256(bootloader_elf),
         "image_sha256": _content_digests(images),
         "fault_types": sorted(fault_types),
@@ -911,12 +911,11 @@ def load_calibration(
     *,
     expected_sha256: Optional[str] = None,
     allow_unsigned: bool = False,
-    legacy_cache_key: Optional[str] = None,
     hmac_key: Optional[bytes] = None,
     recalibrate_on_unauthenticated: bool = False,
     validate_only: bool = False,
 ) -> Optional[CalibrationResult]:
-    """Load a cached calibration result if the current or legacy key matches.
+    """Load a cached calibration result if the cache key matches.
 
     Trace files are restored to *work_dir*. Returns None when the file is
     missing, for an explicitly trusted unsigned or HMAC-authenticated cache
@@ -994,7 +993,7 @@ def load_calibration(
     if validate_only:
         return None
 
-    if payload["cache_key"] not in (cache_key, legacy_cache_key):
+    if payload["cache_key"] != cache_key:
         if expected_sha256 is not None:
             raise ValueError("pinned calibration cache key does not match this run")
         return None

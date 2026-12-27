@@ -574,8 +574,22 @@ Note also that unresolved follow-up cycle timeouts fail closed by default
 
 ### Reuse calibration across runs (`--reuse-calibration`)
 
-When iterating on invariants, probes, or fault subsets without changing
-firmware or platform assets:
+Runs with the same calibration inputs and trace requirements can share
+calibration across fault subsets, corpus updates and resume checkpoints.
+Fault-only settings, hooks and probes do not affect reuse, whether the
+settings travel inline or in files.
+
+The key hashes the platform's full `using` chain, the selected reset overlay,
+peripheral sources, setup scripts and their statically resolved dependencies.
+It includes the hooks and probes that run during clean update phases before
+fault injection. Editing an unrelated `.repl` or `.resc` file does not
+invalidate the cache.
+
+The runner identity covers files supplied by the Renode installation.
+If the audit detects an unknown monitor variable, a computed path, a
+remote URL or an unreadable Python script, it identifies the dependency
+and skips cache reads and writes. A pinned cache requires a complete key.
+Omit `--reuse-calibration` for inputs hidden by user code that may vary.
 
 ```sh
 # First run creates the cache

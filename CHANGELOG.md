@@ -843,6 +843,16 @@ or a `Changelog: none` line in the PR description or commit message).
   file pins. `report --rejudge` refuses a local mismatch with exit 2 even
   when the saved report has no load record for that file.
 
+- `--reuse-calibration` hashes the platform's full `using` chain, the
+  selected reset overlay and files reached through calibration scripts,
+  clean update hooks, probes and peripheral includes. Fault-only inputs
+  such as the corpus and resume checkpoint stay outside the key. Unrelated
+  platform descriptions and monitor scripts no longer invalidate the cache.
+  The runner identity covers installed files. The audit names paths it
+  cannot evaluate and skips caching, or refuses a pinned cache. Earlier
+  keys trigger fresh calibration for unpinned runs
+  (`docs/writing-profiles.md`, `docs/performance-tuning.md`).
+
 - Calibration cache schema version 8 requires recorded calibration notices,
   including an explicit empty aggregate. Earlier cache versions are refused
   with a regenerate message because their notice history is unknown
