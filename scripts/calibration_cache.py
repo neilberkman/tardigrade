@@ -473,7 +473,7 @@ def _validate_cache_payload(payload: Any) -> Dict[str, Any]:
         except UnicodeDecodeError as exc:
             raise ValueError("exact MRAM program trace must be UTF-8 CSV") from exc
         program_entries = parse_exact_program_trace_csv(
-            program_text, source="cached exact MRAM program trace"
+            program_text, source="cached exact MRAM program trace", for_replay=True
         )
     _validate_call_context_artifact(
         trace_context,

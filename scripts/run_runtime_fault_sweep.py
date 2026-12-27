@@ -41,7 +41,6 @@ from boot_outcomes import FAULT_EXCEPTION_NUMBERS, PREVIOUS_IMAGE_EXPLANATION
 from writeback_reconstruction import (
     AmbiguousWriteEvent,
     ERASE_TRACE_CSV_HEADERS,
-    EXACT_PROGRAM_TRACE_CSV_HEADERS,
     WRITE_TRACE_CSV_HEADERS,
     erase_trace_csv_header,
     exact_program_trace_csv_header,
@@ -29350,7 +29349,9 @@ def _get_calibration_op_pc(fault_type, fault_at):
         _calibration_write_pc_cache = load_trace_pc_map(trace_file_path)
         if not _calibration_write_pc_cache and program_trace_file_path and os.path.exists(program_trace_file_path):
             try:
-                for ev in load_mram_program_trace_data(program_trace_file_path):
+                for ev in load_mram_program_trace_data(
+                    program_trace_file_path, for_replay=False
+                ):
                     if ev.get('pc'):
                         _calibration_write_pc_cache[int(ev['write_index'])] = ev['pc']
             except Exception:
@@ -29358,117 +29359,37 @@ def _get_calibration_op_pc(fault_type, fault_at):
     return _calibration_write_pc_cache.get(idx)
 
 
-def load_mram_program_trace_data(path):
-    """Load exact, whole-unit MRAM programs from calibration CSV."""
-    import csv as _csv
-    allowed_headers = globals().get('EXACT_PROGRAM_TRACE_CSV_HEADERS')
-    if allowed_headers is None:
-        expected_fields = (
-            'write_index', 'program_address', 'offset', 'width',
-            'intended_hex', 'pre_program_hex', 'post_program_hex', 'faulted',
-        )
-        allowed_headers = (expected_fields, expected_fields + ('pc',))
+def load_mram_program_trace_data(path, for_replay=True):
+    """Load whole-unit replay events, or measured records for PC lookup."""
+    from binascii import unhexlify
+    from writeback_reconstruction import decode_exact_program_trace_rows
+
+    unit = None
+    if for_replay:
+        target = globals().get('backend', {}).get('data')
+        unit = getattr(target, 'ProgramUnitSize', 0) or getattr(target, 'WordSize', 0)
     events = []
-    address_base = None
-    previous_index = 0
     with open(path, 'r') as program_file:
-        reader = _csv.DictReader(program_file)
-        header_fields = tuple(reader.fieldnames or ())
-        if header_fields not in allowed_headers:
-            raise ValueError(
-                'MRAM program trace has an unexpected header'
-            )
-        for line_number, row in enumerate(reader, 2):
-            if None in row and row[None]:
-                raise ValueError(
-                    'MRAM program trace row {} has extra fields'.format(
-                        line_number
-                    )
-                )
-            try:
-                write_index = int(str(row['write_index']).strip(), 0)
-                program_address = int(str(row['program_address']).strip(), 0)
-                offset = int(str(row['offset']).strip(), 0)
-                width = int(str(row['width']).strip(), 0)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    'malformed MRAM program trace row {}: {}'.format(
-                        line_number, exc
-                    )
-                )
-            if write_index != previous_index + 1:
-                raise ValueError(
-                    'MRAM program trace indices must be contiguous from one'
-                )
-            if (
-                offset < 0
-                or width <= 0
-                or width > (1 << 20)
-                or (width & (width - 1)) != 0
-            ):
-                raise ValueError(
-                    'MRAM program trace row {} has invalid geometry'.format(
-                        line_number
-                    )
-                )
-            current_base = program_address - offset
-            if current_base < 0 or (
-                address_base is not None and current_base != address_base
-            ):
-                raise ValueError(
-                    'MRAM program trace has contradictory address provenance'
-                )
-            if address_base is None:
-                address_base = current_base
-            if str(row['faulted']).strip().lower() != 'false':
-                raise ValueError(
-                    'MRAM calibration program trace contains a faulted event'
-                )
-            decoded = {}
-            for field in (
-                'intended_hex', 'pre_program_hex', 'post_program_hex'
-            ):
-                decoded[field] = _decode_exact_program_bytes(
-                    row[field], width, field.replace('_', ' ')
-                )
+        for row in decode_exact_program_trace_rows(
+            program_file, 'exact MRAM program trace',
+            require_contiguous=for_replay, require_whole_unit=for_replay,
+            program_unit=int(unit) if unit else None,
+        ):
             entry = {
-                'write_index': write_index,
-                'offset': offset,
-                'width': width,
-                'value': _little_endian_trace_value(decoded['intended_hex']),
+                'write_index': row['write_index'],
+                'offset': row['offset'],
+                'width': row['program_width'],
+                'value': _little_endian_trace_value(unhexlify(row['intended_bytes'])),
                 'pre_program_value': _little_endian_trace_value(
-                    decoded['pre_program_hex']
+                    unhexlify(row['pre_program_bytes'])
                 ),
                 'completed_value': _little_endian_trace_value(
-                    decoded['post_program_hex']
+                    unhexlify(row['post_program_bytes'])
                 ),
             }
-            if 'pc' in header_fields:
-                if row.get('pc') is None:
-                    raise ValueError(
-                        'MRAM program trace row {} is missing pc field'.format(
-                            line_number
-                        )
-                    )
-                pc_text = str(row.get('pc') or '').strip()
-                if pc_text:
-                    try:
-                        pc_val = int(pc_text, 0)
-                    except (TypeError, ValueError) as exc:
-                        raise ValueError(
-                            'malformed MRAM program trace row {} pc: {}'.format(
-                                line_number, exc
-                            )
-                        )
-                    if pc_val <= 0 or pc_val > 0xFFFFFFFF:
-                        raise ValueError(
-                            'MRAM program trace row {} pc is out of uint32 range'.format(
-                                line_number
-                            )
-                        )
-                    entry['pc'] = fmt_u32(pc_val)
+            if 'pc' in row:
+                entry['pc'] = row['pc']
             events.append(entry)
-            previous_index = write_index
     ctx_map = load_trace_call_context_map(path) if 'load_trace_call_context_map' in globals() else {}
     if ctx_map:
         for ev in events:

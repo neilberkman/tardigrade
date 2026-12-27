@@ -349,6 +349,126 @@ def test_exact_program_trace_fails_closed_on_invalid_events(
         load_exact_program_trace(str(program_trace))
 
 
+@pytest.mark.parametrize(
+    "address,offset,width,bad_address,bad_offset",
+    [
+        (0, 0, 2, -1, 0),
+        (0, 0, 1, 0, -1),
+        (0xFFFFFFFF, 0, 1, 0x100000000, 0),
+        (0xFFFFFFFE, 0, 2, 0xFFFFFFFF, 0),
+        (0xFFFFFFFE, 0xFFFFFFFE, 2, 0xFFFFFFFE, 0xFFFFFFFF),
+    ],
+)
+def test_exact_mram_uint32_spans_in_analysis_and_replay(
+    tmp_path, runtime_trace_readers, address, offset, width, bad_address, bad_offset
+):
+    trace = tmp_path / "program.csv"
+    runtime = runtime_trace_readers["load_mram_program_trace_data"]
+    good = _program_row(1, address, offset, width)
+    bad = _program_row(1, bad_address, bad_offset, width)
+    # Runtime defaults to replay. Host observation is the other default.
+    for host_args, runtime_args in [({"for_replay": True}, {}), ({}, {"for_replay": False})]:
+        _program_trace(trace, [bad])
+        with pytest.raises(ValueError, match="program span is outside uint32"):
+            runtime(str(trace), **runtime_args)
+        with pytest.raises(ValueError, match="program span is outside uint32"):
+            load_exact_program_trace(str(trace), **host_args)
+        _program_trace(trace, [good])
+        host_row = load_exact_program_trace(str(trace), **host_args)[0]
+        event = runtime(str(trace), **runtime_args)[0]
+        assert host_row["program_address"] == address
+        assert host_row["offset"] == event["offset"] == offset
+        assert host_row["program_width"] == event["width"] == width
+        assert int.from_bytes(bytes.fromhex(host_row["intended_bytes"]), "little") == event["value"]
+
+
+def test_exact_mram_measurements_require_uint32_indices(tmp_path, runtime_trace_readers):
+    trace = tmp_path / "program.csv"
+    runtime = runtime_trace_readers["load_mram_program_trace_data"]
+    _program_trace(trace, [_program_row(0x100000000, 0, 0)])
+    with pytest.raises(ValueError, match="positive uint32"):
+        load_exact_program_trace(str(trace))
+    with pytest.raises(ValueError, match="positive uint32"):
+        runtime(str(trace), for_replay=False)
+    _program_trace(trace, [_program_row(0xFFFFFFFF, 0, 0)])
+    assert load_exact_program_trace(str(trace))[0]["write_index"] == 0xFFFFFFFF
+    assert runtime(str(trace), for_replay=False)[0]["write_index"] == 0xFFFFFFFF
+
+
+@pytest.mark.parametrize(
+    "records,error",
+    [
+        ([(2, 0, 16)], "contiguous from one"),
+        ([(1, 0, 16), (3, 16, 16)], "contiguous from one"),
+        ([(1, 0, 3)], "power of two"),
+        ([(1, 8, 16)], "not aligned"),
+    ],
+    ids=["start-at-two", "gap", "three-bytes", "partial-unit"],
+)
+def test_exact_mram_replay_refuses_incomplete_units_or_prefixes(
+    tmp_path, runtime_trace_readers, records, error
+):
+    from calibration_cache import save_calibration
+    from first_cut_states import load_calibration_operations_for_profile
+    from profile_loader import ProfileError, load_profile
+
+    trace = tmp_path / "program.csv"
+    _program_trace(trace, [
+        _program_row(index, 0x10100000 + offset, offset, width)
+        for index, offset, width in records
+    ])
+    cal = renode_runner.CalibrationResult(
+        total_writes=records[-1][0], total_erases=0, trace_file=None,
+        trace_file_bin=None, erase_trace_file=None, erase_trace_file_bin=None,
+        program_trace_file=str(trace),
+    )
+    with pytest.raises(ValueError, match=error):
+        save_calibration(str(tmp_path / "cache.json"), cal, "key")
+
+    profile = load_profile(ROOT / "examples/phase2_mram_parity/profile_trace_replay_16_half.yaml")
+    with pytest.raises(ProfileError, match=error):
+        load_calibration_operations_for_profile(
+            profile, program_trace_file=trace, repo_root=ROOT
+        )
+    runtime = runtime_trace_readers["load_mram_program_trace_data"]
+    with pytest.raises(ValueError, match=error):
+        runtime(str(trace))
+    with pytest.raises(ValueError, match=error):
+        load_exact_program_trace(str(trace), for_replay=True)
+    host = load_exact_program_trace(str(trace))
+    measured = runtime(str(trace), for_replay=False)
+    assert [(e["write_index"], e["offset"], e["program_width"]) for e in host] == records
+    assert [(e["write_index"], e["offset"], e["width"]) for e in measured] == records
+    coverage = summarize_calibration_coverage(
+        None, None, 0x10100000, profile.memory.slots, program_trace_file=str(trace),
+    )
+    assert coverage["exact_programs"] == len(records)
+
+
+@pytest.mark.parametrize(
+    "runtime_trace_readers", [{"data": SimpleNamespace(ProgramUnitSize=16)}],
+    indirect=True, ids=["unit-16"],
+)
+def test_exact_mram_replay_requires_the_configured_program_unit(
+    tmp_path, runtime_trace_readers
+):
+    from first_cut_states import load_calibration_operations_for_profile
+    from profile_loader import ProfileError, load_profile
+
+    profile = load_profile(ROOT / "examples/phase2_mram_parity/profile_trace_replay_16_half.yaml")
+    trace = tmp_path / "program.csv"
+    runtime = runtime_trace_readers["load_mram_program_trace_data"]
+    _program_trace(trace, [_program_row(1, 0x10100000, 0, 8)])
+    with pytest.raises(ValueError, match="whole program unit of 16 bytes"):
+        runtime(str(trace))
+    with pytest.raises(ProfileError, match="whole program unit of 16 bytes"):
+        load_calibration_operations_for_profile(profile, program_trace_file=trace, repo_root=ROOT)
+    assert runtime(str(trace), for_replay=False)[0]["width"] == 8
+    _program_trace(trace, [_program_row(1, 0x10100000, 0, 16)])
+    events = load_calibration_operations_for_profile(profile, program_trace_file=trace, repo_root=ROOT)
+    assert events[0]["value"] == runtime(str(trace))[0]["value"]
+
+
 def test_exact_program_trace_fails_closed_on_missing_file_and_columns(
     tmp_path: Path,
 ) -> None:
@@ -725,7 +845,7 @@ def test_trace_utils_enforces_pc_uint32_bounds_and_row_width(
 
 
 @pytest.fixture(scope="module")
-def runtime_trace_readers():
+def runtime_trace_readers(request):
     import ast
     import os
     import struct
@@ -750,6 +870,7 @@ def runtime_trace_readers():
         if isinstance(node, ast.FunctionDef) and node.name in wanted
     ]
     namespace: dict[str, object] = {
+        "backend": getattr(request, "param", {}),
         "erase_trace_csv_header": erase_trace_csv_header,
         "validate_erase_trace_data": validate_erase_trace_data,
         "struct": struct,

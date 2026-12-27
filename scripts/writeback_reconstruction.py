@@ -294,6 +294,77 @@ def decode_erase_trace_rows(stream, allow_aliases=False, allow_call_context=Fals
         yield entry
 
 
+def decode_exact_program_trace_rows(stream, source, require_contiguous,
+                                    require_whole_unit, program_unit=None):
+    """Yield clean exact MRAM records for measurement or prefix replay."""
+    records = _trace_records(stream, source)
+    fields = tuple(next(records, ()))
+    if fields not in EXACT_PROGRAM_TRACE_CSV_HEADERS:
+        raise ValueError("{} has an unexpected header".format(source))
+
+    previous_index = 0
+    address_base = None
+    for line_number, cells in enumerate(records, 2):
+        label = "{} row {}".format(source, line_number)
+        row = _trace_row(cells, fields, label)
+        index = _trace_number(row["write_index"], label + " write_index")
+        address = _trace_number(row["program_address"], label + " program_address")
+        offset = _trace_number(row["offset"], label + " offset")
+        width = _trace_number(row["width"], label + " width")
+        if not 1 <= index <= 0xFFFFFFFF:
+            raise ValueError("{} index must be a positive uint32".format(label))
+        if index <= previous_index:
+            raise ValueError("{} indices must be strictly increasing".format(source))
+        if require_contiguous and index != previous_index + 1:
+            raise ValueError("{} indices must be contiguous from one".format(source))
+        previous_index = index
+
+        if not 1 <= width <= MAX_EXACT_PROGRAM_WIDTH:
+            raise ValueError("{} width is not positive and bounded".format(label))
+        # The last byte may be at 0xffffffff in either address space.
+        last_start = (1 << 32) - width
+        if not (0 <= address <= last_start and 0 <= offset <= last_start):
+            raise ValueError("{} program span is outside uint32".format(label))
+        current_base = address - offset
+        if current_base < 0 or (address_base is not None and current_base != address_base):
+            raise ValueError("{} has contradictory address provenance".format(label))
+        address_base = current_base
+
+        if require_whole_unit or program_unit is not None:
+            if not is_supported_write_trace_width(width):
+                raise ValueError("{} width must be a power of two".format(label))
+            if program_unit is not None and width != program_unit:
+                raise ValueError("{} requires a whole program unit of {} bytes".format(
+                    label, program_unit))
+            if offset % width:
+                raise ValueError("{} offset is not aligned to the program unit".format(label))
+
+        entry = {
+            "write_index": index,
+            "program_address": address,
+            "offset": offset,
+            "program_width": width,
+            "faulted": False,
+        }
+        for field in ("intended", "pre_program", "post_program"):
+            text = row[field + "_hex"]
+            if len(text) != width * 2:
+                raise ValueError(
+                    "{} {} has {} hex characters, expected {} for width {}".format(
+                        label, field, len(text), width * 2, width))
+            if any(ch not in "0123456789abcdefABCDEF" for ch in text):
+                raise ValueError("{} {} is not hexadecimal".format(label, field))
+            entry[field + "_bytes"] = text.lower()
+        marker = row["faulted"].lower()
+        if marker not in ("false", "true"):
+            raise ValueError("{} has an invalid fault marker".format(label))
+        if marker == "true":
+            raise ValueError("{} contains a faulted calibration event".format(label))
+        if row.get("pc"):
+            entry["pc"] = "0x{:08X}".format(_trace_pc(row["pc"], label))
+        yield entry
+
+
 UNSUPPORTED_LIFECYCLE_PREFIXES = (
     "m:", "h:", "cc:", "p2:", "pc:", "mf:", "c:"
 )
