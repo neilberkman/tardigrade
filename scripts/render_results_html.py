@@ -12,25 +12,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from boot_outcomes import PREVIOUS_IMAGE_EXPLANATION
 from clause_evidence import clause_evidence, clause_html
-from fault_types import operation_kind_for_row
+from fault_types import _fault_type_label, operation_kind_for_row
 from point_counts import point_count_rows
 from report_points import CAMPAIGNS, ReportRun, point_label, point_status
 
 from fault_classification import _effective_boot_result, result_has_issues
 from audit_report import ownership_assessment, summarize_runtime_sweep
-
-
-FAULT_LABELS = {
-    "w": "power_loss",
-    "b": "bit_corruption",
-    "s": "silent_write_failure",
-    "g": "driver_error",
-    "x": "rc_injection",
-    "d": "write_disturb",
-    "l": "wear_leveling_corruption",
-    "e": "interrupted_erase",
-    "a": "multi_sector_atomicity",
-}
 
 
 def render_ownership_layout_panel(
@@ -288,10 +275,8 @@ def render_fault_grid(results: List[Dict[str, Any]], expected_outcome: str = "su
     explanations = []
     for p in points:
         op_kind = operation_kind_for_row(p)
-        ftype = str(p.get("fault_type") or ("e" if op_kind == "erase" else "w"))
-        label = FAULT_LABELS.get(ftype, ftype)
-        if ftype.startswith("w:ss:"):
-            label = "security_state_erase"
+        ftype = p.get("fault_type") or p.get("fault_requested_type")
+        label = _fault_type_label(ftype) if ftype else op_kind
         at = int(p.get("fault_requested", p.get("fault_at", 0)))
         initial_outcome, final_outcome = _boot_span_outcomes(p)
         injected = bool(p.get("fault_injected", False))

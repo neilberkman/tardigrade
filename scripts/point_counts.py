@@ -25,6 +25,7 @@ from fault_classification import (
     result_is_timeout,
 )
 from fault_types import (
+    FAULT_TYPE_CODE_TO_NAME,
     FAULT_TYPE_NAME_TO_CODE,
     operation_kind_for_fault_type,
     operation_kind_for_row,
@@ -1002,7 +1003,6 @@ def requested_point_kinds_for_profile(
     configured_fault_types: Optional[Sequence[Any]] = None,
 ) -> Dict[str, Any]:
     """Identify the point-count kinds, operation kinds, and fault types requested by a profile."""
-    code_to_name = {code: name for name, code in FAULT_TYPE_NAME_TO_CODE.items()}
     kinds: List[str] = []
     operation_kinds: List[str] = []
     fault_types_out: List[str] = []
@@ -1068,7 +1068,7 @@ def requested_point_kinds_for_profile(
                 raw_token = str(item[1] or "power_loss").strip().lower()
             else:
                 raw_token = "power_loss"
-            ft_name = code_to_name.get(raw_token, raw_token)
+            ft_name = FAULT_TYPE_CODE_TO_NAME.get(raw_token, raw_token)
             code = FAULT_TYPE_NAME_TO_CODE.get(ft_name, raw_token)
             kind = classify_planned_kind(code, profile=profile)
             _add(kind, ft_name, operation_kind_for_fault_type(ft_name))
@@ -1078,7 +1078,7 @@ def requested_point_kinds_for_profile(
         token = str(raw_ft or "").strip().lower()
         if not token:
             continue
-        ft_name = code_to_name.get(token, token)
+        ft_name = FAULT_TYPE_CODE_TO_NAME.get(token, token)
         if ft_name not in norm_fts:
             norm_fts.append(ft_name)
 
@@ -1100,7 +1100,7 @@ def requested_point_kinds_for_profile(
     if p2_enabled:
         if p2_ss_enabled:
             first_fts = [
-                code_to_name.get(str(x).strip().lower(), str(x).strip().lower())
+                FAULT_TYPE_CODE_TO_NAME.get(str(x).strip().lower(), str(x).strip().lower())
                 for x in (_get(p2, "first_fault_types", None) or ["power_loss"])
             ]
             if "power_loss" in first_fts:

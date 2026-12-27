@@ -29,6 +29,7 @@ from profile_loader import (  # noqa: E402
     load_profile,
 )
 from renode_runner import profile_robot_timeout_minutes  # noqa: E402
+from test_recovery_boot_path_parity import _load_sweep_defs  # noqa: E402
 
 
 BASE_PROFILE = """
@@ -848,9 +849,11 @@ success_criteria:
         self.assertEqual(payload["bootloader_region"]["size"], 0x800)
 
     def test_runtime_registry_and_observation_contract_are_present(self) -> None:
+        registry = {}
+        _load_sweep_defs({"_OTP_WIRE_CODES", "_EXECUTE_ONLY_FAULT_TYPES"}, registry)
+        self.assertEqual(registry["_OTP_WIRE_CODES"], {"op", "os", "od", "oo", "on"})
+        self.assertLessEqual(registry["_OTP_WIRE_CODES"], registry["_EXECUTE_ONLY_FAULT_TYPES"])
         runtime = (SCRIPTS / "run_runtime_fault_sweep.py").read_text(encoding="utf-8")
-        self.assertIn("frozenset(('op', 'os', 'od', 'oo', 'on'))", runtime)
-        self.assertIn("'op', 'os', 'od', 'oo', 'on'", runtime)
         self.assertIn("def evaluate_structured_success_checks(matched_image=None):", runtime)
         self.assertIn("result['criteria_observations']", runtime)
         robot = (ROOT / "tests/ota_fault_point.robot").read_text(encoding="utf-8")

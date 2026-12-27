@@ -244,6 +244,12 @@ Tardigrade exposes the active boot's role (`boot_role`) to `setup_script`,
 | `boot_role["reset_kind"]` | `boot_reset_kind`, `reset_kind`, `context["reset_kind"]` | `$boot_reset_kind` | `"power_on"`, `"power_loss"`, or `"warm"` |
 | `boot_role["cycle"]` | `boot_cycle`, `context["cycle"]` | `$boot_cycle` | `0` on the initial boot of a generation; `1..boot_cycles-1` on follow-up cycles |
 
+If a cut supplies only a fault name, `fault_code` records the corresponding
+wire code. For example, `otp_stuck_bit` gives `os` and `i2c_nack` gives `in`.
+An unknown name raises an error. If `fault_type` contains a wire code,
+`fault_code` preserves its parameters. For success-criteria overrides,
+both `pc` and `p2` belong to the `phase2_fault` family.
+
 In `setup_script` (`.resc`), both Renode monitor variables (`$boot_phase`,
 `$boot_generation`, `$boot_source`, `$boot_reset_kind`, `$boot_cut_index`,
 etc.) and IronPython globals (`boot_role`, `get_boot_role()`, `boot_phase`,
@@ -1520,8 +1526,9 @@ fault_sweep:
   fault_types: [power_loss, bit_corruption, interrupted_erase]
 ```
 
-Default is `[power_loss]`. Available types include the semantic
-`security_state_erase` selector in addition to the injectable mechanisms:
+`fault_sweep.fault_types` defaults to `[power_loss]`. The table lists the
+injectable faults and the semantic selector `security_state_erase`.
+The host and Renode use the same fault names, wire codes and operation kinds.
 
 | Fault type                 | What it does                                   | Backend requirement  |
 | -------------------------- | ---------------------------------------------- | -------------------- |

@@ -67,41 +67,42 @@ TRACE_COVERAGE_FAULT_TYPES = frozenset(
     }
 )
 
-# Canonical mapping from human-readable fault type names to single-char
-# wire codes used in batch dispatch and result encoding.  Used by metadata
-# fault, hook fault, and phase2 fault point generation.
-FAULT_TYPE_NAME_TO_CODE = {
-    "power_loss": "w",
-    "swap_progress": "w:sp",
-    # Semantic selector; it is dispatched as ordinary power loss (wire base
-    # code ``w``) with planner metadata in the suffix.
-    "security_state_erase": "w:ss",
-    "bit_corruption": "b",
-    "silent_write_failure": "s",
-    "driver_error": "g",
-    "rc_injection": "x",
-    "write_disturb": "d",
-    "wear_leveling_corruption": "l",
-    "write_rejection": "r",
-    "interrupted_erase": "e",
-    "multi_sector_atomicity": "a",
-    "read_bit_flip": "f",
-    "reset_at_time": "t",
-    "command_drop": "k",
-    "instruction_skip": "i",
-    "otp_partial_program": "op",
-    "otp_stuck_bit": "os",
-    "otp_read_disturb": "od",
-    "otp_overblow": "oo",
-    "otp_blow_nop": "on",
-    "timed_bit_corruption": "tb",
-    "nvs_corruption": "nv",
-    "i2c_nack": "in",
-    "i2c_timeout": "it",
-    "i2c_bit_flip": "ib",
-    "i2c_truncated": "ic",
-    "i2c_wrong_address": "iw",
-}
+# Profile name, wire code and operation kind. Renode and the host share
+# these entries. A fault outside the program and erase domains has no kind.
+_FAULT_TYPES = (
+    ("power_loss", "w", "program"),
+    ("swap_progress", "w:sp", "program"),
+    # Semantic selectors dispatch as power loss with planner metadata.
+    ("security_state_erase", "w:ss", "program"),
+    ("bit_corruption", "b", "program"),
+    ("silent_write_failure", "s", "program"),
+    ("driver_error", "g", "program"),
+    ("rc_injection", "x", "program"),
+    ("write_disturb", "d", "program"),
+    ("wear_leveling_corruption", "l", "program"),
+    ("write_rejection", "r", "program"),
+    ("interrupted_erase", "e", "erase"),
+    ("multi_sector_atomicity", "a", "erase"),
+    ("read_bit_flip", "f", None),
+    ("reset_at_time", "t", None),
+    ("command_drop", "k", "program"),
+    ("instruction_skip", "i", None),
+    ("otp_partial_program", "op", "program"),
+    ("otp_stuck_bit", "os", "program"),
+    ("otp_read_disturb", "od", "program"),
+    ("otp_overblow", "oo", "program"),
+    ("otp_blow_nop", "on", "program"),
+    ("timed_bit_corruption", "tb", None),
+    ("nvs_corruption", "nv", None),
+    ("i2c_nack", "in", None),
+    ("i2c_timeout", "it", None),
+    ("i2c_bit_flip", "ib", None),
+    ("i2c_truncated", "ic", None),
+    ("i2c_wrong_address", "iw", None),
+)
+FAULT_TYPE_NAME_TO_CODE = {name: code for name, code, _ in _FAULT_TYPES}
+FAULT_TYPE_CODE_TO_NAME = {code: name for name, code, _ in _FAULT_TYPES}
+_OPERATION_BY_NAME = {name: kind for name, _, kind in _FAULT_TYPES}
 
 # Labels used only when classifying or grouping results.  These are deliberately
 # absent from ``FAULT_TYPE_NAME_TO_CODE`` because they are not injectable
@@ -196,48 +197,21 @@ TRACE_REPLAY_WIRE_CODES = frozenset(
     FAULT_TYPE_NAME_TO_CODE[name] for name in TRACE_REPLAY_FAULT_TYPES
 )
 
-# OTP wire-code to BlowFaultMode mapping (used by sweep planner).
 _OTP_WIRE_CODE_TO_BLOW_MODE = {
-    "op": 0,  # otp_partial_program
-    "os": 1,  # otp_stuck_bit
-    "od": 2,  # otp_read_disturb
-    "oo": 3,  # otp_overblow
-    "on": 4,  # otp_blow_nop
+    FAULT_TYPE_NAME_TO_CODE[name]: mode for name, mode in OTP_FAULT_TYPE_CODES.items()
 }
-
-_OTP_WIRE_CODES = frozenset(_OTP_WIRE_CODE_TO_BLOW_MODE.keys())
+_OTP_WIRE_CODES = frozenset(_OTP_WIRE_CODE_TO_BLOW_MODE)
+_I2C_WIRE_CODE_TO_FAULT_TYPE = {
+    FAULT_TYPE_NAME_TO_CODE[name]: mode for name, mode in I2C_FAULT_TYPE_CODES.items()
+}
 
 
 def _fault_type_label(code):
     """Convert a wire code (possibly compound) to a human-readable label."""
     code = str(code or "w")
+    if code in FAULT_TYPE_CODE_TO_NAME:
+        return FAULT_TYPE_CODE_TO_NAME[code]
     mapping = {
-        "w": "power_loss",
-        "b": "bit_corruption",
-        "s": "silent_write_failure",
-        "g": "driver_error",
-        "x": "rc_injection",
-        "d": "write_disturb",
-        "l": "wear_leveling_corruption",
-        "r": "write_rejection",
-        "t": "reset_at_time",
-        "e": "interrupted_erase",
-        "a": "multi_sector_atomicity",
-        "f": "read_bit_flip",
-        "k": "command_drop",
-        "i": "instruction_skip",
-        "op": "otp_partial_program",
-        "os": "otp_stuck_bit",
-        "od": "otp_read_disturb",
-        "oo": "otp_overblow",
-        "on": "otp_blow_nop",
-        "tb": "timed_bit_corruption",
-        "nv": "nvs_corruption",
-        "in": "i2c_nack",
-        "it": "i2c_timeout",
-        "ib": "i2c_bit_flip",
-        "ic": "i2c_truncated",
-        "iw": "i2c_wrong_address",
         "h": "hook_fault",
         "p2": "phase2",
         "pc": "phase2_chain",
@@ -245,10 +219,8 @@ def _fault_type_label(code):
     }
     if code.startswith("b:"):
         return "bit_corruption_clustered"
-    if code == "w:sp":
-        return "swap_progress"
-    if code.startswith("w:ss:") or code == "w:ss":
-        return "security_state_erase"
+    if code.startswith("w:ss:"):
+        return FAULT_TYPE_CODE_TO_NAME["w:ss"]
     if code.startswith("m:"):
         return "metadata_{}".format(_fault_type_label(code.split(":", 1)[1]))
     if code.startswith("h:"):
@@ -272,52 +244,6 @@ def _fault_type_label(code):
     return mapping.get(code, code)
 
 
-_ERASE_OPERATION_CODES = frozenset(
-    {
-        "e",
-        "a",
-        "interrupted_erase",
-        "multi_sector_atomicity",
-    }
-)
-
-_PROGRAM_OPERATION_CODES = frozenset(
-    {
-        "w",
-        "b",
-        "s",
-        "g",
-        "x",
-        "d",
-        "l",
-        "r",
-        "k",
-        "op",
-        "os",
-        "od",
-        "oo",
-        "on",
-        "power_loss",
-        "swap_progress",
-        "security_state_erase",
-        "bit_corruption",
-        "bit_corruption_clustered",
-        "silent_write_failure",
-        "driver_error",
-        "rc_injection",
-        "write_disturb",
-        "wear_leveling_corruption",
-        "write_rejection",
-        "command_drop",
-        "otp_partial_program",
-        "otp_stuck_bit",
-        "otp_read_disturb",
-        "otp_overblow",
-        "otp_blow_nop",
-    }
-)
-
-
 def operation_kind_for_fault_type(fault_type):
     """Return 'program', 'erase', or None for a fault type code or name."""
     raw = str(fault_type or "").strip().lower()
@@ -333,11 +259,10 @@ def operation_kind_for_fault_type(fault_type):
             leaf = leaf[len(label_prefix):]
             break
     base = leaf.split(":", 1)[0]
-    if base in _ERASE_OPERATION_CODES:
-        return "erase"
-    if base in _PROGRAM_OPERATION_CODES:
-        return "program"
-    return None
+    if base == "bit_corruption_clustered":
+        base = "bit_corruption"
+    name = FAULT_TYPE_CODE_TO_NAME.get(leaf) or FAULT_TYPE_CODE_TO_NAME.get(base, base)
+    return _OPERATION_BY_NAME.get(name)
 
 
 def operation_kind_for_row(row):

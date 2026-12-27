@@ -35,6 +35,13 @@ from boundary_snapshot import (
     write_snapshot as _write_boundary_snapshot_artifact,
 )
 from boundary_reserved import BOUNDARY_RESERVED_VARIABLES
+from fault_types import (
+    FAULT_TYPE_CODE_TO_NAME,
+    FAULT_TYPE_NAME_TO_CODE,
+    _I2C_WIRE_CODE_TO_FAULT_TYPE,
+    _OTP_WIRE_CODE_TO_BLOW_MODE,
+    _OTP_WIRE_CODES,
+)
 from boot_outcomes import boot_outcome_after_stop, count_followup_boot_cycles
 from flash_wear import FAILURE_MODELS, RATED_ENDURANCE, wear_counts, wear_failure
 from boot_outcomes import FAULT_EXCEPTION_NUMBERS, PREVIOUS_IMAGE_EXPLANATION
@@ -1172,10 +1179,10 @@ _DISARM_SENTINEL = 18446744073709551615
 # For flash/NVMC backends: WriteFaultMode 0=power_loss, 1=bit_corruption, etc.
 # For OTP backends: BlowFaultMode 0=partial_program, 1=stuck_bit, 2=read_disturb, 3=overblow.
 # OTP wire codes map to their BlowFaultMode integers directly.
-_WRITE_FAULT_MODE = {
-    'w': 0, 'b': 1, 's': 2, 'r': 3, 'd': 4, 'l': 5, 'g': 6, 'x': 3,
-    'op': 0, 'os': 1, 'od': 2, 'oo': 3, 'on': 4,
-}
+_WRITE_FAULT_MODE = dict(
+    _OTP_WIRE_CODE_TO_BLOW_MODE,
+    w=0, b=1, s=2, r=3, d=4, l=5, g=6, x=3,
+)
 
 def _base_fault_type_code(fault_type):
     raw = str(fault_type or '').strip()
@@ -5017,42 +5024,13 @@ else:
         except Exception as e:
             log('WARNING: failed to parse success_criteria_overrides: {}'.format(e))
 
-# Map single-char fault type codes to full fault type names for override lookup.
-_FAULT_CODE_TO_NAME = {
-    'w': 'power_loss',
-    'w:sp': 'swap_progress',
-    'w:ss': 'security_state_erase',
-    'e': 'interrupted_erase',
-    'a': 'multi_sector_atomicity',
-    'b': 'bit_corruption',
-    's': 'silent_write_failure',
-    'g': 'driver_error',
-    'x': 'rc_injection',
-    'd': 'write_disturb',
-    'l': 'wear_leveling_corruption',
-    'r': 'write_rejection',
-    't': 'reset_at_time',
-    'f': 'read_bit_flip',
-    'k': 'command_drop',
-    'i': 'instruction_skip',
-    'h': 'hook_fault',
-    'cc': 'confirm_cycle',
-    'm': 'metadata_fault',
-    'p2': 'phase2_fault',
-    'pc': 'phase2_fault',
-    'op': 'otp_partial_program',
-    'os': 'otp_stuck_bit',
-    'od': 'otp_read_disturb',
-    'oo': 'otp_overblow',
-    'on': 'otp_blow_nop',
-    'tb': 'timed_bit_corruption',
-    'nv': 'nvs_corruption',
-    'in': 'i2c_nack',
-    'it': 'i2c_timeout',
-    'ib': 'i2c_bit_flip',
-    'ic': 'i2c_truncated',
-    'iw': 'i2c_wrong_address',
-}
+# Report families also serve as success-criteria override keys. They are
+# deliberately absent from the injectable name-to-code table.
+_FAULT_CODE_TO_NAME = dict(
+    FAULT_TYPE_CODE_TO_NAME,
+    h='hook_fault', cc='confirm_cycle', m='metadata_fault',
+    p2='phase2_fault', pc='phase2_fault',
+)
 
 
 def get_effective_criteria(fault_type_code):
@@ -5078,7 +5056,7 @@ def get_effective_criteria(fault_type_code):
     # Resolve code to name.
     fault_name = _FAULT_CODE_TO_NAME.get(str(fault_type_code), str(fault_type_code))
     if str(fault_type_code).startswith('w:ss:'):
-        fault_name = 'security_state_erase'
+        fault_name = _FAULT_CODE_TO_NAME['w:ss']
     overrides = _success_criteria_overrides.get(fault_name)
     if not overrides:
         return global_criteria
@@ -8794,24 +8772,6 @@ def _runtime_slot_geometry():
     return geometry
 
 
-_FAULT_NAME_TO_CODE = {
-    'power_loss': 'w',
-    'interrupted_erase': 'e',
-    'multi_sector_atomicity': 'a',
-    'bit_corruption': 'b',
-    'silent_write_failure': 's',
-    'driver_error': 'g',
-    'rc_injection': 'x',
-    'write_disturb': 'd',
-    'wear_leveling_corruption': 'l',
-    'write_rejection': 'r',
-    'reset_at_time': 't',
-    'read_bit_flip': 'f',
-    'command_drop': 'k',
-    'hook_fault': 'h',
-    'confirm_cycle': 'cc',
-}
-
 _current_boot_role = {
     'phase': 'first_operation',
     'generation': 0,
@@ -8831,46 +8791,31 @@ def _build_boot_role_cut(cut_info, cut_ordinal=1):
         return None
     if not isinstance(cut_info, dict):
         return None
-    name_map = globals().get('_FAULT_NAME_TO_CODE') or _FAULT_NAME_TO_CODE
-    code_map = globals().get('_FAULT_CODE_TO_NAME') or dict(
-        (v, k) for k, v in name_map.items()
-    )
     raw_op = cut_info.get('operation')
     raw_ft = str(cut_info.get('fault_type') or '').strip()
     raw_code = str(cut_info.get('fault_code') or '').strip()
-    if not raw_ft:
-        if raw_code:
-            base_fn = globals().get('_base_fault_type_code')
-            base_c = (
-                base_fn(raw_code)
-                if callable(base_fn)
-                else str(raw_code).split(':', 1)[0]
-            )
-            raw_ft = (
-                code_map.get(raw_code)
-                or code_map.get(base_c)
-                or 'power_loss'
-            )
-        else:
-            raw_ft = 'power_loss'
+    if not raw_ft and not raw_code:
+        raw_ft = 'power_loss'
     if not raw_code:
-        if raw_ft in code_map:
-            raw_code = raw_ft
-            raw_ft = code_map[raw_code]
-        else:
-            raw_code = name_map.get(raw_ft, 'e' if raw_op == 'erase' else 'w')
-    elif raw_ft in code_map:
-        raw_ft = code_map[raw_ft]
+        # Replay and debug can pass a wire code in fault_type, including
+        # parameters such as a clustered corruption seed.
+        raw_code = FAULT_TYPE_NAME_TO_CODE.get(raw_ft, raw_ft)
+    base_c = _base_fault_type_code(raw_code)
+    decoded = _FAULT_CODE_TO_NAME.get(raw_code) or _FAULT_CODE_TO_NAME.get(base_c)
+    if not decoded:
+        raise ValueError("unknown boot role fault type or code {!r}".format(raw_code))
+    if not raw_ft or raw_ft in _FAULT_CODE_TO_NAME:
+        raw_ft = decoded
+    elif raw_ft not in (decoded, raw_code) and raw_ft not in FAULT_TYPE_NAME_TO_CODE:
+        raise ValueError("unknown boot role fault type {!r}".format(raw_ft))
     if not raw_op:
-        base_fn = globals().get('_base_fault_type_code')
-        base_c = base_fn(raw_code) if callable(base_fn) else str(raw_code).split(':', 1)[0]
         if base_c in ('e', 'a'):
             raw_op = 'erase'
         elif base_c == 'k':
             raw_op = 'command'
-        elif base_c in (globals().get('_I2C_WIRE_CODE_TO_FAULT_TYPE') or {}):
+        elif base_c in _I2C_WIRE_CODE_TO_FAULT_TYPE:
             raw_op = 'i2c'
-        elif base_c in (globals().get('_OTP_WIRE_CODES') or ()):
+        elif base_c in _OTP_WIRE_CODES:
             raw_op = 'otp'
         elif base_c == 't':
             raw_op = 'time'
@@ -12055,7 +12000,6 @@ def disarm_erase_fault():
         elif hasattr(b['data'], 'FaultAtPageErase'):
             b['data'].FaultAtPageErase = _DISARM_SENTINEL
 
-_OTP_WIRE_CODES = frozenset(('op', 'os', 'od', 'oo', 'on'))
 
 def arm_otp_fault(absolute_blow_index, blow_fault_mode=0):
     otp_dev = backend.get('otp')
@@ -12957,15 +12901,6 @@ def ensure_i2c_fault_preflight():
         'supported': backend.get('supports_i2c_fault', False),
         'reason': backend.get('i2c_fault_reason', 'no_i2c_fault_peripheral'),
     }
-
-# I2C wire code to I2CFaultProxy FaultType integer mapping.
-_I2C_WIRE_CODE_TO_FAULT_TYPE = {
-    'in': 1,  # NACK
-    'it': 2,  # Timeout
-    'ib': 3,  # BitFlip
-    'ic': 4,  # TruncatedResponse
-    'iw': 5,  # WrongAddress
-}
 
 def prime_bootloader_entry():
     global _recovery_zero_vector_guard
@@ -26285,16 +26220,9 @@ def run_execute_fault(
                     )
                 _set_role_fn = globals().get('_set_boot_role')
                 if callable(_set_role_fn):
-                    _exec_code_map = globals().get('_FAULT_CODE_TO_NAME') or {}
-                    _exec_ft = (
-                        _exec_code_map.get(str(fault_type))
-                        or _exec_code_map.get(fault_base)
-                        or ('interrupted_erase' if is_erase_fault else 'power_loss')
-                    )
                     _exec_cut = {
                         'cut': 1,
                         'fault_at': int(fault_at),
-                        'fault_type': _exec_ft,
                         'fault_code': str(fault_type),
                         'address': int(fault_address),
                     }
@@ -26414,16 +26342,9 @@ def run_execute_fault(
             )
         _set_role_fn = globals().get('_set_boot_role')
         if callable(_set_role_fn):
-            _slow_code_map = globals().get('_FAULT_CODE_TO_NAME') or {}
-            _slow_ft = (
-                _slow_code_map.get(str(fault_type))
-                or _slow_code_map.get(fault_base)
-                or ('interrupted_erase' if is_erase_fault else 'power_loss')
-            )
             _slow_cut = {
                 'cut': 1,
                 'fault_at': int(fault_at),
-                'fault_type': _slow_ft,
                 'fault_code': str(fault_type),
                 'address': int(fault_address),
             }
