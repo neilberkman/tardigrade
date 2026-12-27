@@ -34,6 +34,59 @@ By default, `tardigrade audit` (and `scripts/audit_bootloader.py`) prints `Verdi
 
 See [Exit status](installed-command.md#exit-status) for the full table covering every subcommand and `./demo`.
 
+## Campaign integrity
+
+For a runtime sweep, check the counters in `summary.runtime_sweep` and in
+its `campaign_integrity` object independently. A zero in one column cannot
+cancel a failure in the other.
+
+| Flat counter | Counter under `campaign_integrity` |
+| --- | --- |
+| `incomplete_fault_points` | `incomplete` |
+| `missing_result_points` | `missing_results` |
+| `extra_result_points` | `extra_results` |
+| `protocol_error_points` | `protocol_errors` |
+| `runner_error_points` | `runner_errors` |
+| `malformed_result_points` | `malformed_results` |
+| `malformed_control_points` | `malformed_controls` |
+| `infrastructure_error_points` | `infrastructure_errors` |
+| `control_infrastructure_error_points` | `control_infrastructure_errors` |
+| `timeout_points` | `timeouts` |
+| `control_timeout_points` | `control_timeouts` |
+| `skipped_fault_points` | `skipped_results` |
+| `control_skipped_points` | `control_skipped` |
+| — | `not_injected` |
+| `faulted_control_points` | `faulted_controls` |
+| `oom_kill_points` | `oom_kills` |
+| `point_budget_timeout_points` | — |
+| `terminal_error_unresolved_points` | — |
+
+The same checks apply to counters directly in `summary`, in
+`summary.multi_fault_runtime_sweep`, `summary.combined`,
+`summary.terminal_error_campaign`, `summary.partial_staging` and each entry
+in `summary.per_component`. Check each child in `initial_state_results`
+the same way. Partial staging also has three flat failure counters,
+`infrastructure_error`, `timeout` and `complete_image_failed`.
+
+A missing counter alone does not indicate failure. Each counter present
+must be a non-negative integer. Booleans, strings, floating-point numbers
+and `null` are invalid. Intentional probability skips do not count as
+failures. When present, `campaign_integrity` must be an object. A value
+of `false` in either `campaign_complete` or `campaign_integrity.complete`
+marks the campaign incomplete.
+
+Any nonzero or invalid counter fails the integrity check even when both
+completion flags are true and the verdict is `PASS`.
+
+- The self-test rejects the report.
+- The GitHub Action fails in both default and regression mode.
+- SARIF sets `executionSuccessful` to `false` and retains the findings.
+- The security aggregate names each affected field in
+  `security_aggregate.inconclusive_reasons`. Its status is `FINDINGS` if
+  there are confirmed findings and `INCONCLUSIVE` otherwise. If the report
+  lacks an exact count of issues caused by infrastructure failures, the
+  aggregate discounts the maximum possible overlap.
+
 ## Script notices
 
 An audit that records script notices adds one top-level `notices` object:

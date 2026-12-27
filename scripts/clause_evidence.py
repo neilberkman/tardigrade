@@ -14,6 +14,7 @@ from fault_classification import (
     _effective_boot_result, _effective_boot_signals, is_resilient_rollback,
     result_has_issues, result_is_timeout,
 )
+from report_integrity import report_integrity_reasons
 from report_points import point_cuts, point_status
 from report_security_status import _runtime_incomplete_reasons
 
@@ -132,8 +133,9 @@ def _read_campaign(report, name):
             elif reason:
                 gaps.append(reason)
             else:
-                # Older reports can record a failure only in the summary counters.
-                reasons = _runtime_incomplete_reasons(sweep, name)
+                # A gap applies only to the campaign that recorded it.
+                reasons = report_integrity_reasons({"summary": {name: sweep}})
+                reasons.extend(_runtime_incomplete_reasons(sweep, name))
                 if reasons:
                     gaps.append(reasons[0])
                 elif sweep.get("campaign_complete") is not True or integrity.get("complete") is not True:

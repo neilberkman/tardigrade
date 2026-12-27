@@ -12,6 +12,14 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import action_helpers  # noqa: E402
+import report_formats  # noqa: E402
+from audit_report import compute_verdict  # noqa: E402
+from merge_runtime_sweep_reports import merge_runtime_sweep_payloads  # noqa: E402
+from partial_staging import PartialStagingResult, TruncationPoint, summarize_partial_staging  # noqa: E402
+from profile_loader import ExpectConfig, load_profile, load_profile_raw  # noqa: E402
+from self_test import check_verdict  # noqa: E402
+from trace_utils import summarize_calibration_coverage  # noqa: E402
 from action_helpers import publish_report  # noqa: E402
 from report_security_status import (  # noqa: E402
     attach_security_aggregate,
@@ -1185,6 +1193,126 @@ def test_unavailable_configured_calibration_coverage_remains_inconclusive():
         })
     )
     assert aggregate["status"] == "INCONCLUSIVE"
+
+
+def _merged_report(tmp_path, *, findings=False):
+    saved = json.loads((ROOT / "tests/fixtures/report_formats_mram.json").read_text())
+    if not findings:
+        # Give the injected points the successful observations of the clean control.
+        *cuts, control = saved["runtime_sweep_results"]
+        for cut in cuts:
+            for field in ("boot_outcome", "boot_slot", "fault_class", "signals"):
+                cut[field] = control[field]
+        saved["expect"]["should_find_issues"] = False
+    report = merge_runtime_sweep_payloads([saved])
+    runtime = report["summary"]["runtime_sweep"]
+    profile = load_profile(ROOT / report["profile_path"])
+    trace = tmp_path / "writes.csv"
+    trace.write_text("write_index,flash_offset,value\n1,0,0\n")
+    runtime["calibration_coverage"] = summarize_calibration_coverage(
+        str(trace), None, profile.memory.slots["exec"].base, profile.memory.slots
+    )
+    report["verdict"] = compute_verdict(runtime, ExpectConfig(**report["expect"]))
+    return report
+
+
+def _check_integrity_readers(tmp_path, monkeypatch, report, field, *, findings=False):
+    path = tmp_path / "report.json"
+    profile = ROOT / report["profile_path"]
+    raw = load_profile_raw(profile)
+    raw["expect"] = report["expect"]
+    passed, reason = check_verdict(profile, raw, report, 0)
+    aggregate = build_security_aggregate(report)
+    path.write_text(json.dumps(report))
+    outputs = tmp_path / "outputs"
+    action = ["action_helpers.py", "publish-report", "--report", str(path),
+              "--github-output", str(outputs), "--audit-exit", "0", "--regression-mode"]
+    monkeypatch.setattr(sys, "argv", action)
+    published = action_helpers.main()
+    monkeypatch.setattr(sys, "argv", [
+        "action_helpers.py", "require-conclusive-runtime-report", "--report", str(path)
+    ])
+    conclusive = action_helpers.main()
+    sarif = tmp_path / "report.sarif"
+    assert report_formats.main(["--input", str(path), "--sarif", str(sarif)]) == 0
+    run = json.loads(sarif.read_text())["runs"][0]
+    invocation = run["invocations"][0]
+
+    assert not passed and field in reason
+    status = "FINDINGS" if findings else "INCONCLUSIVE"
+    assert aggregate["status"] == status
+    assert aggregate["inconclusive_reasons"] == [reason]
+    assert published == 1 and conclusive == 2
+    assert f"security_status={status}\n" in outputs.read_text()
+    assert invocation["executionSuccessful"] is False
+    assert reason in [
+        note["message"]["text"] for note in invocation["toolExecutionNotifications"]
+        if note["level"] == "error"
+    ]
+    assert bool(run["results"]) == findings
+
+
+@pytest.mark.parametrize("field", [
+    "incomplete_fault_points", "missing_result_points", "extra_result_points",
+    "protocol_error_points", "runner_error_points", "malformed_result_points",
+    "malformed_control_points", "infrastructure_error_points",
+    "control_infrastructure_error_points", "timeout_points", "control_timeout_points",
+    "skipped_fault_points", "control_skipped_points", "faulted_control_points",
+    "oom_kill_points", "point_budget_timeout_points", "terminal_error_unresolved_points",
+    *("campaign_integrity." + key for key in (
+        "incomplete", "missing_results", "extra_results", "protocol_errors",
+        "runner_errors", "malformed_results", "malformed_controls",
+        "infrastructure_errors", "control_infrastructure_errors", "timeouts",
+        "control_timeouts", "skipped_results", "control_skipped", "not_injected",
+        "faulted_controls", "oom_kills",
+    )),
+])
+def test_readers_reject_each_integrity_counter(tmp_path, monkeypatch, field):
+    report = _merged_report(tmp_path)
+    assert build_security_aggregate(report)["status"] == "CLEAN"
+    section = report["summary"]["runtime_sweep"]
+    if "." in field:
+        parent, field = field.split(".")
+        section = section[parent]
+    assert section[field] == 0
+    section[field] = 1
+    _check_integrity_readers(tmp_path, monkeypatch, report, field)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("timeout_points", False), ("control_timeout_points", None),
+    ("runner_error_points", "invalid"), ("protocol_error_points", -1),
+    ("runner_errors", 0.0), ("missing_results", "0"),
+])
+def test_readers_reject_invalid_integrity_counts(tmp_path, monkeypatch, field, value):
+    report = _merged_report(tmp_path)
+    runtime = report["summary"]["runtime_sweep"]
+    section = runtime if field in runtime else runtime["campaign_integrity"]
+    assert section[field] == 0
+    section[field] = value
+    _check_integrity_readers(tmp_path, monkeypatch, report, field)
+    attach_security_aggregate(report)
+    assert report["security_aggregate"]["status"] == "INCONCLUSIVE"
+
+
+@pytest.mark.parametrize("field", ["infrastructure_error", "timeout", "complete_image_failed"])
+def test_readers_reject_partial_staging_errors(tmp_path, monkeypatch, field):
+    report = _merged_report(tmp_path)
+    partial = summarize_partial_staging([
+        PartialStagingResult(TruncationPoint(0, "empty", ""), "success", "exec", "safe_fallback"),
+        PartialStagingResult(TruncationPoint(1, "full", ""), "success", "exec", "complete_image_ok"),
+    ])
+    report["summary"]["partial_staging"] = partial
+    assert build_security_aggregate(report)["status"] == "CLEAN"
+    partial[field] = 1
+    _check_integrity_readers(tmp_path, monkeypatch, report, field)
+
+
+def test_readers_preserve_findings_with_incomplete_evidence(tmp_path, monkeypatch):
+    report = _merged_report(tmp_path, findings=True)
+    assert build_security_aggregate(report)["inconclusive_reasons"] == []
+    report["summary"]["runtime_sweep"]["campaign_integrity"]["runner_errors"] = 1
+    _check_integrity_readers(tmp_path, monkeypatch, report, "runner_errors", findings=True)
 
 
 def test_confirmed_findings_take_precedence_over_incomplete_campaigns():

@@ -306,6 +306,34 @@ class TestBoundedStateSearchPolicy(unittest.TestCase):
     def test_complete_policy_accepts_classified_findings(self):
         self._check_complete(self._complete_report())
 
+    def test_search_policies_refuse_independent_failure_counts(self):
+        from audit_report import summarize_runtime_sweep
+
+        saved = json.loads((ROOT / "tests/fixtures/report_formats_mram.json").read_text())
+        sweep = summarize_runtime_sweep(saved["runtime_sweep_results"])
+        for policy, report in (
+            ("complete", self._complete_report()),
+            ("complete-first-cuts", _bounded_report()),
+        ):
+            runtime = report["summary"]["runtime_sweep"]
+            field = "point_budget_timeout_points"
+            runtime[field] = sweep[field]
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "report.json"
+                command = [
+                    sys.executable, str(SCRIPTS_DIR / "action_helpers.py"),
+                    "require-bounded-state-search-report", "--report", str(path),
+                    "--policy", policy,
+                    "--max-new-states", str(report["state_search_shard"]["max_new_states"]),
+                ]
+                path.write_text(json.dumps(report))
+                subprocess.run(command, check=True)
+                runtime[field] = 1
+                path.write_text(json.dumps(report))
+                result = subprocess.run(command, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(field, result.stderr)
+
     def test_complete_policy_uses_issue_count_without_known_finding_classes(self):
         report = self._complete_report()
         runtime = report["summary"]["runtime_sweep"]

@@ -26,6 +26,10 @@ regression assertion passes, `security-status` is `FINDINGS`, and the evidence
 has no inconclusive reasons. Do not use regression mode as a release security
 gate.
 
+Both gates check [campaign integrity](report-formats.md#campaign-integrity)
+from the saved evidence. A nonzero or invalid failure count blocks both
+gates even if the audit assertion passed.
+
 Relative ELF, image, platform, setup, and hook paths are resolved from the
 caller's workspace. Set `asset-root` to a workspace subdirectory when those
 assets do not live at the repository root. A custom `renode-url` must be paired

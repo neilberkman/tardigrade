@@ -141,6 +141,23 @@ def test_installed_report_accepts_a_replacement_mapping(tmp_path):
     assert "Annex I" in html.read_text() and "7.2.2.1.1" not in html.read_text()
 
 
+def test_clause_gap_for_a_nested_runner_error_is_limited_to_its_campaign():
+    from clause_evidence import clause_evidence
+    from copy import deepcopy
+
+    report = audit()
+    report["multi_fault_results"] = report["runtime_sweep_results"]
+    secondary = deepcopy(report["summary"]["runtime_sweep"])
+    report["summary"]["multi_fault_runtime_sweep"] = secondary
+    secondary["campaign_integrity"]["runner_errors"] = 1
+    primary, secondary = clause_evidence(report)["clauses"][1]["campaigns"]
+    assert primary["points_evaluated"] == 2
+    assert secondary["points_evaluated"] == 0
+    assert secondary["gaps"] == [
+        "summary.multi_fault_runtime_sweep.campaign_integrity reports runner_errors"
+    ]
+
+
 def test_incomplete_secondary_campaign_never_displaces_primary_observations():
     from clause_evidence import clause_evidence
     report = audit()

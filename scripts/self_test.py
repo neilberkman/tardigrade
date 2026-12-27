@@ -26,6 +26,7 @@ from pathlib import Path
 import datetime as dt
 from typing import Any, Dict, List, Optional, Tuple
 
+from report_integrity import report_integrity_reasons
 from report_formats import add_report_options, child_report_args, collect_child_reports, validate_report_paths
 from profile_loader import load_profile_raw
 from audit_report import (
@@ -108,82 +109,8 @@ def _report_integrity_failure_reason(report: Dict[str, Any]) -> Optional[str]:
                     suffix
                 )
 
-    summary = report.get("summary")
-    if not isinstance(summary, dict):
-        return None
-
-    runtime_sweeps = []
-    runtime = summary.get("runtime_sweep")
-    if isinstance(runtime, dict):
-        runtime_sweeps.append(("runtime sweep", runtime))
-    multi_fault = summary.get("multi_fault_runtime_sweep")
-    if isinstance(multi_fault, dict):
-        runtime_sweeps.append(("multi-fault sweep", multi_fault))
-
-    integrity_count_fields = (
-        "incomplete",
-        "missing_results",
-        "extra_results",
-        "protocol_errors",
-        "runner_errors",
-        "malformed_results",
-        "malformed_controls",
-        "infrastructure_errors",
-        "control_infrastructure_errors",
-        "timeouts",
-        "control_timeouts",
-        "skipped_results",
-        "control_skipped",
-        "not_injected",
-        "faulted_controls",
-    )
-    runtime_failure_counter_fields = (
-        "infrastructure_error_points",
-        "timeout_points",
-        "missing_result_points",
-        "extra_result_points",
-        "protocol_error_points",
-        "runner_error_points",
-        "malformed_result_points",
-        "malformed_control_points",
-        "control_infrastructure_error_points",
-        "control_timeout_points",
-        "control_skipped_points",
-        "faulted_control_points",
-        "skipped_fault_points",
-        "incomplete_fault_points",
-        "terminal_error_unresolved_points",
-    )
-    for label, sweep in runtime_sweeps:
-        if sweep.get("campaign_complete") is False:
-            return "{} campaign is incomplete".format(label.capitalize())
-        for field in runtime_failure_counter_fields:
-            count = sweep.get(field, 0)
-            if (
-                not isinstance(count, int)
-                or isinstance(count, bool)
-                or count < 0
-            ):
-                return "{} has invalid {}".format(label.capitalize(), field)
-            if count > 0:
-                return "{} reports {}".format(label.capitalize(), field)
-        integrity = sweep.get("campaign_integrity")
-        if not isinstance(integrity, dict):
-            continue
-        if integrity.get("complete") is False:
-            return "{} campaign integrity is incomplete".format(label.capitalize())
-        for field in integrity_count_fields:
-            count = integrity.get(field, 0)
-            if (
-                not isinstance(count, int)
-                or isinstance(count, bool)
-                or count < 0
-            ):
-                return "{} campaign integrity has invalid {}".format(label.capitalize(), field)
-            if count > 0:
-                return "{} campaign integrity reports {}".format(label.capitalize(), field)
-
-    return None
+    reasons = report_integrity_reasons(report)
+    return reasons[0] if reasons else None
 
 
 def _ownership_not_assessed(report: Dict[str, Any]) -> bool:

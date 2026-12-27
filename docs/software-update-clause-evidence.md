@@ -6,6 +6,10 @@ The default map refers to UN Regulation No. 156 paragraphs 7.2.2.1.1 (recovery a
 
 ## Reading a clause
 
+The [campaign integrity checks](report-formats.md#campaign-integrity) apply
+to each sweep independently. A failure count in the multi-fault sweep
+leaves the primary sweep's observations available.
+
 Use the profile identifier and campaign name to locate the observations in the source report. Each campaign lists the number of requested and returned fault points, points evaluated **for this clause**, and returned points omitted from that count. Clean controls are excluded. Missing plan counts are null. Multiple criteria can describe one point, so adding criterion counts can double-count it. A point can also inform more than one clause.
 
 * **Point verdicts** count evaluated points with a finding and evaluated observations without a finding. Boot outcomes describe the effective boot cycle. A profile that expects findings can pass its own regression assertion while the mapping still reports those findings.

@@ -55,7 +55,8 @@ def verdict_summary_fields(
     has_warnings = bool(warnings_present) or ("WARNING" in upper)
     has_infra_error = False
     if isinstance(sweep_summary, dict):
-        if int(sweep_summary.get("timeout_points", 0) or 0) > 0:
+        timeouts = sweep_summary.get("timeout_points", 0)
+        if type(timeouts) is int and timeouts > 0:
             has_warnings = True
         rf = sweep_summary.get("read_fault")
         if isinstance(rf, dict) and rf.get("warning"):
@@ -69,7 +70,8 @@ def verdict_summary_fields(
             "runner_error_points",
             "protocol_error_points",
         ):
-            if int(sweep_summary.get(key, 0) or 0) > 0:
+            count = sweep_summary.get(key, 0)
+            if type(count) is int and count > 0:
                 has_infra_error = True
 
     if is_pass_verdict(text):

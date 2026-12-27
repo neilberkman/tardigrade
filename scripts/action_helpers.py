@@ -25,12 +25,12 @@ from verdicts import (
     classify_failed_verdict_causes,
     is_pass_verdict,
 )
+from report_integrity import report_integrity_reasons
 from report_security_status import (
     build_security_aggregate,
     validate_security_aggregate,
 )
 from audit_report import (
-    RUNTIME_INTEGRITY_COUNT_FIELDS,
     _require_zero,
     _required_int,
     _required_object,
@@ -512,16 +512,9 @@ def require_conclusive_runtime_report(report_path: Path) -> None:
     integrity = runtime.get("campaign_integrity")
     if not isinstance(integrity, dict) or integrity.get("complete") is not True:
         raise ValueError("runtime campaign_integrity.complete must be true")
-    for field in RUNTIME_INTEGRITY_COUNT_FIELDS:
-        count = integrity.get(field, 0)
-        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
-            raise ValueError("runtime campaign_integrity.{} is invalid".format(field))
-        if count:
-            raise ValueError(
-                "runtime campaign_integrity.{} must be zero, got {}".format(
-                    field, count
-                )
-            )
+    reasons = report_integrity_reasons(payload)
+    if reasons:
+        raise ValueError("; ".join(reasons))
 
 
 def require_no_skipped_tests(junit_path: Path) -> int:
@@ -635,6 +628,9 @@ def require_bounded_state_search_report(
         )
         if reason is not None:
             raise ValueError(reason)
+        reasons = report_integrity_reasons(payload)
+        if reasons:
+            raise ValueError("; ".join(reasons))
         return
     summary = _required_object(payload, "summary", "report")
     # The verdict rests on the new-state bound, with or without findings.
