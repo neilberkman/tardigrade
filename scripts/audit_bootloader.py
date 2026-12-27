@@ -126,8 +126,8 @@ from state_fuzz import (
 )
 from fuzz_corpus import convert_corpus
 from renode_runner import (
-    BUNDLED_ROBOT_SUITE,
     DEFAULT_ROBOT_SUITE,
+    PERIPHERAL_CACHE_DISABLE_ENV,
     PERIPHERAL_COMPILE_ROBOT_VARS,
     attach_peripheral_compile_vars,
     calibrate_flash_timing,
@@ -141,6 +141,8 @@ from renode_runner import (
     run_single_point,
     set_debug_diagnostics,
 )
+from calibration_inputs import calibration_dependencies
+from peripheral_sources import UnresolvedInclude
 from calibration_cache import (
     compute_cache_key,
     get_local_calibration_hmac_key,
@@ -1997,10 +1999,11 @@ def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
             default="",
             metavar="PATH",
             help=(
-                "Path to a calibration cache JSON file. If the file exists and "
-                "the cache key matches, calibration is loaded from it instead of "
-                "running Renode. After a fresh calibration the result is saved "
-                "to this path for future reuse."
+                "Reuse a matching calibration cache JSON file or save a fresh "
+                "calibration. The key covers platform descriptions reached through "
+                "using and script includes. The runner identity covers installed "
+                "files. If the audit cannot determine an input path, it skips "
+                "caching or refuses a pinned cache."
             ),
         )
     )
@@ -2982,8 +2985,6 @@ def _compute_calibration_cache_key(
     robot_suite: str = "",
     robot_vars: Optional[List[str]] = None,
     renode_remote_server_dir: str = "",
-    *,
-    legacy: bool = False,
 ) -> str:
     """Compute a cache key for calibration based on calibration-affecting inputs."""
     has_update_sequence = bool(getattr(profile, "update_sequence", None))
@@ -2994,60 +2995,114 @@ def _compute_calibration_cache_key(
             upper = key.strip().upper()
             if upper in _FAULT_PHASE_ONLY_CALIBRATION_ROBOT_VARS:
                 continue
+            if upper == "UPDATE_SEQUENCE_FILE" and _val:
+                # Hash the calibration inputs in the manifest below.
+                continue
             if upper == "PHASE1_TIME_SLICE" and not has_update_sequence:
                 continue
         calibration_robot_vars.append(value)
 
     resolved_images = _resolved_image_files(profile, repo_root)
+
+    # The audit has already attached these paths. Direct callers can omit
+    # them, in which case use the same resolver without creating a cache.
+    variables = dict(v.split(":", 1) for v in robot_vars or [] if ":" in v)
+    if "PERIPHERAL_SOURCES" not in variables:
+        effective = attach_peripheral_compile_vars(
+            robot_vars or [], profile, repo_root, None,
+            env={**os.environ, PERIPHERAL_CACHE_DISABLE_ENV: "1"},
+        )
+        variables = dict(v.split(":", 1) for v in effective if ":" in v)
+    variables.setdefault("BOOTLOADER_ELF", profile.resolve_path(repo_root, profile.bootloader_elf))
+    platform = repo_root / (
+        variables.get("PLATFORM_REPL") or profile.resolve_path(repo_root, profile.platform)
+    )
+    suite = (repo_root / robot_suite).resolve() if robot_suite else None
+    # The runtime suite sets ROOT to its parent checkout. A standalone
+    # suite can use the installed runtime or supply its own ROOT.
+    runtime_root = suite.parent.parent if suite else REPO_ROOT
+    if not (runtime_root / "scripts").is_dir():
+        runtime_root = REPO_ROOT
+    if variables.get("ROOT"):
+        runtime_root = (repo_root / variables["ROOT"]).resolve()
     setup_files: Dict[str, str] = {}
     hook_files: Dict[str, str] = {}
-    if profile.setup_script:
-        setup_files["profile"] = profile.resolve_path(repo_root, profile.setup_script)
+    if variables.get("SETUP_SCRIPT") or profile.setup_script:
+        setup_files["profile"] = str(repo_root / (
+            variables.get("SETUP_SCRIPT") or profile.resolve_path(repo_root, profile.setup_script)
+        ))
+    clean_cycles = []
     for index, phase in enumerate(profile.update_sequence):
         if phase.setup_script:
-            setup_files["phase{}".format(index)] = profile.resolve_path(
-                repo_root, phase.setup_script
-            )
-        if phase.boot_cycle_hook and not getattr(phase, "fault_injection", False):
-            candidate = profile.resolve_path(repo_root, phase.boot_cycle_hook)
-            if os.path.isfile(candidate):
-                hook_files["phase{}".format(index)] = candidate
+            setup_files[f"phase{index}"] = profile.resolve_path(repo_root, phase.setup_script)
+        if not phase.fault_injection:
+            clean_cycles.append(phase.boot_cycles)
+            if phase.boot_cycle_hook:
+                hook_files[f"phase{index}"] = profile.resolve_path(repo_root, phase.boot_cycle_hook)
 
-    platform_files = {
-        "platform": profile.resolve_path(repo_root, profile.platform),
-        "runtime_fault_sweep": str(
-            (REPO_ROOT / "scripts" / "run_runtime_fault_sweep.py").resolve()
-        ),
-    }
-    platform_files.update(
-        _calibration_runtime_helper_files(REPO_ROOT / "scripts")
-    )
-    # Platform descriptions and setup scripts can include other repo-native
-    # files.  Hash the full public platform/RESC surface conservatively so an
-    # indirect include can never leave a stale trace cache valid.
-    for pattern in ("platforms/**/*.repl", "scripts/**/*.resc"):
-        for candidate in sorted(repo_root.glob(pattern)):
-            if candidate.is_file():
-                platform_files["repo:{}".format(candidate.relative_to(repo_root))] = str(
-                    candidate.resolve()
-                )
-    if robot_suite:
-        robot_suite_path = repo_root / robot_suite
-        if not legacy or robot_suite_path.is_file():
-            platform_files["robot_suite"] = str(robot_suite_path)
-    for peripheral_path in sorted((REPO_ROOT / "peripherals").glob("*.cs")):
-        platform_files["builtin:{}".format(peripheral_path.name)] = str(
-            peripheral_path.resolve()
-        )
+    platform_files: Dict[str, str] = {}
+    scripts = [Path(p) for p in (*setup_files.values(), *hook_files.values())]
+    manifest = None
+    if variables.get("UPDATE_SEQUENCE_FILE"):
+        # A Robot override can supply a different manifest from the profile.
+        manifest = json.loads((repo_root / variables["UPDATE_SEQUENCE_FILE"]).read_bytes())
+        clean_cycles = []
+        for index, phase in enumerate(manifest["phases"]):
+            if phase.get("fault_injection"):
+                # The baseline stops before this phase's follow-up boots.
+                # Exclude the hook from both traversal and manifest hashing.
+                phase.pop("boot_cycle_hook", None)
+            else:
+                clean_cycles.append(int(phase.get("boot_cycles", 1)))
+            for field in ("setup_script", "boot_cycle_hook"):
+                if phase.get(field):
+                    scripts.append(repo_root / phase[field])
+            for field in ("images", "start_images"):
+                for slot, path in phase.get(field, {}).items():
+                    resolved_images[f"manifest:{index}:{field}:{slot}"] = str(repo_root / path)
+
+    # Only clean update phases collect semantic state during calibration.
+    if clean_cycles:
+        probe = variables.get("STATE_PROBE")
+        if probe is None and profile.state_probe:
+            probe = profile.resolve_path(repo_root, profile.state_probe.script)
+        if probe:
+            scripts.append(repo_root / probe)
+        if max(clean_cycles) > 1:
+            scripts.append(runtime_root / "scripts/boot_cycle_analysis.py")
+
+    # The suite loads the sweep through a monitor script. Persistent sessions
+    # also read its defaults from the profile repository when available.
+    scripts_dir = runtime_root / "scripts"
+    if not (scripts_dir / "run_runtime_fault_sweep.py").is_file():
+        scripts_dir = REPO_ROOT / "scripts"
+    platform_files["runtime_fault_sweep"] = str(scripts_dir / "run_runtime_fault_sweep.py")
+    platform_files.update(_calibration_runtime_helper_files(scripts_dir))
+    for path in (
+        runtime_root / "scripts/load_peripherals.py",
+        runtime_root / "scripts/run_runtime_fault_sweep.resc",
+        repo_root / "scripts/run_runtime_fault_sweep.resc",
+    ):
+        if path.is_file():
+            scripts.append(path)
+    for index, path in enumerate(calibration_dependencies(
+        repo_root, runtime_root, platform, scripts, suite, variables,
+    )):
+        platform_files[f"dependency:{index}"] = str(path)
+
+    for peripheral_path in sorted((runtime_root / "peripherals").glob("*.cs")):
+        platform_files[f"builtin:{peripheral_path.name}"] = str(peripheral_path.resolve())
     for index, peripheral in enumerate(profile.extra_peripherals):
-        candidate = profile.resolve_path(repo_root, peripheral)
-        if os.path.isfile(candidate):
-            platform_files["peripheral{}".format(index)] = candidate
+        platform_files[f"peripheral{index}"] = profile.resolve_path(repo_root, peripheral)
+    for key in ("PERIPHERAL_SOURCES", "EXTRA_PERIPHERALS"):
+        for index, value in enumerate(variables.get(key, "").split(",")):
+            if value.strip():
+                platform_files[f"{key}:{index}"] = str((repo_root / value.strip()).resolve())
 
     renode_identity = _renode_cache_identity(
         renode_test,
         renode_remote_server_dir=renode_remote_server_dir,
-        checkout_root=None if legacy else repo_root,
+        checkout_root=repo_root,
     )
     trace_requirements = _calibration_trace_requirements(profile, robot_vars)
     return compute_cache_key(
@@ -3066,9 +3121,6 @@ def _compute_calibration_cache_key(
         image_load_addresses=profile.effective_image_load_addresses(),
         tool_versions={"renode": renode_identity},
         runtime_config={
-            # Preserve the bundled suite's old identifier. The digest above
-            # distinguishes suites without including their filenames.
-            "robot_suite": robot_suite if legacy or not robot_suite else BUNDLED_ROBOT_SUITE,
             "fault_sweep": _calibration_fault_sweep_material(profile),
             "calibration_trace_requirements": trace_requirements,
             # Keep the activation boundary explicit in the cache material even
@@ -3084,6 +3136,7 @@ def _compute_calibration_cache_key(
             "bootloader_region": profile.bootloader_region,
             "update_trigger": profile.update_trigger,
             "update_sequence": _calibration_update_sequence_material(profile),
+            "update_sequence_manifest": _cache_manifest_material(manifest, repo_root),
             "extra_peripherals": profile.extra_peripherals,
             "nvm_controller": profile.nvm_controller,
             "otp_peripheral": profile.otp_peripheral,
@@ -3107,7 +3160,7 @@ def _compute_calibration_cache_key(
             ],
             "effective_calibration_robot_vars": _cache_robot_var_material(
                 calibration_robot_vars,
-                checkout_root=None if legacy else repo_root,
+                checkout_root=repo_root,
             ),
         },
     )
@@ -3565,18 +3618,15 @@ def _uses_calibration_cache(args, profile, eval_mode):
 def _load_calibration_cache(args, profile, repo_root, renode_test, robot_vars, work_dir):
     suite = args.robot_suite or DEFAULT_ROBOT_SUITE
     variables = _without_hash_bypass(robot_vars)
-    key = _compute_calibration_cache_key(
-        profile, repo_root, renode_test, suite, variables, args.renode_remote_server_dir,
-    )
-    legacy_suite = args.robot_suite or BUNDLED_ROBOT_SUITE
-    legacy_key = None
-    # Old CLI keys also included generated absolute Robot variables. Accept
-    # that fingerprint when the exact legacy inputs are still available.
-    if Path(args.reuse_calibration).is_file() and (repo_root / legacy_suite).is_file():
-        legacy_key = _compute_calibration_cache_key(
-            profile, repo_root, renode_test, legacy_suite, variables,
-            args.renode_remote_server_dir, legacy=True,
+    try:
+        key = _compute_calibration_cache_key(
+            profile, repo_root, renode_test, suite, variables, args.renode_remote_server_dir,
         )
+    except UnresolvedInclude as exc:
+        if args.reuse_calibration_sha256:
+            raise ValueError(f"--reuse-calibration-sha256 requires a complete cache key: {exc}") from exc
+        print(f"Skipping calibration cache: {exc}", file=sys.stderr)
+        return None, None
     local_hmac_key = (
         None
         if args.reuse_calibration_sha256
@@ -3586,7 +3636,6 @@ def _load_calibration_cache(args, profile, repo_root, renode_test, robot_vars, w
         args.reuse_calibration, key, work_dir,
         expected_sha256=args.reuse_calibration_sha256 or None,
         allow_unsigned=args.trust_unsigned_calibration_cache,
-        legacy_cache_key=legacy_key,
         hmac_key=local_hmac_key,
         recalibrate_on_unauthenticated=bool(
             getattr(args, "recalibrate_on_unauthenticated_cache", False)
@@ -6025,7 +6074,7 @@ def _main_single(
                             ),
                             file=sys.stderr,
                         )
-                    if _cal_cache_path and cal is not None:
+                    if _cal_cache_key and cal is not None:
                         save_calibration(
                             _cal_cache_path,
                             cal,
@@ -6156,7 +6205,7 @@ def _main_single(
                             ),
                             file=sys.stderr,
                         )
-                    if _cal_cache_path and cal is not None:
+                    if _cal_cache_key and cal is not None:
                         save_calibration(
                             _cal_cache_path,
                             cal,

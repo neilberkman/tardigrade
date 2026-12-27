@@ -150,6 +150,8 @@ def test_calibration_cache_key_changes_when_runtime_helper_changes(
     # Copy run_runtime_fault_sweep.py plus direct & transitive helpers.
     for helper in (
         "run_runtime_fault_sweep.py",
+        "run_runtime_fault_sweep.resc",
+        "load_peripherals.py",
         "stimulus.py",
         "boot_outcomes.py",
         "recovery_search.py",

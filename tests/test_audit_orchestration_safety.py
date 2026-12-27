@@ -924,27 +924,23 @@ def test_calibration_key_uses_suite_contents_and_survives_checkout_move(tmp_path
         for directory in ("scripts", "tests"):
             (checkout / directory).mkdir(parents=True)
         shutil.copyfile(ROOT / relative_suite, checkout / relative_suite)
-        shutil.copyfile(ROOT / "scripts/run_runtime_fault_sweep.py",
-                        checkout / "scripts/run_runtime_fault_sweep.py")
+        for name in ("run_runtime_fault_sweep.py", "run_runtime_fault_sweep.resc", "load_peripherals.py"):
+            shutil.copyfile(ROOT / "scripts" / name, checkout / "scripts" / name)
         shutil.copytree(ROOT / profile_path.parent, checkout / profile_path.parent)
         shutil.copytree(ROOT / "platforms", checkout / "platforms")
 
-    def key(checkout, suite, with_runtime_vars=False, **kwargs):
+    def key(checkout, suite, with_runtime_vars=False):
         monkeypatch.setattr("audit_bootloader.REPO_ROOT", checkout)
         profile = load_profile(checkout / profile_path)
         return _compute_calibration_cache_key(
             profile, checkout, robot_suite=str(suite),
             robot_vars=profile.robot_vars(checkout) if with_runtime_vars else None,
-            **kwargs,
         )
 
     first, second = checkouts
     first_suite = first / relative_suite
     second_suite = second / relative_suite
-    # The old bundled identifier, with the same bytes and no path-valued
-    # overrides, still produces the same digest.
     assert key(first, first_suite) == key(first, relative_suite)
-    assert key(first, first_suite) == key(first, relative_suite, legacy=True)
     assert key(first, first_suite, True) == key(second, second_suite, True)
     moved_suite = tmp_path / "renamed.robot"
     shutil.copyfile(second_suite, moved_suite)
@@ -1112,6 +1108,554 @@ def test_calibration_key_hashes_transitive_platform_surface(tmp_path) -> None:
     included.write_text("second revision\n", encoding="utf-8")
     second = _compute_calibration_cache_key(profile, tmp_path)
     assert first != second
+
+
+@pytest.fixture
+def cache_profile(tmp_path):
+    example = Path("examples/phase2_mram_parity")
+    shutil.copytree(ROOT / example, tmp_path / example)
+    (tmp_path / "platforms").mkdir()
+    board = Path("platforms/cortex_m0_mram.repl")
+    shutil.copyfile(ROOT / board, tmp_path / board)
+    return load_profile(tmp_path / example / "profile_followup.yaml", repo_root=tmp_path)
+
+
+def _check_file_digest(profile, root, target, *, included=True, **kwargs):
+    def key():
+        return _compute_calibration_cache_key(profile, root, **kwargs)
+
+    original = target.read_bytes()
+    first = key()
+    target.write_bytes(original + b"\n")
+    changed = key()
+    target.write_bytes(original)
+    assert (changed != first) == included
+    assert key() == first
+
+
+@pytest.mark.parametrize("nested,cycle", [(False, False), (True, False), (True, True)])
+def test_calibration_key_follows_external_descriptions(tmp_path, cache_profile, nested, cycle):
+    main = Path(cache_profile.resolve_path(tmp_path, cache_profile.platform))
+    external = tmp_path / "boards"
+    external.mkdir()
+    leaf = external / "board.repl"
+    main.write_text('using "../boards/board.repl"\n')
+    if nested:
+        leaf.write_text('using"memory.repl"\n')
+        leaf = external / "memory.repl"
+    leaf.write_text('using "board.repl"\n' if cycle else '// memory\n')
+    _check_file_digest(cache_profile, tmp_path, leaf)
+
+
+@pytest.mark.parametrize("relative", ["platforms/unrelated.repl", "scripts/unrelated.resc"])
+def test_calibration_key_ignores_unrelated_files(tmp_path, cache_profile, relative):
+    before = _compute_calibration_cache_key(cache_profile, tmp_path)
+    path = tmp_path / relative
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("unused\n")
+    assert _compute_calibration_cache_key(cache_profile, tmp_path) == before
+
+
+@pytest.mark.parametrize("name", ["hook.py", "state_probe.py"])
+def test_calibration_key_ignores_fault_only_scripts(tmp_path, cache_profile, name):
+    _check_file_digest(
+        cache_profile, tmp_path, tmp_path / "examples/phase2_mram_parity" / name,
+        robot_vars=cache_profile.robot_vars(tmp_path, materialize=False), included=False,
+    )
+
+
+@pytest.mark.parametrize("source", ["setup", "hook", "probe"])
+def test_calibration_key_follows_local_imports(tmp_path, cache_profile, source):
+    script = tmp_path / "script.py"
+    script.write_text("from helpers import initialize\n")
+    (tmp_path / "helpers.py").write_text("import constants\n")
+    target = tmp_path / "constants.py"
+    target.write_text("VALUE = 1\n")
+    if source == "setup":
+        cache_profile.setup_script = str(script)
+    elif source == "hook":
+        cache_profile.fault_sweep.boot_cycle_hook = str(script)
+    else:
+        cache_profile.state_probe.script = str(script)
+    _check_file_digest(cache_profile, tmp_path, target, included=source == "setup")
+
+
+def test_calibration_key_follows_literal_import_module(tmp_path, cache_profile):
+    setup = tmp_path / "setup.py"
+    setup.write_text("from importlib import import_module\nimport_module('board_helpers')\n")
+    cache_profile.setup_script = str(setup)
+    target = tmp_path / "board_helpers.py"
+    target.write_text("VALUE = 1\n")
+    _check_file_digest(cache_profile, tmp_path, target)
+
+
+@pytest.mark.parametrize("source", ["setup", "hook", "platform", "suite"])
+def test_calibration_key_follows_monitor_includes(tmp_path, cache_profile, source):
+    script = tmp_path / "start.resc"
+    script.write_text('include @' + str(tmp_path / "load.resc") + '\n')
+    (tmp_path / "load.resc").write_text(
+        'machine LoadPlatformDescription "' + str(tmp_path / "device.repl") + '"\n'
+    )
+    (tmp_path / "device.repl").write_text('using "memory.repl"\n')
+    leaf = tmp_path / "memory.repl"
+    leaf.write_text("// memory\n")
+    suite = ""
+    if source == "setup":
+        cache_profile.setup_script = str(script)
+    elif source == "hook":
+        cache_profile.fault_sweep.boot_cycle_hook = str(script)
+    elif source == "platform":
+        Path(cache_profile.resolve_path(tmp_path, cache_profile.platform)).write_text(
+            'sysbus:\n    init:\n        include @' + str(script) + '\n'
+        )
+    else:
+        suite = tmp_path / "run.robot"
+        suite.write_text("*** Test Cases ***\nLoad\n    Execute Script    ${CURDIR}/start.resc\n")
+    _check_file_digest(
+        cache_profile, tmp_path, leaf, robot_suite=str(suite), included=source != "hook",
+    )
+
+
+@pytest.mark.parametrize("command", ["i", "sysbus LoadBinary", "sysbus LoadELF"])
+def test_calibration_key_covers_monitor_file_arguments(tmp_path, cache_profile, command):
+    target = tmp_path / ("seed.resc" if command == "i" else "data.bin")
+    target.write_bytes(b"")
+    script = tmp_path / "setup.resc"
+    script.write_text(f"{command} @{target}" + (" 0x20000000" if command.endswith("Binary") else "") + "\n")
+    cache_profile.setup_script = str(script)
+    _check_file_digest(cache_profile, tmp_path, target)
+
+
+def test_calibration_key_covers_platform_compiled_source(tmp_path, cache_profile):
+    main = Path(cache_profile.resolve_path(tmp_path, cache_profile.platform))
+    main.write_text("sysbus:\n    preinit add:\n        include @../model.cs\n")
+    source = tmp_path / "model.cs"
+    source.write_text("class Model {}\n")
+    _check_file_digest(cache_profile, tmp_path, source)
+
+
+def test_calibration_key_covers_platform_svd(tmp_path, cache_profile):
+    main = Path(cache_profile.resolve_path(tmp_path, cache_profile.platform))
+    main.write_text("sysbus:\n    init:\n        ApplySVD @../registers.svd\n")
+    source = tmp_path / "registers.svd"
+    source.write_text("<device/>\n")
+    _check_file_digest(cache_profile, tmp_path, source)
+
+
+def test_calibration_key_covers_resolved_local_peripheral(tmp_path, cache_profile):
+    from renode_runner import attach_peripheral_compile_vars
+
+    local = tmp_path / "peripherals"
+    local.mkdir()
+    source = local / "PowerResetDomain.cs"
+    shutil.copyfile(ROOT / "peripherals" / source.name, source)
+    variables = attach_peripheral_compile_vars(
+        cache_profile.robot_vars(tmp_path, materialize=False), cache_profile, tmp_path,
+        tmp_path, env={"TARDIGRADE_DISABLE_PERIPHERAL_CACHE": "1"},
+    )
+    assert str(source) in dict(v.split(":", 1) for v in variables)["PERIPHERAL_SOURCES"].split(",")
+    _check_file_digest(cache_profile, tmp_path, source, robot_vars=variables)
+
+
+@pytest.mark.parametrize("variable", ["PLATFORM_REPL", "SETUP_SCRIPT"])
+def test_calibration_key_follows_robot_file_overrides(tmp_path, cache_profile, variable):
+    leaf = tmp_path / "child.repl"
+    leaf.write_text("// child\n")
+    override = tmp_path / ("board.repl" if variable == "PLATFORM_REPL" else "setup.resc")
+    override.write_text('using "child.repl"\n' if variable == "PLATFORM_REPL"
+                        else f"machine LoadPlatformDescription @{leaf}\n")
+    _check_file_digest(cache_profile, tmp_path, leaf, robot_vars=[f"{variable}:{override}"])
+
+
+def _update_profile(cache_profile, tmp_path, *, clean_cycles=2, phase=0, **fields):
+    profile_path = Path(cache_profile.profile_path)
+    raw = yaml.safe_load(profile_path.read_text())
+    sweep = raw["fault_sweep"]
+    del sweep["phase2_fault"], sweep["boot_cycle_hook"]
+    raw["update_sequence"] = [
+        dict(name=name, images={"staging": raw["images"]["exec"]},
+             fault_injection=fault, boot_cycles=2)
+        for name, fault in (("prepare", False), ("upgrade", True))
+    ]
+    raw["update_sequence"][0]["success_criteria"] = {
+        "vtor_in_slot": "exec", "image_hash": True, "expected_image": "staging",
+    }
+    raw["update_sequence"][0]["boot_cycles"] = clean_cycles
+    raw["update_sequence"][phase].update(fields)
+    profile_path.write_text(yaml.safe_dump(raw))
+    return load_profile(profile_path, repo_root=tmp_path)
+
+
+@pytest.mark.parametrize("phase,field", [
+    (0, "setup_script"), (0, "boot_cycle_hook"),
+    (1, "setup_script"), (1, "boot_cycle_hook"),
+])
+def test_calibration_key_follows_phase_scripts(tmp_path, cache_profile, phase, field):
+    source = tmp_path / "phase.resc"
+    child = tmp_path / "child.resc"
+    source.write_text(f"include @{child}\n")
+    child.write_text("# child\n")
+    profile = _update_profile(cache_profile, tmp_path, phase=phase, **{field: str(source)})
+    included = phase == 0 or field == "setup_script"
+    _check_file_digest(profile, tmp_path, child, included=included)
+    manifest = Path(profile.generate_update_sequence_file(tmp_path))
+    try:
+        variables = [f"UPDATE_SEQUENCE_FILE:{manifest}"]
+        for target in (source, child):
+            _check_file_digest(
+                profile, tmp_path, target, robot_vars=variables, included=included,
+            )
+        # A Robot override can introduce a sequence absent from the profile.
+        _check_file_digest(
+            cache_profile, tmp_path, child, robot_vars=variables, included=included,
+        )
+    finally:
+        manifest.unlink()
+
+
+def test_calibration_key_covers_clean_phase_probe_and_imports(tmp_path, cache_profile):
+    profile = _update_profile(cache_profile, tmp_path, clean_cycles=1)
+    probe = Path(profile.resolve_path(tmp_path, profile.state_probe.script))
+    probe.write_text("import probe_helpers\n" + probe.read_text())
+    helper = probe.with_name("probe_helpers.py")
+    helper.write_text("VALUE = 1\n")
+    for target in (probe, helper):
+        _check_file_digest(profile, tmp_path, target)
+
+
+@pytest.mark.parametrize("cycles", [1, 2])
+def test_calibration_key_covers_clean_followup_analysis(tmp_path, cache_profile, cycles):
+    profile = _update_profile(cache_profile, tmp_path, clean_cycles=cycles)
+    target = tmp_path / "scripts/boot_cycle_analysis.py"
+    target.parent.mkdir()
+    shutil.copyfile(ROOT / "scripts/boot_cycle_analysis.py", target)
+    _check_file_digest(
+        profile, tmp_path, target, robot_vars=[f"ROOT:{tmp_path}"], included=cycles > 1,
+    )
+
+
+@pytest.mark.parametrize("suffix", [".py", ".resc"])
+def test_calibration_key_follows_python_file_loads(tmp_path, cache_profile, suffix):
+    target = tmp_path / "seed.bin"
+    target.write_bytes(b"seed")
+    script = tmp_path / ("setup" + suffix)
+    if suffix == ".py":
+        script.write_text(f"data = open({str(target)!r}, 'rb').read()\n")
+    else:
+        script.write_text('python """\nbus.LoadBinary(repo_root + "/seed.bin", 0x20000000)\n"""\n')
+    cache_profile.setup_script = str(script)
+    _check_file_digest(cache_profile, tmp_path, target, robot_vars=[f"ROOT:{tmp_path}"])
+
+
+@pytest.mark.parametrize("name,included", [
+    ("PHASE2_STATE_SEARCH", False), ("RECOVERY_COVERAGE", False),
+    ("STATE_PROBE_CONFIG", False), ("TORN_WORD_POINT_MODES", False),
+    ("SETUP_ARGS", True), ("STIMULUS_FRAMES", True),
+])
+def test_calibration_key_covers_only_boot_payload_files(tmp_path, cache_profile, name, included):
+    import base64
+    from profile_loader import _parse_stimulus_frames
+    from renode_runner import LARGE_RUNTIME_PAYLOAD_THRESHOLD, externalize_large_runtime_payloads
+    from sweep import _planned_torn_word_point_modes, _torn_word_point_modes_robot_var
+
+    if name == "TORN_WORD_POINT_MODES":
+        modes = _planned_torn_word_point_modes([1], ["power_loss"], ["uncorrectable"])
+        inline = _torn_word_point_modes_robot_var(modes)
+    else:
+        profile = cache_profile
+        if name == "STATE_PROBE_CONFIG":
+            profile.state_probe.config = {"slot": "exec"}
+        elif name == "SETUP_ARGS":
+            profile.setup_args = {"slot": "exec"}
+        elif name == "STIMULUS_FRAMES":
+            profile.stimulus_frames = _parse_stimulus_frames(
+                {"peripheral": "uart", "frames": [[1]]}, "stimulus_frames",
+            )
+        else:
+            profile = load_profile(ROOT / "examples/recovery_coverage_parity/profile.yaml")
+        inline = next(v for v in profile.robot_vars(ROOT, materialize=False)
+                      if v.startswith(name + "_B64:"))
+    prefix, encoded = inline.split(":", 1)
+    data = base64.b64decode(encoded) + b" " * LARGE_RUNTIME_PAYLOAD_THRESHOLD
+    variables = externalize_large_runtime_payloads(
+        [prefix + ":" + base64.b64encode(data).decode()], tmp_path,
+    )
+    target = Path(dict(v.split(":", 1) for v in variables)[name + "_FILE"])
+    _check_file_digest(cache_profile, tmp_path, target, robot_vars=variables, included=included)
+    if not included:
+        assert _compute_calibration_cache_key(
+            cache_profile, tmp_path, robot_vars=variables,
+        ) == _compute_calibration_cache_key(cache_profile, tmp_path, robot_vars=[inline])
+
+
+def test_calibration_key_ignores_success_criteria_overrides_file(tmp_path, cache_profile):
+    import base64
+
+    example = ROOT / "profiles/esp_idf_ota_upgrade_copy_guard.yaml"
+    cache_profile.success_criteria_overrides = yaml.safe_load(example.read_text())[
+        "success_criteria_overrides"
+    ]
+    encoded = next(v.split(":", 1)[1] for v in cache_profile.robot_vars(tmp_path, materialize=False)
+                   if v.startswith("SUCCESS_CRITERIA_OVERRIDES:"))
+    target = tmp_path / "overrides.json"
+    target.write_bytes(base64.b64decode(encoded + "=" * (-len(encoded) % 4)))
+    _check_file_digest(
+        cache_profile, tmp_path, target, included=False,
+        robot_vars=[f"SUCCESS_CRITERIA_OVERRIDES_FILE:{target}"],
+    )
+
+
+def test_calibration_key_ignores_resume_checkpoint(tmp_path):
+    import json
+    from recovery_search import RecoveryStateExplorer
+    from recovery_state import PersistentState, merge_operation_traces
+    from trace_utils import load_clean_write_trace
+
+    profile = load_profile(ROOT / "examples/phase2_mram_parity/profile_state_search.yaml")
+    trace = tmp_path / "writes.csv"
+    trace.write_text("write_index,flash_offset,value,width,pc\n1,256,6075997274826165297,8,0x10000044\n")
+    search = RecoveryStateExplorer(
+        PersistentState.from_bytes(b"\xff" * 4096),
+        merge_operation_traces(load_clean_write_trace(str(trace)), []),
+        first_cuts=(0,), max_cuts=2, max_new_states=1, max_wall_time_s=120,
+        clock=lambda: 0, boot_state=None,
+    )
+    checkpoint = search.checkpoint({}, elapsed_s=0)
+    assert checkpoint is not None
+    target = tmp_path / "resume.json"
+    target.write_text(json.dumps(checkpoint))
+    variables = [f"STATE_SEARCH_RESUME:{target}"]
+    _check_file_digest(profile, ROOT, target, robot_vars=variables, included=False)
+    other = tmp_path / "next.json"
+    other.write_text(json.dumps(search.checkpoint({}, elapsed_s=1)))
+    assert _compute_calibration_cache_key(
+        profile, ROOT, robot_vars=variables,
+    ) == _compute_calibration_cache_key(profile, ROOT, robot_vars=[f"STATE_SEARCH_RESUME:{other}"])
+
+
+def test_calibration_key_ignores_corpus_file(tmp_path):
+    from audit_bootloader import _chain_corpus_context
+    from chain_corpus import seed_only_corpus, write_corpus_atomic
+
+    profile = load_profile(ROOT / "examples/phase2_mram_parity/profile_state_search.yaml")
+    path = tmp_path / "corpus.yaml"
+
+    def key_and_payload():
+        variables = []
+        _chain_corpus_context(SimpleNamespace(corpus=path), profile, ROOT, variables)
+        target = Path(dict(v.split(":", 1) for v in variables)["CHAIN_CORPUS_FILE"])
+        try:
+            return _compute_calibration_cache_key(profile, ROOT, robot_vars=variables), target.read_bytes()
+        finally:
+            target.unlink()
+
+    before, empty = key_and_payload()
+    write_corpus_atomic(path, seed_only_corpus(["w[1]"]))
+    after, populated = key_and_payload()
+    assert empty != populated
+    assert before == after
+
+
+@pytest.mark.parametrize("relative", [
+    "scripts/load_peripherals.py",
+    "scripts/run_runtime_fault_sweep.resc", "platforms/reset/generic.repl",
+])
+def test_calibration_key_covers_suite_runtime_files(tmp_path, cache_profile, relative):
+    runtime = tmp_path / "runtime"
+    target = runtime / relative
+    for path in (relative, "scripts/run_runtime_fault_sweep.resc", "scripts/load_peripherals.py"):
+        (runtime / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / path, runtime / path)
+    suite = runtime / "tests/ota_fault_point.robot"
+    suite.parent.mkdir()
+    shutil.copyfile(ROOT / "tests/ota_fault_point.robot", suite)
+    _check_file_digest(cache_profile, tmp_path, target, robot_suite=str(suite))
+
+
+def test_calibration_key_ignores_partial_staging_input(tmp_path, cache_profile):
+    image = tmp_path / "partial.bin"
+    image.write_bytes(b"image")
+    cache_profile.fault_sweep.partial_staging = {"staging_image": str(image)}
+    _check_file_digest(cache_profile, tmp_path, image, included=False)
+
+
+def test_calibration_key_covers_installed_platform_and_local_override(tmp_path, cache_profile):
+    import hashlib
+    from audit_bootloader import _load_calibration_cache
+    from calibration_cache import save_calibration
+    from renode_runner import CalibrationResult
+
+    main = tmp_path / "boards" / "main.repl"
+    main.parent.mkdir()
+    shutil.copyfile(ROOT / "platforms/nrf52840_nvmc_psel.repl", main)
+    cache_profile.platform = str(main)
+    variables = cache_profile.robot_vars(tmp_path, materialize=False)
+    cache = tmp_path / "cache.json"
+    args = SimpleNamespace(
+        robot_suite="", renode_remote_server_dir="", reuse_calibration=str(cache),
+        reuse_calibration_sha256="", trust_unsigned_calibration_cache=True,
+    )
+
+    def load():
+        return _load_calibration_cache(args, cache_profile, tmp_path, "", variables, tmp_path)
+
+    key, cold = load()
+    assert key and cold is None
+    calibration = CalibrationResult(0, 0, None, None, None, None)
+    save_calibration(str(cache), calibration, key)
+    warm_key, warm = load()
+    assert warm_key == key and warm is not None
+    args.reuse_calibration_sha256 = hashlib.sha256(cache.read_bytes()).hexdigest()
+    assert load() == (key, warm)
+
+    # A local copy takes precedence over the runner's file, even with a pin.
+    shadow = main.parent / "platforms/cpus/nrf52840.repl"
+    shadow.parent.mkdir(parents=True)
+    shadow.write_text("// local CPU\n")
+    with pytest.raises(ValueError, match="pinned calibration cache key"):
+        load()
+    args.reuse_calibration_sha256 = ""
+    overridden, cached = load()
+    assert overridden and overridden != key and cached is None
+
+
+@pytest.mark.parametrize("command", [
+    "include", "i", "machine LoadPlatformDescription", "sysbus LoadELF",
+    "sysbus LoadBinary", "sysbus LoadHEX", "sysbus LoadSRecord",
+    "sysbus LoadSymbolsFrom", "sysbus ApplySVD",
+])
+def test_calibration_key_follows_monitor_search_path(tmp_path, cache_profile, command):
+    setup = tmp_path / "board" / "setup.resc"
+    setup.parent.mkdir()
+    suffix = " 0x20000000" if command.endswith("Binary") else ""
+    setup.write_text(f"{command} @input{suffix}\n")
+    cache_profile.setup_script = str(setup)
+    installed = _compute_calibration_cache_key(cache_profile, tmp_path)
+    beside = setup.parent / "input"
+    beside.write_text("# beside\n")
+    assert _compute_calibration_cache_key(cache_profile, tmp_path) == installed
+    working = tmp_path / "input"
+    working.write_text("# working directory\n")
+    selected = _compute_calibration_cache_key(cache_profile, tmp_path)
+    assert selected != installed
+    beside.write_text("# unrelated\n")
+    assert _compute_calibration_cache_key(cache_profile, tmp_path) == selected
+    _check_file_digest(cache_profile, tmp_path, working)
+
+
+def test_calibration_key_follows_using_before_working_directory(tmp_path, cache_profile):
+    main = tmp_path / "board" / "main.repl"
+    main.parent.mkdir()
+    main.write_text('using "device.repl"\n')
+    cache_profile.platform = str(main)
+    working = tmp_path / "device.repl"
+    working.write_text("// fallback\n")
+    _check_file_digest(cache_profile, tmp_path, working)
+    beside = main.parent / working.name
+    beside.write_text("// selected\n")
+    _check_file_digest(cache_profile, tmp_path, beside)
+    selected = _compute_calibration_cache_key(cache_profile, tmp_path)
+    working.write_text("// shadowed\n")
+    assert _compute_calibration_cache_key(cache_profile, tmp_path) == selected
+
+
+def test_calibration_key_follows_platform_init_search_path(tmp_path, cache_profile):
+    main = Path(cache_profile.resolve_path(tmp_path, cache_profile.platform))
+    main.write_text("sysbus:\n    init:\n        LoadBinary @seed.bin 0x20000000\n")
+    beside = main.parent / "seed.bin"
+    beside.write_bytes(b"beside")
+    _check_file_digest(cache_profile, tmp_path, beside)
+    working = tmp_path / "seed.bin"
+    working.write_bytes(b"working")
+    _check_file_digest(cache_profile, tmp_path, working)
+    selected = _compute_calibration_cache_key(cache_profile, tmp_path)
+    beside.write_bytes(b"shadowed")
+    assert _compute_calibration_cache_key(cache_profile, tmp_path) == selected
+
+
+@pytest.mark.parametrize("binding", [
+    "include $profile_repo_root/child.resc",
+    "$file = @child.resc\ninclude $file",
+    "$file?=@child.resc\ni $file",
+    "$file = @child.resc\npython \"monitor.Parse('include $file')\"",
+    "include $ORIGIN/child.resc",
+])
+def test_calibration_key_follows_monitor_variables(tmp_path, cache_profile, binding):
+    setup = tmp_path / "setup.resc"
+    setup.write_text(f"sysbus LoadELF $elf\nsysbus LoadELF $bootloader_elf\n{binding}\n")
+    child = tmp_path / "child.resc"
+    child.write_text("# setup\n")
+    cache_profile.setup_script = str(setup)
+    _check_file_digest(
+        cache_profile, tmp_path, child, robot_suite=DEFAULT_ROBOT_SUITE,
+        robot_vars=cache_profile.robot_vars(tmp_path, materialize=False),
+    )
+
+
+def test_calibration_key_follows_robot_monitor_assignment(tmp_path, cache_profile):
+    suite = tmp_path / "load.robot"
+    suite.write_text(
+        '*** Test Cases ***\nLoad\n    Execute Command    $elf="${CURDIR}/firmware.elf"\n'
+        '    Execute Command    sysbus LoadELF $elf\n'
+    )
+    elf = tmp_path / "firmware.elf"
+    shutil.copyfile(cache_profile.resolve_path(tmp_path, cache_profile.bootloader_elf), elf)
+    _check_file_digest(cache_profile, tmp_path, elf, robot_suite=str(suite))
+
+
+@pytest.mark.parametrize("suffix,source,construct", [
+    (".resc", "include $other", "$other"),
+    (".resc", "i @$unknown/board.resc", "$unknown"),
+    (".resc", "sysbus LoadELF $other", "$other"),
+    (".resc", "include `get_path`", "get_path"),
+    (".resc", "python $runtime_code", "$runtime_code"),
+    (".resc", r'python "\xZZ"', "Python command"),
+    (".resc", "sysbus ApplySVD @https://example.invalid/registers.svd.gz", "registers.svd.gz"),
+    (".py", "open(get_path(), 'rb')", "get_path()"),
+    (".py", "monitor.Parse('include @' + path)", "include @"),
+    (".py", "__import__(module_name)", "module_name"),
+    (".py", "print 'IronPython'", "print 'IronPython'"),
+    (".py", "# coding: unknown_encoding", "unknown_encoding"),
+])
+def test_unresolved_include_disables_calibration_cache(
+    tmp_path, cache_profile, capsys, suffix, source, construct,
+):
+    from audit_bootloader import _load_calibration_cache
+
+    setup = tmp_path / ("setup" + suffix)
+    setup.write_text(source + "\n")
+    cache_profile.setup_script = str(setup)
+    args = SimpleNamespace(
+        robot_suite="", renode_remote_server_dir="", reuse_calibration=str(tmp_path / "cache.json"),
+        reuse_calibration_sha256="", trust_unsigned_calibration_cache=False,
+    )
+    key, calibration = _load_calibration_cache(args, cache_profile, tmp_path, "", [], tmp_path)
+    assert not key and calibration is None
+    message = capsys.readouterr().err
+    assert str(setup) in message and construct in message
+
+
+def test_unresolved_include_refuses_pinned_calibration(tmp_path, cache_profile):
+    import hashlib
+    import subprocess
+    from calibration_cache import save_calibration
+    from renode_runner import CalibrationResult
+
+    setup = tmp_path / "setup.resc"
+    setup.write_text("include $user_script\n")
+    cache = tmp_path / "calibration.json"
+    save_calibration(str(cache), CalibrationResult(0, 0, None, None, None, None), "other")
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/audit_bootloader.py"),
+         "--profile", str(cache_profile.profile_path), "--repo-root", str(tmp_path),
+         "--output", str(tmp_path / "report.json"), "--renode-test", "false",
+         "--robot-var", f"SETUP_SCRIPT:{setup}", "--reuse-calibration", str(cache),
+         "--reuse-calibration-sha256", hashlib.sha256(cache.read_bytes()).hexdigest()],
+        text=True, capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "--reuse-calibration-sha256" in result.stderr
+    assert "$user_script" in result.stderr
 
 
 def test_strict_runtime_containment_rejects_asset_symlink(tmp_path) -> None:

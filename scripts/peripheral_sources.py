@@ -28,6 +28,10 @@ class PeripheralSourceError(ValueError):
     """The peripheral sources cannot be ordered or resolved."""
 
 
+class UnresolvedInclude(ValueError):
+    """A dependency cannot be determined before calibration."""
+
+
 _TYPE_DECLARATION = re.compile(
     r"\b(?:class|interface|enum|struct|record)\s+([A-Za-z_][A-Za-z0-9_]*)"
 )
@@ -36,7 +40,9 @@ _DELEGATE_DECLARATION = re.compile(
 )
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _NAMESPACE = re.compile(r"\bnamespace\s+[A-Za-z_][A-Za-z0-9_.]*\s*$")
-_REPL_USING = re.compile(r'using\s+"([^"]+)"')
+_REPL_STRING = r'""".*?"""|"(?:\\.|[^"\\])*"'
+_REPL_USING = re.compile(_REPL_STRING + r'|\busing\s*"([^"]+)"', re.DOTALL)
+_REPL_COMMENTS = re.compile(_REPL_STRING + r'|(?<!:)//[^\r\n]*|/\*.*?\*/', re.DOTALL)
 _REPL_INCLUDED_SOURCE = re.compile(r"@([^'\"`\s]+\.cs)\b")
 
 
@@ -316,20 +322,35 @@ class PeripheralSources:
         return problems
 
 
-def platform_description_files(main_repl: Path, repo_root: Path) -> list[Path]:
-    """``main_repl`` followed by every description it pulls in with ``using``."""
+def platform_description_files(
+    main_repl: Path, repo_root: Path, *, for_cache: bool = False,
+) -> list[Path]:
+    """Return the platform and its using chain in first-visit order.
+
+    Renode searches beside the description before its working directory.
+    The runner identity covers names supplied by the installation.
+    """
     found: list[Path] = []
     seen: set[Path] = set()
 
     def visit(path: Path) -> None:
         resolved = path.resolve()
-        if resolved in seen or not resolved.is_file():
+        if resolved in seen:
+            return
+        if not resolved.is_file():
+            if for_cache:
+                raise UnresolvedInclude(f"cannot resolve platform description {path}")
             return
         seen.add(resolved)
         found.append(resolved)
         text = resolved.read_text(encoding="utf-8", errors="ignore")
-        for match in _REPL_USING.finditer(text):
-            for candidate in (resolved.parent / match.group(1), repo_root / match.group(1)):
+        for match in _REPL_USING.finditer(strip_repl_comments(text)):
+            target = match.group(1)
+            if target is None:
+                continue
+            if for_cache and any(mark in target for mark in ("$", "`", "://")):
+                raise UnresolvedInclude(f'{resolved}: cannot resolve using "{target}"')
+            for candidate in (resolved.parent / target, repo_root / target):
                 if candidate.is_file():
                     visit(candidate)
                     break
@@ -339,7 +360,11 @@ def platform_description_files(main_repl: Path, repo_root: Path) -> list[Path]:
 
 
 def strip_repl_comments(text: str) -> str:
-    return re.sub(r"//[^\r\n]*", "", text)
+    def replace(match: re.Match) -> str:
+        token = match.group()
+        return token if token.startswith('"') else " " + "\n" * token.count("\n")
+
+    return _REPL_COMMENTS.sub(replace, text)
 
 
 def platform_included_sources(repl_texts: Iterable[str]) -> frozenset[str]:

@@ -4102,33 +4102,16 @@ if volatile_regions_auto_enabled:
         )
     )
 
-_RESET_DOMAIN_FAMILIES = {
-    'cortex_m4_flash_fast': 'nrf52840',
-    'nrf52840': 'nrf52840',
-    'nrf52840_external_nvm': 'nrf52840',
-    'nrf52840_mcuboot_spi_nor': 'nrf52840',
-    'nrf52840_nvmc_psel': 'nrf52840',
-    'stm32f103': 'stm32f1',
-    'stm32f4': 'stm32f4',
-    'stm32f4_ccm': 'stm32f4',
-    'stm32f4_dual_bank': 'stm32f4',
-    'stm32f4_fast': 'stm32f4',
-    'stm32f4_interceptor': 'stm32f4',
-    'stm32f4_otp': 'stm32f4',
-    'stm32h743_dual_bank_fast': 'stm32h7',
-    'stm32h743_fast': 'stm32h7',
-    'stm32h753': 'stm32h7',
-    'stm32l476': 'stm32l4',
-}
-
 
 def _detect_reset_family(platform_path):
+    from reset_domain_family import RESET_DOMAIN_FAMILIES
+
     if not platform_path:
         return None
     stem = os.path.splitext(os.path.basename(str(platform_path).strip()))[0]
     if not stem:
         return None
-    return _RESET_DOMAIN_FAMILIES.get(stem, 'generic')
+    return RESET_DOMAIN_FAMILIES.get(stem, 'generic')
 
 
 reset_family = _detect_reset_family(platform_repl_path)
