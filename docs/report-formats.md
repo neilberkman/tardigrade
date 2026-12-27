@@ -140,6 +140,19 @@ If any evaluated row lacks the evidence required by an enabled check (for
 example, a row stripped of `signals`), `--rejudge` refuses with exit status `2`
 naming the row and the missing field.
 
+## Operation labels
+
+JUnit case metadata, SARIF points, the HTML grid and fault evidence all
+use the row's `operation_kind` when present. Clean controls are labelled
+`control`.
+
+If a fault row omits `operation_kind`, the report looks for the operation
+kind in the MRAM evidence, then in the first marginal operation. If neither
+specifies a kind, the report uses the fault code or name. For example,
+`m:e` and `phase2_interrupted_erase` both identify an `erase` operation.
+If the report cannot identify a `program` or `erase` operation, it uses
+`other`.
+
 ## JUnit XML
 
 Each profile run has a suite. Each returned runtime record has a case, including its campaign's clean control. The case class includes the canonical point kind. Explicit pairs, ordered chains and searched states include their cut indices and fault types. For a runtime sweep, the suite's test count is `point_counts.totals.run`. A suite property carries the entire canonical accounting block, including requested, missing and reused counts. Reused paths reference an already evaluated state. Only that state's execution produces a case.

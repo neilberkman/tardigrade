@@ -3,11 +3,12 @@
 
 from __future__ import annotations
 
-import ast
+import json
 import shutil
 import subprocess
 import sys
 import textwrap
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,12 @@ from audit_report import categorize_failure, summarize_runtime_sweep  # noqa: E4
 from fault_plan import CalibrationInputs, build_fault_plan  # noqa: E402
 from fault_types import operation_kind_for_fault_type  # noqa: E402
 from profile_loader import ProfileError, load_profile  # noqa: E402
+from render_results_html import render_fault_evidence_panel, render_fault_grid  # noqa: E402
+from report_junit import junit_report  # noqa: E402
+from report_points import ReportRun  # noqa: E402
+from report_sarif import sarif_report  # noqa: E402
+from test_fault_evidence_kind import _build_mixed_same_index_payload  # noqa: E402
+from test_modes_profiles_and_platforms import copy_guard_boot  # noqa: F401
 
 
 def _write_profile(tmp_path: Path, name: str, body: str) -> Path:
@@ -31,13 +38,80 @@ def _write_profile(tmp_path: Path, name: str, body: str) -> Path:
     return path
 
 
+OPERATION_CASES = {
+    "program": (
+        "w", "w:sp", "w:ss:0", "b", "b:42", "s", "g", "x", "d", "l", "r", "k",
+        "op", "power_loss", "m:w", "h:0:w", "p2:0:1:w:w",
+    ),
+    "erase": (
+        "e", "a", "interrupted_erase", "multi_sector_atomicity", "m:e", "h:0:e",
+        "p2:0:1:w:e", "cc:0:e", "phase2_interrupted_erase",
+    ),
+    None: (
+        "control", "", None, "i", "i:0x1000", "f", "t", "nv:0", "tb:0x10:0x20:1",
+        "in", "unregistered",
+    ),
+}
+
+
 def test_operation_kind_for_fault_type_classification() -> None:
-    for code in ("w", "w:sp", "w:ss:0", "b", "b:42", "s", "g", "x", "d", "l", "r", "k", "op", "power_loss", "m:w", "h:0:w", "p2:0:1:w:w"):
-        assert operation_kind_for_fault_type(code) == "program", code
-    for code in ("e", "a", "interrupted_erase", "multi_sector_atomicity", "m:e", "h:0:e", "p2:0:1:w:e", "cc:0:e"):
-        assert operation_kind_for_fault_type(code) == "erase", code
-    for code in ("control", "", None, "i", "i:0x1000", "f", "t", "nv:0", "tb:0x10:0x20:1", "in"):
-        assert operation_kind_for_fault_type(code) is None, code
+    for expected, codes in OPERATION_CASES.items():
+        for code in codes:
+            assert operation_kind_for_fault_type(code) == expected, code
+
+
+def test_runtime_result_uses_the_host_operation_kind(copy_guard_boot) -> None:
+    _, _, point = copy_guard_boot
+    for expected, codes in OPERATION_CASES.items():
+        for code in codes:
+            row = point("exec", code, "staging")
+            kind = "control" if code == "control" else expected or "other"
+            assert row["operation_kind"] == row["signals"]["operation_kind"] == kind, code
+
+
+def test_report_formats_resolve_operations_and_preserve_evidence(tmp_path: Path) -> None:
+    profile, payload = _build_mixed_same_index_payload(tmp_path)
+    control, program, _ = payload["runtime_sweep_results"]
+    # Clean controls have no fault metadata in these formats.
+    payload["runtime_sweep_results"] = [control]
+    run = ReportRun(payload, profile.name, Path(payload["profile_path"]))
+    assert ET.fromstring(junit_report([run])).find(".//system-out") is None
+    assert not sarif_report([run], ROOT)["runs"][0]["results"]
+    assert "kind=" not in render_fault_grid([control])
+    for inferred, codes in OPERATION_CASES.items():
+        for code in codes:
+            if code == "control":
+                continue
+            for explicit in (None, "erase" if inferred == "program" else "program"):
+                row = dict(program, fault_type=code)
+                del row["mram_fault_evidence"]
+                if explicit is None:
+                    del row["operation_kind"]
+                else:
+                    row["operation_kind"] = explicit
+                expected = explicit or inferred or "other"
+                payload["runtime_sweep_results"] = [row]
+                summary = summarize_runtime_sweep(
+                    [row], total_writes=1, expected_control_points=0
+                )
+                payload["summary"]["runtime_sweep"] = summary
+                run = ReportRun(payload, profile.name, Path(payload["profile_path"]))
+                junit = ET.fromstring(junit_report([run]))
+                case = json.loads(junit.findtext(".//system-out"))
+                findings = sarif_report([run], ROOT)["runs"][0]["results"]
+                points = [p for f in findings for p in f["properties"]["points"]]
+                assert points
+                assert {p["operation_kind"] for p in points} == {expected}, code
+                assert case["operation_kind"] == expected, code
+                assert f"kind={expected} " in render_fault_grid([row]), code
+                assert f"<code>{expected}</code>" in render_fault_evidence_panel(payload), code
+                assert summary["operation_kind_points"] == {expected: 1}, code
+                assert summary["fault_evidence"][0]["operation_kind"] == expected, code
+                assert summary["mram_uncorrectable_reads"]["observations"][0]["operation_kind"] == expected, code
+                payload["runtime_sweep_results"] = []
+                assert f"<code>{expected}</code>" in render_fault_evidence_panel(payload), code
+                failure = categorize_failure(row, total_writes=1, profile=profile)
+                assert failure["operation_kind"] == expected, code
 
 
 def test_include_erase_fault_points_defaults_off_and_preserves_fault_plan(tmp_path: Path) -> None:
@@ -290,21 +364,6 @@ def test_audit_report_and_runtime_builder_report_operation_kind() -> None:
     assert cat["operation_kind"] == "erase"
     cat_prog = categorize_failure(results[1], total_writes=2, profile=profile)
     assert cat_prog["operation_kind"] == "program"
-
-    # Verify runtime helper in run_runtime_fault_sweep.py matches fault_types.py.
-    runtime_src = (SCRIPTS / "run_runtime_fault_sweep.py").read_text(encoding="utf-8")
-    tree = ast.parse(runtime_src)
-    fn_nodes = [
-        n for n in tree.body
-        if isinstance(n, ast.FunctionDef) and n.name == "_operation_kind_for_fault_type"
-    ]
-    assert len(fn_nodes) == 1
-    ns: dict = {}
-    exec(compile(ast.Module(body=fn_nodes, type_ignores=[]), "sweep", "exec"), ns, ns)
-    assert ns["_operation_kind_for_fault_type"]("w") == "program"
-    assert ns["_operation_kind_for_fault_type"]("e") == "erase"
-    assert ns["_operation_kind_for_fault_type"]("a") == "erase"
-    assert ns["_operation_kind_for_fault_type"]("control") is None
 
 
 def test_erase_before_program_fixture_builds_and_profiles_validate() -> None:

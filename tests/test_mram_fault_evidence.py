@@ -240,6 +240,7 @@ def test_summary_retains_concise_evidence_and_snapshot_identity() -> None:
     }
     result = {
         "is_control": False,
+        "fault_type": "w",
         "fault_at": 3,
         "fault_requested": 3,
         "fault_address": "0x10000030",
@@ -276,6 +277,7 @@ def test_summary_retains_concise_evidence_and_snapshot_identity() -> None:
 def test_recovery_infrastructure_error_keeps_cut_evidence_outside_judged_counts() -> None:
     result = {
         "is_control": False,
+        "fault_type": "w",
         "fault_at": 4,
         "fault_requested": 4,
         "fault_address": "0x10000040",

@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from boot_outcomes import PREVIOUS_IMAGE_EXPLANATION
 from clause_evidence import clause_evidence, clause_html
+from fault_types import operation_kind_for_row
 from point_counts import point_count_rows
 from report_points import CAMPAIGNS, ReportRun, point_label, point_status
 
@@ -286,14 +287,8 @@ def render_fault_grid(results: List[Dict[str, Any]], expected_outcome: str = "su
     cells = []
     explanations = []
     for p in points:
-        raw_op = str(p.get("operation_kind") or "").strip().lower()
-        ftype = str(p.get("fault_type") or ("e" if raw_op == "erase" else "w"))
-        ft_base = ftype.split(":", 1)[0].strip().lower()
-        op_kind = p.get("operation_kind") or (
-            "erase"
-            if ft_base in ("e", "a", "interrupted_erase", "multi_sector_atomicity")
-            else "program"
-        )
+        op_kind = operation_kind_for_row(p)
+        ftype = str(p.get("fault_type") or ("e" if op_kind == "erase" else "w"))
         label = FAULT_LABELS.get(ftype, ftype)
         if ftype.startswith("w:ss:"):
             label = "security_state_erase"
@@ -939,24 +934,7 @@ def render_fault_evidence_panel(payload: Dict[str, Any]) -> str:
             marginal_op = marginal_ops[0] if marginal_ops and isinstance(marginal_ops[0], dict) else {}
             if not ev and not snap and not marginal_op:
                 continue
-            raw_op = str(
-                r.get("operation_kind")
-                or ev.get("operation_kind")
-                or marginal_op.get("operation_kind")
-                or ""
-            ).strip().lower()
-            ft = str(r.get("fault_type") or ("e" if raw_op == "erase" else "w"))
-            ft_base = ft.split(":", 1)[0].strip().lower()
-            op_kind = (
-                r.get("operation_kind")
-                or ev.get("operation_kind")
-                or marginal_op.get("operation_kind")
-                or (
-                    "erase"
-                    if ft_base in ("e", "a", "interrupted_erase", "multi_sector_atomicity")
-                    else "program"
-                )
-            )
+            op_kind = operation_kind_for_row(r)
             addr = (
                 ev.get("erase_address")
                 or ev.get("program_address")
@@ -1011,9 +989,8 @@ def render_fault_evidence_panel(payload: Dict[str, Any]) -> str:
         for item in summary_items:
             if not isinstance(item, dict):
                 continue
-            op_kind = str(item.get("operation_kind") or "program")
-            code = "e" if op_kind == "erase" else "w"
-            pt = f"{code}[{item.get('fault_at')}]"
+            op_kind = operation_kind_for_row(item)
+            pt = item.get("point_id") or point_label(item)
             addr = item.get("erase_address") or item.get("fault_address") or "—"
             width = (
                 item.get("erase_size")

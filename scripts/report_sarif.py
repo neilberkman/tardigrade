@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import defaultdict
 from itertools import chain
 
+from fault_types import operation_kind_for_row
 from flash_wear import run_wear_evidence
 from report_points import reproduction
 from source_locations import SourceLocations
@@ -144,15 +145,9 @@ def sarif_run(run, root):
             }
             if "fault_at" in row and not row.get("is_control") and row.get("fault_type") != "control":
                 record["fault_at"] = row.get("fault_at")
-                raw_op = str(row.get("operation_kind") or "").strip().lower()
-                ft = row.get("fault_type") or ("e" if raw_op == "erase" else "w")
-                record["fault_type"] = ft
-                ft_base = str(ft).split(":", 1)[0].strip().lower()
-                record["operation_kind"] = row.get("operation_kind") or (
-                    "erase"
-                    if ft_base in ("e", "a", "interrupted_erase", "multi_sector_atomicity")
-                    else "program"
-                )
+                op_kind = operation_kind_for_row(row)
+                record["fault_type"] = row.get("fault_type") or ("e" if op_kind == "erase" else "w")
+                record["operation_kind"] = op_kind
             if isinstance(row.get("mram_fault_evidence"), dict):
                 record["mram_fault_evidence"] = row["mram_fault_evidence"]
             if isinstance(row.get("marginal_operations"), dict):

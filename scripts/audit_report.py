@@ -56,6 +56,7 @@ from fault_types import (
     TRACE_COVERAGE_FAULT_TYPES,
     _fault_type_label,
     operation_kind_for_fault_type,
+    operation_kind_for_row,
 )
 from profile_loader import ProfileConfig
 from point_counts import (
@@ -1026,18 +1027,7 @@ def categorize_failure(
         state_identity = recovery_search.get("state_identity")
     if state_identity:
         payload["state_identity"] = str(state_identity)
-    op_kind = result.get("operation_kind") or operation_kind_for_fault_type(
-        result.get("fault_type")
-    )
-    if (
-        op_kind is None
-        and not result.get("is_control")
-        and fp is not None
-        and (not isinstance(fp, int) or fp >= 0)
-    ):
-        op_kind = "program"
-    if op_kind is not None:
-        payload["operation_kind"] = op_kind
+    payload["operation_kind"] = operation_kind_for_row(result)
     for field in (
         "status",
         "error_kind",
@@ -3324,9 +3314,8 @@ def summarize_runtime_sweep(
             instruction_skip_points += 1
         ft_name = _fault_type_label(r.get("fault_type"))
         fault_type_counts[ft_name] = fault_type_counts.get(ft_name, 0) + 1
-        op_kind = r.get("operation_kind") or operation_kind_for_fault_type(r.get("fault_type"))
-        if op_kind is not None:
-            operation_kind_counts[op_kind] = operation_kind_counts.get(op_kind, 0) + 1
+        op_kind = operation_kind_for_row(r)
+        operation_kind_counts[op_kind] = operation_kind_counts.get(op_kind, 0) + 1
         if result_has_initial_timeout(r):
             continue
         iskip = classify_instruction_skip_severity(r, expected_outcome=expected_outcome)
@@ -3370,12 +3359,10 @@ def summarize_runtime_sweep(
             )
         if result_is_brick(r):
             fault_type_brick_counts[ft_name] = fault_type_brick_counts.get(ft_name, 0) + 1
-            if op_kind is not None:
-                operation_kind_brick_counts[op_kind] = operation_kind_brick_counts.get(op_kind, 0) + 1
+            operation_kind_brick_counts[op_kind] = operation_kind_brick_counts.get(op_kind, 0) + 1
         if result_has_issues(r, expected_outcome):
             fault_type_issue_counts[ft_name] = fault_type_issue_counts.get(ft_name, 0) + 1
-            if op_kind is not None:
-                operation_kind_issue_counts[op_kind] = operation_kind_issue_counts.get(op_kind, 0) + 1
+            operation_kind_issue_counts[op_kind] = operation_kind_issue_counts.get(op_kind, 0) + 1
     # Reasons and categories are also kept per fault type, so a verdict that
     # excludes ``expect.ignored_issue_fault_types`` can count every figure
     # over the same non-ignored points.
@@ -3693,12 +3680,7 @@ def summarize_runtime_sweep(
         ):
             continue
         effective_outcome, _ = _effective_boot_result(result)
-        ev_op_kind = (
-            result.get("operation_kind")
-            or (evidence.get("operation_kind") if isinstance(evidence, dict) else None)
-            or operation_kind_for_fault_type(result.get("fault_type"))
-            or "program"
-        )
+        ev_op_kind = operation_kind_for_row(result)
         item: Dict[str, Any] = {
             "fault_at": result.get("fault_at"),
             "point_id": result.get("point_id") or point_label(result),
@@ -3811,12 +3793,7 @@ def summarize_runtime_sweep(
             else:
                 uncorr_other_failed_points += 1
             effective_outcome, _ = _effective_boot_result(result)
-            obs_op_kind = (
-                result.get("operation_kind")
-                or evidence.get("operation_kind")
-                or operation_kind_for_fault_type(result.get("fault_type"))
-                or "program"
-            )
+            obs_op_kind = operation_kind_for_row(result)
             obs_item: Dict[str, Any] = {
                 "fault_at": result.get("fault_at"),
                 "point_id": result.get("point_id") or point_label(result),
