@@ -86,8 +86,8 @@ Root keys emitted by `tardigrade audit`, `tardigrade report --rejudge`, `tardigr
 | `trigger_discovery` | object \\| null | `diagnostic` | no | — | Detailed update-trigger auto-discovery probe results. |
 | `boundary_campaign` | object \\| null | `diagnostic` | no | — | Boundary campaign descriptor. |
 | `multi_component` | boolean | `diagnostic` | no | — | True for multi-component audit reports. |
-| `image_loads` | array | `diagnostic` | no | — | Observed firmware image load addresses. |
-| `image_loads_by_component` | object | `diagnostic` | no | — | Per-component observed firmware image loads. |
+| `image_loads` | array | `diagnostic` | no | — | Observed firmware file loads: each entry holds slot, path, sha256, and address when known. |
+| `image_loads_by_component` | object | `diagnostic` | no | — | Per-component observed firmware file loads: each entry holds slot, path, sha256, and address when known. |
 | `control_combined_result` | object \\| null | `diagnostic` | no | — | Combined clean-control row for multi-component profiles. |
 | `control_state` | object \\| null | `diagnostic` | no | — | Per-component clean-control states for multi-component profiles. |
 | `control_invariant_violations` | array | `diagnostic` | no | — | Clean-control cross-component invariant violations. |

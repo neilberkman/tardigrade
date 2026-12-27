@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -787,6 +788,13 @@ def rejudge_report(
     raw_rows = report_data.get("runtime_sweep_results")
     if not isinstance(raw_rows, list):
         raise RejudgeError("report is missing required list field 'runtime_sweep_results'")
+
+    from input_digests import loaded_pin_errors
+    errors, unchecked = loaded_pin_errors(profile, repo_root or Path.cwd(), report_data)
+    if unchecked:
+        print("WARNING: input_sha256 pins not checked (no load record): " + ", ".join(unchecked), file=sys.stderr)
+    if errors:
+        raise RejudgeError("; ".join(errors))
 
     rejudged = copy.deepcopy(dict(report_data))
     rows: List[Dict[str, Any]] = rejudged["runtime_sweep_results"]

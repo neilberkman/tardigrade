@@ -4,6 +4,58 @@ This guide walks through creating a tardigrade profile for your bootloader, from
 
 For recovery searches carried across firmware builds, see [Recovery chain corpus](chain-corpus.md).
 
+## Pinning image and ELF contents
+
+`input_sha256` optionally pins raw file contents by their full profile key:
+
+```yaml
+input_sha256:
+  images.staging: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  bootloader.elf: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+```
+
+These are illustrative digests; compute the actual values with `sha256sum FILE`
+or `shasum -a 256 FILE`. Values must contain exactly 64 hexadecimal characters;
+uppercase is accepted and normalized. A malformed value is a profile error
+naming the entry in `input_sha256`. Before calibration, `audit`, `audit --check-only`
+and `check` compare each expected digest and refuse a mismatch with exit 2,
+listing the key, original path, expected digest and actual digest.
+
+Supported keys are `images.<slot>`, `bootloader.elf`, `symbols_elf`,
+`firmware_elf`, `update_sequence[<index>].images.<slot>`,
+`multi_component.components[<index>].images.<slot>` and
+`multi_component.components[<index>].bootloader.elf`. Indices start at zero.
+Every key must name an explicitly declared file entry. Unknown entries,
+generated content, setup scripts, and component symbol ELFs that the component
+schema does not support cannot carry an expected digest.
+
+The digest covers the original file, before image padding, pre-boot writes,
+setup hooks, hash-bypass patches or runtime staging. It is separate from the
+slot-content hashes used by `success_criteria.image_hash`. `base_profile`
+merges the expected mapping alongside the paths. An inherited expectation
+remains in force if a child replaces its path; replace the expectation too.
+When a child profile replaces a phase or component list, an expected key whose
+file entry no longer exists is refused.
+
+A `--robot-var` replacement of a pinned input is refused before calibration,
+naming the variable and its `input_sha256` key. This covers the corresponding
+`BOOTLOADER_ELF`, `SYMBOLS_ELF`, `FIRMWARE_ELF`, `IMAGE_<slot>` and
+`IMAGE_<slot>_PATH` variables, and `UPDATE_SEQUENCE_FILE` for phase inputs.
+A `--robot-var` replacement of an entry with no expected digest is accepted.
+Only files with stated expectations are read for this check.
+
+The audit also compares these expectations with matching paths in its
+`image_loads` and `image_loads_by_component` records. A differing loaded digest
+writes an ERROR report retaining the rows and returns a nonzero status, even
+with `--no-assert-verdict`. Timestamps and other metadata are not compared;
+rewriting identical bytes satisfies the pin.
+
+An ELF used only for symbols, an unused phase image, a declared input replaced
+by a generated staging file, or an input with no recorded runtime load is
+checked before calibration only. A stopped run or a plan-only run may have no
+load records. The runtime hashes files when it gathers load provenance after
+the loads. See [report formats](report-formats.md).
+
 ## Starting point
 
 Every profile is a YAML file with `schema_version: 1`. The simplest useful profile needs five things: a platform, a bootloader ELF, memory layout, at least one slot image, and success criteria.
@@ -7316,6 +7368,7 @@ Root keys of a profile YAML document.
 | `bootloader` | mapping | required | always | Bootloader ELF, entry point, algorithm, and optional provenance/license keys. |
 | `memory` | mapping | required | always | SRAM, slot layout, write granularity, page size, erase/retained/volatile regions, and flash timing/wear. |
 | `images` | mapping<slot, path> | `{}` | always | Mapping of slot name to firmware binary path. |
+| `input_sha256` | mapping<profile key, SHA-256> | `{}` | always | Expected raw file digests keyed by images.<slot>, bootloader.elf, symbols_elf, firmware_elf, update_sequence[<index>].images.<slot> or multi_component.components[<index>].images.<slot> / bootloader.elf. Checked before calibration; entries must name declared files. |
 | `pre_boot_state` | list<mapping> | `[]` | always | Explicit 32-bit memory writes applied before the first boot. |
 | `update_trigger` | string \| mapping | none | always | Named trigger preset (`auto` opts into automatic trigger discovery in `execute` mode when `pre_boot_state` and `update_sequence` are absent; omitting `update_trigger` does not enable discovery) or MCUboot/custom trailer configuration. |
 | `setup_script` | string \| mapping | none | always | Python setup hook executed before booting (or `{path, phases, on_recovery}`). |

@@ -3117,6 +3117,9 @@ class ComponentConfig:
         resolved._input_value_sources = dict(
             getattr(parent, "_input_value_sources", None) or {}
         )
+        for attribute in ("input_entries", "input_sha256"):
+            if hasattr(parent, attribute):
+                setattr(resolved, attribute, getattr(parent, attribute))
         return resolved
 
 
@@ -5825,6 +5828,9 @@ class ProfileConfig:
         )
         if state.update_trigger is not None and state.pre_boot_state is None:
             resolved.pre_boot_state = resolved.expand_update_trigger()
+        for attribute in ("input_entries", "input_sha256"):
+            if hasattr(self, attribute):
+                setattr(resolved, attribute, getattr(self, attribute))
         resolved.auto_update_trigger = bool(getattr(self, "auto_update_trigger", False))
         resolved.resolved_initial_state_name = state.name
         resolved.image_load_addresses = dict(
@@ -19060,7 +19066,9 @@ def _load_profile(
     _LOAD_FIELD_SOURCES = field_sources
     _LOAD_VALUE_SOURCES = value_sources
     try:
-        return _load_profile_body(
+        from input_digests import input_entries, expected_digests
+        expected = expected_digests(data)
+        profile = _load_profile_body(
             data,
             path=path,
             strict=strict,
@@ -19072,6 +19080,9 @@ def _load_profile(
             allow_unknown_keys=allow_unknown_keys,
             validate_runtime=validate_runtime,
         )
+        profile.input_sha256 = expected
+        profile.input_entries = input_entries(data) if expected else []
+        return profile
     finally:
         _LOAD_FIELD_SOURCES = prev_field_sources
         _LOAD_VALUE_SOURCES = prev_value_sources

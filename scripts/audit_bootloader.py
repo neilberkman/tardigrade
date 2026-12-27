@@ -5094,6 +5094,8 @@ def _prepare_audit_profile(args, repo_root, *, preloaded_profile=None):
                 profile = load_profile(args.profile, **load_kwargs)
         except FileNotFoundError as exc:
             raise ProfileError(str(exc)) from exc
+    from input_digests import validate_pinned_inputs
+    validate_pinned_inputs(profile, repo_root, args.robot_var)
     if args.target_revision is not None:
         profile._target_revision_override = args.target_revision
     _apply_cli_profile_overrides(profile, args, repo_root)
@@ -5566,6 +5568,15 @@ def _main_single(
                 ),
                 **_report_provenance(profile, repo_root),
             }
+            from input_digests import loaded_pin_errors
+            input_pin_errors, _ = loaded_pin_errors(profile, repo_root, payload)
+            if input_pin_errors:
+                mc_verdict = "ERROR — " + "; ".join(input_pin_errors)
+                payload["verdict"] = mc_verdict
+                payload["summary"]["verdict_status"] = "error"
+                payload["summary"]["verdict_causes"].extend(
+                    _verdict_cause("infrastructure", message) for message in input_pin_errors
+                )
             resolved_runtime_profile = _resolved_runtime_profile(profile)
             if resolved_runtime_profile is not None:
                 payload["resolved_profile"] = resolved_runtime_profile
@@ -5603,6 +5614,8 @@ def _main_single(
                 },
             )
 
+            if input_pin_errors:
+                return EXIT_INFRA_FAILURE
             if _assert_expected_points_failed(
                 args,
                 (
@@ -7667,6 +7680,15 @@ def _main_single(
             temp_root=work_dir if temp_ctx is not None else None,
             keep_run_artifacts=bool(args.keep_run_artifacts),
         )
+        from input_digests import loaded_pin_errors
+        input_pin_errors, _ = loaded_pin_errors(profile, repo_root, payload)
+        if input_pin_errors:
+            verdict = "ERROR — " + "; ".join(input_pin_errors)
+            payload["verdict"] = verdict
+            payload["summary"]["verdict_status"] = "error"
+            payload["summary"]["verdict_causes"].extend(
+                _verdict_cause("infrastructure", message) for message in input_pin_errors
+            )
         attach_security_aggregate(payload)
         write_audit_report(args, payload, profile, repo_root)
         _cleanup_state_search_sidecars(args, sweep_summary)
@@ -7697,6 +7719,8 @@ def _main_single(
         # -------------------------------------------------------------------
         # Assertions
         # -------------------------------------------------------------------
+        if input_pin_errors:
+            return EXIT_INFRA_FAILURE
         if clean_control_failure is not None:
             print(
                 "CLEAN CONTROL FAILED: {}".format(clean_control_failure),

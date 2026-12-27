@@ -3866,7 +3866,7 @@
     },
     "image_loads": {
       "type": "array",
-      "description": "Observed firmware image load addresses.",
+      "description": "Observed firmware file loads: each entry holds slot, path, sha256, and address when known.",
       "x-stability": "diagnostic",
       "items": {
         "type": "object",
@@ -3875,7 +3875,7 @@
     },
     "image_loads_by_component": {
       "type": "object",
-      "description": "Per-component observed firmware image loads.",
+      "description": "Per-component observed firmware file loads: each entry holds slot, path, sha256, and address when known.",
       "x-stability": "diagnostic",
       "additionalProperties": true
     },

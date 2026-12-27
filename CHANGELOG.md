@@ -24,6 +24,14 @@ or a `Changelog: none` line in the PR description or commit message).
   the same notice call and validation, and print distinct notices in their own
   output.
 
+- `input_sha256` pins declared image and ELF files by full profile key, including
+  inherited, phase and component entries. Audit and both check commands refuse
+  mismatches before calibration and refuse Robot overrides of pinned entries.
+  Audits compare pins with existing firmware load records and retain rows in an
+  ERROR report on a differing loaded digest. Rejudge checks saved load records
+  and warns about pins with no record. The report reference describes the
+  existing `image_loads` and `image_loads_by_component` digest fields.
+
 - `tardigrade audit --check-only` validates effective audit arguments and all
   host inputs before runner discovery, without writing files. `tardigrade check`
   uses the same preparation, including variable rendering and corpus checks.
