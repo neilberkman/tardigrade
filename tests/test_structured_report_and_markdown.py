@@ -6,6 +6,7 @@ import textwrap
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -21,6 +22,9 @@ import profile_loader  # noqa: E402
 import report_security_status  # noqa: E402
 import result_checks  # noqa: E402
 import verdicts  # noqa: E402
+from fault_plan import CalibrationInputs, build_fault_plan  # noqa: E402
+from fault_types import OTP_FAULT_TYPE_CODES  # noqa: E402
+from test_modes_profiles_and_platforms import copy_guard_boot  # noqa: F401
 from tardigrade import cli as tardigrade_cli  # noqa: E402
 
 
@@ -357,6 +361,42 @@ def test_chain_corpus_summary_exposes_entries_approximate_and_enforces_complete_
     reason_nf = audit_report.complete_state_search_policy_reason(sweep_summary)
     assert reason_nf is not None
     assert "entries_not_found" in reason_nf
+
+
+@pytest.mark.parametrize("fault_name", ["command_drop", *OTP_FAULT_TYPE_CODES])
+def test_evaluated_kind_gate_counts_command_and_otp_cuts(
+    tmp_path: Path, copy_guard_boot, fault_name: str
+) -> None:
+    raw = profile_loader.load_profile_raw(ROOT / "profiles/firmware_otp_blow_nop_harness.yaml")
+    sweep = raw["fault_sweep"]
+    if fault_name == "command_drop":
+        raw["platform"] = "platforms/cortex_m0_nvm_generic_ctrl.repl"
+        del raw["otp_peripheral"], sweep["max_otp_blows"]
+    sweep["fault_types"] = [fault_name]
+    sweep["require_evaluated_points_per_kind"] = True
+    profile = profile_loader.load_profile(
+        _write_profile(tmp_path, yaml.safe_dump(raw), "gate"), strict=True
+    )
+    plan = build_fault_plan(profile, CalibrationInputs(max_writes=1, total_otp_blows=1))
+    code, = plan.fault_types_list
+    _, _, point = copy_guard_boot
+    control = point("exec", "control", "staging")
+
+    def summarize(rows):
+        return audit_report.summarize_runtime_sweep(
+            rows, total_writes=1, profile=profile, expected_fault_points=1,
+            expected_control_points=1, planned_fault_types=plan.fault_types_list,
+        )
+
+    complete = summarize([control, point("exec", code, "staging")])
+    assert not complete.get("zero_evaluated_fault_kinds")
+    assert verdicts.is_pass_verdict(audit_report.compute_verdict(complete, profile.expect))
+
+    missing = summarize([control])
+    assert missing["zero_evaluated_fault_kinds"] == ["single_cut_program"]
+    assert missing["campaign_complete"] is False
+    verdict = audit_report.compute_verdict(missing, profile.expect)
+    assert verdicts.verdict_summary_fields(verdict)["verdict_status"] == "fail"
 
 
 def test_require_evaluated_points_per_kind_catches_zero_evaluated_erase_kind(tmp_path: Path) -> None:

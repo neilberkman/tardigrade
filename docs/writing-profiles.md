@@ -6586,6 +6586,16 @@ The ordered `<kind>` identifiers are `single_cut_program`,
 `state_search_single_cut_erase`, `two_cut_grid`, `two_cut_pairs`,
 `two_cut_state_search`, `n_cut_explicit`, `deeper_cut`, `multi_fault`, `cascading`,
 `glitch_instruction_skip`, `read_fault`, `control`, and `other`.
+
+The report counts a planned point and its returned row under the same
+kind. For example, `command_drop` and all five OTP faults count as
+`single_cut_program`. For a single cut, the row's explicit `operation_kind`
+takes precedence over the fault code.
+
+With `fault_sweep.require_evaluated_points_per_kind: true`, each requested
+kind must have at least one evaluated point. Missing points, skipped points
+and infrastructure errors do not count as evaluations.
+
 State-search reuse is assigned by equivalent chain depth; reuse without chain
 metadata is conservatively assigned to `two_cut_state_search` and remains
 explicit in its `reused` count.

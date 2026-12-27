@@ -24,6 +24,7 @@ from fault_classification import (
     result_is_skipped,
     result_is_timeout,
 )
+from fault_types import FAULT_TYPE_NAME_TO_CODE, operation_kind_for_fault_type
 
 
 POINT_COUNT_SCHEMA_VERSION = 2
@@ -48,10 +49,6 @@ POINT_KIND_LABELS: Dict[str, str] = {
 
 POINT_KIND_ORDER: Tuple[str, ...] = tuple(POINT_KIND_LABELS)
 
-_PROGRAM_CODES = frozenset(("w", "b", "s", "g", "x", "d", "l", "r"))
-_ERASE_CODES = frozenset(("e", "a"))
-_GLITCH_CODES = frozenset(("i",))
-_READ_CODES = frozenset(("f",))
 _COUNT_FIELDS = (
     "requested",
     "run",
@@ -208,12 +205,17 @@ def _state_search_first_operation(result: Mapping[str, Any]) -> str:
     )
 
 
+def _point_operation(result: Mapping[str, Any]) -> str:
+    return str(result.get("operation_kind") or "").strip().lower() or (
+        operation_kind_for_fault_type(result.get("fault_type") or "w") or "other"
+    )
+
+
 def classify_point_kind(result: Mapping[str, Any], profile: Any = None) -> str:
-    """Return the canonical accounting kind for one result record."""
+    """Return the accounting kind for a planned point or a returned row."""
     if bool(result.get("is_control")):
         return "control"
-    raw = str(result.get("fault_type") or "w").strip().lower()
-    base = _base_code(raw)
+    base = _base_code(result.get("fault_type"))
     if base == "rs" or isinstance(result.get("recovery_state_search"), Mapping):
         generation = _state_search_generation(result)
         if generation == 1:
@@ -231,15 +233,15 @@ def classify_point_kind(result: Mapping[str, Any], profile: Any = None) -> str:
         return "multi_fault"
     if base in {"c", "cascade"} or isinstance(result.get("cascade"), Mapping):
         return "cascading"
-    if base in _GLITCH_CODES:
+    if base == FAULT_TYPE_NAME_TO_CODE["instruction_skip"]:
         return "glitch_instruction_skip"
-    if base in _READ_CODES or isinstance(result.get("read_fault"), Mapping):
+    if base == FAULT_TYPE_NAME_TO_CODE["read_bit_flip"] or isinstance(
+        result.get("read_fault"), Mapping
+    ):
         return "read_fault"
-    operation_kind = str(result.get("operation_kind") or "").strip().lower()
-    if operation_kind == "erase" or base in _ERASE_CODES:
-        return "single_cut_erase"
-    if operation_kind == "program" or base in _PROGRAM_CODES:
-        return "single_cut_program"
+    operation = _point_operation(result)
+    if operation in ("erase", "program"):
+        return "single_cut_" + operation
     return "other"
 
 
@@ -249,30 +251,12 @@ def classify_planned_kind(
     profile: Any = None,
     phase2_selection: Optional[str] = None,
 ) -> str:
-    raw = str(fault_type or "w").strip().lower()
-    base = _base_code(raw)
-    if base == "rs":
-        # The one wire request expands dynamically. Its computed states are
-        # accounted from the state-search results and summary instead.
+    if _base_code(fault_type) == "rs":
+        # One wire request expands into states accounted from the results.
         return "two_cut_state_search"
-    if base == "pc":
-        return "n_cut_explicit"
-    if base == "p2":
-        selection = phase2_selection or _profile_phase2_selection(profile)
-        return "two_cut_{}".format(selection)
-    if base == "mf":
-        return "multi_fault"
-    if base in {"c", "cascade"}:
-        return "cascading"
-    if base in _GLITCH_CODES:
-        return "glitch_instruction_skip"
-    if base in _READ_CODES:
-        return "read_fault"
-    if base in _ERASE_CODES:
-        return "single_cut_erase"
-    if base in _PROGRAM_CODES:
-        return "single_cut_program"
-    return "other"
+    return classify_point_kind(
+        {"fault_type": fault_type, "phase2_selection": phase2_selection}, profile
+    )
 
 
 def _is_skipped(result: Mapping[str, Any]) -> bool:
@@ -422,8 +406,6 @@ def _direct_calibration_cuts(
     for result in results:
         if bool(result.get("is_control")):
             continue
-        raw = str(result.get("fault_type") or "w").strip().lower()
-        base = _base_code(raw)
         metadata = result.get("recovery_state_search")
         if (
             isinstance(metadata, Mapping)
@@ -450,7 +432,9 @@ def _direct_calibration_cuts(
         phase2 = result.get("phase2_fault")
         if isinstance(phase2, Mapping):
             if phase2.get("p1_injected") is True:
-                operation = "erase" if _base_code(phase2.get("p1_fault_type")) in _ERASE_CODES else "program"
+                operation = operation_kind_for_fault_type(phase2.get("p1_fault_type") or "w")
+                if operation is None:
+                    continue
                 try:
                     cuts[operation].add(int(phase2.get("p1_fault_at")))
                 except (TypeError, ValueError):
@@ -473,14 +457,9 @@ def _direct_calibration_cuts(
             continue
         if result.get("fault_injected") is not True:
             continue
-        operation = str(result.get("operation_kind") or "").strip().lower()
-        if operation not in {"program", "erase"}:
-            if base in _ERASE_CODES:
-                operation = "erase"
-            elif base in _PROGRAM_CODES:
-                operation = "program"
-            else:
-                continue
+        operation = _point_operation(result)
+        if operation not in cuts:
+            continue
         try:
             cuts[operation].add(int(result.get("fault_at")))
         except (TypeError, ValueError):
@@ -523,16 +502,7 @@ def _populate_calibration(
                     or _is_skipped(result)
                 ):
                     continue
-                result_operation = str(
-                    result.get("operation_kind") or ""
-                ).strip().lower()
-                result_base = _base_code(result.get("fault_type"))
-                if result_operation not in {"program", "erase"}:
-                    if result_base in _PROGRAM_CODES:
-                        result_operation = "program"
-                    elif result_base in _ERASE_CODES:
-                        result_operation = "erase"
-                if result_operation != operation:
+                if _point_operation(result) != operation:
                     continue
                 try:
                     successful_representatives.add(int(result.get("fault_at")))
@@ -1034,8 +1004,6 @@ def requested_point_kinds_for_profile(
     configured_fault_types: Optional[Sequence[Any]] = None,
 ) -> Dict[str, Any]:
     """Identify the point-count kinds, operation kinds, and fault types requested by a profile."""
-    from fault_types import FAULT_TYPE_NAME_TO_CODE, operation_kind_for_fault_type
-
     code_to_name = {code: name for name, code in FAULT_TYPE_NAME_TO_CODE.items()}
     kinds: List[str] = []
     operation_kinds: List[str] = []

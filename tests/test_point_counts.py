@@ -28,6 +28,7 @@ from fault_classification import (  # noqa: E402
     result_is_skipped,
     result_is_timeout,
 )
+from fault_types import FAULT_TYPE_NAME_TO_CODE  # noqa: E402
 from point_counts import (  # noqa: E402
     POINT_KIND_LABELS,
     build_point_counts,
@@ -38,6 +39,7 @@ from point_counts import (  # noqa: E402
 )
 from render_results_html import render_point_counts_panel  # noqa: E402
 from profile_loader import load_profile  # noqa: E402
+from test_modes_profiles_and_platforms import copy_guard_boot  # noqa: F401
 from zero_day_results import format_profile_cell  # noqa: E402
 from zero_day_summary import format_console_summary, format_step_summary  # noqa: E402
 
@@ -323,6 +325,31 @@ def test_issue_count_matches_effective_cycle_classification() -> None:
     assert summary["issue_points"] == 1
     assert row["issues"] == 1
     assert row["evaluated"] == 1
+
+
+def test_registered_plan_entries_and_runtime_rows_share_a_kind(copy_guard_boot) -> None:
+    _, _, point = copy_guard_boot
+    for code in FAULT_TYPE_NAME_TO_CODE.values():
+        result = point("exec", code, "staging")
+        counts = build_point_counts(
+            [result], planned_fault_types=[code], expected_control_points=0
+        )
+        active = [
+            kind for kind, row in counts["kinds"].items()
+            if row["requested"] or row["run"]
+        ]
+        assert len(active) == 1, (code, active)
+        row = counts["kinds"][active[0]]
+        assert row["requested"] == row["run"] == row["evaluated"] == 1, code
+        assert row["missing"] == 0, code
+        if result.get("operation_kind") in ("program", "erase"):
+            assert active == ["single_cut_" + result["operation_kind"]], code
+
+    # Recorded operation evidence wins even when the code suggests an erase.
+    program = point("exec", "w", "staging")
+    program["fault_type"] = "e"
+    counts = build_point_counts([program], planned_fault_types=["w"])
+    assert counts["kinds"]["single_cut_program"]["evaluated"] == 1
 
 
 @pytest.mark.parametrize(
