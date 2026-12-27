@@ -1121,6 +1121,69 @@ class SelfTestProfileDiscoveryTests(unittest.TestCase):
         )
         self.assertTrue(passed)
 
+    def _check_audit_expectation(self, expect, error_field):
+        from argparse import Namespace
+        from self_test import _evaluate_one_profile
+        from tests.test_calibration_coverage import _write_trace
+        from tests.test_report_rejudge import _base_profile_dict, _build_saved_audit_report
+        from tests.test_verdict_causes import _control, _point
+        from trace_utils import summarize_calibration_coverage
+
+        raw = _base_profile_dict()
+        del raw["invariants"], raw["invariant_config"]
+        raw["expect"].update(expect)
+        raw["fault_sweep"]["mram_torn_word"] = ["untouched", "programmed"]
+        args = Namespace(
+            quick=False, workers=None, fault_step=None, renode_remote_server_dir=None,
+            renode_test=None,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profile.yaml"
+            path.write_text(yaml.safe_dump(raw))
+            profile = load_profile(path)
+            trace = path.with_suffix(".csv")
+            _write_trace(trace, ["1,0,0"])
+            slots = profile.memory.slots
+            coverage = summarize_calibration_coverage(
+                str(trace), None, slots["exec"].base, slots
+            )
+            self.assertEqual(coverage["status"], "slot_activity")
+
+            # Keep the same brick count and move the finding to the other cut.
+            for matches in (True, False):
+                rows = [
+                    _control(),
+                    _point(0, "success" if matches else "no_boot", mram_torn_word="untouched"),
+                    _point(1, "no_boot" if matches else "success", mram_torn_word="programmed"),
+                ]
+                report = _build_saved_audit_report(path, rows=rows)
+                sweep = report["summary"]["runtime_sweep"]
+                sweep["calibration_coverage"] = coverage
+                self.assertEqual(sweep["bricks"], 1)
+                self.assertEqual(error_field in sweep, not matches)
+                self.assertEqual(report["summary"]["verdict_status"], "pass" if matches else "fail")
+                for status in (1, 0):
+                    with mock.patch("self_test.run_audit", return_value=(status, report, "")):
+                        result, detail, _ = _evaluate_one_profile(
+                            repo_root=ROOT, profile_path=path, tmp_path=path.parent, args=args,
+                        )
+                    self.assertEqual(result[1], matches, result)
+                    self.assertEqual(detail["passed"], matches)
+                    if not matches:
+                        self.assertEqual(result[2], sweep[error_field])
+                        self.assertEqual(detail["reason"], sweep[error_field])
+
+    def test_self_test_reports_failed_point_despite_expected_brick(self):
+        self._check_audit_expectation(
+            {"points": {"w[0]": {"effective_outcome": "success"}}},
+            "expected_points_error",
+        )
+
+    def test_self_test_reports_missing_mode_finding_despite_expected_brick(self):
+        self._check_audit_expectation(
+            {"findings_per_mode": ["programmed"]}, "per_mode_findings_error"
+        )
+
     def test_check_verdict_rejects_faults_when_control_outcome_mismatches(self):
         passed, reason = check_verdict(
             profile_path=ROOT / "profiles" / "dummy.yaml",

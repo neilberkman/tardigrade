@@ -548,6 +548,16 @@ def check_verdict(
         return False, "Audit report is incomplete or infrastructure-invalid: {}".format(
             verdict or "missing verdict"
         )
+
+    summary = report.get("summary") or {}
+    sweep = summary.get("runtime_sweep") or {}
+    # Expected findings elsewhere cannot satisfy a failed cut or mode assertion.
+    expectation_error = sweep.get("expected_points_error") or sweep.get(
+        "per_mode_findings_error"
+    )
+    if expectation_error:
+        return False, str(expectation_error)
+
     integrity_reason = _report_integrity_failure_reason(report)
     if integrity_reason:
         return False, integrity_reason

@@ -1724,6 +1724,10 @@ or a `Changelog: none` line in the PR description or commit message).
   failure count blocks a clean result and marks SARIF execution unsuccessful.
   Confirmed findings remain visible alongside the incomplete evidence.
 
+- `scripts/self_test.py` fails a profile with the audit's `expect.points`
+  or `expect.findings_per_mode` error even when the sweep found the expected
+  number of bricks (`docs/writing-profiles.md`).
+
 - `scripts/merge_runtime_sweep_reports.py` judges the merged cuts against
   the audit expectations in either input order. Previously a passing first
   slice could hide a brick in a later slice. Merging without the profile also
