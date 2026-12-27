@@ -1395,6 +1395,10 @@ def merge_reports(reports):
         report["summary"]["chain_corpus"] = corpus
     if isinstance(sweep.get("recovery_coverage"), dict):
         report["recovery_coverage"] = sweep["recovery_coverage"]
+    from script_notices import merge_notices
+    notices = merge_notices(*(part.get("notices") for part in reports))
+    if notices["entries"] or notices["omitted_calls"]:
+        report["notices"] = notices
     attach_security_aggregate(report)
     return report
 

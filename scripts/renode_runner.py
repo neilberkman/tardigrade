@@ -1812,6 +1812,7 @@ class CalibrationResult:
     total_otp_blows: int = 0
     barrier_audit: Optional[Dict[str, Any]] = None
     peak_rss_bytes: Optional[int] = None
+    notices: Optional[Dict[str, Any]] = None
 
 
 def validate_barrier_audit(value: Any) -> Optional[Dict[str, Any]]:
@@ -2039,6 +2040,7 @@ def build_calibration_result(
         total_i2c_transactions=int(data.get("total_i2c_transactions", 0)),
         total_otp_blows=int(data.get("total_otp_blows", 0)),
         barrier_audit=validate_barrier_audit(data.get("barrier_audit")),
+        notices=data.get("notices"),
         peak_rss_bytes=(
             int(peak_rss_bytes)
             if (

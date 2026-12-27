@@ -922,7 +922,7 @@ class TestSaveLoadCalibration(unittest.TestCase):
             payload = json.load(f)
 
         self.assertEqual(payload["cache_key"], "k")
-        self.assertEqual(payload["version"], 7)
+        self.assertEqual(payload["version"], 8)
         self.assertEqual(payload["total_writes"], 100)
 
     def test_rejects_malformed_barrier_audit(self):
@@ -1042,3 +1042,31 @@ class TestSaveLoadCalibration(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_calibration_cache_round_trips_recorded_notices(tmp_path):
+    from script_notices import NoticeRecorder
+
+    recorder = NoticeRecorder(str(tmp_path))
+    recorder.record('calibration input not verified')
+    recorder.record('calibration input not verified')
+    cal = CalibrationResult(0, 0, None, None, None, None)
+    cal.notices = recorder.summary
+    cache = str(tmp_path / 'calibration.json')
+    save_calibration(cache, cal, 'notice-cache')
+    loaded = load_calibration(cache, 'notice-cache', tmp_path / 'restored', allow_unsigned=True)
+    assert loaded.notices == recorder.summary
+
+
+def test_calibration_cache_refuses_version_without_notice_history(tmp_path):
+    import pytest
+
+    cal = CalibrationResult(0, 0, None, None, None, None)
+    cache = tmp_path / 'calibration.json'
+    save_calibration(str(cache), cal, 'notice-cache')
+    data = json.loads(cache.read_text())
+    data['version'] = 7
+    data.pop('notices', None)
+    cache.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match='unsupported calibration cache version 7.*regenerate'):
+        load_calibration(str(cache), 'notice-cache', tmp_path / 'restored', allow_unsigned=True)

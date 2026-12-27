@@ -2401,6 +2401,49 @@
     }
   },
   "properties": {
+    "notices": {
+      "type": "object",
+      "description": "Informational script notices; absent when none were recorded. Does not set has_warnings or change the verdict.",
+      "x-stability": "stable",
+      "required": [
+        "entries",
+        "omitted_calls"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "entries": {
+          "type": "array",
+          "description": "At most 64 distinct texts in Unicode order, independent of producer scheduling.",
+          "x-stability": "stable",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "required": [
+              "text",
+              "calls"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "text": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "calls": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        },
+        "omitted_calls": {
+          "type": "integer",
+          "description": "Recording calls whose text is outside the retained 64; repeated omitted texts count on every call.",
+          "x-stability": "stable",
+          "minimum": 0
+        }
+      }
+    },
     "report_schema_version": {
       "type": "integer",
       "description": "Version of the audit report JSON format (independent of profile schema_version).",

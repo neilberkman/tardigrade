@@ -1191,6 +1191,8 @@ def _reconstruct_state_via_renode(
         bundle_dir = work_dir / ".dotnet_bundle"
         renode_config = work_dir / "renode.config"
         bundle_dir.mkdir(parents=True, exist_ok=True)
+        notice_dir = work_dir / "notices"
+        notice_dir.mkdir()
 
         timeout_s = max(0.001, float(timeout))
         robot_timeout_m = max(5, int(math.ceil((timeout_s + 180.0) / 60.0)))
@@ -1202,6 +1204,7 @@ def _reconstruct_state_via_renode(
             timeout_s=timeout_s,
             repo_root=repo_root,
         )
+        robot_vars.append("NOTICE_DIR:" + str(notice_dir))
         try:
             expected_state_file = ready_file.parent / "debug_expected_state.json"
             if expected_state_file.is_file():
@@ -1330,7 +1333,12 @@ def _reconstruct_state_via_renode(
                 unspecified_regions=(),
             )
         finally:
-            _cleanup_generated_robot_vars(base_vars_for_cleanup)
+            try:
+                from script_notices import notice_lines, read_notices
+                for line in notice_lines(read_notices(str(notice_dir))):
+                    print(line, file=sys.stderr)
+            finally:
+                _cleanup_generated_robot_vars(base_vars_for_cleanup)
 
 
 def _merge_byte_intervals(
@@ -2863,7 +2871,8 @@ def _render_reproduce_recovery_py() -> str:
     shared_checks = (SCRIPT_DIR / "success_checks.py").read_text(encoding="utf-8")
     stimulus_api = (SCRIPT_DIR / "stimulus.py").read_text(encoding="utf-8")
     boot_outcomes_src = (SCRIPT_DIR / "boot_outcomes.py").read_text(encoding="utf-8")
-    return shared_checks + "\n" + stimulus_api + "\n" + boot_outcomes_src + '''
+    notices_src = (SCRIPT_DIR / "script_notices.py").read_text(encoding="utf-8")
+    return shared_checks + "\n" + stimulus_api + "\n" + boot_outcomes_src + "\n" + notices_src + '''
 
 # Standalone Renode recovery boot and outcome evaluator (IronPython 2.7 compatible).
 
@@ -2884,6 +2893,23 @@ try:
     string_types = (basestring,)
 except NameError:
     string_types = (str,)
+
+
+_reproducer_notice_texts = set()
+_reproducer_notice_lock = threading.RLock()
+
+
+def record_notice(text):
+    text = validate_notice_text(text)
+    with _reproducer_notice_lock:
+        if text in _reproducer_notice_texts:
+            return
+        line = 'NOTICE: ' + json.dumps(text, ensure_ascii=True)
+        directory = os.environ.get('REPRO_BUNDLE_DIR') or os.getcwd()
+        with open(os.path.join(directory, 'notices.log'), 'a') as stream:
+            stream.write(line + '\\n')
+        print(line)
+        _reproducer_notice_texts.add(text)
 
 
 def _as_int(val):
@@ -5931,7 +5957,7 @@ def _render_run_sh(
         "    fi",
         "fi",
         "",
-        'rm -f "${SCRIPT_DIR}/result.json" "${SCRIPT_DIR}/renode.log"',
+        'rm -f "${SCRIPT_DIR}/notices.log" "${SCRIPT_DIR}/result.json" "${SCRIPT_DIR}/renode.log"',
         "",
         'if [[ "${MODE}" == "native" ]]; then',
         '    if [[ -z "${RENODE_BIN}" ]]; then',
@@ -5987,6 +6013,10 @@ def _render_run_sh(
         '    [[ -f "${SCRIPT_DIR}/renode.log" ]] && cat "${SCRIPT_DIR}/renode.log" >&2',
         "    exit 1",
         "fi",
+        "",
+        'if [[ "${VERBOSE}" -eq 0 && -f "${SCRIPT_DIR}/notices.log" ]]; then',
+        '    cat "${SCRIPT_DIR}/notices.log"',
+        'fi',
         "",
     ])
     if needs_checker:

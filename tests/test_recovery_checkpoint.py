@@ -616,3 +616,62 @@ def test_resumed_search_still_reports_point_budget_exceeded(tmp_path, checkpoint
         row.pop("recovery_state_search_summary", None)
     assert rows == expected_rows
     assert flag_saved is True
+
+
+def test_incremental_checkpoint_preserves_notice_seed_for_resume(tmp_path):
+    from recovery_checkpoint import IncrementalCheckpointWriter, load_checkpoint_file
+    from audit_bootloader import _checkpoint_header
+    from script_notices import NoticeRecorder
+
+    recorder = NoticeRecorder(str(tmp_path))
+    recorder.record('input not verified')
+    explorer = model(limit=1)
+    explorer.run()
+    checkpoint = explorer.checkpoint(INPUTS)
+    checkpoint['notices'] = recorder.summary
+    output = tmp_path / 'checkpoint.json'
+    writer = IncrementalCheckpointWriter(output)
+    writer.write_delta(checkpoint)
+    assert _checkpoint_header(output)['notices'] == recorder.summary
+    assert load_checkpoint_file(output)['notices'] == recorder.summary
+
+
+def test_notice_transport_paths_do_not_change_checkpoint_or_shard_identity(tmp_path):
+    from audit_bootloader import (
+        _cleanup_generated_robot_files, _state_search_checkpoint_vars,
+        _state_search_shard_inputs,
+    )
+    from profile_loader import load_profile
+
+    source = ROOT / 'examples/phase2_mram_parity/profile_state_search.yaml'
+    profile = load_profile(source)
+    args = SimpleNamespace(profile=source, output=tmp_path / 'report.json',
+                           robot_suite='tests/ota_fault_point.robot',
+                           no_hash_bypass=False, resume_state_search=None)
+    variables = profile.robot_vars(ROOT)
+    def inputs(extra):
+        config = _state_search_checkpoint_vars(profile, ROOT, args, variables + extra)
+        encoded = next(v.split(':', 1)[1] for v in config if v.startswith('PHASE2_STATE_SEARCH_B64:'))
+        return json.loads(base64.b64decode(encoded))['checkpoint_inputs']
+    try:
+        base = inputs([])
+        for directory in ['first', 'second']:
+            extra = ['NOTICE_DIR:' + str(tmp_path / directory),
+                     'MULTI_MOUNT_NOTICES:' + str(tmp_path)]
+            assert inputs(extra) == base
+            assert _state_search_shard_inputs(profile, ROOT, extra) == _state_search_shard_inputs(profile, ROOT)
+    finally:
+        _cleanup_generated_robot_files(variables)
+
+
+def test_partial_search_report_includes_bounded_notice_aggregate(tmp_path):
+    from recovery_checkpoint import partial_report
+    from script_notices import NoticeRecorder
+
+    recorder = NoticeRecorder(str(tmp_path))
+    recorder.record('input not verified')
+    explorer = model(limit=1)
+    rows, summary = explorer.run()
+    report = partial_report(summary, 'search.checkpoint.json', len(rows), 0, {},
+                            notices=recorder.summary)
+    assert report['notices'] == recorder.summary

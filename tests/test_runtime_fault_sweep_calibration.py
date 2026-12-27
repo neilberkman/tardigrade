@@ -289,6 +289,7 @@ class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
         on_run_phase,
         calibration_time_slice_explicit: bool = False,
     ):
+        from script_notices import merge_notices
         import json
         import struct
         import time as _time
@@ -396,6 +397,9 @@ class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
             )
             fake_bus = SimpleNamespace(ReadDoubleWord=lambda _addr: 0x10000000)
             namespace = {
+                "_notice_recorders": {},
+                "_notice_directory": "",
+                "merge_notices": merge_notices,
                 "json": json,
                 "struct": struct,
                 "_time": _time,

@@ -1806,3 +1806,29 @@ def test_write_site_shard_plan_predicts_ranked_second_generation(index):
     assert plan["generation_two_candidates"] == sum(
         row["owned_generation_two_candidates"] for row in traces
     )
+
+
+def test_state_search_merge_carries_notice_texts_from_all_shards(tmp_path):
+    from merge_state_search import merge_reports
+    from script_notices import NoticeRecorder
+
+    reports = [model(i) for i in range(4)]
+    for i, report in enumerate(reports):
+        recorder = NoticeRecorder(str(tmp_path))
+        recorder.record('shared notice')
+        recorder.record('shard {}'.format(i))
+        report['notices'] = recorder.summary
+    merged = merge_reports(reports)
+    assert merged['notices'] == merge_reports(list(reversed(reports)))['notices']
+    assert merged['notices']['entries'] == [
+        {'text': 'shard {}'.format(i), 'calls': 1} for i in range(4)
+    ] + [{'text': 'shared notice', 'calls': 4}]
+
+    paths = []
+    for i, report in enumerate(reports):
+        path = tmp_path / 'shard-{}.json'.format(i)
+        path.write_text(json.dumps(report))
+        paths.append(str(path))
+    output = tmp_path / 'merged.json'
+    assert main(['merge-state-search', *paths, '--output', str(output)]) == 0
+    assert json.loads(output.read_text())['notices'] == merged['notices']

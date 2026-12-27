@@ -237,6 +237,10 @@ def parse_boundary_campaign(raw: Mapping[str, Any], index: int = 0) -> BoundaryC
         raise BoundaryCampaignError("{}.name is not a valid identifier".format(context))
     if re.fullmatch(r"[A-Z][A-Z0-9_]*", str(setup_environment)) is None:
         raise BoundaryCampaignError("{}.setup_environment must be an environment variable name".format(context))
+    if str(setup_environment) == "NOTICE_DIR":
+        raise BoundaryCampaignError(
+            "{}.setup_environment cannot use NOTICE_DIR: reserved for setup-script notice transport".format(context)
+        )
     if str(setup_environment) in BOUNDARY_RESERVED_VARIABLES:
         raise BoundaryCampaignError(
             "{}.setup_environment conflicts with a reserved harness variable".format(context)

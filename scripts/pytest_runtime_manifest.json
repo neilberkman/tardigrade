@@ -277,6 +277,7 @@
     "tests/test_runtime_fault_sweep_loader.py": 6.41,
     "tests/test_runtime_self_update_example.py": 0.36,
     "tests/test_rustboot_target_package.py": 0.1,
+    "tests/test_script_notices.py": 0.19,
     "tests/test_security_policy.py": 0.1,
     "tests/test_security_state_erase_domain.py": 0.1,
     "tests/test_self_test_profiles.py": 4.82,

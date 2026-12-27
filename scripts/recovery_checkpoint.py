@@ -167,7 +167,7 @@ class CheckpointCadence(object):
         return report
 
 
-def partial_report(summary, checkpoint_name, rows, elapsed_s, longest_work_s):
+def partial_report(summary, checkpoint_name, rows, elapsed_s, longest_work_s, notices=None):
     """Describe an unfinished search and point at the rows in its checkpoint.
 
     The checkpoint already holds every result row. Repeating only the scalar
@@ -181,13 +181,16 @@ def partial_report(summary, checkpoint_name, rows, elapsed_s, longest_work_s):
         complete=False, stopped_reason="in_progress", elapsed_s=round(elapsed_s, 3),
         checkpoint=checkpoint_name, longest_work_s=dict(longest_work_s),
     )
-    return {
+    report = {
         "summary": {"runtime_sweep": {"recovery_state_search": search,
                                       "campaign_complete": False}},
         "runtime_sweep_results_source": {
             "path": checkpoint_name, "key": "results", "rows": rows,
         },
     }
+    if notices is not None:
+        report["notices"] = notices
+    return report
 
 
 class SnapshotWriter(object):
@@ -531,6 +534,8 @@ class IncrementalCheckpointWriter(object):
             "counters": data["counters"],
             "checkpoint_write_s": data.get("checkpoint_write_s", 0.0),
         }
+        if "notices" in data:
+            stub["notices"] = data["notices"]
         if "chain_corpus_write" in data:
             stub["chain_corpus_write"] = data["chain_corpus_write"]
         if "shard" in data:

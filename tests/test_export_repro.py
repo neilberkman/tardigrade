@@ -2938,3 +2938,90 @@ expect:
     assert inc_min < load_pos
 
 
+
+
+@pytest.mark.parametrize('suffix', ['.py', '.resc'])
+def test_exported_runner_records_notices_with_shared_validation(tmp_path, monkeypatch, capsys, suffix):
+    import ast
+    from script_notices import validate_notice_text
+
+    report_path, identity, _ = _make_mram_report_with_snapshot(tmp_path)
+    setup = tmp_path / ('setup' + suffix)
+    setup.write_text("record_notice('input not verified')\n" if suffix == '.py'
+                     else 'python "record_notice(\'input not verified\')"\n')
+    from profile_loader import load_profile_raw
+    raw = load_profile_raw(MRAM_STATE_SEARCH_PROFILE)
+    raw['setup_script'] = {'path': str(setup), 'on_recovery': True}
+    profile = tmp_path / 'profile.yaml'
+    profile.write_text(yaml.safe_dump(raw))
+    saved = json.loads(report_path.read_text())
+    saved['profile_path'] = str(profile)
+    report_path.write_text(json.dumps(saved))
+    bundle = tmp_path / 'bundle'
+    export_reproducer(report=report_path, state=identity[:12], output=bundle, repo_root=ROOT)
+    tree = ast.parse((bundle / 'reproduce_recovery.py').read_text())
+    body = [node for node in tree.body if not isinstance(node, ast.ImportFrom) and not (
+        isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+        and getattr(node.value.func, 'id', None) == 'run_standalone_reproducer')]
+    namespace = {}
+    exec(compile(ast.Module(body=body, type_ignores=[]), 'reproduce_recovery.py', 'exec'), namespace)
+    record = namespace['record_notice']
+    monkeypatch.setenv('REPRO_BUNDLE_DIR', str(bundle))
+    for invalid in [None, 7, '', '  ', 'x' * 513, b'bytes']:
+        with pytest.raises((TypeError, ValueError)) as expected:
+            validate_notice_text(invalid)
+        with pytest.raises(type(expected.value), match=str(expected.value)):
+            record(invalid)
+    record('input\nnot verified')
+    record('input\nnot verified')
+    assert capsys.readouterr().out.splitlines() == ['NOTICE: "input\\nnot verified"']
+    assert (bundle / 'notices.log').read_text().splitlines() == ['NOTICE: "input\\nnot verified"']
+
+
+def test_live_exported_reproducer_prints_setup_notice_once(tmp_path):
+    import os
+    import subprocess
+
+    renode_test = os.environ.get('RENODE_TEST') or shutil.which('renode-test')
+    if not renode_test:
+        pytest.skip('requires Renode')
+    for suffix in ['.py', '.resc']:
+        directory = tmp_path / suffix[1:]
+        directory.mkdir()
+        source = "record_notice('reproducer input not verified')\n" * 2
+        setup = directory / ('setup' + suffix)
+        setup.write_text(source if suffix == '.py' else 'python """\n' + source + '"""\n')
+        data = yaml.safe_load((ROOT / 'examples/phase2_mram_parity/profile_trace_replay_16_half.yaml').read_text())
+        data['setup_script'] = {'path': str(setup), 'on_recovery': True}
+        profile = directory / 'profile.yaml'
+        profile.write_text(yaml.safe_dump(data))
+        report = directory / 'audit.json'
+        audit = subprocess.run([
+            sys.executable, str(ROOT / 'scripts/audit_bootloader.py'), '--profile', str(profile),
+            '--repo-root', str(ROOT), '--renode-test', renode_test, '--workers', '1',
+            '--output', str(report),
+        ], cwd=ROOT, capture_output=True, text=True, timeout=900)
+        (directory / 'audit.stderr.log').write_text(audit.stderr)
+        assert audit.returncode == 0, audit.stderr
+        bundle = directory / 'bundle'
+        exported = subprocess.run([
+            sys.executable, str(ROOT / 'scripts/export_repro.py'), '--report', str(report),
+            '--point', 'w[0]', '--profile', str(profile), '--repo-root', str(ROOT),
+            '--renode-version', '1.17.1', '--output', str(bundle),
+            '--renode-test', '' if suffix == '.py' else renode_test,
+        ], cwd=ROOT, capture_output=True, text=True, timeout=900)
+        (directory / 'export.stderr.log').write_text(exported.stderr)
+        assert exported.returncode == 0, exported.stderr
+        if renode_test.startswith('docker://'):
+            runner_args = ['--docker', '--docker-image', renode_test[len('docker://'):]]
+        else:
+            executable = Path(shutil.which(renode_test) or renode_test).resolve().with_name('renode')
+            runner_args = ['--native', '--renode', str(executable)]
+        reproduced = subprocess.run([
+            'bash', str(bundle / 'run.sh'), *runner_args,
+        ], cwd=bundle, capture_output=True, text=True, timeout=900)
+        (directory / 'reproduce.stdout.log').write_text(reproduced.stdout)
+        (directory / 'reproduce.stderr.log').write_text(reproduced.stderr)
+        assert reproduced.returncode == 0, reproduced.stdout + reproduced.stderr
+        assert json.loads((bundle / 'result.json').read_text())['observed_outcome'] == 'success'
+        assert reproduced.stdout.count('NOTICE: "reproducer input not verified"') == 1

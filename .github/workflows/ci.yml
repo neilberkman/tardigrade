@@ -624,6 +624,9 @@ jobs:
               tests/test_peripheral_compile_cache.py::test_renode_live_selective_compile_and_cache_hit_parity \
               tests/test_peripheral_compile_cache.py::test_renode_live_extra_peripheral_edit_invalidates_and_recompiles \
               tests/test_memory_telemetry.py::test_live_renode_two_worker_search_records_memory_fields \
+              tests/test_run_runtime_fault_sweep_script.py::test_setup_notices_reach_passing_audit_report \
+              tests/test_run_runtime_fault_sweep_script.py::test_warm_calibration_cache_preserves_calibration_only_notice \
+              tests/test_export_repro.py::test_live_exported_reproducer_prints_setup_notice_once \
               tests/test_mram_digest_padding.py::test_renode_e2e_short_mram_self_update_clean_control \
               tests/test_mram_digest_padding.py::test_renode_e2e_runtime_erase_fill_mismatch_stops_with_error \
               tests/test_legacy_mram_deferred.py::test_live_sweep_calibrates_and_dispatches_on_legacy_mram \

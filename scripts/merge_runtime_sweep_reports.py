@@ -323,6 +323,10 @@ def merge_runtime_sweep_payloads(
     for key in ("contracts", "calibration", "clean_trace"):
         if key in first:
             merged_payload[key] = first.get(key)
+    from script_notices import merge_notices
+    notices = merge_notices(*(payload.get("notices") for payload in payloads))
+    if notices["entries"] or notices["omitted_calls"]:
+        merged_payload["notices"] = notices
     from clause_evidence import clause_evidence
     merged_payload["clause_evidence"] = clause_evidence(merged_payload)
     return merged_payload

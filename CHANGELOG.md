@@ -13,6 +13,17 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- Setup scripts can call `record_notice(text)` to carry informational text to
+  audit stderr and the bounded top-level `notices` report field. Notices are
+  deduplicated and ordered across boots, workers, shard merges and resumed state
+  searches, preserved by rejudging, and do not change verdicts or warnings.
+  Reports retain up to 64 texts of at most 512 characters and count omitted
+  recording calls. The internal notice directory is reserved from boundary
+  campaign inputs (`docs/writing-profiles.md`, `docs/report-formats.md`).
+  Calibration cache entries preserve those notices. Exported reproducers provide
+  the same notice call and validation, and print distinct notices in their own
+  output.
+
 - `memory.word_wear: {correctable_after, uncorrectable_after}`
   (`peripherals/ITardigradeFaultInjectable.cs`,
   `peripherals/NVMemoryController.cs`, `peripherals/MappedMRAMTracker.cs`,
@@ -800,6 +811,11 @@ or a `Changelog: none` line in the PR description or commit message).
   chain corpus.
 
 ### Changed
+
+- Calibration cache schema version 8 requires recorded calibration notices,
+  including an explicit empty aggregate. Earlier cache versions are refused
+  with a regenerate message because their notice history is unknown
+  (`docs/writing-profiles.md`).
 
 - The weekly `tracked-profiles-sweep` workflow
   (`.github/workflows/tracked-profiles-sweep.yml`) now runs
