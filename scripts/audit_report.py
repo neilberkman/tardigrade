@@ -58,7 +58,7 @@ from fault_types import (
     operation_kind_for_fault_type,
     operation_kind_for_row,
 )
-from profile_loader import ProfileConfig
+from profile_loader import ExpectConfig, ProfileConfig
 from point_counts import (
     _result_torn_word_mode,
     build_point_counts,
@@ -2923,8 +2923,12 @@ def summarize_runtime_sweep(
     not_requested_expected_points: Optional[List[str]] = None,
     require_expected_points: bool = False,
     trace_replay_cross_check_plan: Optional[Dict[str, Any]] = None,
+    expect: Optional[ExpectConfig] = None,
+    configured_torn_word_modes: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Compute summary statistics from runtime sweep results."""
+    if expect is None:
+        expect = getattr(profile, "expect", None)
     annotate_point_ids(results)
     non_control = [r for r in results if not r.get("is_control", False)]
     control = [r for r in results if r.get("is_control", False)]
@@ -3107,10 +3111,8 @@ def summarize_runtime_sweep(
     expected_outcome = str(expected_outcome_override or "").strip()
     if not expected_outcome:
         expected_outcome = "success"
-    if expected_outcome_override is None and profile and getattr(profile, "expect", None):
-        expected_outcome = (
-            getattr(profile.expect, "control_outcome", "success") or "success"
-        )
+    if expected_outcome_override is None and expect is not None:
+        expected_outcome = getattr(expect, "control_outcome", "success") or "success"
     instruction_skip_model = "security"
     rc_injection_severity_model = None
     if rc_injection_config_override is not None:
@@ -3229,11 +3231,7 @@ def summarize_runtime_sweep(
         isinstance(control_signals, dict)
         and control_signals.get("zero_point_execute_control") is True
     )
-    allow_control_only = bool(
-        profile is not None
-        and getattr(profile, "expect", None) is not None
-        and getattr(profile.expect, "allow_control_only_issues", False)
-    )
+    allow_control_only = bool(getattr(expect, "allow_control_only_issues", False))
     profile_requests_zero_points = False
     if profile is not None and getattr(profile, "fault_sweep", None) is not None:
         configured_max_writes = getattr(profile.fault_sweep, "max_writes", None)
@@ -3576,8 +3574,8 @@ def summarize_runtime_sweep(
             ),
         },
     }
-    if profile is not None and getattr(profile, "expect", None) is not None:
-        raw_ignored_fts = getattr(profile.expect, "ignored_issue_fault_types", None) or ()
+    if expect is not None:
+        raw_ignored_fts = getattr(expect, "ignored_issue_fault_types", None) or ()
         ignored_fts = sorted(
             {
                 normalize_expect_fault_type(ft)
@@ -4086,6 +4084,7 @@ def summarize_runtime_sweep(
         results,
         planned_fault_types=planned_fault_types,
         planned_torn_word_modes=planned_torn_word_modes,
+        configured_torn_word_modes=configured_torn_word_modes,
         expected_fault_points=planned_fault_points,
         expected_control_points=expected_control_points,
         profile=profile,
@@ -4187,7 +4186,8 @@ def summarize_runtime_sweep(
             summary["campaign_complete"] = False
             summary["campaign_integrity"]["complete"] = False
 
-        findings_policy = getattr(profile.expect, "findings_per_mode", False)
+    if configured_modes:
+        findings_policy = getattr(expect, "findings_per_mode", False)
         finding_modes = (
             configured_modes
             if findings_policy is True
@@ -4214,11 +4214,7 @@ def summarize_runtime_sweep(
                 )
             )
 
-    expected_points = (
-        getattr(getattr(profile, "expect", None), "points", {})
-        if profile is not None
-        else {}
-    )
+    expected_points = getattr(expect, "points", {})
     if expected_points:
         expected_summary = summarize_expected_points(
             results,

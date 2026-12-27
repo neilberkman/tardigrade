@@ -21,11 +21,8 @@ from audit_report import (
     qualify_ownership_verdict, summarize_runtime_sweep,
 )
 from chain_corpus import corpus_policy_failure, count_approximate_records
-from fault_classification import (
-    _effective_boot_result, result_is_infrastructure_error, result_is_skipped,
-    result_is_timeout, result_issue_reasons,
-)
 from fault_inject import MetadataFaultRegion
+from merge_observations import observation_conflict
 from profile_loader import ExpectConfig
 from recovery_search import (
     RecoveryStateExplorer,
@@ -342,12 +339,11 @@ class RecordedSearch(RecoveryStateExplorer):
         identity = meta["state_identity"]
         previous = self.rows.get(identity)
         if previous:
-            def outcome(r):
-                return (r.get("boot_outcome"), r.get("boot_slot"), _effective_boot_result(r),
-                        r.get("fault_class"), result_is_infrastructure_error(r), result_is_timeout(r),
-                        result_is_skipped(r), result_issue_reasons(r, expected))
-            if outcome(previous) != outcome(row):
-                raise ValueError(f"conflicting outcomes for state {identity} in shard {part['shard_index']}")
+            field = observation_conflict(previous, row, expected)
+            if field:
+                raise ValueError(
+                    f"conflicting outcomes for state {identity} in shard {part['shard_index']} at {field}"
+                )
         def order(r):
             m = r["recovery_state_search"]
             return m["generation"], chain_key(m["chain"]["cuts"])

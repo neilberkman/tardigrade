@@ -142,6 +142,68 @@ state-search shard mergers carry it to their output, and `report --rejudge`
 preserves it. Initial-state matrix reports merge their children's notices.
 See [setup-script notices](writing-profiles.md) for the script API and validation.
 
+## Merging runtime sweep slices
+
+Run `python3 scripts/merge_runtime_sweep_reports.py slice-*.json -o merged.json`
+to judge all requested cuts together. The merger recomputes the summary
+and applies the audit's expectations regardless of slice order. A later
+slice can supply a missing finding or expose a failure even when the first
+slice passed. A successful merge can write a `FAIL` verdict.
+
+### Expectations and coverage
+
+The merged sweep requires a clean control unless every slice explicitly
+used `--no-control`. For the clean verdict coverage check, all slices
+must agree on `calibration_coverage` and `configured_fault_types`.
+
+The merger uses the profile at `profile_path` if available, otherwise
+the saved `expect` settings. It refuses the merge if required assertion
+settings are missing or the profile and saved expectations disagree.
+
+- For `expect.points`, a cut falls outside the requested range only if
+  every slice excluded it. Repeated results for a cut must agree on which
+  assertions failed.
+- For `expect.findings_per_mode`, the merger recounts judged findings
+  by torn-word mode across the merged rows. Without the profile, it uses
+  `summary.runtime_sweep.point_counts.configured_modes` and rejects missing
+  or inconsistent mode lists. A configured mode can require a finding even
+  if no returned cut used it.
+- If a slice failed `fault_sweep.require_planned_points_per_kind`,
+  `fault_sweep.require_evaluated_points_per_kind` or
+  `fault_sweep.require_judged_points_per_mode`, the merger needs the
+  profile with that check enabled to evaluate coverage across slices.
+
+### Repeated boots
+
+The sweep merger and `tardigrade merge-state-search` compare raw and
+effective boot outcomes and slots, fault class, injection, infrastructure
+errors, timeouts, skips and issue reasons under the expected control outcome.
+They also compare brick and rollback classification, writeback reconstruction
+and torn-word mode. A malformed injection flag conflicts with either boolean.
+An intentional probability skip differs from a missed injection. Both mergers
+reject conflicts and name the row and the first decision that differs.
+
+Host measurements, output paths and raw samples such as register values
+can differ without affecting the merge. If only one audit recorded an
+invariant failure, the merger reports a disagreement in `issue_reasons`.
+
+If only one slice ran a live replay check, the sweep merger keeps that
+row. Skipped and absent checks do not count. Two live checks must agree
+on `matched`. For ties, the sweep merger keeps the whole row with the
+lexicographically smallest canonical JSON (sorted keys, compact separators).
+This keeps measurements and paths from the same run regardless of slice order.
+
+### Calibration and first-cut states
+
+Calibration counts each planned program or erase index once and retains
+any wider sampled range recorded by a slice.
+
+The merger keeps identical first-cut state tables. To combine differing
+tables, it needs complete, uncapped data with matching trace layouts and
+settings. Otherwise merged first-cut state counts are unavailable.
+The merger groups cuts by state identity in trace order. If records for
+a shared cut conflict, it stops and names the first differing field.
+
 ## Rejudging a saved report
 
 To re-evaluate saved report rows against an updated profile without booting

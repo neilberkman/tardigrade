@@ -15,11 +15,15 @@ from audit_report import (
     compute_verdict,
     mram_fault_evidence_needs_normalization,
     normalize_legacy_mram_fault_evidence_row,
-    summarize_expected_points,
     summarize_runtime_sweep,
 )
+from chain_keys import canonical
+from fault_types import operation_kind_for_fault_type
+from first_cut_states import format_first_cut_states_for_report, summarize_first_cut_states
+from merge_observations import live_replay_match, observation_conflict
+from point_counts import _configured_torn_word_modes, _result_torn_word_mode
+from profile_loader import ExpectConfig, ProfileConfig, ProfileError, _parse_expect, load_profile
 from report_formats import add_report_options, requested, saved_run, validate_report_paths, write_formats
-from profile_loader import ExpectConfig, ProfileConfig, load_profile
 
 
 def _load_payload(path: Path) -> Dict[str, Any]:
@@ -50,17 +54,6 @@ def _result_identity(row: Dict[str, Any]) -> Tuple[Any, ...]:
     if fault_at is not None:
         return ("fault", fault_type, int(fault_at))
     return ("row", json.dumps(row, sort_keys=True, separators=(",", ":")))
-
-
-def _result_torn_word_mode(row: Dict[str, Any]) -> Optional[str]:
-    value = row.get("mram_torn_word")
-    if value is None:
-        value = row.get("torn_word")
-    if value is None and isinstance(row.get("signals"), dict):
-        signals = row["signals"]
-        value = signals.get("mram_torn_word_mode", signals.get("torn_word_mode"))
-    text = str(value or "").strip().lower()
-    return text or None
 
 
 def _runtime_sweep_plan(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -110,20 +103,136 @@ def _load_profile_if_present(profile_path: Optional[str]) -> Optional[ProfileCon
     return load_profile(path)
 
 
-def _embedded_expect_config(raw: Any) -> ExpectConfig:
-    values = raw if isinstance(raw, dict) else {}
-    supported = {
-        "should_find_issues",
-        "control_outcome",
-        "allow_semantic_only_issues",
-        "allow_control_only_issues",
-        "required_issue_reasons",
-        "ignored_issue_fault_types",
-        "findings_per_mode",
-        "points",
-        "mode",
+def _merge_expectations(
+    saved: Any, sweeps: Sequence[Dict[str, Any]], profile: Optional[ProfileConfig]
+) -> Tuple[ExpectConfig, Optional[List[str]]]:
+    if saved is not None and not isinstance(saved, dict):
+        raise ValueError("cannot merge reports without an expect mapping")
+    # The report schema allows empty point collections. In a profile the
+    # default is expressed by omitting the key.
+    values = {key: value for key, value in (saved or {}).items() if value is not None}
+    if values.get("points") in ({}, []):
+        del values["points"]
+    expect = _parse_expect(values)
+    if profile is not None:
+        for key in saved or ():
+            if getattr(expect, key, None) != getattr(profile.expect, key, None):
+                raise ValueError(f"cannot merge reports with a different profile expect.{key}")
+        expect = profile.expect
+
+    modes = _configured_torn_word_modes(profile)
+    fault_sweep = getattr(profile, "fault_sweep", None)
+    for sweep in sweeps:
+        if not expect.points and (sweep.get("expected_points") or sweep.get("expected_points_error")):
+            raise ValueError("cannot merge without the source audit's expect.points")
+        if sweep.get("per_mode_findings_error") and not expect.findings_per_mode:
+            raise ValueError("cannot merge without the source audit's expect.findings_per_mode")
+        for field, option in (
+            ("per_mode_coverage_error", "require_judged_points_per_mode"),
+            ("zero_point_fault_kind_error", "require_planned_points_per_kind"),
+            ("zero_evaluated_fault_kind_error", "require_evaluated_points_per_kind"),
+        ):
+            if sweep.get(field) and not getattr(fault_sweep, option, False):
+                raise ValueError(f"cannot merge without a profile with fault_sweep.{option}")
+        if expect.findings_per_mode:
+            # A configured mode can be absent from every slice's plan and rows.
+            saved_modes = (sweep.get("point_counts") or {}).get("configured_modes")
+            if saved_modes is None:
+                continue
+            if (
+                not isinstance(saved_modes, list)
+                or not saved_modes
+                or not all(isinstance(mode, str) and mode for mode in saved_modes)
+                or len(set(saved_modes)) != len(saved_modes)
+                or (modes and modes != saved_modes)
+            ):
+                raise ValueError("expect.findings_per_mode requires consistent configured_modes")
+            modes = saved_modes
+    if expect.findings_per_mode and not modes:
+        raise ValueError(
+            "cannot merge expect.findings_per_mode without the profile or "
+            "summary.runtime_sweep.point_counts.configured_modes"
+        )
+    return expect, modes or None
+
+
+def _copy_order(row: Dict[str, Any]) -> Tuple[bool, str]:
+    """Prefer a live replay check, then retain one whole row in canonical order."""
+    return live_replay_match(row) is None, canonical(row)
+
+
+def _conflicting_field(left: Any, right: Any, path: str = "") -> Optional[str]:
+    """Return the first differing evidence path in a reproducible order."""
+    if isinstance(left, dict) and isinstance(right, dict):
+        for key in sorted(left.keys() | right.keys()):
+            field = f"{path}.{key}" if path else key
+            if key not in left or key not in right:
+                return field
+            conflict = _conflicting_field(left[key], right[key], field)
+            if conflict:
+                return conflict
+    elif isinstance(left, list) and isinstance(right, list):
+        if len(left) != len(right):
+            return path
+        for index, (a, b) in enumerate(zip(left, right)):
+            conflict = _conflicting_field(a, b, f"{path}[{index}]")
+            if conflict:
+                return conflict
+    elif type(left) is not type(right) or left != right:
+        return path
+    return None
+
+
+def _merged_first_cut_states(payloads, sweeps):
+    """Regroup complete slice tables in trace order, including shared states."""
+    tables = [
+        payload.get("first_cut_states") or (sweep.get("point_counts") or {}).get("first_cut_states")
+        for payload, sweep in zip(payloads, sweeps)
+    ]
+    first = tables[0]
+    if all(table == first for table in tables):
+        return first
+    # A compact table can omit the very cuts needed to identify duplicates.
+    # Leave this optional coverage unavailable instead of reporting one slice.
+    if any(
+        not table or table.get("tables_omitted") or table.get("cap") is not None
+        or "representatives" not in table or "phases" not in table
+        for table in tables
+    ):
+        return None
+    context = {key: first.get(key) for key in (
+        "initial_state_identity", "final_state_identity", "backend_kind",
+        "torn_word_mode", "torn_word_choices", "torn_word_seed", "cap",
+    )}
+    layouts = {
+        tuple((p["phase_index"], p["region"], p["start_sequence"], p["end_sequence"])
+              for p in table["phases"])
+        for table in tables
     }
-    return ExpectConfig(**{key: value for key, value in values.items() if key in supported})
+    if len(layouts) != 1 or any(
+        table.get(k) != v for table in tables for k, v in context.items()
+    ):
+        return None
+    candidates = {}
+    for table in tables:
+        for rep in table["representatives"]:
+            for cut in rep["represented_cuts"]:
+                key = (cut["fault_type"], cut["operation_index"])
+                record = {
+                    "cut": cut, "state_identity": rep["state_identity"],
+                    "uncorrectable_words": rep["uncorrectable_words"],
+                }
+                field = _conflicting_field(candidates.setdefault(key, record), record)
+                if field:
+                    raise ValueError(f"conflicting first_cut_states for {key} at {field}")
+    ordered = [
+        (r["cut"], r["state_identity"], r["uncorrectable_words"])
+        for r in sorted(candidates.values(), key=lambda r: r["cut"]["sequence"])
+    ]
+    states = summarize_first_cut_states(ordered, copy.deepcopy(first["phases"]), context)
+    return format_first_cut_states_for_report(
+        states, sampled=any(t.get("sampled") for t in tables), include_full_tables=True,
+    )
 
 
 def merge_runtime_sweep_payloads(
@@ -172,26 +281,37 @@ def merge_runtime_sweep_payloads(
             raise ValueError("cannot merge reports with different expectations")
 
     profile = _load_profile_if_present(first_profile_path)
-    merged_results: List[Dict[str, Any]] = []
-    seen: set[Tuple[Any, ...]] = set()
-    control_row: Optional[Dict[str, Any]] = None
+    sweeps = [(p.get("summary") or {}).get("runtime_sweep") or {} for p in payloads]
+    expect_config, configured_modes = _merge_expectations(first_expect, sweeps, profile)
+    for key in ("calibration_coverage", "configured_fault_types"):
+        if any(sweep.get(key) != sweeps[0].get(key) for sweep in sweeps[1:]):
+            raise ValueError(f"cannot merge reports with different {key}")
+    # Only an explicit --no-control on every slice waives the clean control.
+    no_control = all(
+        (sweep.get("campaign_integrity") or {}).get("expected_control_points") == 0
+        for sweep in sweeps
+    )
+    seen: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
 
     for payload in payloads:
         for row in payload.get("runtime_sweep_results", []):
             if not isinstance(row, dict):
                 raise ValueError("runtime_sweep_results rows must be mappings")
             identity = _result_identity(row)
-            if identity in seen:
-                continue
-            seen.add(identity)
             if mram_fault_evidence_needs_normalization(row):
                 row = copy.deepcopy(row)
                 normalize_legacy_mram_fault_evidence_row(row)
-            if row.get("is_control", False):
-                if control_row is None:
-                    control_row = row
-                continue
-            merged_results.append(row)
+            if identity in seen:
+                previous = seen[identity]
+                field = observation_conflict(
+                    previous, row, expect_config.control_outcome, points=expect_config.points,
+                )
+                if field:
+                    raise ValueError(
+                        f"conflicting runtime_sweep_results for {identity} at {field}"
+                    )
+                row = min(previous, row, key=_copy_order)
+            seen[identity] = row
 
     merged_plan_by_identity: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
     for payload in payloads:
@@ -205,23 +325,28 @@ def merge_runtime_sweep_payloads(
             merged_plan_by_identity[identity] = entry
     merged_plan = sorted(merged_plan_by_identity.values(), key=_result_sort_key)
 
-    merged_results.sort(key=_result_sort_key)
-    ordered_results = ([control_row] if control_row is not None else []) + merged_results
+    ordered_results = sorted(seen.values(), key=_result_sort_key)
 
     calibrated_writes = max(int(payload.get("calibrated_writes") or 0) for payload in payloads)
     calibrated_erases = max(int(payload.get("calibrated_erases") or 0) for payload in payloads)
-    source_point_counts = (
-        (first.get("summary") or {}).get("runtime_sweep") or {}
-    ).get("point_counts") or {}
-    source_calibration = source_point_counts.get("calibration") or {}
-    source_first_cut_states = (
-        first.get("first_cut_states")
-        or source_point_counts.get("first_cut_states")
-    )
-    calibration_cov: Dict[str, Any] = {
-        operation: dict(source_calibration.get(operation) or {})
-        for operation in ("program", "erase")
-    }
+    source_first_cut_states = _merged_first_cut_states(payloads, sweeps)
+    calibration_cov = {}
+    for operation in ("program", "erase"):
+        sources = [
+            ((s.get("point_counts") or {}).get("calibration") or {}).get(operation) or {}
+            for s in sweeps
+        ]
+        planned = {
+            entry["fault_at"] for entry in merged_plan
+            if operation_kind_for_fault_type(entry["fault_type"]) == operation
+        }
+        # Sampled plans may stand for a wider calibrated range than the
+        # recorded cuts. Overlaps count once even with multiple fault types.
+        calibration_cov[operation] = {
+            "calibrated": max(int(c.get("calibrated") or 0) for c in sources),
+            "planned_range": max(len(planned), max(int(c.get("planned_range") or 0) for c in sources)),
+            "representation": sorted({r for c in sources for r in c.get("representation") or []}),
+        }
     if isinstance(source_first_cut_states, dict):
         calibration_cov["first_cut_states"] = dict(source_first_cut_states)
     summary = summarize_runtime_sweep(
@@ -229,6 +354,8 @@ def merge_runtime_sweep_payloads(
         total_writes=calibrated_writes,
         profile=profile,
         expected_fault_points=len(merged_plan),
+        expected_control_points=0 if no_control else 1,
+        calibration_coverage=sweeps[0].get("calibration_coverage"),
         planned_fault_types=[
             str(entry["fault_type"])
             for entry in merged_plan
@@ -237,11 +364,8 @@ def merge_runtime_sweep_payloads(
             entry.get("torn_word_mode") for entry in merged_plan
         ],
         calibration_point_coverage=calibration_cov,
-        expected_outcome_override=(
-            first_expect.get("control_outcome")
-            if isinstance(first_expect, dict)
-            else None
-        ),
+        expect=expect_config,
+        configured_torn_word_modes=configured_modes,
         rc_injection_config_override=(
             first_rc_injection_config
             if isinstance(first_rc_injection_config, dict)
@@ -250,26 +374,9 @@ def merge_runtime_sweep_payloads(
         not_requested_expected_points=not_requested_expected_points,
         require_expected_points=require_expected_points,
     )
-    expect_config = profile.expect if profile is not None else _embedded_expect_config(
-        first_expect
-    )
-    if profile is None and expect_config.points:
-        expected_summary = summarize_expected_points(
-            ordered_results,
-            expect_config.points,
-            not_requested=not_requested_expected_points,
-            require_not_requested=require_expected_points,
-        )
-        summary["expected_points"] = expected_summary
-        if expected_summary["failures"]:
-            summary["expected_points_error"] = "; ".join(
-                expected_summary["failures"]
-            )
-    merged_verdict = (
-        compute_verdict(summary, expect_config)
-        if expect_config.points
-        else first.get("verdict")
-    )
+    if "configured_fault_types" in sweeps[0]:
+        summary["configured_fault_types"] = sweeps[0]["configured_fault_types"]
+    merged_verdict = compute_verdict(summary, expect_config)
 
     from report_enums import REPORT_SCHEMA_VERSION
 
@@ -358,7 +465,10 @@ def main() -> None:
     args = parser.parse_args()
     validate_report_paths(parser, args, args.inputs)
 
-    payload = merge_runtime_sweep_files(args.inputs)
+    try:
+        payload = merge_runtime_sweep_files(args.inputs)
+    except (ValueError, ProfileError) as exc:
+        parser.error(str(exc))
     if requested(args):
         run = saved_run(payload, args.output or args.inputs[0], Path.cwd())
         if args.sarif and run.profile_path is None:

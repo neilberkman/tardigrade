@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 from unittest import mock
+
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
@@ -13,6 +14,8 @@ from run_instruction_skip_symbol_slices import (  # noqa: E402
     build_slice_jobs,
     run_sliced_instruction_skip_campaign,
 )
+from tests.test_report_rejudge import run_stubbed_audit  # noqa: E402
+from tests.test_verdict_causes import _control, _point  # noqa: E402
 
 
 def _write_profile(tmp_path: Path) -> Path:
@@ -21,7 +24,7 @@ def _write_profile(tmp_path: Path) -> Path:
         """
 schema_version: 1
 name: slice-test
-platform: platforms/cortex_m4_flash_fast.repl
+platform: platforms/cortex_m0_mapped_faultctrl.repl
 flash_backend: faultFlash
 bootloader:
   elf: examples/vulnerable_ota/firmware.elf
@@ -41,8 +44,7 @@ memory:
     base: 0x10000000
     size: 0x4000
 images:
-  exec: examples/vulnerable_ota/slot0.bin
-  staging: examples/vulnerable_ota/slot1.bin
+  staging: examples/vulnerable_ota/firmware.bin
 fault_sweep:
   mode: runtime
   evaluation_mode: execute
@@ -101,45 +103,34 @@ def test_build_audit_command_includes_slice_range(tmp_path: Path) -> None:
     assert "--keep-run-artifacts" in cmd
 
 
-def test_run_sliced_instruction_skip_campaign_merges_outputs(tmp_path: Path) -> None:
+def test_run_sliced_instruction_skip_campaign_merges_outputs(
+    tmp_path: Path, run_stubbed_audit
+) -> None:
     profile_path = _write_profile(tmp_path)
     output_dir = tmp_path / "out"
     merged_output = tmp_path / "merged.json"
 
     def fake_run(cmd, check):
+        profile = Path(cmd[cmd.index("--profile") + 1])
         output_path = Path(cmd[cmd.index("--output") + 1])
-        payload = {
-            "engine": "renode-test",
-            "profile": "slice-test",
-            "profile_path": str(profile_path),
-            "schema_version": 1,
-            "calibrated_writes": 10,
-            "calibrated_erases": 0,
-            "setup_writes": 0,
-            "quick": False,
-            "heuristic": {},
-            "heuristic_config": {},
-            "multi_fault": None,
-            "verdict": "FAIL",
-            "expect": {"should_find_issues": True},
-            "security_policy": {},
-            "git": {},
-            "runtime_sweep_results": [
-                {"is_control": True, "boot_outcome": "success", "boot_slot": "exec"},
-                {
-                    "fault_at": int(cmd[cmd.index("--fault-start") + 1]),
-                    "fault_type": "i",
-                    "fault_injected": True,
-                    "boot_outcome": "wrong_image",
-                    "boot_slot": "staging",
-                },
-            ],
-        }
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(json.dumps(payload), encoding="utf-8")
-        return mock.Mock(returncode=0)
+        start = int(cmd[cmd.index("--fault-start") + 1])
+        rows = [
+            _control(),
+            _point(start, "wrong_image", fault_type="i", boot_slot="staging"),
+        ]
+        status, _, report_path = run_stubbed_audit(
+            yaml.safe_load(profile.read_text(encoding="utf-8")),
+            rows,
+            *cmd[cmd.index("--fault-start"):],
+        )
+        assert status == 0
+        report_path.replace(output_path)
 
-    with mock.patch("run_instruction_skip_symbol_slices.subprocess.run", side_effect=fake_run):
+    with (
+        mock.patch("run_instruction_skip_symbol_slices.subprocess") as process,
+        mock.patch("memory_telemetry._rss_sampling_available", return_value=False),
+    ):
+        process.run.side_effect = fake_run
         merged = run_sliced_instruction_skip_campaign(
             profile_path=profile_path,
             output_dir=output_dir,
@@ -158,5 +149,6 @@ def test_run_sliced_instruction_skip_campaign_merges_outputs(tmp_path: Path) -> 
         )
 
     assert merged_output.exists()
+    assert merged["expect"]["should_find_issues"] is False
     assert merged["fault_points_tested"] == 2
     assert merged["summary"]["runtime_sweep"]["issue_points"] == 2

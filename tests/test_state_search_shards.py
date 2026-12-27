@@ -1205,6 +1205,40 @@ def test_refuse_conflicting_outcomes_for_the_same_first_cut():
         merge_reports(reports)
 
 
+@pytest.mark.parametrize("field, value, difference", [
+    ("boot_outcome", "wrong_image", "boot_outcome"),
+    ("boot_slot", "staging", "boot_slot"),
+    ("fault_class", "unrecoverable", "fault_class"),
+    ("fault_injected", False, "fault_injected"),
+    ("fault_injected", 1, "fault_injected"),
+    ("marker_ok", False, "issue_reasons"),
+])
+def test_both_mergers_refuse_the_same_conflicting_first_cut(
+    tmp_path, capsys, field, value, difference,
+):
+    from tests.test_merge_runtime_sweep_reports import _merge_cli
+
+    # Stop at the shared first cut. Deeper states can reuse its fault index.
+    reports = [model(i, count=2, limit=1) for i in range(2)]
+    row = reports[1]["runtime_sweep_results"][0]
+    target = row["signals"] if field == "marker_ok" else row
+    target[field] = value
+    identity = row["recovery_state_search"]["state_identity"]
+
+    # Pass the same saved rows to both command lines.
+    sweep = _merge_cli(tmp_path, *reports)
+    paths = [str(tmp_path / f"slice-{i}.json") for i in range(len(reports))]
+    with pytest.raises(SystemExit) as exc:
+        main(["merge-state-search", "--output", str(tmp_path / "merged.json"), *paths])
+    error = capsys.readouterr().err
+    assert exc.value.code == 2
+    assert identity in error
+    assert difference in error
+    assert sweep.returncode == 2
+    assert "('fault', 'rs', 0)" in sweep.stderr
+    assert difference in sweep.stderr
+
+
 def test_refuse_a_missing_boot_record_from_a_complete_runner():
     from merge_state_search import merge_reports
 
