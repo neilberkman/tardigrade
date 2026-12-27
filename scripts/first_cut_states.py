@@ -9,7 +9,6 @@ from ``recovery_state.py`` so single-cut planning, two-cut recovery-state
 search, and point accounting share one definition of persistent state.
 """
 
-import csv
 import hashlib
 import json
 import os
@@ -1049,6 +1048,7 @@ def load_calibration_operations_for_profile(
     """Load and validate width-explicit write/program and erase calibration traces."""
     from profile_loader import ProfileError
     from trace_utils import load_exact_program_trace
+    from writeback_reconstruction import decode_erase_trace_rows, decode_write_trace_rows
 
     backend_kind = infer_backend_kind_for_profile(
         profile, backend_name=backend_name, repo_root=repo_root
@@ -1125,67 +1125,20 @@ def load_calibration_operations_for_profile(
                     backend_label
                 )
             )
-        with open(str(trace_file), "r", encoding="utf-8") as handle:
-            reader = csv.DictReader(handle)
-            fieldnames = list(reader.fieldnames or ())
-            if "width" not in fieldnames:
-                raise ProfileError(
-                    "fault_sweep.sweep_strategy: distinct_states requires an explicit "
-                    "'width' column in calibration write trace '{}'".format(trace_file)
-                )
-            for expected_idx, row in enumerate(reader, start=1):
-                if (None in row and row[None]) or any(
-                    row.get(field) is None for field in fieldnames
+        try:
+            with open(str(trace_file), "r", encoding="utf-8", newline="") as handle:
+                for row in decode_write_trace_rows(
+                    handle, require_width=True, require_contiguous=True,
+                    allow_call_context=True,
                 ):
-                    raise ProfileError(
-                        "fault_sweep.sweep_strategy: distinct_states requires valid "
-                        "width-explicit write trace rows in '{}': wrong column count".format(
-                            trace_file
-                        )
-                    )
-                try:
-                    write_idx = int(str(row.get("write_index", "")).strip(), 0)
-                    offset = int(str(row.get("flash_offset", "")).strip(), 0)
-                    value = int(str(row.get("value", "")).strip(), 0)
-                    width_text = str(row.get("width", "")).strip()
-                    if not width_text:
-                        raise ValueError("missing width")
-                    width = int(width_text, 0)
-                    if "pc" in fieldnames:
-                        pc_text = str(row.get("pc", "") or "").strip()
-                        if pc_text:
-                            pc_val = int(pc_text, 0)
-                            if pc_val <= 0 or pc_val > 0xFFFFFFFF:
-                                raise ValueError("pc out of uint32 range")
-                except (TypeError, ValueError) as exc:
-                    raise ProfileError(
-                        "fault_sweep.sweep_strategy: distinct_states requires valid "
-                        "width-explicit write trace rows in '{}': {}".format(
-                            trace_file, exc
-                        )
-                    )
-                if write_idx != expected_idx:
-                    raise ProfileError(
-                        "fault_sweep.sweep_strategy: distinct_states requires contiguous "
-                        "1-based write_index values in '{}' (expected {}, got {})".format(
-                            trace_file, expected_idx, write_idx
-                        )
-                    )
-                if width <= 0:
-                    raise ProfileError(
-                        "fault_sweep.sweep_strategy: distinct_states requires positive "
-                        "write widths in '{}' (got {} at write {})".format(
-                            trace_file, width, write_idx
-                        )
-                    )
-                writes.append(
-                    {
-                        "write_index": write_idx,
-                        "offset": offset,
-                        "value": value,
-                        "width": width,
-                    }
-                )
+                    writes.append({
+                        "write_index": row["write_index"],
+                        "offset": row["flash_offset"],
+                        "value": row["value"],
+                        "width": row["width"],
+                    })
+        except ValueError as exc:
+            raise ProfileError(str(exc))
         if not writes and int(total_writes or 0) > 0:
             raise ProfileError(
                 "fault_sweep.sweep_strategy: distinct_states requires non-empty "
@@ -1194,57 +1147,20 @@ def load_calibration_operations_for_profile(
 
     erases = []
     if erase_trace_file and os.path.isfile(str(erase_trace_file)):
-        with open(str(erase_trace_file), "r", encoding="utf-8") as handle:
-            reader = csv.DictReader(handle)
-            fieldnames = list(reader.fieldnames or ())
-            if "erase_size" not in fieldnames:
-                raise ProfileError(
-                    "fault_sweep.sweep_strategy: distinct_states requires an explicit "
-                    "'erase_size' column in calibration erase trace '{}'".format(
-                        erase_trace_file
-                    )
-                )
-            for expected_idx, row in enumerate(reader, start=1):
-                if (None in row and row[None]) or any(
-                    row.get(field) is None for field in fieldnames
+        try:
+            with open(str(erase_trace_file), "r", encoding="utf-8", newline="") as handle:
+                for row in decode_erase_trace_rows(
+                    handle, require_replay_metadata=True, require_contiguous=True,
+                    allow_call_context=True,
                 ):
-                    raise ProfileError(
-                        "fault_sweep.sweep_strategy: distinct_states requires valid "
-                        "erase trace rows in '{}': wrong column count".format(
-                            erase_trace_file
-                        )
-                    )
-                try:
-                    erase_idx = int(str(row.get("erase_index", "")).strip(), 0)
-                    offset = int(str(row.get("flash_offset", "")).strip(), 0)
-                    writes_at = int(str(row.get("writes_at_this_point", "0")).strip(), 0)
-                    erase_size = int(str(row.get("erase_size", "")).strip(), 0)
-                    if "pc" in fieldnames:
-                        pc_text = str(row.get("pc", "") or "").strip()
-                        if pc_text:
-                            pc_val = int(pc_text, 0)
-                            if pc_val <= 0 or pc_val > 0xFFFFFFFF:
-                                raise ValueError("pc out of uint32 range")
-                except (TypeError, ValueError) as exc:
-                    raise ProfileError(
-                        "fault_sweep.sweep_strategy: distinct_states requires valid "
-                        "erase trace rows in '{}': {}".format(erase_trace_file, exc)
-                    )
-                if erase_idx != expected_idx or erase_size <= 0:
-                    raise ProfileError(
-                        "fault_sweep.sweep_strategy: distinct_states requires contiguous "
-                        "erase_index values and positive erase_size in '{}'".format(
-                            erase_trace_file
-                        )
-                    )
-                erases.append(
-                    {
-                        "erase_index": erase_idx,
-                        "offset": offset,
-                        "writes_at_this_point": writes_at,
-                        "erase_size": erase_size,
-                    }
-                )
+                    erases.append({
+                        "erase_index": row["erase_index"],
+                        "offset": row["flash_offset"],
+                        "writes_at_this_point": row["writes_at_this_point"],
+                        "erase_size": row["erase_size"],
+                    })
+        except ValueError as exc:
+            raise ProfileError(str(exc))
     elif include_erases and int(total_erases or 0) > 0:
         raise ProfileError(
             "fault_sweep.sweep_strategy: distinct_states with erase fault points "

@@ -1641,6 +1641,12 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Calibration write and erase CSVs now use the same row checks in host
+  analysis, replay, cache validation and distinct-state planning. A blank
+  value or write count, a missing field and a value wider than its declared
+  write all fail with the same diagnostic across readers. Replay requires
+  erase timing, and cache reuse refuses decreasing erase write counts.
+
 - `boot_registers_match` compares `success_criteria.boot_register_values`
   with the registers of every boot a row recorded (`scripts/invariants.py`,
   `scripts/rejudge_report.py`). With `fault_sweep.boot_cycles` above 1 each

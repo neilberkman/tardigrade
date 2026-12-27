@@ -5,6 +5,7 @@ reconstruction independent of Renode makes the ordering and erase semantics
 unit-testable.
 """
 
+import csv
 from collections import deque
 
 from recovery_state import completed_writes_before_cut
@@ -81,6 +82,218 @@ EXACT_PROGRAM_TRACE_CSV_HEADERS = (
     exact_program_trace_csv_fields(has_pc=False),
     exact_program_trace_csv_fields(has_pc=True),
 )
+
+
+# Calibration CSV is consumed by both the host and IronPython 2.7 in Renode.
+try:
+    _trace_integer = long
+except NameError:
+    _trace_integer = int
+
+MAX_EXACT_PROGRAM_WIDTH = 1 << 20
+
+
+def is_supported_write_trace_width(width):
+    """Return whether the width is a bounded power-of-two byte count."""
+    return (
+        isinstance(width, (int, _trace_integer))
+        and not isinstance(width, bool)
+        and 1 <= width <= MAX_EXACT_PROGRAM_WIDTH
+        and (width & (width - 1)) == 0
+    )
+
+
+def _trace_number(text, label):
+    # Leading zeros on decimal exports must not select Python 2 octal.
+    prefix = text.lstrip("+-")[:2].lower()
+    base = 0 if prefix in ("0x", "0o", "0b") else 10
+    try:
+        if "_" in text or text.endswith(("l", "L")):
+            raise ValueError
+        return _trace_integer(text, base)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("{} is malformed".format(label))
+
+
+def _trace_records(stream, name):
+    try:
+        for cells in csv.reader(stream, strict=True):
+            yield cells
+    except csv.Error as exc:
+        raise ValueError("{} has malformed CSV: {}".format(name, exc))
+
+
+def _trace_columns(records, name, required, allowed, aliases, expected_header):
+    fields = next(records, None)
+    if not fields:
+        raise ValueError("{} CSV has no header".format(name))
+    if expected_header is not None and tuple(fields) != tuple(expected_header):
+        raise ValueError("{} has an unexpected header".format(name))
+    if len(fields) != len(set(fields)):
+        raise ValueError("{} CSV has duplicate columns".format(name))
+    for target, alternatives, label in aliases:
+        fields = [target if field in alternatives else field for field in fields]
+        if fields.count(target) > 1:
+            raise ValueError("{} CSV has conflicting {} columns".format(name, label))
+    missing = set(required) - set(fields)
+    if missing:
+        raise ValueError("{} CSV is missing {}".format(name, ",".join(sorted(missing))))
+    unexpected = set(fields) - set(allowed)
+    if unexpected:
+        raise ValueError("{} CSV has unexpected columns: {}".format(
+            name, ",".join(sorted(unexpected))))
+    return fields
+
+
+def _trace_row(cells, fields, label):
+    if len(cells) != len(fields):
+        raise ValueError("{} has wrong column count".format(label))
+    return dict(zip(fields, (cell.strip() for cell in cells)))
+
+
+def _trace_pc(text, label):
+    pc = _trace_number(text, label + " pc")
+    if not 1 <= pc <= 0xFFFFFFFF:
+        raise ValueError("{} pc exceeds uint32 range".format(label))
+    return pc
+
+
+def _flash_rows(records, fields, kind, require_contiguous, allow_zero_index):
+    name = kind + " trace"
+    index_field = kind + "_index"
+    previous_index = -1 if allow_zero_index else 0
+    for position, cells in enumerate(records, 1):
+        label = "{} row {}".format(name, position + 1)
+        row = _trace_row(cells, fields, label)
+        # Only an omitted legacy erase_index column permits a synthetic index.
+        index = position
+        if index_field in row:
+            index = _trace_number(row[index_field], label + " " + index_field)
+        if not 0 <= index <= 0xFFFFFFFF:
+            raise ValueError("{} index exceeds uint32 range".format(label))
+        if not allow_zero_index and index == 0:
+            raise ValueError("{} index must be positive".format(label))
+        if index <= previous_index:
+            raise ValueError("{} indices must be strictly increasing".format(name))
+        if require_contiguous and index != position:
+            raise ValueError("{} indices must be contiguous from one".format(name))
+        previous_index = index
+        offset = _trace_number(row["flash_offset"], label + " flash_offset")
+        if offset < 0:
+            raise ValueError("{} offset is negative".format(label))
+        if offset > 0xFFFFFFFF:
+            raise ValueError("{} offset exceeds uint32 range".format(label))
+        entry = {index_field: index, "flash_offset": offset}
+        if row.get("pc"):
+            entry["pc"] = _trace_pc(row["pc"], label)
+        if row.get("call_context"):
+            entry["call_context"] = row["call_context"]
+        yield label, row, entry
+
+
+def decode_write_trace_rows(stream, allow_width_aliases=False,
+                            allow_call_context=False, require_width=False,
+                            require_contiguous=False, allow_zero_index=False,
+                            expected_header=None, flash_size=None):
+    """Yield validated write records, keeping an omitted width unspecified."""
+    records = _trace_records(stream, "write trace")
+    required = WRITE_TRACE_BASE_FIELDS + (("width",) if require_width else ())
+    allowed = write_trace_csv_fields(True, True)
+    if allow_call_context:
+        allowed += ("call_context",)
+    aliases = [("width", ("write_width", "length"), "width")] if allow_width_aliases else []
+    fields = _trace_columns(
+        records, "write trace", required, allowed, aliases, expected_header
+    )
+    capacity = None if flash_size is None else int(flash_size)
+    if capacity is not None and capacity < 0:
+        raise ValueError("write trace flash size is negative")
+    for label, row, entry in _flash_rows(
+        records, fields, "write", require_contiguous, allow_zero_index
+    ):
+        value = _trace_number(row["value"], label + " value")
+        if "width" in row:
+            width = _trace_number(row["width"], label + " width")
+            if not is_supported_write_trace_width(width):
+                raise ValueError("{} has unsupported write width {}".format(label, width))
+            if value < 0 or value.bit_length() > width * 8:
+                raise ValueError("{} value exceeds width {}".format(label, width))
+            entry["width"] = width
+        elif not 0 <= value <= 0xFFFFFFFF:
+            raise ValueError("{} value exceeds uint32 range".format(label))
+        entry["value"] = value
+        # Without a declared width only the starting offset is known.
+        offset = entry["flash_offset"]
+        end = offset + entry.get("width", 1)
+        if capacity is not None and end > capacity:
+            raise ValueError("write trace span [{}, {}) is outside flash size {}".format(
+                offset, end, capacity))
+        yield entry
+
+
+def decode_erase_trace_rows(stream, allow_aliases=False, allow_call_context=False,
+                            allow_legacy=False, allow_missing_timing=False,
+                            require_replay_metadata=False, require_contiguous=False,
+                            allow_zero_index=False, expected_header=None,
+                            flash_size=None, page_size=4096):
+    """Yield erase records with explicit policies for legacy replay and ordering."""
+    records = _trace_records(stream, "erase trace")
+    required = set(ERASE_TRACE_BASE_FIELDS)
+    if allow_legacy:
+        required.remove("erase_index")
+        if not require_replay_metadata:
+            required.remove("erase_size")
+    if allow_missing_timing and not require_replay_metadata:
+        required.remove("writes_at_this_point")
+    allowed = erase_trace_csv_fields(True)
+    if allow_call_context:
+        allowed += ("call_context",)
+    aliases = [
+        ("flash_offset", ("offset",), "offset"),
+        ("writes_at_this_point", ("writes_at", "write_index", "write_count_at_erase"),
+         "write-count"),
+    ] if allow_aliases else []
+    fields = _trace_columns(
+        records, "erase trace", required, allowed, aliases, expected_header
+    )
+    capacity = None if flash_size is None else int(flash_size)
+    if capacity is not None and capacity < 0:
+        raise ValueError("erase trace flash size is negative")
+    page_size = int(page_size)
+    if page_size <= 0:
+        page_size = 4096
+    previous_writes = None
+    for label, row, entry in _flash_rows(
+        records, fields, "erase", require_contiguous, allow_zero_index
+    ):
+        writes = None
+        if "writes_at_this_point" in row:
+            writes = _trace_number(row["writes_at_this_point"], label + " writes_at_this_point")
+            if not 0 <= writes <= 0xFFFFFFFF:
+                raise ValueError("{} writes_at_this_point exceeds uint32 range".format(label))
+            if previous_writes is not None and writes < previous_writes:
+                raise ValueError("{} writes_at_this_point is out of order".format(label))
+            previous_writes = writes
+        # An absent or blank legacy erase_size denotes the backend page size.
+        size_text = row.get("erase_size", "")
+        if allow_legacy and not require_replay_metadata and not size_text:
+            size = 0
+        else:
+            size = _trace_number(size_text, label + " erase_size")
+        if not 0 <= size <= 0xFFFFFFFF:
+            raise ValueError("{} erase_size exceeds uint32 range".format(label))
+        if require_replay_metadata and not size:
+            raise ValueError("{} replay metadata erase_size must be positive".format(label))
+        offset = entry["flash_offset"]
+        end = offset + (size or page_size)
+        if capacity is not None and end > capacity:
+            raise ValueError("erase trace region [{}, {}) is outside flash size {}".format(
+                offset, end, capacity))
+        entry["writes_at_this_point"] = writes
+        entry["erase_size"] = size
+        yield entry
+
+
 UNSUPPORTED_LIFECYCLE_PREFIXES = (
     "m:", "h:", "cc:", "p2:", "pc:", "mf:", "c:"
 )

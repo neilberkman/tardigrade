@@ -724,18 +724,20 @@ def test_trace_utils_enforces_pc_uint32_bounds_and_row_width(
         load_exact_program_trace(str(program_trace))
 
 
-def test_other_trace_readers_enforce_pc_bounds_and_row_width(
-    tmp_path: Path,
-) -> None:
+@pytest.fixture(scope="module")
+def runtime_trace_readers():
     import ast
-    from first_cut_states import load_calibration_operations_for_profile
-    from profile_loader import ProfileError
-    from trigger_discovery import _validate_trace_artifacts
-    from write_trace_heuristic import load_trace
+    import os
+    import struct
+    from writeback_reconstruction import erase_trace_csv_header, validate_erase_trace_data
 
     runtime_path = SCRIPTS / "run_runtime_fault_sweep.py"
     tree = ast.parse(runtime_path.read_text(encoding="utf-8"))
     wanted = {
+        "_validated_erase_trace",
+        "_write_calibration_erase_trace_artifacts",
+        "as_int",
+        "fmt_u32",
         "_decode_exact_program_bytes",
         "_little_endian_trace_value",
         "load_trace_data",
@@ -748,13 +750,205 @@ def test_other_trace_readers_enforce_pc_bounds_and_row_width(
         if isinstance(node, ast.FunctionDef) and node.name in wanted
     ]
     namespace: dict[str, object] = {
-        "_validated_erase_trace": lambda entries: entries,
-        "fmt_u32": lambda val: f"0x{int(val) & 0xFFFFFFFF:08X}",
+        "erase_trace_csv_header": erase_trace_csv_header,
+        "validate_erase_trace_data": validate_erase_trace_data,
+        "struct": struct,
+        "os": os,
     }
     exec(
         compile(ast.Module(body=nodes, type_ignores=[]), str(runtime_path), "exec"),
         namespace,
     )
+    return namespace
+
+
+@pytest.fixture(scope="module")
+def flash_profile():
+    from profile_loader import load_profile
+
+    return load_profile(ROOT / "profiles/esp_idf_ota_rollback.yaml")
+
+
+@pytest.mark.parametrize(
+    "kind,record,error",
+    [
+        ("write", "1,0,,4", "value is malformed"),
+        ("write", "1,0,17", "has wrong column count"),
+        ("write", "1,0,17,", "width is malformed"),
+        ("write", "1,0,256,1", "value exceeds width 1"),
+        ("write", "1,0,-1,4", "value exceeds width 4"),
+        ("write", "1,0,17,3", "has unsupported write width 3"),
+        ("write", "1,0,17,4,", "has wrong column count"),
+        ("write", "1,0x100000000,17,4", "offset exceeds uint32 range"),
+        ("write", "0x100000000,0,17,4", "index exceeds uint32 range"),
+        ("erase", ",0,0,64", "erase_index is malformed"),
+        ("erase", "1,0,,64", "writes_at_this_point is malformed"),
+        ("erase", "1,0,0", "has wrong column count"),
+        ("erase", "1,0,0,0x100000000", "erase_size exceeds uint32 range"),
+    ],
+)
+def test_flash_csv_readers_report_the_same_invalid_row(
+    tmp_path, runtime_trace_readers, flash_profile, kind, record, error
+):
+    from calibration_cache import _parse_trace_csv
+    from first_cut_states import load_calibration_operations_for_profile
+    from profile_loader import ProfileError
+    from writeback_reconstruction import erase_trace_csv_header, write_trace_csv_header
+
+    trace = tmp_path / "events.csv"
+    if kind == "write":
+        header = write_trace_csv_header(has_width=True)
+        host, runtime = load_clean_write_trace, runtime_trace_readers["load_trace_data"]
+        paths = {"trace_file": str(trace)}
+    else:
+        header = erase_trace_csv_header()
+        host, runtime = load_clean_erase_trace, runtime_trace_readers["load_erase_trace_data"]
+        paths = {"erase_trace_file": str(trace)}
+    trace.write_text(f"{header}\n{record}\n", encoding="utf-8")
+    with pytest.raises(ValueError) as host_error:
+        host(str(trace))
+    with pytest.raises(ValueError) as runtime_error:
+        runtime(str(trace))
+    with pytest.raises(ValueError) as cache_error:
+        _parse_trace_csv(trace.read_bytes(), name=f"{kind} trace")
+    with pytest.raises(ProfileError) as planner_error:
+        load_calibration_operations_for_profile(flash_profile, repo_root=ROOT, **paths)
+    for caught in (host_error, runtime_error, cache_error, planner_error):
+        assert str(caught.value) == f"{kind} trace row 2 {error}"
+
+
+@pytest.mark.parametrize("alias", ["write_width", "length"])
+def test_flash_csv_width_aliases_and_context_require_complete_rows(
+    tmp_path, runtime_trace_readers, flash_profile, alias
+):
+    from calibration_cache import _parse_trace_csv
+    from first_cut_states import load_calibration_operations_for_profile
+    from profile_loader import ProfileError
+    from writeback_reconstruction import write_trace_csv_header
+
+    trace = tmp_path / "writes.csv"
+    header = write_trace_csv_header(has_width=True, has_pc=True)
+    legacy = header.replace("width", alias)
+    trace.write_text(f"{legacy}\n1,0,17,4,\n", encoding="utf-8")
+    assert load_clean_write_trace(str(trace))[0]["width"] == 4
+    assert runtime_trace_readers["load_trace_data"](trace) == [(1, 0, 17, 4)]
+    with pytest.raises(ValueError, match="unexpected header"):
+        _parse_trace_csv(trace.read_bytes(), name="write trace")
+    with pytest.raises(ProfileError, match="width"):
+        load_calibration_operations_for_profile(flash_profile, trace_file=trace, repo_root=ROOT)
+
+    trace.write_text(f"{legacy},call_context\n1,0,17,4,0x80,caller\n", encoding="utf-8")
+    entry = load_clean_write_trace(str(trace))[0]
+    assert (entry["pc"], entry["call_context"]) == ("0x00000080", "caller")
+    trace.write_text(f"{legacy}\n1,0,256,1,\n", encoding="utf-8")
+    for loader in (load_clean_write_trace, runtime_trace_readers["load_trace_data"]):
+        with pytest.raises(ValueError, match="value exceeds width 1"):
+            loader(str(trace))
+
+
+@pytest.mark.parametrize("alias", ["writes_at", "write_index", "write_count_at_erase"])
+def test_flash_csv_erase_aliases_preserve_context_and_reject_missing_counts(
+    tmp_path, runtime_trace_readers, alias
+):
+    trace = tmp_path / "erases.csv"
+    header = f"offset,{alias},pc,call_context"
+    trace.write_text(f"{header}\n64,0,0x80,caller\n", encoding="utf-8")
+    entry = load_clean_erase_trace(str(trace))[0]
+    assert (entry["erase_index"], entry["flash_offset"], entry["erase_size"]) == (1, 64, 0)
+    assert (entry["writes_at_this_point"], entry["pc"], entry["call_context"]) == (
+        0, "0x00000080", "caller"
+    )
+    with pytest.raises(ValueError):
+        runtime_trace_readers["load_erase_trace_data"](trace)
+    trace.write_text(f"{header}\n64,,0x80,caller\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="erase trace row 2 writes_at_this_point is malformed"):
+        load_clean_erase_trace(str(trace))
+
+
+def test_flash_csv_absent_columns_keep_legacy_width_and_unknown_erase_timing(
+    tmp_path, runtime_trace_readers, flash_profile
+):
+    from calibration_cache import _parse_trace_csv
+    from first_cut_states import load_calibration_operations_for_profile
+    from profile_loader import ProfileError
+
+    trace = tmp_path / "events.csv"
+    _write_trace(trace, ["0,0,17"])
+    assert load_clean_write_trace(str(trace))[0]["write_index"] == 0
+    assert runtime_trace_readers["load_trace_data"](trace) == [(0, 0, 17)]
+    with pytest.raises(ValueError, match="positive"):
+        _parse_trace_csv(trace.read_bytes(), name="write trace")
+    _write_trace(trace, ["1,0,17"])
+    assert "width" not in load_clean_write_trace(str(trace))[0]
+    assert runtime_trace_readers["load_trace_data"](trace) == [(1, 0, 17)]
+    assert _parse_trace_csv(trace.read_bytes(), name="write trace") == [(1, 0, 17)]
+    with pytest.raises(ProfileError, match="width"):
+        load_calibration_operations_for_profile(flash_profile, trace_file=trace, repo_root=ROOT)
+
+    trace.write_text("flash_offset,writes_at_this_point\n0,0\n", encoding="utf-8")
+    replay = runtime_trace_readers["load_erase_trace_data"]
+    assert replay(trace) == [(0, 0, 0)]
+    with pytest.raises(ValueError, match="erase_size"):
+        replay(trace, require_replay_metadata=True)
+    trace.write_text("erase_index,flash_offset,erase_size\n1,0,64\n", encoding="utf-8")
+    with pytest.raises(ProfileError, match="writes_at_this_point"):
+        load_calibration_operations_for_profile(
+            flash_profile, erase_trace_file=trace, repo_root=ROOT
+        )
+    trace.write_text("flash_offset\n0\n", encoding="utf-8")
+    assert load_clean_erase_trace(str(trace))[0]["writes_at_this_point"] is None
+    with pytest.raises(ValueError, match="writes_at_this_point"):
+        replay(trace)
+
+
+def test_flash_csv_reuse_refuses_decreasing_erase_counts_before_restoring(
+    tmp_path, runtime_trace_readers
+):
+    import json
+    import subprocess
+    from calibration_cache import _artifact_payload, load_calibration, save_calibration
+
+    trace = tmp_path / "erases.csv"
+    cache = tmp_path / "cache.json"
+    export = runtime_trace_readers["_write_calibration_erase_trace_artifacts"]
+    export(str(trace), [(1, 0, 0, 64, 0), (2, 64, 1, 64, 0)], False)
+    cal = renode_runner.CalibrationResult(
+        total_writes=1, total_erases=2, trace_file=None, trace_file_bin=None,
+        erase_trace_file=str(trace), erase_trace_file_bin=None,
+    )
+    save_calibration(str(cache), cal, "saved")
+    # Earlier caches allowed a decreasing write count. Keep the digest valid.
+    payload = json.loads(cache.read_text())
+    export(str(trace), [(1, 0, 1, 64, 0), (2, 64, 0, 64, 0)], False)
+    payload["erase_trace_file_b64"], payload["erase_trace_file_sha256"] = _artifact_payload(
+        str(trace)
+    )
+    cache.write_text(json.dumps(payload), encoding="utf-8")
+    restored = tmp_path / "restored"
+    restored.mkdir()
+    error = "erase trace row 3 writes_at_this_point is out of order"
+    with pytest.raises(ValueError, match=error):
+        load_calibration(str(cache), "saved", restored, allow_unsigned=True)
+    assert not list(restored.iterdir())
+    result = subprocess.run(
+        [sys.executable, "scripts/audit_bootloader.py", "--check-only",
+         "--profile", "profiles/esp_idf_ota_rollback.yaml", "--reuse-calibration",
+         str(cache), "--trust-unsigned-calibration-cache"],
+        cwd=ROOT, text=True, capture_output=True,
+    )
+    assert result.returncode != 0
+    assert error in result.stderr
+
+
+def test_other_trace_readers_enforce_pc_bounds_and_row_width(
+    tmp_path: Path, runtime_trace_readers,
+) -> None:
+    from first_cut_states import load_calibration_operations_for_profile
+    from profile_loader import ProfileError
+    from trigger_discovery import _validate_trace_artifacts
+    from write_trace_heuristic import load_trace
+
+    namespace = runtime_trace_readers
     load_trace_data = namespace["load_trace_data"]
     load_erase_trace_data = namespace["load_erase_trace_data"]
     load_mram_program_trace_data = namespace["load_mram_program_trace_data"]
