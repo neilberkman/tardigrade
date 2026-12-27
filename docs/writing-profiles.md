@@ -7034,6 +7034,25 @@ column.
   positive `erase_size` for each erase. It accepts an inline `call_context`
   column but uses only the operation data.
 
+##### Exact MRAM program traces
+
+All stages check the recorded bytes, `faulted` marker and `pc` against the
+column rules above. Both the address and the offset of every byte must fit
+in 32 bits. The last byte may be at `0xffffffff`. Subtracting `offset` from
+`program_address` must give the same non-negative base address on every row.
+
+- **Host analysis and PC lookup** need only the observed events. For coverage,
+  trace digests, recovery explanations and PC lookup in the emulator, indices
+  must be positive and strictly increasing but may have gaps. Widths from
+  1 to 1,048,576 bytes are valid without alignment or power-of-two restrictions.
+- **Emulator replay, calibration cache reuse and the `distinct_states`
+  planner** require consecutive indices starting at one. Each width must be
+  a power of two, and each offset must be a multiple of that row's width.
+  Replay needs every program leading up to the cut, so cache validation
+  rejects an incomplete sequence or a partial unit before reuse. Replay and
+  the planner also require the width to match the configured program unit
+  when that unit is known.
+
 ### Quick mode with heuristic points
 
 The experimental MCUboot state evaluator is disabled by default for CLI runs.

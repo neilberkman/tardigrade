@@ -6,7 +6,7 @@ calibration trace I/O and clean-operation timeline construction.
 
 from __future__ import annotations
 
-import csv
+import io
 import os
 from pathlib import Path
 import re
@@ -17,18 +17,16 @@ from fault_inject import MetadataFaultRegion
 from writeback_reconstruction import (
     ERASE_TRACE_BASE_FIELDS,
     ERASE_TRACE_CSV_HEADERS,
-    EXACT_PROGRAM_TRACE_BASE_FIELDS,
     EXACT_PROGRAM_TRACE_CSV_HEADERS,
-    MAX_EXACT_PROGRAM_WIDTH,
     WRITE_TRACE_BASE_FIELDS,
     WRITE_TRACE_CSV_HEADERS,
     decode_erase_trace_rows,
+    decode_exact_program_trace_rows,
     decode_write_trace_rows,
     is_supported_write_trace_width,
 )
 
 
-EXACT_PROGRAM_TRACE_FIELDS = EXACT_PROGRAM_TRACE_BASE_FIELDS
 SUPPORTED_WRITE_TRACE_WIDTHS = (1, 2, 4, 8, 16)
 
 
@@ -241,137 +239,25 @@ def load_normalized_write_spans(
 def parse_exact_program_trace_csv(
     text: str,
     source: str = "exact MRAM program trace",
+    *,
+    for_replay: bool = False,
+    program_unit: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
-    """Parse and validate an exact, width-aware MRAM calibration trace."""
-    reader = csv.DictReader(text.splitlines(), strict=True)
-    fields = tuple(reader.fieldnames or ())
-    if fields not in EXACT_PROGRAM_TRACE_CSV_HEADERS:
-        raise ValueError("{} has an unexpected header".format(source))
-
-    entries: List[Dict[str, Any]] = []
-    previous_index = 0
-    address_base: Optional[int] = None
-    for line_number, row in enumerate(reader, start=2):
-        if None in row and row[None]:
-            raise ValueError(
-                "{} row {} has extra fields".format(source, line_number)
-            )
-        if any(row.get(field) is None for field in fields) or any(
-            not str(row[field]).strip()
-            for field in EXACT_PROGRAM_TRACE_FIELDS
-        ):
-            raise ValueError(
-                "{} row {} has a missing field".format(source, line_number)
-            )
-        try:
-            write_index = int(str(row["write_index"]).strip(), 0)
-            program_address = int(str(row["program_address"]).strip(), 0)
-            offset = int(str(row["offset"]).strip(), 0)
-            width = int(str(row["width"]).strip(), 0)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                "{} row {} has a malformed numeric field".format(
-                    source, line_number
-                )
-            ) from exc
-        if write_index <= previous_index:
-            raise ValueError(
-                "{} indices must be positive and strictly increasing".format(source)
-            )
-        if not 0 <= program_address <= 0xFFFFFFFF:
-            raise ValueError(
-                "{} row {} program address is outside uint32".format(
-                    source, line_number
-                )
-            )
-        if not 0 <= offset <= 0xFFFFFFFF:
-            raise ValueError(
-                "{} row {} offset is outside uint32".format(source, line_number)
-            )
-        if width <= 0 or width > MAX_EXACT_PROGRAM_WIDTH:
-            raise ValueError(
-                "{} row {} width is not positive and bounded".format(
-                    source, line_number
-                )
-            )
-        if program_address + width > 1 << 32 or offset + width > 1 << 32:
-            raise ValueError(
-                "{} row {} program span is outside uint32".format(
-                    source, line_number
-                )
-            )
-
-        current_base = program_address - offset
-        if current_base < 0:
-            raise ValueError(
-                "{} row {} address contradicts its offset".format(
-                    source, line_number
-                )
-            )
-        if address_base is None:
-            address_base = current_base
-        elif current_base != address_base:
-            raise ValueError(
-                "{} row {} has contradictory address provenance".format(
-                    source, line_number
-                )
-            )
-
-        exact_bytes: Dict[str, str] = {}
-        for field in ("intended_hex", "pre_program_hex", "post_program_hex"):
-            value = str(row[field]).strip()
-            if len(value) != width * 2 or any(
-                character not in "0123456789abcdefABCDEF" for character in value
-            ):
-                raise ValueError(
-                    "{} row {} {} does not match width {}".format(
-                        source, line_number, field, width
-                    )
-                )
-            exact_bytes[field] = value.lower()
-
-        faulted_text = str(row["faulted"]).strip().lower()
-        if faulted_text not in {"false", "true"}:
-            raise ValueError(
-                "{} row {} has an invalid fault marker".format(
-                    source, line_number
-                )
-            )
-        if faulted_text == "true":
-            raise ValueError(
-                "{} row {} contains a faulted calibration event".format(
-                    source, line_number
-                )
-            )
-
-        entry_record: Dict[str, Any] = {
-            "write_index": write_index,
-            "program_address": program_address,
-            "offset": offset,
-            "program_width": width,
-            "intended_bytes": exact_bytes["intended_hex"],
-            "pre_program_bytes": exact_bytes["pre_program_hex"],
-            "post_program_bytes": exact_bytes["post_program_hex"],
-            "faulted": False,
-        }
-        if "pc" in fields:
-            raw_pc = str(row.get("pc", "") or "").strip()
-            if raw_pc:
-                pc_value = _parse_optional_int(raw_pc)
-                if pc_value is None or pc_value <= 0 or pc_value > 0xFFFFFFFF:
-                    raise ValueError(
-                        "{} row {} has a malformed pc".format(source, line_number)
-                    )
-                entry_record["pc"] = _fmt_u32(pc_value)
-        entries.append(entry_record)
-        previous_index = write_index
-    return entries
+    """Read measured events, requiring a complete whole-unit prefix for replay."""
+    return list(decode_exact_program_trace_rows(
+        io.StringIO(text, newline=""), source,
+        require_contiguous=for_replay, require_whole_unit=for_replay,
+        program_unit=program_unit,
+    ))
 
 
 def load_exact_program_trace(
     program_trace_file: Optional[str],
+    *,
+    for_replay: bool = False,
+    program_unit: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
-    """Load an exact MRAM calibration trace, rejecting missing provenance."""
+    """Load clean observations, adding prefix and unit checks for replay."""
     if not program_trace_file:
         return []
     if not os.path.isfile(program_trace_file):
@@ -383,9 +269,9 @@ def load_exact_program_trace(
     try:
         with open(program_trace_file, "r", encoding="utf-8", newline="") as stream:
             entries = parse_exact_program_trace_csv(
-                stream.read(), source="exact MRAM program trace"
+                stream.read(), for_replay=for_replay, program_unit=program_unit
             )
-    except (OSError, UnicodeError, csv.Error) as exc:
+    except (OSError, UnicodeError) as exc:
         raise ValueError("exact MRAM program trace could not be read: {}".format(exc))
     ctx_map = load_call_context_map(program_trace_file)
     if ctx_map:

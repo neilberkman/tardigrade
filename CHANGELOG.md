@@ -1641,6 +1641,11 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Exact MRAM program traces now reject address and offset spans beyond
+  32 bits on both the host and runtime. Replay and cache validation require
+  contiguous records from index one and aligned power-of-two program units.
+  Coverage can still classify sparse measurements.
+
 - Calibration write and erase CSVs now use the same row checks in host
   analysis, replay, cache validation and distinct-state planning. A blank
   value or write count, a missing field and a value wider than its declared

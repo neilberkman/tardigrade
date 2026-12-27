@@ -1069,7 +1069,10 @@ def load_calibration_operations_for_profile(
     writes = []
     if backend_kind == "mram" and program_trace_file and os.path.isfile(str(program_trace_file)):
         try:
-            raw_events = load_exact_program_trace(str(program_trace_file))
+            raw_events = load_exact_program_trace(
+                str(program_trace_file), for_replay=True,
+                program_unit=infer_program_unit_for_profile(profile, repo_root=repo_root),
+            )
         except ValueError as exc:
             raise ProfileError(
                 "sweep_strategy 'distinct_states' requires a valid MRAM program trace: {}".format(
@@ -1080,32 +1083,12 @@ def load_calibration_operations_for_profile(
             raise ProfileError(
                 "sweep_strategy 'distinct_states' requires a non-empty calibration MRAM program trace"
             )
-        expected_unit = infer_program_unit_for_profile(profile, repo_root=repo_root)
-        for expected_idx, event in enumerate(raw_events, start=1):
-            width = int(event.get("program_width", event.get("width", 0)))
-            if int(event["write_index"]) != expected_idx:
-                raise ProfileError(
-                    "sweep_strategy 'distinct_states' requires contiguous MRAM program trace indices (expected {}, got {})".format(
-                        expected_idx, event["write_index"]
-                    )
-                )
-            if event.get("faulted"):
-                raise ProfileError(
-                    "sweep_strategy 'distinct_states' requires clean calibration MRAM program records, but write {} is marked faulted".format(
-                        expected_idx
-                    )
-                )
-            if expected_unit > 0 and width != expected_unit:
-                raise ProfileError(
-                    "sweep_strategy 'distinct_states' requires whole-unit MRAM program records of {} bytes (got {} at write {})".format(
-                        expected_unit, width, expected_idx
-                    )
-                )
+        for event in raw_events:
             writes.append(
                 {
-                    "write_index": expected_idx,
-                    "offset": int(event["offset"]),
-                    "width": width,
+                    "write_index": event["write_index"],
+                    "offset": event["offset"],
+                    "width": event["program_width"],
                     "value": _little_endian_int(event["intended_bytes"]),
                     "pre_program_value": _little_endian_int(event["pre_program_bytes"]),
                     "completed_value": _little_endian_int(event["post_program_bytes"]),
