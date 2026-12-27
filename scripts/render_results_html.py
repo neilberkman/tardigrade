@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from boot_outcomes import PREVIOUS_IMAGE_EXPLANATION
+from verdicts import is_pass_verdict
 from clause_evidence import clause_evidence, clause_html
 from fault_types import _fault_type_label, operation_kind_for_row
 from point_counts import point_count_rows
@@ -229,9 +230,9 @@ def classify_payload(payload: Any) -> str:
 
 def status_class(value: Any) -> str:
     """Map report values to a fixed CSS vocabulary."""
-    normalized = str(value or "unknown").strip().lower()
-    if normalized.startswith("pass") or normalized in {"success", "ok", "clean"}:
+    if is_pass_verdict(value):
         return "status-pass"
+    normalized = str(value or "unknown").strip().lower()
     if normalized.startswith("fail") or normalized in {
         "error",
         "hard_fault",
@@ -1027,7 +1028,7 @@ def render_audit_card(path: Path, payload: Dict[str, Any], mapping=None) -> Tupl
     control_initial_outcome, control_final_outcome = _boot_span_outcomes(control)
     issues = int(sweep.get("issue_points", bricks) or 0)
     recoveries = int(sweep.get("recoveries", max(total - bricks, 0)) or 0)
-    status_css = status_class(verdict)
+    status_css = status_class(payload.get("verdict"))
     point_counts = sweep.get("point_counts") or {}
     count_totals = point_counts.get("totals") or {}
     evaluated_points = int(count_totals.get("evaluated", total) or 0)

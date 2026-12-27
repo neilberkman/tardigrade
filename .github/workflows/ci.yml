@@ -402,8 +402,10 @@ jobs:
             --quick --workers 2
           python3 -c '
           import json
+          from scripts.verdicts import is_pass_verdict
           r = json.load(open("results/nxboot_style_update.json"))
-          assert r["verdict"].startswith("PASS"), r["verdict"]
+          if not is_pass_verdict(r.get("verdict")):
+              raise SystemExit("Audit did not pass: {!r}".format(r.get("verdict")))
           '
 
       - name: Upload self-test results

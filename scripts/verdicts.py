@@ -74,14 +74,14 @@ def verdict_summary_fields(
             if type(count) is int and count > 0:
                 has_infra_error = True
 
-    if is_pass_verdict(text):
+    if is_pass_verdict(verdict):
         status = "pass"
     elif (
         upper.startswith(("ERROR", "INCONCLUSIVE", "INFRASTRUCTURE"))
         or "INFRASTRUCTURE ERROR" in upper
         or "RUNNER ERROR" in upper
         or "RUNNER PROTOCOL" in upper
-        or (has_infra_error and not upper.startswith("PASS"))
+        or has_infra_error
     ):
         status = "error"
     else:

@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from verdicts import is_pass_verdict
 from update_protocol_analyzer import (
     MAX_SEQUENCE_VARIANTS,
     SequenceEvent,
@@ -1309,7 +1310,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("Verdict: {} ({} variants, {} traces)".format(report["verdict"], report["variants_analyzed"], report["traces_analyzed"]))
         for finding in report["findings"]:
             print("- {} [{}]: {}".format(finding["id"], finding.get("sequence") or "model", finding["message"]))
-    return 0 if report["verdict"] == "PASS" else 1
+    return 0 if is_pass_verdict(report["verdict"]) else 1
 
 
 if __name__ == "__main__":

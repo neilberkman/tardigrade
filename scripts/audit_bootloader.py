@@ -3878,7 +3878,7 @@ def run_fuzz_crash_campaign(
                 )
             else:
                 audit_payload = {}
-            child_verdict = str(audit_payload.get("verdict", ""))
+            child_verdict = audit_payload.get("verdict")
             child_passed = is_pass_verdict(child_verdict)
             child_expect = audit_payload.get("expect", {})
             child_security_status = (
@@ -8358,7 +8358,7 @@ def _run_initial_state_matrix(
         boundary_reports.append(report)
         if report.get("verdict") == "FAIL":
             verdict = "FAIL — boundary campaign '{}' failed".format(campaign.name)
-        elif report.get("verdict") == "INCONCLUSIVE" and verdict == "PASS":
+        elif report.get("verdict") == "INCONCLUSIVE" and is_pass_verdict(verdict):
             verdict = "INCONCLUSIVE — boundary campaign '{}' lacked reliable observations".format(campaign.name)
     boundary_infra = any(
         report.get("verdict") == "INCONCLUSIVE" for report in boundary_reports

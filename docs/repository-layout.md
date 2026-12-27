@@ -37,7 +37,9 @@ four shards. The script audits every tracked profile under `profiles/` and
 does with what is expected of it:
 
 - A profile without an entry in `scripts/tracked_profile_sweep_manifest.json`
-  runs with `--quick` and must exit `0` with a `PASS` verdict.
+  runs with `--quick` and must exit `0` with a
+  [passing verdict](report-formats.md#recognizing-a-passing-verdict).
+  A recorded `pass` with invalid verdict text counts as an error.
 - A profile with an entry runs in the entry's `mode` (`quick`, or `full` for
   no `--quick`) and must reproduce the entry's `exit_status`, `verdict_status`
   (the report's `summary.verdict_status`) and `verdict_causes`. The causes are

@@ -21,6 +21,9 @@ from typing import Any, Dict, List
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from verdicts import is_pass_verdict  # noqa: E402
+
 FIXTURE = ROOT / "tests" / "fixtures" / "mram_tracker_plain_name"
 SLOT_BYTES = 0x100
 PROGRAM_UNIT = 4
@@ -145,7 +148,7 @@ def check_report(
             "{}: the plan no longer covers a batch-opening and a later "
             "cross-check".format(name)
         )
-    if not str(report.get("verdict", "")).startswith("PASS"):
+    if not is_pass_verdict(report.get("verdict")):
         errors.append("{}: verdict is {!r}".format(name, report.get("verdict")))
     if name == "profile":
         wrong_words = []

@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
+import shlex
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1313,6 +1317,152 @@ def test_readers_preserve_findings_with_incomplete_evidence(tmp_path, monkeypatc
     assert build_security_aggregate(report)["inconclusive_reasons"] == []
     report["summary"]["runtime_sweep"]["campaign_integrity"]["runner_errors"] = 1
     _check_integrity_readers(tmp_path, monkeypatch, report, "runner_errors", findings=True)
+
+
+def test_readers_require_a_recorded_failure_for_a_self_test_override(tmp_path):
+    from verdicts import verdict_summary_fields
+
+    report = _merged_report(tmp_path, findings=True)
+    profile = ROOT / report["profile_path"]
+    raw = load_profile_raw(profile)
+    runtime = report["summary"]["runtime_sweep"]
+    report["verdict"] = compute_verdict(runtime, ExpectConfig(should_find_issues=False))
+    assert "verdict_status" not in report["summary"]
+    assert not check_verdict(profile, raw, report, 1)[0]
+    report["summary"].update(verdict_summary_fields(report["verdict"], sweep_summary=runtime))
+    assert check_verdict(profile, raw, report, 1)[0]
+
+
+def _workflow_verdict_status(tmp_path, report):
+    # Execute just the Python verification command from the workflow.
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    step = next(
+        step for job in workflow["jobs"].values() for step in job["steps"]
+        if step.get("name") == "Verify nxboot_style execute-mode update profile"
+    )
+    argv = shlex.split(step["run"])
+    check = argv[argv.index("-c") + 1]
+    path = tmp_path / "results/nxboot_style_update.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(report))
+    return subprocess.run(
+        [sys.executable, "-c", check], cwd=tmp_path, env=dict(os.environ, PYTHONPATH=str(ROOT)),
+        capture_output=True, text=True,
+    ).returncode
+
+
+@pytest.mark.parametrize(("valid", "invalid"), [
+    ("PASS", "PASS\n"),
+    ("PASS — details", "PASSING"),
+    ("PASS", "pass"),
+    ("PASS — details", "\tPASS"),
+])
+def test_readers_use_the_raw_verdict(tmp_path, monkeypatch, valid, invalid):
+    import audit_bootloader
+    import audit_report
+    import markdown_summary
+    import run_mram_tracker_plain_name
+    import run_scenario
+    import run_tracked_profiles
+    from tardigrade import cli
+    from verdicts import is_pass_verdict, verdict_summary_fields
+
+    report = _merged_report(tmp_path)
+    path = tmp_path / "report.json"
+    outputs = tmp_path / "outputs"
+    profile = ROOT / report["profile_path"]
+    raw = load_profile_raw(profile)
+    raw["expect"] = report["expect"]
+    sweep = report["summary"]["runtime_sweep"]
+    detail = "FAIL — complete state-search policy: " + audit_report.complete_state_search_policy_reason(sweep)
+    assert is_pass_verdict(valid) and not is_pass_verdict(invalid)
+    for verdict in (valid, invalid):
+        expected = is_pass_verdict(verdict)
+        report["verdict"] = verdict
+        path.write_text(json.dumps(report))
+        monkeypatch.setattr(sys, "argv", [
+            "action_helpers.py", "publish-report", "--report", str(path),
+            "--github-output", str(outputs), "--audit-exit", "0",
+        ])
+        action_exit = action_helpers.main()
+        markdown_exit = cli.main(["report", "--markdown-summary", str(path), "--fail-on-error"])
+        html = tmp_path / "report.html"
+        assert report_formats.main(["--input", str(path), "--html", str(html)]) == 0
+        html_passed = "metric-primary status-pass" in html.read_text()
+        record = audit_bootloader._chain_corpus_delta_audit_record
+        if expected:
+            assert record(path, "passed")["status"] == "passed"
+        else:
+            with pytest.raises(ValueError):
+                record(path, "passed")
+        checks = run_mram_tracker_plain_name.check_report(
+            "profile", report, cross_check_every=16, update_image=b""
+        )
+        if expected:
+            baseline_errors = checks
+        decisions = {
+            "structured": verdict_summary_fields(verdict)["verdict_status"] == "pass",
+            "Markdown": markdown_exit == 0,
+            "HTML": html_passed,
+            "aggregate": build_security_aggregate(report)["status"] == "CLEAN",
+            "Action": action_exit == 0,
+            "CI": _workflow_verdict_status(tmp_path, report) == 0,
+            "self-test": check_verdict(profile, raw, report, 0)[0],
+            "scenario": run_scenario._report_verdict_passes(report),
+            "initial state": audit_bootloader._is_pass_verdict(verdict),
+            "fixture": checks == baseline_errors,
+            "ownership": audit_report.qualify_ownership_verdict(verdict, None) != verdict,
+            "findings": audit_report.apply_unclassified_finding_policy(verdict, 1) != verdict,
+            "search": audit_report.apply_complete_state_search_policy(verdict, sweep) == detail,
+        }
+        assert decisions == dict.fromkeys(decisions, expected)
+        # A saved pass must agree with the raw value, even if the field went stale.
+        report["summary"].update(verdict_summary_fields(valid))
+        row = markdown_summary.summarize_report_row(path, report)
+        assert (row["verdict_status"] == "pass") == expected
+        assert run_tracked_profiles.outcome_of_run(0, report).is_pass == expected
+        del report["summary"]["verdict_status"]
+
+    # The CLI regenerates the text. Exercise its output step on both raw
+    # values in addition to the end-to-end rejudge test with a saved warning.
+    for verdict in (valid, invalid):
+        report["verdict"] = verdict
+        assert (cli._print_rejudged_verdict(report) == 0) == is_pass_verdict(verdict)
+
+
+@pytest.mark.parametrize("campaign", ["authorization_review_analysis", "boundary_campaign_results"])
+def test_readers_use_the_raw_auxiliary_verdict(tmp_path, campaign):
+    from audit_report import assemble_audit_verdict
+    from authorization_review_analyzer import analyze_authorization_review, load_trace
+    from boundary_campaigns import aggregate_boundary_results
+    from test_boundary_campaigns import _campaign, _observed
+    from verdicts import is_pass_verdict
+
+    report = _merged_report(tmp_path)
+    if campaign == "authorization_review_analysis":
+        profile = load_profile(ROOT / "profiles/authorization_review_fixed.yaml")
+        child = analyze_authorization_review(
+            profile.authorization_review, [load_trace(ROOT / "examples/authorization_review/fixed_trace.json")]
+        )
+        report[campaign] = child
+    else:
+        child = aggregate_boundary_results(
+            _campaign(values=["capacity_plus_one"]),
+            [_observed({"resolved_value": 17, "candidate_status": "rejected",
+                        "follow_up_status": "rejected", "follow_up_value": 16})],
+        )
+        report[campaign] = [child]
+    assert child["verdict"] == "PASS"
+    for verdict in ("PASS", "PASS\n", "PASSING", "pass", "\tPASS", "PASS — details"):
+        child["verdict"] = verdict
+        expected = is_pass_verdict(verdict)
+        assert (build_security_aggregate(report)["status"] == "CLEAN") == expected
+        if campaign == "authorization_review_analysis":
+            assembled, _ = assemble_audit_verdict(
+                report["summary"]["runtime_sweep"], ExpectConfig(**report["expect"]),
+                authorization_review_analysis=child,
+            )
+            assert is_pass_verdict(assembled) == expected
 
 
 def test_confirmed_findings_take_precedence_over_incomplete_campaigns():

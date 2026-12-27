@@ -53,6 +53,7 @@ from process_cleanup import (  # noqa: E402
 )
 from pytest_shards import parse_shard_spec, partition_test_files  # noqa: E402
 from report_enums import VERDICT_CAUSES, VERDICT_STATUSES  # noqa: E402
+from verdicts import is_pass_verdict  # noqa: E402
 
 DEFAULT_MANIFEST = "scripts/tracked_profile_sweep_manifest.json"
 DEFAULT_RESULTS_DIR = "results/tracked_sweep"
@@ -233,6 +234,8 @@ def outcome_of_run(
         return TIME_LIMIT_OUTCOME
     summary = _report_summary(report)
     status = summary.get("verdict_status")
+    if status == "pass" and not is_pass_verdict(report.get("verdict")):
+        status = "error"
     return Outcome(
         exit_status=int(exit_status),
         verdict_status=status if isinstance(status, str) and status else None,
