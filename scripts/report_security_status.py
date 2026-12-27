@@ -1184,7 +1184,7 @@ def build_security_aggregate(report_value: Any) -> Dict[str, Any]:
         authorization = _mapping(
             authorization, "report authorization_review_analysis"
         )
-        authorization_verdict = str(authorization.get("verdict") or "")
+        authorization_verdict = authorization.get("verdict")
         authorization_findings = authorization.get("findings")
         if not isinstance(authorization_findings, list):
             raise ValueError(
@@ -1206,7 +1206,7 @@ def build_security_aggregate(report_value: Any) -> Dict[str, Any]:
                 state,
                 "authorization_review_analysis contains incomplete evidence",
             )
-        if authorization_verdict not in {"PASS", "FAIL"}:
+        if authorization_verdict != "FAIL" and not is_pass_verdict(authorization_verdict):
             _record_inconclusive(
                 state, "authorization_review_analysis is incomplete"
             )
@@ -1243,12 +1243,12 @@ def build_security_aggregate(report_value: Any) -> Dict[str, Any]:
             boundary = _mapping(
                 boundary, "report boundary_campaign_results[{}]".format(index)
             )
-            boundary_verdict = str(boundary.get("verdict") or "")
+            boundary_verdict = boundary.get("verdict")
             if boundary_verdict == "FAIL":
                 _record_findings(
                     state, "boundary_campaign_results", 1
                 )
-            elif boundary_verdict != "PASS":
+            elif not is_pass_verdict(boundary_verdict):
                 _record_inconclusive(
                     state,
                     "boundary_campaign_results[{}] is incomplete".format(index),

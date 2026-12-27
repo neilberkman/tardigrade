@@ -34,6 +34,24 @@ By default, `tardigrade audit` (and `scripts/audit_bootloader.py`) prints `Verdi
 
 See [Exit status](installed-command.md#exit-status) for the full table covering every subcommand and `./demo`.
 
+## Recognizing a passing verdict
+
+Read the original `verdict` string and ignore only leading and trailing
+ASCII spaces (`0x20`). The remaining text must be exactly `PASS` or the
+uppercase token `PASS` followed by an ASCII space and single-line details,
+such as `PASS — whole-device layout not assessed`. Reject ASCII control
+characters (`0x00`–`0x1F` and `0x7F`) anywhere in the string, including
+tabs and trailing newlines. Neither `pass` nor `PASSING` qualifies.
+Trim other whitespace only for display.
+
+`summary.verdict_status` records `pass`, `fail` or `error`. The Markdown
+summary keeps a recorded `fail` or `error` and derives the status when the
+field is absent. Both Markdown and the tracked-profile sweep accept a
+recorded `pass` only if the original `verdict` passes the rule above.
+For a known-defect profile, the self-test can accept a `FAIL` verdict
+when the recorded status is `fail` and the observations meet the profile's
+expectations. A passing assertion alone does not establish campaign integrity.
+
 ## Campaign integrity
 
 For a runtime sweep, check the counters in `summary.runtime_sweep` and in
@@ -121,7 +139,7 @@ Notices are informational. They do not change outcomes, verdicts, exit status or
 State-search checkpoints and their diagnostic partial reports carry the same
 bounded aggregate. Checkpoints preserve it for resumption; runtime-slice and
 state-search shard mergers carry it to their output, and `report --rejudge`
-keeps it unchanged. Initial-state matrix reports merge their children's notices.
+preserves it. Initial-state matrix reports merge their children's notices.
 See [setup-script notices](writing-profiles.md) for the script API and validation.
 
 ## Rejudging a saved report
@@ -155,18 +173,22 @@ When a re-evaluated `success_criteria` check flips a passing row to fail,
 `effective_outcome`, `fault_class`, and `summary.runtime_sweep.failure_outcomes`)
 updates to `memory_checks_unmet` (for `memory_checks`-only failures) or
 `criteria_unmet` (for other criteria such as `marker_value`, `vtor_in_slot`, or
-`pc_in_slot`). The output JSON writes the same verdict and summary fields as an
+`pc_in_slot`).
+
+The output JSON contains the same verdict and summary fields as an
 audit (`verdict`, `summary.verdict_status`, `summary.verdict_causes`,
 `summary.unclassified_findings`,
 `summary.runtime_sweep.point_counts.sources`, `compatibility_field_scopes`,
 `issue_points`, `unclassified_findings`, and `known_finding_counts` when
-`known_findings` is configured), prints the rejudged verdict line to stdout, and
-exits `0` when the verdict starts with `PASS` or `1` when it does not.
+`known_findings` is configured). `tardigrade report --rejudge` prints the
+regenerated `verdict` to stdout. It exits `0` if that text meets the
+[passing verdict rule](#recognizing-a-passing-verdict) and `1` for any
+other verdict.
 
-The audit and `--rejudge` assemble the verdict with one function
-(`assemble_audit_verdict` in `scripts/audit_report.py`), and every input of
-that function is stored in the report: the sweep rows, the multi-fault and
-partial-staging summaries, `summary.state_fuzz` with `state_fuzz_results`,
+The audit and `--rejudge` apply the same verdict rules. The report stores
+the evidence and policy settings needed to apply them, including the sweep
+rows, the multi-fault and partial-staging summaries,
+`summary.state_fuzz` with `state_fuzz_results`,
 `summary.fuzz_crash` with `fuzz_crash_results`, `summary.geometry_preflight`,
 `summary.terminal_error_campaign`, `authorization_review_analysis`,
 `summary.chain_corpus` (`refused` and `policy_failure`), and the policy
@@ -221,7 +243,7 @@ Each profile run has a suite. Each returned runtime record has a case, including
 | Initial timeout, skipped injection or inconclusive observation | `skipped` with a reason |
 | Evaluated point with an acceptable outcome | Passing testcase |
 
-A later timeout preserves a concrete finding from the initial boot. With no finding, an incomplete follow-up is skipped. A profile can expect findings and pass its regression assertion while its affected cases still show failures. The suite's `verdict` property and the audit exit status preserve the profile-level assertion, including coverage gates.
+A later timeout preserves a concrete finding from the initial boot. With no finding, an incomplete follow-up is skipped. A profile that expects findings can pass its regression assertion even when the affected cases show failures. The suite's `verdict` property and the audit exit status preserve the profile-level assertion, including coverage gates.
 
 Case `time` is wall time in seconds from the point's timing fields, rounded to milliseconds. Suite `time` uses the report's recorded campaign wall time, or sums the timed cases when suite wall time is absent. If a suite or case has no timing data in the report, its `time` attribute is omitted. A setup failure before any records are available produces an error case. Per-point metadata (`fault_at`, `fault_type`, `operation_kind`, `fault_evidence`, `marginal_operations`, `fault_snapshot`) is written as JSON in the testcase `<system-out>` element rather than non-standard `<testcase>` attributes so every JUnit report validates against Jenkins `junit-10.xsd`.
 

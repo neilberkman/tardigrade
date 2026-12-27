@@ -394,6 +394,16 @@ def _corpus_refusal_identifiers(item):
     return list(dict.fromkeys(identifiers))
 
 
+def _print_rejudged_verdict(report):
+    """Print the regenerated verdict and return its assertion exit status."""
+    from verdicts import is_pass_verdict
+
+    verdict = report.get("verdict")
+    if verdict:
+        print(verdict)
+    return 0 if is_pass_verdict(verdict) else 1
+
+
 def _print_corpus_refusal(report):
     """Print one actionable line for every corpus publication rule."""
     working_base_items = []
@@ -1530,10 +1540,7 @@ def main(argv=None):
                 _write_json_atomic(Path(args.output), rejudged)
             except (OSError, ValueError, ProfileError) as exc:
                 report.exit(2, f"tardigrade report: {exc}\n")
-            verdict = str(rejudged.get("verdict") or "")
-            if verdict:
-                print(verdict)
-            return 0 if verdict.strip().upper().startswith("PASS") else 1
+            return _print_rejudged_verdict(rejudged)
         if args.markdown_summary:
             if has_formats:
                 report.error("--markdown-summary cannot be combined with --junit, --sarif, or --html")

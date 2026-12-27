@@ -36,7 +36,7 @@ from audit_report import (
     required_issue_reasons_missing,
 )
 from fault_types import TRACE_COVERAGE_FAULT_TYPES, _fault_type_label
-from verdicts import expectation_requires_findings, is_exploratory_expectation
+from verdicts import expectation_requires_findings, is_exploratory_expectation, is_pass_verdict
 
 DEFAULT_SELF_TEST_RUNTIME_MANIFEST = "scripts/self_test_runtime_manifest.json"
 DEFAULT_SELF_TEST_PROFILE_COST_S = 60.0
@@ -66,24 +66,9 @@ def _report_integrity_failure_reason(report: Dict[str, Any]) -> Optional[str]:
 
     ``check_verdict`` must not treat matching counters in a partial report as
     a valid self-test result.  Current audit reports expose this through the
-    runtime campaign-integrity block and the security aggregate; the explicit
-    checks for the top-level verdict and ``campaign_complete`` also protect
-    imported/older report variants that lack one of those blocks.
+    runtime campaign-integrity block and the security aggregate. Check each
+    independently for reports that lack one of those blocks.
     """
-    verdict = str(report.get("verdict") or "").strip()
-    verdict_lower = verdict.lower()
-    if verdict_lower.startswith("inconclusive") or any(
-        marker in verdict_lower
-        for marker in (
-            "campaign incomplete",
-            "infrastructure failure",
-            "infrastructure error",
-        )
-    ):
-        return "Audit report is incomplete or infrastructure-invalid: {}".format(
-            verdict or "missing verdict"
-        )
-
     aggregate = report.get("security_aggregate")
     if isinstance(aggregate, dict):
         status = str(aggregate.get("status") or "").strip().upper()
@@ -555,6 +540,14 @@ def check_verdict(
             exit_code
         )
 
+    verdict = report.get("verdict")
+    nonpassing = "verdict" in report and not is_pass_verdict(verdict)
+    if nonpassing and (
+        not isinstance(verdict, str) or verdict.partition(" ")[0] != "FAIL"
+    ):
+        return False, "Audit report is incomplete or infrastructure-invalid: {}".format(
+            verdict or "missing verdict"
+        )
     integrity_reason = _report_integrity_failure_reason(report)
     if integrity_reason:
         return False, integrity_reason
@@ -564,7 +557,13 @@ def check_verdict(
         else ""
     )
 
+    summary = report.get("summary", {})
+
     def accepted(reason: str) -> Tuple[bool, str]:
+        # Preserve specific expectation failures below. Only a recorded
+        # assertion failure can be reinterpreted as a known-defect success.
+        if nonpassing and summary.get("verdict_status") != "fail":
+            return False, "Audit report does not confirm an assertion failure"
         return True, reason + ownership_note
 
     expect = profile_raw.get("expect", {})
@@ -583,8 +582,6 @@ def check_verdict(
         if str(fault_type).strip()
     }
 
-    verdict = report.get("verdict", "")
-    summary = report.get("summary", {})
     sweep = summary.get("runtime_sweep", {})
     brick_rate = float(sweep.get("brick_rate", 0.0))
     bricks = int(sweep.get("bricks", 0))

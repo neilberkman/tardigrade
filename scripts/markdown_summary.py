@@ -104,9 +104,15 @@ def summarize_report_row(
     rs = summary_map.get("runtime_sweep")
     rs_map = rs if isinstance(rs, Mapping) else {}
 
-    verdict = str(data.get("verdict") or "UNKNOWN").strip()
-    computed = verdict_summary_fields(verdict, sweep_summary=rs_map or None)
-    verdict_status = str(summary_map.get("verdict_status") or computed["verdict_status"]).lower()
+    raw_verdict = data.get("verdict")
+    computed = verdict_summary_fields(raw_verdict, sweep_summary=rs_map or None)
+    verdict_status = summary_map.get("verdict_status", computed["verdict_status"])
+    if verdict_status == "pass":
+        # A stale pass cannot validate malformed verdict text.
+        verdict_status = computed["verdict_status"]
+    elif verdict_status not in ("fail", "error"):
+        verdict_status = "error"
+    verdict = str(raw_verdict or "UNKNOWN").strip()
     has_warnings = (
         bool(summary_map["has_warnings"])
         if isinstance(summary_map.get("has_warnings"), bool)

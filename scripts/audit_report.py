@@ -149,7 +149,7 @@ def apply_unclassified_finding_policy(verdict: str, unclassified: int) -> str:
     """
     if int(unclassified or 0) <= 0:
         return verdict
-    if str(verdict or "").strip().upper().startswith("PASS"):
+    if is_pass_verdict(verdict):
         return "FAIL \u2014 {} unclassified finding state(s)".format(
             int(unclassified)
         )
@@ -599,7 +599,7 @@ def apply_complete_state_search_policy(
         return verdict
     detail = "complete state-search policy: {}".format(reason)
     normalized = str(verdict or "").strip()
-    if normalized.upper().startswith("PASS"):
+    if is_pass_verdict(verdict):
         return "FAIL \u2014 " + detail
     if normalized.upper().startswith("FAIL"):
         return "{} ({})".format(verdict, detail)
@@ -877,7 +877,7 @@ def ownership_plan_for_report(plan: Any) -> Dict[str, Any]:
 def qualify_ownership_verdict(verdict: str, plan: Any) -> str:
     """Prevent a PASS label from implying unperformed whole-device analysis."""
     assessed, _reason = ownership_assessment(plan)
-    if verdict.startswith("PASS") and not assessed:
+    if is_pass_verdict(verdict) and not assessed:
         return verdict + " — whole-device layout not assessed"
     return verdict
 
@@ -5783,7 +5783,7 @@ def _auxiliary_campaign_steps(
                         returncode
                     )
                     break
-                child_verdict = str(entry.get("verdict") or "")
+                child_verdict = entry.get("verdict")
                 if not child_verdict:
                     fc_incomplete = "fuzz-crash regression produced no verdict"
                     break
@@ -5843,7 +5843,7 @@ def _apply_authorization_review(
     if review_verdict == "FAIL":
         reason = "authorization review analysis found a mismatch"
         state.fail(reason, _verdict_cause("authorization_review", reason))
-    elif review_verdict != "PASS":
+    elif not is_pass_verdict(review_verdict):
         reason = "authorization review evidence incomplete"
         state.inconclusive(
             reason, _verdict_cause("authorization_review_incomplete", reason)

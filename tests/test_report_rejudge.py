@@ -231,6 +231,33 @@ def test_rejudge_own_report_with_own_profile_reproduces_verdict_and_counts(tmp_p
     assert rejudged["summary"]["unclassified_findings"] == original["summary"]["unclassified_findings"] == 1
 
 
+def test_rejudge_exit_checks_the_complete_regenerated_verdict(tmp_path):
+    from profile_loader import check_fault_platform_compatibility, parse_platform_repl
+    from verdicts import is_pass_verdict
+
+    saved = json.loads((ROOT / "tests/fixtures/report_formats_mram.json").read_text())
+    profile_path = ROOT / saved["profile_path"]
+    profile = load_profile(profile_path)
+    report = rejudge_report(saved, profile, repo_root=ROOT)
+    path = tmp_path / "report.json"
+    path.write_text(json.dumps(report))
+    status, regenerated = _rejudge_saved_report(profile_path, path)
+    assert is_pass_verdict(regenerated["verdict"]) and status == 0
+
+    # Rejudge regenerates the verdict, including warnings from saved telemetry.
+    profile.fault_sweep.fault_types.append("i2c_nack")
+    dropped = check_fault_platform_compatibility(
+        profile.fault_sweep, parse_platform_repl(ROOT / profile.platform, ROOT),
+        platform=profile.platform, emit_warning=False,
+    )
+    dropped[0]["missing_peripheral"] += "\n"
+    report["summary"]["runtime_sweep"]["dropped_fault_types"] = dropped
+    path.write_text(json.dumps(report))
+    status, regenerated = _rejudge_saved_report(profile_path, path)
+    assert not is_pass_verdict(regenerated["verdict"])
+    assert status == 1
+
+
 def test_adding_matching_known_finding_class_classifies_finding_and_drops_unclassified(
     tmp_path: Path,
 ):

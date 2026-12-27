@@ -1687,6 +1687,11 @@ or a `Changelog: none` line in the PR description or commit message).
   fails `fault_sweep.require_evaluated_points_per_kind` for a missing `other`
   point (`scripts/point_counts.py`).
 
+- Report readers, policy checks, the rejudge exit status and CI use the
+  same single-line `PASS` token. A trailing newline, leading tab, lowercase
+  `pass` or longer token such as `PASSING` no longer passes a prefix or
+  whitespace check.
+
 - The self-test, security aggregate, GitHub Action and SARIF now check the
   same flat and nested campaign integrity counters. A nonzero or invalid
   failure count blocks a clean result and marks SARIF execution unsuccessful.
