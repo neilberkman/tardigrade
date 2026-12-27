@@ -5153,6 +5153,16 @@ def _prepare_audit_profile(args, repo_root, *, preloaded_profile=None):
 
     # Resolve evaluation mode: CLI override, else profile default.
     eval_mode = args.evaluation_mode or profile.fault_sweep.evaluation_mode or "state"
+    for key in getattr(profile, "input_sha256", {}):
+        if key.startswith("offset_image.") and (
+            not should_auto_discover_trigger(profile, eval_mode)
+            or _requested_zero_fault_points(args)
+            or _profile_requests_zero_fault_points(profile.fault_sweep.max_writes)
+        ):
+            raise ProfileError(
+                "input_sha256.{} requires update_trigger: auto discovery in execute mode "
+                "with a nonempty fault range and no pre_boot_state".format(key)
+            )
     _validate_pre_calibration_profile(
         profile,
         repo_root,

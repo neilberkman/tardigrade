@@ -187,6 +187,22 @@ def saved_run(data, path, root, profile_path=None, elf=None, name=None, *, expla
         elf,
         source_path=Path(path),
     )
+    if elf and raw_profile.get("input_sha256"):
+        from input_digests import InputPins, input_entries
+
+        pins = InputPins(raw_profile, profile_path, root)
+        # The report can select a sibling ELF through --elf or another field
+        # without resolving the profile's success checks.
+        for entry in input_entries(raw_profile):
+            raw = entry["path"]
+            if "images." not in entry["key"] or not isinstance(raw, str) or not raw.strip():
+                continue
+            key = entry["key"].replace("images.", "image_symbols_elf.", 1)
+            if key in pins.expected:
+                sibling = str(Path(raw).with_suffix(".elf"))
+                resolved = _resolve_profile_input_path(sibling, repo_root=root, profile_path=profile_path)
+                pins.bind(key, sibling, resolved)
+        run.input_entries = tuple(pins.entries.values())
     if explain:
         explain_saved_run(run, root, raw_profile=raw_profile)
     return run
@@ -263,6 +279,7 @@ def explain_saved_run(run, root, *, raw_profile=None, selected=None):
         state_probe_config=probe_config,
         slots=raw_slots,
         selected=selected,
+        input_entries=run.input_entries,
     )
 
 
@@ -322,22 +339,23 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
             args.clause_mapping = load_mapping(args.clause_map)
         except (OSError, ValueError) as exc:
             parser.exit(2, f"{parser.prog}: {exc}\n")
+    from profile_loader import InputDigestError, ProfileError
+
     runs = []
     for path in args.input:
         try:
             text = path.read_text(encoding="utf-8")
             data = json.loads(text)
             run = saved_run(data, path, args.repo_root, args.profile, args.elf)
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
+        except (OSError, json.JSONDecodeError, ValueError, ProfileError) as exc:
             parser.exit(2, f"{parser.prog}: {exc}\n")
-        except Exception as exc:
-            if exc.__class__.__name__ == "ProfileError":
-                parser.exit(2, f"{parser.prog}: {exc}\n")
-            raise
         if args.sarif and not run.profile_path:
             parser.error("--sarif requires --profile when the report has no profile_path")
         runs.append(run)
-    write_formats(args, runs, args.repo_root)
+    try:
+        write_formats(args, runs, args.repo_root)
+    except InputDigestError as exc:
+        parser.exit(2, f"{parser.prog}: {exc}\n")
     return 0
 
 

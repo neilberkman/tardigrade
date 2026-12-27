@@ -1429,12 +1429,15 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> int:
         if kind in {"audit", "runtime"} and not (
             isinstance(payload, dict) and payload.get("initial_states")
         ):
+            from profile_loader import InputDigestError
             try:
                 from report_formats import saved_run
 
                 run = saved_run(payload, path, Path.cwd())
                 loaded.append((run.source_path or path, {**run.data, "profile": run.name}))
                 continue
+            except InputDigestError as exc:
+                parser.exit(2, f"{parser.prog}: {exc}\n")
             except Exception:
                 pass
         loaded.append((path, payload))

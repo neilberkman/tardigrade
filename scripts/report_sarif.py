@@ -117,7 +117,7 @@ def sarif_run(run, root):
             continue
         elf = point.elf or run.elf
         if elf not in sources:
-            sources[elf] = SourceLocations(elf, root)
+            sources[elf] = SourceLocations(elf, root, input_entries=run.input_entries)
         source = sources[elf]
         location = source.lookup(point.row)
         if not location:

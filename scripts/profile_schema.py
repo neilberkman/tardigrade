@@ -91,7 +91,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
             _f("bootloader", "mapping", "required", "always", "Bootloader ELF, entry point, algorithm, and optional provenance/license keys."),
             _f("memory", "mapping", "required", "always", "SRAM, slot layout, write granularity, page size, erase/retained/volatile regions, and flash timing/wear."),
             _f("images", "mapping<slot, path>", "`{}`", "always", "Mapping of slot name to firmware binary path."),
-            _f("input_sha256", "mapping<profile key, SHA-256>", "`{}`", "always", "Expected raw file digests keyed by images.<slot>, bootloader.elf, symbols_elf, firmware_elf, update_sequence[<index>].images.<slot> or multi_component.components[<index>].images.<slot> / bootloader.elf. Checked before calibration; entries must name declared files."),
+            _f("input_sha256", "mapping<profile key, SHA-256>", "`{}`", "always", "Expected SHA-256 digests of the original input files. For supported keys, see [Pinning image and ELF contents](#pinning-image-and-elf-contents)."),
             _f("pre_boot_state", "list<mapping>", "`[]`", "always", "Explicit 32-bit memory writes applied before the first boot."),
             _f("update_trigger", "string | mapping", "none", "always", "Named trigger preset (`auto` opts into automatic trigger discovery in `execute` mode when `pre_boot_state` and `update_sequence` are absent; omitting `update_trigger` does not enable discovery) or MCUboot/custom trailer configuration."),
             _f("setup_script", "string | mapping", "none", "always", "Python setup hook executed before booting (or `{path, phases, on_recovery}`)."),

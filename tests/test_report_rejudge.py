@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -1511,6 +1512,107 @@ def test_input_sha256_compares_loaded_bytes_and_keeps_report_rows_and_notices(
     else:
         assert status == 0, saved["verdict"]
         assert saved["summary"].get("verdict_status") != "error"
+
+
+@pytest.mark.parametrize("key", ["image_symbols_elf.staging", "images.staging", "symbols_elf",
+                                 "bootloader.elf", "image_header"])
+def test_rejudge_checks_each_resolved_input_pin_before_using_its_contents(
+    tmp_path, capsys, key
+):
+    from success_checks import evaluate_success_checks
+
+    data = _live_profile_dict()
+    data.update(platform="platforms/cortex_m0_mapped_faultctrl.repl", flash_backend="faultFlash")
+    data["fault_sweep"]["evaluation_mode"] = "execute"
+    image = tmp_path / "candidate.bin"
+    elf = image.with_suffix(".elf")
+    elf.write_bytes((ROOT / data["bootloader"]["elf"]).read_bytes())
+    image.write_bytes((ROOT / data["images"]["staging"]).read_bytes())
+    data["images"]["staging"] = str(image)
+    criteria = data["success_criteria"]
+    pinned = elf
+    if key == "image_header":
+        example = load_profile(ROOT / "profiles/mcuboot_head_scratch_stm32f4_upgrade.yaml")
+        image.write_bytes((ROOT / example.images["staging"]).read_bytes())
+        criteria["vector_table_offset"] = "image_header"
+        pinned = image
+        key = "images.staging"
+    else:
+        criteria["memory_checks"] = [{"symbol": "vector_table", "op": "nonzero"}]
+        if key == "symbols_elf":
+            data["symbols_elf"] = str(elf)
+        elif key == "bootloader.elf":
+            data["bootloader"]["elf"] = str(elf)
+        else:
+            criteria.update(image_hash=True, allowed_images=["staging"])
+            if key == "images.staging":
+                image.write_bytes(elf.read_bytes())
+                pinned = image
+    expected = hashlib.sha256(pinned.read_bytes()).hexdigest()
+    data["input_sha256"] = {key: expected}
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump(data))
+    profile = load_profile(path, repo_root=ROOT)
+    rows = _live_rows()
+    for row in rows:
+        row["signals"]["vtor"] = hex(profile.memory.slots["exec"].base + profile.success_criteria.vector_table_offset)
+    if "memory_checks" in criteria:
+        checks = profile._success_checks_runtime_dict(profile.success_criteria)
+        bus = SimpleNamespace(ReadDoubleWord=lambda address: 1)
+        observed = evaluate_success_checks(checks, bus, int, hex,
+                                           "staging" if criteria.get("image_hash") else None)
+        for row in rows:
+            row["signals"]["success_checks"] = copy.deepcopy(observed)
+            if "matched_image" in observed:
+                row["signals"]["matched_image"] = observed["matched_image"]
+    report = tmp_path / "report.json"
+    report.write_text(json.dumps(_build_saved_audit_report(path, rows=rows)))
+    status, rejudged = _rejudge_saved_report(path, report)
+    assert status == 0
+    unpinned = tmp_path / "unpinned.yaml"
+    unpinned.write_text(yaml.safe_dump(dict(data, input_sha256={})))
+    assert rejudged["verdict"] == _rejudge_saved_report(unpinned, report)[1]["verdict"]
+    capsys.readouterr()
+    pinned.write_bytes(pinned.read_bytes() + b"changed")
+    actual = hashlib.sha256(pinned.read_bytes()).hexdigest()
+    output = tmp_path / "refused.json"
+    with pytest.raises(SystemExit) as refusal:
+        cli.main(["report", "--rejudge", "--profile", str(path), "--repo-root", str(ROOT),
+                  str(report), "--output", str(output)])
+    assert refusal.value.code == 2
+    assert not output.exists()
+    assert f"input_sha256.{key}: {str(pinned)!r}: expected {expected}, actual {actual}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("key", ["firmware_elf", "image_symbols_elf.staging"])
+def test_report_checks_resolved_input_pin_only_when_rendering_uses_symbols(tmp_path, capsys, key):
+    data = _live_profile_dict()
+    elf = tmp_path / "symbols.elf"
+    elf.write_bytes((ROOT / data["bootloader"]["elf"]).read_bytes())
+    data["firmware_elf"] = str(elf)
+    if key == "image_symbols_elf.staging":
+        data.update(platform="platforms/cortex_m0_mapped_faultctrl.repl", flash_backend="faultFlash")
+        data["fault_sweep"]["evaluation_mode"] = "execute"
+        image = elf.with_suffix(".bin")
+        image.write_bytes((ROOT / data["images"]["staging"]).read_bytes())
+        data["images"]["staging"] = str(image)
+        data["success_criteria"].update(
+            image_hash=True, allowed_images=["staging"],
+            memory_checks=[{"symbol": "vector_table", "op": "nonzero"}],
+        )
+    data["input_sha256"] = {key: hashlib.sha256(elf.read_bytes()).hexdigest()}
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump(data))
+    report = tmp_path / "report.json"
+    report.write_text(json.dumps(_build_saved_audit_report(path, rows=_live_rows(("no_boot",)))))
+    args = ["report", str(report), "--profile", str(path), "--repo-root", str(ROOT)]
+    assert cli.main(args + ["--sarif", str(tmp_path / "ok.sarif")]) == 0
+    elf.write_bytes(b"replacement")
+    assert cli.main(args + ["--junit", str(tmp_path / "results.xml")]) == 0
+    with pytest.raises(SystemExit) as refusal:
+        cli.main(args + ["--sarif", str(tmp_path / "refused.sarif")])
+    assert refusal.value.code == 2
+    assert f"input_sha256.{key}: {str(elf)!r}: expected " in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("evidence", ["matching", "different", "missing"])

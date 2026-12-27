@@ -13,6 +13,11 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Added
 
+- `input_sha256` accepts `image_symbols_elf.<slot>` for the sibling ELF used
+  by an image's symbol checks, including phase and component images.
+  `offset_image.<slot>` pins the base image used by MCUboot offset discovery.
+  See [Pinning image and ELF contents](docs/writing-profiles.md#pinning-image-and-elf-contents).
+
 - Setup scripts can call `record_notice(text)` to carry informational text to
   audit stderr and the bounded top-level `notices` report field. Notices are
   deduplicated and ordered across boots, workers, shard merges and resumed state
@@ -833,6 +838,10 @@ or a `Changelog: none` line in the PR description or commit message).
   Both check modes refuse a compiled flash-map mismatch with exit 2 even
   with `--no-assert-verdict`. A full audit writes its report and exits 1,
   or 0 with `--no-assert-verdict` (`docs/installed-command.md`).
+
+- Commands that resolve symbols or read image headers check the corresponding
+  file pins. `report --rejudge` refuses a local mismatch with exit 2 even
+  when the saved report has no load record for that file.
 
 - Calibration cache schema version 8 requires recorded calibration notices,
   including an explicit empty aggregate. Earlier cache versions are refused

@@ -6,36 +6,67 @@ For recovery searches carried across firmware builds, see [Recovery chain corpus
 
 ## Pinning image and ELF contents
 
-`input_sha256` optionally pins raw file contents by their full profile key:
+Use `input_sha256` to check that an audit uses the files you expect. A binary
+image and the ELF that supplies its symbols can change independently. This
+example pins both `firmware.bin` and `firmware.elf` because the staging check
+looks up `vector_table` in the ELF.
 
 ```yaml
+images:
+  staging: examples/vulnerable_ota/firmware.bin
+success_criteria:
+  image_hash: true
+  allowed_images: [staging]
+  memory_checks:
+    - {image: staging, symbol: vector_table, op: nonzero}
 input_sha256:
-  images.staging: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-  bootloader.elf: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  images.staging: "bc35bdcf2b4974acbe030df9d67b94eb86f139a3104e9d0085d6d6b286819fa3"
+  image_symbols_elf.staging: "1d1e26405bdc3a8abb636781fef35cb51f8578bad910de33e33de247fb940a87"
 ```
 
-These are illustrative digests; compute the actual values with `sha256sum FILE`
-or `shasum -a 256 FILE`. Values must contain exactly 64 hexadecimal characters;
-uppercase is accepted and normalized. A malformed value is a profile error
-naming the entry in `input_sha256`. Before calibration, `audit`, `audit --check-only`
-and `check` compare each expected digest and refuse a mismatch with exit 2,
-listing the key, original path, expected digest and actual digest.
+Compute each digest with `sha256sum FILE` or `shasum -a 256 FILE`. Use exactly
+64 hexadecimal characters, in either case. A malformed value is a profile
+error naming the entry in `input_sha256`.
 
-Supported keys are `images.<slot>`, `bootloader.elf`, `symbols_elf`,
-`firmware_elf`, `update_sequence[<index>].images.<slot>`,
-`multi_component.components[<index>].images.<slot>` and
-`multi_component.components[<index>].bootloader.elf`. Indices start at zero.
-Every key must name an explicitly declared file entry. Unknown entries,
-generated content, setup scripts, and component symbol ELFs that the component
-schema does not support cannot carry an expected digest.
+Choose a key for each file you want to pin.
+
+- `images.<slot>` pins the image, including its symbols if the image is an ELF.
+- `bootloader.elf`, `symbols_elf` and `firmware_elf` pin the corresponding
+  declared files. Without `allowed_images`, a symbol check uses `symbols_elf`
+  if set and `bootloader.elf` otherwise.
+- `image_symbols_elf.<slot>` pins the file at the image path with its suffix
+  replaced by `.elf`. At least one memory or config check must resolve a
+  symbol in that file. With `allowed_images`, a check that names an `image`
+  looks up the symbol only for that image. A check without `image` looks it up
+  for each allowed image. An unused sibling key is a profile error.
+- `offset_image.<slot>` pins the base image that MCUboot trigger discovery can
+  try for the update slot, for example `update.bin` beside `update_offsetslot.bin`.
+  It requires `update_trigger: auto`, execute mode, a nonempty fault range
+  and another erase boundary inside the slot. A pre-boot state, update
+  sequence or multi-component run excludes discovery.
+
+For a phase or component, prefix `images.<slot>` or `image_symbols_elf.<slot>`
+with `update_sequence[<index>].` or `multi_component.components[<index>].`.
+Indices start at zero. Use the key of the phase that declared the image,
+even when a later phase boots it from another slot. For example, use
+`update_sequence[0].image_symbols_elf.staging: "<digest>"` in `input_sha256`
+for the first phase's staging ELF. A component also accepts
+`multi_component.components[<index>].bootloader.elf`.
+
+Slot names can contain dots, so `images.staging.symbols_elf` names a slot
+called `staging.symbols_elf`. Unknown keys, generated content and setup
+scripts cannot carry a pin.
 
 The digest covers the original file, before image padding, pre-boot writes,
 setup hooks, hash-bypass patches or runtime staging. It is separate from the
-slot-content hashes used by `success_criteria.image_hash`. `base_profile`
-merges the expected mapping alongside the paths. An inherited expectation
-remains in force if a child replaces its path; replace the expectation too.
-When a child profile replaces a phase or component list, an expected key whose
-file entry no longer exists is refused.
+slot-content hashes used by `success_criteria.image_hash`. If a child profile
+replaces an inherited file, it inherits the pin from `base_profile` too.
+Update the digest if the contents differ. If a child replaces a phase or
+component list, each inherited key must identify an input in the child.
+
+Before calibration, `audit`, `audit --check-only` and `check` compare every
+pinned file with its expected digest. On a mismatch, the command exits with
+status 2 and reports the key, original path, expected digest and actual digest.
 
 A `--robot-var` replacement of a pinned input is refused before calibration,
 naming the variable and its `input_sha256` key. This covers the corresponding
@@ -44,17 +75,12 @@ naming the variable and its `input_sha256` key. This covers the corresponding
 A `--robot-var` replacement of an entry with no expected digest is accepted.
 Only files with stated expectations are read for this check.
 
-The audit also compares these expectations with matching paths in its
-`image_loads` and `image_loads_by_component` records. A differing loaded digest
-writes an ERROR report retaining the rows and returns a nonzero status, even
-with `--no-assert-verdict`. Timestamps and other metadata are not compared;
-rewriting identical bytes satisfies the pin.
-
-An ELF used only for symbols, an unused phase image, a declared input replaced
-by a generated staging file, or an input with no recorded runtime load is
-checked before calibration only. A stopped run or a plan-only run may have no
-load records. The runtime hashes files when it gathers load provenance after
-the loads. See [report formats](report-formats.md).
+Commands check the pin on any file they use to resolve a symbol or read an
+image header. This includes rejudging a report, rendering source locations
+and debugging a fault point. The audit also compares pins with recorded
+file loads. See
+[Digests of loaded firmware files](report-formats.md#digests-of-loaded-firmware-files)
+for how to interpret mismatches and missing records.
 
 ## Starting point
 
@@ -1017,10 +1043,11 @@ Add `image` to a memory or config check when its address or expected value
 belongs to one build. Without `allowed_images`, `symbol` resolves once from
 `symbols_elf` (falling back to `bootloader.elf`) and then behaves exactly like
 the equivalent fixed-address check: it needs neither image hashing nor execute
-mode. With `allowed_images`, symbol resolution keeps the per-image behavior:
-the address comes from each image's sibling `.elf`, the booted-slot digest
-selects the matched image, and Tardigrade evaluates only that image's checks
-alongside unscoped fixed-address checks.
+mode. With `allowed_images`, each address comes from the image itself if it
+is an ELF, or from the image path with the suffix replaced by `.elf`.
+See [Pinning image and ELF contents](#pinning-image-and-elf-contents).
+The booted-slot digest selects the matched image. Tardigrade evaluates that
+image's checks alongside unscoped fixed-address checks.
 
 ```yaml
 success_criteria:
@@ -7421,7 +7448,7 @@ Root keys of a profile YAML document.
 | `bootloader` | mapping | required | always | Bootloader ELF, entry point, algorithm, and optional provenance/license keys. |
 | `memory` | mapping | required | always | SRAM, slot layout, write granularity, page size, erase/retained/volatile regions, and flash timing/wear. |
 | `images` | mapping<slot, path> | `{}` | always | Mapping of slot name to firmware binary path. |
-| `input_sha256` | mapping<profile key, SHA-256> | `{}` | always | Expected raw file digests keyed by images.<slot>, bootloader.elf, symbols_elf, firmware_elf, update_sequence[<index>].images.<slot> or multi_component.components[<index>].images.<slot> / bootloader.elf. Checked before calibration; entries must name declared files. |
+| `input_sha256` | mapping<profile key, SHA-256> | `{}` | always | Expected SHA-256 digests of the original input files. For supported keys, see [Pinning image and ELF contents](#pinning-image-and-elf-contents). |
 | `pre_boot_state` | list<mapping> | `[]` | always | Explicit 32-bit memory writes applied before the first boot. |
 | `update_trigger` | string \| mapping | none | always | Named trigger preset (`auto` opts into automatic trigger discovery in `execute` mode when `pre_boot_state` and `update_sequence` are absent; omitting `update_trigger` does not enable discovery) or MCUboot/custom trailer configuration. |
 | `setup_script` | string \| mapping | none | always | Python setup hook executed before booting (or `{path, phases, on_recovery}`). |

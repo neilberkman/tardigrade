@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1191,6 +1192,187 @@ def test_input_sha256_covers_declared_inputs_before_any_runner(tmp_path, key):
         assert entry["path"] in refused.stderr
         assert "expected " + "0" * 64 in refused.stderr
         assert "actual " + actual in refused.stderr
+
+
+def _image_symbol_profile(tmp_path):
+    data = _base_profile()
+    image = tmp_path / "candidate.bin"
+    image.write_bytes((ROOT / data["images"]["staging"]).read_bytes())
+    elf = image.with_suffix(".elf")
+    elf.write_bytes((ROOT / data["bootloader"]["elf"]).read_bytes())
+    data["images"]["staging"] = image.name
+    data["success_criteria"].update(
+        image_hash=True, allowed_images=["staging"],
+        memory_checks=[{"symbol": "vector_table", "op": "nonzero"}],
+    )
+    data["input_sha256"] = {"image_symbols_elf.staging": hashlib.sha256(elf.read_bytes()).hexdigest()}
+    return data, elf
+
+
+@pytest.mark.parametrize("command", ["audit", "check-only", "check"])
+def test_image_symbol_pin_checked_before_runner_lookup(tmp_path, command):
+    data, elf = _image_symbol_profile(tmp_path)
+    key, expected = next(iter(data["input_sha256"].items()))
+    path = _write_profile(tmp_path, data)
+    runner = tmp_path / "absent-runner"
+    args = [sys.executable, "-m", "tardigrade.cli", "check" if command == "check" else "audit",
+            "--profile", str(path), "--repo-root", str(ROOT)]
+    if command != "check":
+        args.extend(["--renode-test", str(runner), "--output", str(tmp_path / "report.json")])
+    if command == "check-only":
+        args.append("--check-only")
+    accepted = subprocess.run(args, cwd=ROOT, capture_output=True, text=True)
+    if command == "audit":
+        assert accepted.returncode == 3, accepted.stderr
+        assert "renode-test not found at " + str(runner) in accepted.stderr
+    else:
+        assert accepted.returncode == 0, accepted.stderr
+
+    elf.write_bytes((ROOT / "examples/phase2_mram_parity/firmware.elf").read_bytes())
+    actual = hashlib.sha256(elf.read_bytes()).hexdigest()
+    refused = subprocess.run(args, cwd=ROOT, capture_output=True, text=True)
+    assert refused.returncode == 2, refused.stderr
+    assert f"input_sha256.{key}: {elf.name!r}: expected {expected}, actual {actual}" in refused.stderr
+    assert str(runner) not in refused.stderr
+
+
+@pytest.mark.parametrize("source", ["no_check", "unscoped", "other_slot", "elf_image"])
+def test_image_symbol_pin_requires_resolution_in_that_sibling(tmp_path, source):
+    data, elf = _image_symbol_profile(tmp_path)
+    data["memory"]["slots"]["staging.symbols_elf"] = {"base": 0x10002000, "size": 0x1000}
+    data["images"]["staging.symbols_elf"] = data["images"]["exec"]
+    data["input_sha256"]["images.staging.symbols_elf"] = hashlib.sha256(
+        (ROOT / data["images"]["exec"]).read_bytes()
+    ).hexdigest()
+    load_profile(_write_profile(tmp_path, data), repo_root=ROOT)
+    criteria = data["success_criteria"]
+    if source == "no_check":
+        del criteria["memory_checks"]
+    elif source == "unscoped":
+        del criteria["allowed_images"]
+    elif source == "other_slot":
+        criteria["allowed_images"] = ["exec", "staging"]
+        criteria["memory_checks"][0]["image"] = "exec"
+    else:
+        (tmp_path / data["images"]["staging"]).write_bytes(elf.read_bytes())
+    with pytest.raises(ProfileError, match="input_sha256.image_symbols_elf.staging: expected a declared"):
+        load_profile(_write_profile(tmp_path, data), repo_root=ROOT)
+
+
+@pytest.mark.parametrize("scope", ["phase", "component"])
+def test_image_symbol_pin_follows_the_declaring_image(tmp_path, scope):
+    data, elf = _image_symbol_profile(tmp_path)
+    criteria = data.pop("success_criteria")
+    criteria["config_checks"] = [{"symbol": "vector_table", "nonzero": True}]
+    del criteria["memory_checks"]
+    data["success_criteria"] = _base_profile()["success_criteria"]
+    digest = data.pop("input_sha256")["image_symbols_elf.staging"]
+    if scope == "phase":
+        criteria["allowed_images"] = ["exec"]
+        data["update_sequence"] = [
+            {"name": "install", "images": {"staging": data["images"]["staging"]},
+             "success_criteria": {"expected_image": "staging", "image_hash": True}},
+            {"name": "boot", "fault_injection": True, "success_criteria": criteria},
+        ]
+        prefix = "update_sequence[0]."
+    else:
+        first = {k: data[k] for k in ("platform", "bootloader", "memory", "images", "success_criteria")}
+        first["name"] = "primary"
+        second = dict(first, name="secondary", success_criteria=criteria)
+        data["multi_component"] = {"components": [first, second]}
+        prefix = "multi_component.components[1]."
+    key = prefix + "image_symbols_elf.staging"
+    data["input_sha256"] = {key: digest}
+    path = _write_profile(tmp_path, data)
+    load_profile(path, repo_root=ROOT)
+    data["input_sha256"] = {"image_symbols_elf.staging": digest}
+    with pytest.raises(ProfileError, match="expected a declared"):
+        load_profile(_write_profile(tmp_path, data), repo_root=ROOT)
+    data["input_sha256"] = {key: digest}
+    elf.write_bytes(b"not an ELF")
+    with pytest.raises(ProfileError) as error:
+        load_profile(_write_profile(tmp_path, data), repo_root=ROOT)
+    assert f"input_sha256.{key}: {elf.name!r}: expected {digest}, actual " in str(error.value)
+
+
+def test_image_symbol_pin_refuses_robot_replacement_of_the_source_slot(tmp_path):
+    data, _ = _image_symbol_profile(tmp_path)
+    profile = _write_profile(tmp_path, data)
+    result = subprocess.run(_check_only_command(profile, "--robot-var", "IMAGE_STAGING_PATH:other.bin"),
+                            cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 2
+    assert "--robot-var IMAGE_STAGING_PATH cannot replace pinned input_sha256.image_symbols_elf.staging" in result.stderr
+
+
+def test_resolved_input_pin_covers_header_bytes_when_search_roots_disagree(tmp_path):
+    profile = ROOT / "profiles/mcuboot_head_scratch_stm32f4_upgrade.yaml"
+    data = load_profile_raw(profile)
+    raw = data["images"]["staging"]
+    project_image = tmp_path / raw
+    project_image.parent.mkdir(parents=True)
+    project_image.write_bytes((ROOT / raw).read_bytes() + b"project image")
+    digest = hashlib.sha256(project_image.read_bytes()).hexdigest()
+    data["input_sha256"] = {"images.staging": digest}
+    with pytest.raises(ProfileError) as error:
+        load_profile(_write_profile(tmp_path, data), repo_root=tmp_path)
+    actual = hashlib.sha256((ROOT / raw).read_bytes()).hexdigest()
+    assert f"input_sha256.images.staging: {raw!r}: expected {digest}, actual {actual}" in str(error.value)
+
+
+@pytest.mark.parametrize("lookup", ["tracking_start_symbol", "instruction_skip", "recovery_coverage"])
+def test_resolved_input_pin_precedes_fault_sweep_symbol_lookup(tmp_path, lookup):
+    data = _base_profile()
+    elf = tmp_path / "boot.elf"
+    elf.write_bytes((ROOT / data["bootloader"]["elf"]).read_bytes())
+    data["bootloader"]["elf"] = elf.name
+    data["input_sha256"] = {"bootloader.elf": hashlib.sha256(elf.read_bytes()).hexdigest()}
+    sweep = data["fault_sweep"]
+    if lookup == "instruction_skip":
+        sweep["fault_types"] = ["instruction_skip"]
+        sweep["instruction_skip_config"] = {"target_addresses": [{"symbol": "Reset_Handler"}]}
+    elif lookup == "recovery_coverage":
+        sweep["recovery_coverage"] = {"enabled": True, "functions": ["Reset_Handler"]}
+    else:
+        sweep[lookup] = "Reset_Handler"
+    path = _write_profile(tmp_path, data)
+    original = load_profile(path, repo_root=ROOT)
+    elf.write_bytes((ROOT / "examples/phase2_mram_parity/firmware.elf").read_bytes())
+    with pytest.raises(ProfileError, match="input_sha256.bootloader.elf: 'boot.elf': expected"):
+        load_profile(path, repo_root=ROOT)
+    if lookup == "instruction_skip":
+        data["input_sha256"]["bootloader.elf"] = hashlib.sha256(elf.read_bytes()).hexdigest()
+        updated = load_profile(_write_profile(tmp_path, data), repo_root=ROOT)
+        assert (updated.fault_sweep.instruction_skip_config.target_addresses
+                != original.fault_sweep.instruction_skip_config.target_addresses)
+
+
+def test_offset_image_pin_covers_the_base_image_only_for_offset_discovery(tmp_path):
+    data = _base_profile()
+    data["name"] = "mcuboot_offset"
+    data["memory"]["page_size"] = 0x100
+    data["update_trigger"] = "auto"
+    base = tmp_path / "update.bin"
+    base.write_bytes((ROOT / data["images"]["staging"]).read_bytes())
+    placed = tmp_path / "update_offsetslot.bin"
+    placed.write_bytes(b"\xff" * 0x100 + base.read_bytes())
+    data["images"]["staging"] = placed.name
+    digest = hashlib.sha256(base.read_bytes()).hexdigest()
+    data["input_sha256"] = {"offset_image.staging": digest}
+    path = _write_profile(tmp_path, data)
+    accepted = subprocess.run(_check_only_command(path), cwd=ROOT, capture_output=True, text=True)
+    assert accepted.returncode == 0, accepted.stderr
+    disabled = subprocess.run(_check_only_command(path, "--fault-end", "0"),
+                              cwd=ROOT, capture_output=True, text=True)
+    assert disabled.returncode == 2
+    assert "input_sha256.offset_image.staging" in disabled.stderr
+    assert "nonempty fault range" in disabled.stderr
+    base.write_bytes(b"replacement")
+    refused = subprocess.run(_check_only_command(path), cwd=ROOT, capture_output=True, text=True)
+    assert refused.returncode == 2
+    assert f"input_sha256.offset_image.staging: {base.name!r}: expected {digest}, actual " in refused.stderr
+    del data["update_trigger"]
+    with pytest.raises(ProfileError, match="input_sha256.offset_image.staging: expected a declared"):
+        load_profile(_write_profile(tmp_path, data), repo_root=ROOT)
 
 
 @pytest.mark.parametrize("value", [None, False, 123, "abc", "g" * 64, "a" * 63, "a" * 65])

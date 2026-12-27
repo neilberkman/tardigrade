@@ -264,7 +264,8 @@ def _elf_sha256(path: Path) -> str:
 
 
 class SourceLocations:
-    def __init__(self, elf, root, cache_dir=None):
+    def __init__(self, elf, root, cache_dir=None, *, input_entries=()):
+        self.input_entries = input_entries
         self.elf = Path(elf) if elf is not None else None
         self.root = Path(root).resolve()
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
@@ -369,6 +370,9 @@ class SourceLocations:
                 digest = _elf_sha256(self.elf)
             except OSError:
                 digest = None
+            if self.input_entries:
+                from input_digests import check_pinned_file
+                check_pinned_file(self.input_entries, self.elf, actual=digest)
             if digest is not None:
                 mem_hit = _DWARF_INDEX_MEM_CACHE.get((digest, parent_key))
                 if mem_hit is not None:
@@ -531,6 +535,9 @@ class SourceLocations:
         code_segments = []
         cu_ranges = []
         if self.elf and self.elf.is_file():
+            if self.input_entries:
+                from input_digests import check_pinned_file
+                check_pinned_file(self.input_entries, self.elf)
             try:
                 with self.elf.open("rb") as stream:
                     elf = ELFFile(stream)
