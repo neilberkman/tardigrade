@@ -3606,6 +3606,14 @@ Additional `expect` controls:
 - Keys enforced by both `tardigrade audit` and `scripts/self_test.py`: `should_find_issues`, `mode`, `control_outcome`, `allow_control_only_issues`, `required_issue_reasons` (exact `issue_reasons` keys required when `should_find_issues: true`, counted over the issue points that are not ignored), `ignored_issue_fault_types` (fault types excluded from verdict gating, named as in `fault_sweep.fault_types`; a result row whose type carries an address or parameter suffix, such as `i:0x8000` for `instruction_skip`, matches by its base type; ignored counts are reported on `PASS` and recorded in `summary.runtime_sweep.ignored_issue_points`, and every count in the verdict line, including bricks, the issue breakdown and security bypasses, is taken over the remaining points), `findings_per_mode`, `points`, and `allow_followup_timeout` (boolean, default `false`; also accepted under `fault_sweep.allow_followup_timeout`, permitting unresolved follow-up cycle timeouts instead of failing closed with `error_kind: "followup_timeout"`).
 - Keys enforced by `scripts/self_test.py` only (ignored by `tardigrade audit` verdicts): `allow_semantic_only_issues` and `brick_rate_min`.
 
+For a profile that expects findings, the self-test can accept audit exit
+status 1 if the control, coverage and findings pass its checks. A failed
+`expect.points` or `expect.findings_per_mode` assertion always fails the
+self-test, even if another cut produces an expected brick. The self-test
+reports the exact audit message from
+`summary.runtime_sweep.expected_points_error` or
+`summary.runtime_sweep.per_mode_findings_error`.
+
 ## Advanced features
 
 ### Targeted fault distribution and timed TOCTOU bit corruption
