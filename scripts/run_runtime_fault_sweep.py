@@ -29234,84 +29234,15 @@ def ensure_trace_replay_engine():
         return None
 
 def load_trace_data(path):
-    import csv as _csv
-    try:
-        trace_integer = long
-    except NameError:
-        trace_integer = int
+    from writeback_reconstruction import decode_write_trace_rows
     entries = []
     with open(path, 'r') as f:
-        reader = _csv.DictReader(f)
-        fieldnames = list(reader.fieldnames or ())
-        allowed_fields = frozenset((
-            'write_index', 'flash_offset', 'value',
-            'width', 'write_width', 'length', 'pc',
-        ))
-        if not fieldnames:
-            raise ValueError('write trace CSV has no header')
-        if len(fieldnames) != len(set(fieldnames)):
-            raise ValueError('write trace CSV has duplicate columns')
-        required_fields = frozenset(('write_index', 'flash_offset', 'value'))
-        missing_fields = required_fields - set(fieldnames)
-        if missing_fields:
-            raise ValueError('write trace CSV is missing columns: {}'.format(
-                ','.join(sorted(missing_fields))))
-        unexpected_fields = set(fieldnames) - allowed_fields
-        if unexpected_fields:
-            raise ValueError('write trace CSV has unexpected columns: {}'.format(
-                ','.join(sorted(unexpected_fields))))
-        width_fields = [
-            field for field in ('width', 'write_width', 'length')
-            if field in fieldnames
-        ]
-        if len(width_fields) > 1:
-            raise ValueError('write trace CSV has conflicting width columns')
-        previous_index = None
-        for row in reader:
-            if None in row and row[None]:
-                raise ValueError('write trace CSV row has extra fields')
-            try:
-                write_index = trace_integer(str(row['write_index']).strip(), 0)
-                flash_offset = trace_integer(str(row['flash_offset']).strip(), 0)
-                value = trace_integer(str(row['value']).strip(), 0)
-            except (TypeError, ValueError) as exc:
-                raise ValueError('malformed write trace row: {}'.format(exc))
-            if write_index < 0:
-                raise ValueError('write trace index is negative')
-            if flash_offset < 0:
-                raise ValueError('write trace offset is negative')
-            if previous_index is not None and write_index <= previous_index:
-                raise ValueError(
-                    'write trace indices must be strictly increasing: {} after {}'.format(
-                        write_index, previous_index
-                    )
-                )
-            previous_index = write_index
-            event = (write_index, flash_offset, value)
-            width = row.get(width_fields[0]) if width_fields else None
-            if width not in (None, ''):
-                try:
-                    width_value = trace_integer(str(width).strip(), 0)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError('malformed write width: {}'.format(exc))
-                if (
-                    width_value <= 0
-                    or width_value > (1 << 20)
-                    or (width_value & (width_value - 1)) != 0
-                ):
-                    raise ValueError('unsupported write width {}'.format(width_value))
-                event = event + (width_value,)
-            if 'pc' in fieldnames:
-                if row.get('pc') is None:
-                    raise ValueError('write trace CSV row is missing pc field')
-                pc_text = str(row.get('pc') or '').strip()
-                if pc_text:
-                    try:
-                        pc_value = trace_integer(pc_text, 0)
-                    except (TypeError, ValueError) as exc:
-                        raise ValueError('malformed write trace pc: {}'.format(exc))
-                    if pc_value <= 0 or pc_value > 0xFFFFFFFF:
-                        raise ValueError('write trace pc is out of uint32 range')
+        for row in decode_write_trace_rows(
+            f, allow_width_aliases=True, allow_zero_index=True,
+        ):
+            event = (row['write_index'], row['flash_offset'], row['value'])
+            if 'width' in row:
+                event += (row['width'],)
             entries.append(event)
     return entries
 
@@ -29753,77 +29684,17 @@ def _deferred_mram_replay_fault_evidence(
     return evidence
 
 def load_erase_trace_data(path, require_replay_metadata=False):
-    import csv as _csv
-    entries = []
+    from writeback_reconstruction import decode_erase_trace_rows
+    # Older exports omit erase_index. Only non-writeback replay may also
+    # use the backend page size, and replay always needs the write count.
     with open(path, 'r') as f:
-        reader = _csv.DictReader(f)
-        fieldnames = list(reader.fieldnames or ())
-        allowed_fields = frozenset((
-            'erase_index', 'flash_offset', 'writes_at_this_point', 'erase_size', 'pc',
-        ))
-        if not fieldnames:
-            raise ValueError('erase trace CSV has no header')
-        if len(fieldnames) != len(set(fieldnames)):
-            raise ValueError('erase trace CSV has duplicate columns')
-        # Older non-writeback erase exports did not include erase_index.  Use
-        # source order as a synthetic strict index for those traces; replay
-        # metadata remains mandatory when writeback explicitly requests it.
-        required_fields = set(('flash_offset',))
-        if require_replay_metadata:
-            required_fields.update(('writes_at_this_point', 'erase_size'))
-        missing_fields = required_fields - set(fieldnames)
-        if missing_fields:
-            raise ValueError('erase trace CSV is missing columns: {}'.format(
-                ','.join(sorted(missing_fields))))
-        unexpected_fields = set(fieldnames) - allowed_fields
-        if unexpected_fields:
-            raise ValueError('erase trace CSV has unexpected columns: {}'.format(
-                ','.join(sorted(unexpected_fields))))
-        previous_erase_index = None
-        previous_writes_at = None
-        for row_number, row in enumerate(reader, start=1):
-            if None in row and row[None]:
-                raise ValueError('erase trace CSV row has extra fields')
-            if require_replay_metadata:
-                for metadata_field in ('writes_at_this_point', 'erase_size'):
-                    if not str(row.get(metadata_field, '')).strip():
-                        raise ValueError(
-                            'erase trace replay metadata field {} is empty'.format(
-                                metadata_field))
-            try:
-                erase_index_text = str(row.get('erase_index', '')).strip()
-                erase_index = int(erase_index_text, 0) if erase_index_text else row_number
-                flash_offset = int(str(row['flash_offset']).strip(), 0)
-                writes_at = int(str(row.get('writes_at_this_point', 0)).strip() or '0', 0)
-                erase_size = int(str(row.get('erase_size', 0)).strip() or '0', 0)
-            except (TypeError, ValueError) as exc:
-                raise ValueError('malformed erase trace row: {}'.format(exc))
-            if erase_index < 0 or flash_offset < 0 or writes_at < 0 or erase_size < 0:
-                raise ValueError('erase trace contains a negative field')
-            if require_replay_metadata and erase_size <= 0:
-                raise ValueError('erase trace replay metadata erase_size must be positive')
-            if previous_erase_index is not None and erase_index <= previous_erase_index:
-                raise ValueError(
-                    'erase trace indices must be strictly increasing: {} after {}'.format(
-                        erase_index, previous_erase_index
-                    )
-                )
-            if previous_writes_at is not None and writes_at < previous_writes_at:
-                raise ValueError('erase trace writes_at_this_point is out of order')
-            if 'pc' in fieldnames:
-                if row.get('pc') is None:
-                    raise ValueError('erase trace CSV row is missing pc field')
-                pc_text = str(row.get('pc') or '').strip()
-                if pc_text:
-                    try:
-                        pc_val = int(pc_text, 0)
-                    except (TypeError, ValueError) as exc:
-                        raise ValueError('malformed erase trace pc: {}'.format(exc))
-                    if pc_val <= 0 or pc_val > 0xFFFFFFFF:
-                        raise ValueError('erase trace pc is out of uint32 range')
-            previous_erase_index = erase_index
-            previous_writes_at = writes_at
-            entries.append((flash_offset, writes_at, erase_size))
+        entries = [
+            (row['flash_offset'], row['writes_at_this_point'], row['erase_size'])
+            for row in decode_erase_trace_rows(
+                f, allow_legacy=True, allow_zero_index=True,
+                require_replay_metadata=require_replay_metadata,
+            )
+        ]
     return _validated_erase_trace(entries)
 
 

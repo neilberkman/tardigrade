@@ -28,14 +28,12 @@ from typing import Any, Dict, List, Optional
 
 from renode_runner import CalibrationResult, validate_barrier_audit
 from script_notices import merge_notices
-from trace_utils import (
-    is_supported_write_trace_width,
-    parse_exact_program_trace_csv,
-)
+from trace_utils import parse_exact_program_trace_csv
 from writeback_reconstruction import (
     ERASE_TRACE_CSV_HEADERS,
-    EXACT_PROGRAM_TRACE_CSV_HEADERS,
     WRITE_TRACE_CSV_HEADERS,
+    decode_erase_trace_rows,
+    decode_write_trace_rows,
 )
 
 
@@ -229,92 +227,21 @@ def _parse_trace_csv(
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError("{} must be UTF-8 CSV".format(name)) from exc
-    reader = csv.reader(io.StringIO(text, newline=""))
-    try:
-        actual_header = next(reader)
-    except StopIteration as exc:
-        raise ValueError("{} is empty".format(name)) from exc
+    if header is None:
+        header = next(csv.reader(io.StringIO(text, newline="")), None)
+        if header is None:
+            raise ValueError("{} is empty".format(name))
     allowed_headers = (
-        ERASE_TRACE_CSV_HEADERS
-        if name == "erase trace"
-        else WRITE_TRACE_CSV_HEADERS
+        ERASE_TRACE_CSV_HEADERS if name == "erase trace" else WRITE_TRACE_CSV_HEADERS
     )
-    if (
-        (header is not None and actual_header != list(header))
-        or tuple(actual_header) not in allowed_headers
-    ):
+    if tuple(header) not in allowed_headers:
         raise ValueError("{} has an unexpected header".format(name))
-    header = actual_header
-    has_width = "width" in header
-    has_pc = "pc" in header
-    width_index = header.index("width") if has_width else None
-    pc_index = header.index("pc") if has_pc else None
-    rows: list[tuple[Optional[int], ...]] = []
-    previous_index = 0
-    for line_number, row in enumerate(reader, start=2):
-        if len(row) != len(header):
-            raise ValueError("{} row {} has wrong column count".format(name, line_number))
-        parsed_values: list[Optional[int]] = []
-        for col_index, cell in enumerate(row):
-            text_cell = cell.strip()
-            if col_index == pc_index and not text_cell:
-                parsed_values.append(None)
-                continue
-            try:
-                parsed_values.append(int(text_cell, 0))
-            except ValueError as exc:
-                raise ValueError(
-                    "{} row {} is not numeric".format(name, line_number)
-                ) from exc
-        values = tuple(parsed_values)
-        index_value = values[0]
-        offset_value = values[1]
-        # Trace indices, offsets, and erase metadata are uint32. Write values
-        # may be wider when the CSV exporter records a write width explicitly.
-        if index_value is None or not (0 <= index_value <= 0xFFFFFFFF):
-            raise ValueError("{} row {} exceeds uint32 range".format(name, line_number))
-        if offset_value is None or not (0 <= offset_value <= 0xFFFFFFFF):
-            raise ValueError("{} row {} exceeds uint32 range".format(name, line_number))
-        if has_pc:
-            pc_value = values[pc_index]
-            if pc_value is not None and not (1 <= pc_value <= 0xFFFFFFFF):
-                raise ValueError(
-                    "{} row {} pc exceeds uint32 range".format(name, line_number)
-                )
-        if name == "erase trace":
-            if any(
-                val is None or val < 0 or val > 0xFFFFFFFF
-                for val in values[2:4]
-            ):
-                raise ValueError(
-                    "{} row {} exceeds uint32 range".format(name, line_number)
-                )
-        elif has_width:
-            width = values[width_index]
-            if not is_supported_write_trace_width(width):
-                raise ValueError(
-                    "{} row {} has unsupported write width {}".format(
-                        name, line_number, width
-                    )
-                )
-            value = values[2]
-            if value is None or value < 0 or value.bit_length() > width * 8:
-                raise ValueError(
-                    "{} row {} value exceeds width {}".format(
-                        name, line_number, width
-                    )
-                )
-        else:
-            value = values[2]
-            if value is None or value < 0 or value > 0xFFFFFFFF:
-                raise ValueError(
-                    "{} row {} exceeds uint32 range".format(name, line_number)
-                )
-        if index_value <= previous_index:
-            raise ValueError("{} indices must be positive and increasing".format(name))
-        previous_index = index_value
-        rows.append(values)
-    return rows
+    decode = decode_erase_trace_rows if name == "erase trace" else decode_write_trace_rows
+    # The binary companion and context validators use exporter column order.
+    return [
+        tuple(row.get(field) for field in header)
+        for row in decode(io.StringIO(text, newline=""), expected_header=header)
+    ]
 
 
 def _validate_trace_pair(
@@ -331,19 +258,13 @@ def _validate_trace_pair(
         raise ValueError("{} binary artifact requires a CSV artifact".format(name))
     if csv_data is None:
         return 0
-    allowed_headers = (
-        ERASE_TRACE_CSV_HEADERS if erase else WRITE_TRACE_CSV_HEADERS
-    )
     try:
         decoded = csv.reader(io.StringIO(csv_data.decode("utf-8"), newline=""))
-        actual_header = next(decoded)
+        header = next(decoded)
     except UnicodeDecodeError as exc:
         raise ValueError("{} must be UTF-8 CSV".format(name)) from exc
     except StopIteration as exc:
         raise ValueError("{} is empty".format(name)) from exc
-    if tuple(actual_header) not in allowed_headers:
-        raise ValueError("{} has an unexpected header".format(name))
-    header = actual_header
     rows = _parse_trace_csv(csv_data, name=name, header=header)
     if bin_data is None:
         return len(rows)

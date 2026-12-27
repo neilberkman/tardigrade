@@ -6978,7 +6978,8 @@ and digest mismatches.
 
 #### Cached calibration trace CSV columns
 
-Calibration trace CSV headers are defined in one shared schema (`scripts/writeback_reconstruction.py`) used by the runtime exporter (`scripts/run_runtime_fault_sweep.py`), the cache validator (`scripts/calibration_cache.py`), and trace parsers (`scripts/trace_utils.py`):
+The emulator exports calibration traces with the CSV headers below. Host
+analysis, replay and cache validation use the same column definitions.
 
 - **Clean write trace (`write_trace.csv`)**:
   - Accepted headers:
@@ -6999,6 +7000,39 @@ Calibration trace CSV headers are defined in one shared schema (`scripts/writeba
   - Column rules: `write_index` (`1..0xFFFFFFFF`, strictly increasing), `program_address` and `offset` (`0..0xFFFFFFFF`, consistent constant `program_address - offset` base across rows, and span within `2^32`), `width` (`1..1048576`), `intended_hex` / `pre_program_hex` / `post_program_hex` (lowercase/uppercase hex strings of exact length `2 * width`), `faulted` (`false` in clean calibration traces), and `pc` (optional column; empty or `1..0xFFFFFFFF`). When both `write_trace.csv` and `program_trace.csv` are cached together, their counts, indices, offsets, widths, and PCs must agree.
 
 Any other header or out-of-range value is rejected when saving or loading a calibration cache.
+
+##### Flash write and erase traces
+
+Each row must have exactly the fields listed in its header. A write value
+cannot be blank. If the header includes a write width or a count of writes
+at each erase, every row must supply it. The count may stay the same or
+increase from one erase to the next. An empty `pc` cell means no PC was
+recorded.
+
+Host analysis and emulator replay accept strictly increasing indices starting
+at zero or above. If the `erase_index` column is absent, they number erases
+from one in file order. They accept `write_width` or `length` in place of
+`width`. If the trace omits the width column, the width remains unspecified
+until replay can verify it against the backend. Use only one name for each
+column.
+
+- **Host analysis** also accepts `offset` for `flash_offset` in erase traces
+  and `writes_at`, `write_index` or `write_count_at_erase` for
+  `writes_at_this_point`. If the count column is absent, the host marks
+  erase timing as unknown and annotates erases in file order. An inline
+  `call_context` takes precedence over the companion file.
+- **Emulator replay** requires `writes_at_this_point` to place erases among
+  writes. Ordinary replay and host analysis use the backend page size when
+  `erase_size` is omitted, blank or zero. Writeback replay requires an
+  explicit positive `erase_size`. Replay reads call context from a companion
+  file.
+- **Calibration cache reuse** requires the headers listed above and separate
+  companion files for any call context. An invalid row prevents restoration
+  of all traces, even if the cache key differs from the current run's key.
+- **The `distinct_states` planner** requires consecutive indices starting at
+  one, an explicit `width` for each write, and `writes_at_this_point` and a
+  positive `erase_size` for each erase. It accepts an inline `call_context`
+  column but uses only the operation data.
 
 ### Quick mode with heuristic points
 
