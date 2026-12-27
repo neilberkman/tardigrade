@@ -24,6 +24,12 @@ or a `Changelog: none` line in the PR description or commit message).
   the same notice call and validation, and print distinct notices in their own
   output.
 
+- `tardigrade audit --check-only` validates effective audit arguments and all
+  host inputs before runner discovery, without writing files. `tardigrade check`
+  uses the same preparation, including variable rendering and corpus checks.
+  Multi-profile and initial-state audits validate all members before the first
+  run, so a refusal in a later member stops the campaign before it starts.
+
 - `memory.word_wear: {correctable_after, uncorrectable_after}`
   (`peripherals/ITardigradeFaultInjectable.cs`,
   `peripherals/NVMemoryController.cs`, `peripherals/MappedMRAMTracker.cs`,

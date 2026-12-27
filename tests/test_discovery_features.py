@@ -1688,7 +1688,8 @@ class DiscoveryFeaturesTest(unittest.TestCase):
         text = (SCRIPTS / "audit_bootloader.py").read_text(encoding="utf-8")
         self.assertIn("validate_compiled_flash_map", text)
         self.assertIn("geometry_preflight: Optional[Dict[str, Any]] = None", text)
-        self.assertIn("geometry_preflight = validate_compiled_flash_map(profile, repo_root)", text)
+        self.assertIn("geometry = validate_compiled_flash_map(profile, repo_root)", text)
+        self.assertIn("geometry_preflight = profile._geometry_preflight", text)
         self.assertIn('payload["summary"]["geometry_preflight"] = geometry_preflight', text)
 
     def test_audit_runner_records_swap_progress_inference_summary(self) -> None:

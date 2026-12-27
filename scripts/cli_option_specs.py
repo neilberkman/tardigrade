@@ -285,6 +285,7 @@ CANONICAL_OPTION_ROLES: Dict[str, str] = {
     "--archive": "flag",
     "--assert-expected-points": "flag",
     "--control": "flag",
+    "--check-only": "flag",
     "--debug": "flag",
     "--discovery-report": "flag",
     "--explain-multi-fault-plan": "flag",

@@ -702,3 +702,266 @@ def test_execute_only_keys_consistent_across_omitted_execute_and_state(
     data_nvm = _deep_merge(nvm_omitted, execute_only_overlay)
     with pytest.raises(ProfileError):
         load_profile(_write_profile(tmp_path, data_nvm, "fail_nvm_omitted.yaml"), repo_root=ROOT)
+
+
+@pytest.mark.parametrize("multi_component", [False, True])
+@pytest.mark.parametrize("evaluation_mode", ["state", "execute"])
+def test_audit_check_only_runs_host_planning_for_each_component(tmp_path, multi_component, evaluation_mode):
+    data = _base_profile(evaluation_mode=evaluation_mode)
+    if evaluation_mode == "state":
+        data["platform"] = "platforms/cortex_m0_nvm.repl"
+        data["flash_backend"] = "nvm_ctrl"
+    data["fault_sweep"].update(max_writes=4, sweep_strategy="heuristic")
+    if multi_component:
+        first = {key: copy.deepcopy(data[key]) for key in
+                 ("name", "platform", "flash_backend", "bootloader", "memory", "images", "success_criteria", "fault_sweep")}
+        first["name"] = "primary"
+        second = copy.deepcopy(first)
+        second["name"] = "secondary"
+        data["multi_component"] = {"components": [first, second]}
+    profile = _write_profile(tmp_path, data)
+    result = subprocess.run(_check_only_command(profile, "--renode-test", "absent-runner"),
+                            cwd=ROOT, capture_output=True, text=True)
+    if evaluation_mode == "execute" and not multi_component:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode == 2
+        assert "heuristic sweep requested" in result.stderr
+        assert "did not supply an address-bearing calibration write trace" in result.stderr
+
+
+def test_audit_check_only_checks_zero_point_plans_without_calibration(tmp_path):
+    data = _base_profile()
+    data["fault_sweep"].update(max_writes=0, require_planned_points_per_kind=True)
+    profile = _write_profile(tmp_path, data)
+    result = subprocess.run(_check_only_command(profile, "--renode-test", "absent-runner"),
+                            cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 2
+    assert "requested fault kind(s) yielded zero planned points" in result.stderr
+
+
+def _check_only_command(profile, *options):
+    return [sys.executable, "-m", "tardigrade.cli", "audit", "--profile", str(profile),
+            "--repo-root", str(ROOT), "--check-only", *map(str, options)]
+
+
+@pytest.mark.parametrize("refusal", ["load", "mode", "preflight", None])
+def test_audit_check_only_uses_effective_inputs_and_writes_nothing(tmp_path, refusal):
+    data = _base_profile()
+    options = []
+    expected = None
+    if refusal == "load":
+        data["unexpected_key"] = True
+        expected = "unexpected_key"
+    elif refusal == "mode":
+        data["boot_registers"] = [{"address": 0xE000ED94, "name": "MPU_CTRL"}]
+        data["invariants"] = ["boot_registers_match"]
+        data["success_criteria"]["boot_register_values"] = {"MPU_CTRL": 0}
+        options = ["--evaluation-mode", "state"]
+        expected = "boot_register_values requires evaluation_mode"
+    elif refusal == "preflight":
+        data["images"]["staging"] = "missing-input.bin"
+        expected = "missing-input.bin"
+    profile = _write_profile(tmp_path, data)
+    for name in ("cache", "sessions", "temp", "home"):
+        (tmp_path / name).mkdir()
+    output = tmp_path / "report.json"
+    output.write_text("existing report\n", encoding="utf-8")
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(tmp_path / "temp"),
+           "HOME": str(tmp_path / "home"), "XDG_CACHE_HOME": str(tmp_path / "cache")}
+    def listing():
+        return {str(p.relative_to(tmp_path)): p.read_bytes() if p.is_file() else None
+                for p in tmp_path.rglob("*")}
+    before = listing()
+    import tempfile
+    # Audit hooks observe creation attempts even when a directory is removed
+    # before the command exits. Use the real system temporary directory.
+    bootstrap = (
+        "import runpy, sys, tempfile; "
+        "tempfile.tempdir = sys.argv.pop(1); "
+        "sys.addaudithook(lambda event, args: "
+        "(_ for _ in ()).throw(AssertionError('temporary artifact: ' + str(args))) "
+        "if event in ('tempfile.mkdtemp', 'tempfile.mkstemp') else None); "
+        "sys.argv = ['tardigrade.cli'] + sys.argv[1:]; "
+        "runpy.run_module('tardigrade.cli', run_name='__main__')"
+    )
+    command = _check_only_command(
+        profile, "--output", output, "--renode-test", tmp_path / "absent-runner",
+        "--keep-run-artifacts", "--results-dir", tmp_path / "sessions",
+        "--peripheral-cache-dir", tmp_path / "cache", *options,
+    )
+    def run(arguments):
+        return subprocess.run([sys.executable, "-c", bootstrap, tempfile.gettempdir(), *arguments],
+                              cwd=ROOT, env=env, capture_output=True, text=True)
+    result = run(command[3:])
+    if refusal in (None, "load", "preflight"):
+        checked = run(["check", "--profile", str(profile), "--repo-root", str(ROOT)])
+        assert checked.returncode == (2 if expected else 0), checked.stderr
+        assert "temporary artifact:" not in checked.stderr
+    assert listing() == before
+    assert result.returncode == (2 if expected else 0), result.stderr
+    if expected:
+        assert expected in result.stderr
+        assert result.stdout == ""
+    else:
+        assert result.stdout == "OK r66_test\n"
+        assert result.stderr == ""
+
+
+def test_audit_check_only_needs_no_output_or_runner(tmp_path):
+    profile = _write_profile(tmp_path, _base_profile())
+    result = subprocess.run(_check_only_command(profile, "--renode-test", "absent-runner"),
+                            cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "OK r66_test\n"
+
+
+def test_check_refuses_indistinguishable_allowed_images_like_audit(tmp_path):
+    data = _base_profile()
+    data["success_criteria"]["image_hash"] = True
+    data["success_criteria"]["allowed_images"] = ["exec", "staging"]
+    profile = _write_profile(tmp_path, data)
+    for command in ([sys.executable, "-m", "tardigrade.cli", "check", "--profile", str(profile),
+                     "--repo-root", str(ROOT)], _check_only_command(profile)):
+        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+        assert result.returncode == 2, result.stderr
+        assert "indistinguishable image content" in result.stderr
+
+
+@pytest.mark.parametrize("run_kind", ["initial_states", "selected_state", "multiple_profiles", "plan_only", "replay_only"])
+def test_audit_check_only_validates_campaigns_without_creating_sessions(tmp_path, run_kind):
+    data = _base_profile()
+    options = []
+    if run_kind in ("initial_states", "selected_state"):
+        data["initial_states"] = [{"name": "ready", "pre_boot_state": []},
+                                  {"name": "pending", "pre_boot_state": []}]
+        if run_kind == "selected_state":
+            options = ["--initial-state", "ready"]
+    if run_kind in ("plan_only", "replay_only"):
+        data["fault_sweep"]["phase2_fault"] = {"enabled": True, "state_search": {"enabled": True}}
+        options = ["--plan-only" if run_kind == "plan_only" else "--replay-only"]
+    profile = _write_profile(tmp_path, data)
+    if run_kind == "multiple_profiles":
+        second_data = _base_profile()
+        second_data["name"] = "second"
+        second = _write_profile(tmp_path, second_data, "second.yaml")
+        options = ["--profile", second, "--output-dir", tmp_path / "outputs"]
+    before = set(tmp_path.rglob("*"))
+    result = subprocess.run(_check_only_command(profile, "--renode-test", "absent-runner", *options),
+                            cwd=ROOT, capture_output=True, text=True)
+    assert set(tmp_path.rglob("*")) == before
+    if run_kind == "replay_only":
+        assert result.returncode == 2
+        assert "replay_only requires corpus.path or --corpus" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert len(result.stdout.splitlines()) == 1
+
+
+def test_check_and_audit_check_only_refuse_real_compiled_map_mismatch(tmp_path):
+    profile = ROOT / "profiles/mcuboot_head_move_nrf52_seccounter_downgrade_rc_injection.yaml"
+    for command, expected in [(_check_only_command(profile, "--output", tmp_path / "report.json"), 1),
+                              ([sys.executable, "-m", "tardigrade.cli", "check", "--profile", str(profile),
+                                "--repo-root", str(ROOT)], 2)]:
+        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+        assert result.returncode == expected
+        assert "geometry preflight mismatch: compiled flash map does not match declared slot layout" in result.stdout + result.stderr
+        assert not (tmp_path / "report.json").exists()
+
+
+def test_audit_check_only_preserves_malformed_runner_refusal(tmp_path):
+    profile = _write_profile(tmp_path, _base_profile())
+    result = subprocess.run(_check_only_command(profile, "--renode-test", "docker://"),
+                            cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 3
+    assert "docker renode-test spec must use docker://IMAGE" in result.stderr
+
+
+@pytest.mark.parametrize("check_only", [False, True])
+def test_corpus_checkpoint_base_refusal_is_a_profile_error_before_calibration(tmp_path, check_only):
+    import hashlib
+    import json
+    import audit_bootloader as audit
+    from chain_corpus import empty_corpus, seed_entry, write_corpus_atomic
+    from test_recovery_checkpoint import model
+
+    corpus = tmp_path / "corpus.yaml"
+    base = empty_corpus()
+    base["entries"].append(seed_entry("w[0]"))
+    write_corpus_atomic(corpus, base)
+    profile = _write_profile(tmp_path, {
+        "base_profile": str(ROOT / "tests/fixtures/chain_corpus/profile.yaml"),
+        "bootloader": {"elf": "examples/phase2_mram_parity/firmware.elf"},
+        "fault_sweep": {"phase2_fault": {"state_search": {
+            "shard_count": 2, "corpus": {"path": str(corpus)},
+        }}},
+    })
+    loaded = load_profile(profile, repo_root=ROOT)
+    checkpoint = model().checkpoint(audit._state_search_inputs(loaded, ROOT), elapsed_s=0)
+    digest = hashlib.sha256(corpus.read_bytes()).hexdigest()
+    checkpoint["chain_corpus_write"] = {
+        "before_sha256": digest, "after_sha256": digest,
+        "base": dict(base, unknown_field=True),
+    }
+    saved = tmp_path / "saved.checkpoint.json"
+    saved.write_text(json.dumps(checkpoint))
+    command = [sys.executable, "-m", "tardigrade.cli", "audit", "--profile", str(profile),
+               "--repo-root", str(ROOT), "--output", str(tmp_path / "report.json"),
+               "--resume-state-search", str(saved), "--renode-test", "/usr/bin/true"]
+    if check_only:
+        command.append("--check-only")
+    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 2, result.stderr
+    assert "PROFILE ERROR: chain corpus has unknown keys: unknown_field" in result.stderr
+    assert not (tmp_path / "report.json").exists()
+
+
+def test_audit_check_only_validates_restored_checkpoint_notices_before_runner_lookup(tmp_path):
+    import json
+    import audit_bootloader as audit
+    from script_notices import NoticeRecorder
+    from test_recovery_checkpoint import model
+
+    profile = ROOT / "examples/phase2_mram_parity/profile_state_search.yaml"
+    loaded = load_profile(profile, repo_root=ROOT)
+    checkpoint = model().checkpoint(audit._state_search_inputs(loaded, ROOT), elapsed_s=0)
+    recorder = NoticeRecorder(str(tmp_path))
+    recorder.record("retained notice")
+    checkpoint["notices"] = dict(recorder.summary, unexpected=True)
+    saved = tmp_path / "saved.checkpoint.json"
+    saved.write_text(json.dumps(checkpoint))
+    command = [sys.executable, "-m", "tardigrade.cli", "audit", "--profile", str(profile),
+               "--repo-root", str(ROOT), "--resume-state-search", str(saved),
+               "--renode-test", "/usr/bin/true"]
+    for check_only in (False, True):
+        output = tmp_path / ("checked.json" if check_only else "real.json")
+        result = subprocess.run(command + ["--output", str(output)] +
+                                (["--check-only"] if check_only else []),
+                                cwd=ROOT, capture_output=True, text=True)
+        assert result.returncode == 3, result.stderr
+        assert "notices must contain entries and omitted_calls" in result.stderr
+        assert "Calibrating" not in result.stderr
+        if check_only:
+            assert not output.exists()
+
+
+def test_audit_check_only_refuses_older_calibration_cache_before_runner_lookup(tmp_path):
+    import json
+    from calibration_cache import save_calibration
+    from renode_runner import CalibrationResult
+
+    cache = tmp_path / "calibration.json"
+    save_calibration(str(cache), CalibrationResult(0, 0, None, None, None, None), "recorded-calibration")
+    payload = json.loads(cache.read_text())
+    payload["version"] = 7
+    payload.pop("notices", None)
+    cache.write_text(json.dumps(payload))
+    profile = ROOT / "examples/phase2_mram_parity/profile_followup.yaml"
+    command = _check_only_command(profile, "--output", tmp_path / "report.json",
+                                  "--renode-test", "absent-runner", "--reuse-calibration", cache,
+                                  "--trust-unsigned-calibration-cache")
+    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 3, result.stderr
+    assert "unsupported calibration cache version 7; regenerate the cache" in result.stderr
+    assert "not found" not in result.stderr
+    assert not (tmp_path / "report.json").exists()

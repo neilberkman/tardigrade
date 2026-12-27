@@ -100,6 +100,33 @@ multi-component profiles. It prints `OK <profile.name>` for each valid profile
 and exits `0` when all pass or `2` with the refusal message on stderr when any
 profile fails.
 
+`tardigrade audit --check-only --profile profile.yaml` validates the effective
+run after applying every audit option. Output paths are optional in this mode;
+when supplied, their destinations are validated and left untouched. Success prints
+one `OK <profile.name>` line and exits 0. A host refusal prints the message and
+exits with the status the audit gives for it. Initial-state matrices validate
+every selected child, and multiple profiles validate before a shared session
+is created.
+
+`check` uses the same host checks with the audit defaults, including Robot
+variable rendering, corpus replay and shard validation, checkpoint destinations
+and restored notice data,
+and fault plans that need no emulator observations. Neither check mode creates
+transport files, corpus envelopes, process registries, caches, locks,
+checkpoints, sessions or reports.
+
+For a compiled flash-map mismatch, `audit` and `audit --check-only` exit 1,
+or 0 with `--no-assert-verdict`; `check` exits 2.
+
+Both check modes validate runner syntax but skip executable and Docker
+availability, runner version and Docker image identity probes, and the
+calibration-cache key comparison that requires that runner identity. Cache
+authentication, pinned content digests and payload validation run when
+calibration would reuse a cache, without restoring trace files or discarding an
+unauthenticated cache. Emulator-derived checks, including trigger discovery,
+timing probes, observed controls and calibration-derived fault plans, require
+a real audit.
+
 `audit` runs the profile-driven audit runtime (`scripts/audit_bootloader.py`,
 `scripts/run_runtime_fault_sweep.py`, `tests/ota_fault_point.robot` and the
 packaged platforms, peripherals and target probes/invariants). It accepts the

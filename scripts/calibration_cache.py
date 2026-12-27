@@ -993,6 +993,7 @@ def load_calibration(
     legacy_cache_key: Optional[str] = None,
     hmac_key: Optional[bytes] = None,
     recalibrate_on_unauthenticated: bool = False,
+    validate_only: bool = False,
 ) -> Optional[CalibrationResult]:
     """Load a cached calibration result if the current or legacy key matches.
 
@@ -1045,7 +1046,8 @@ def load_calibration(
                 "running fresh calibration.".format(path, reason),
                 file=sys.stderr,
             )
-            _discard_unauthenticated_cache(resolved_path)
+            if not validate_only:
+                _discard_unauthenticated_cache(resolved_path)
             return None
         raise CalibrationCacheAuthError(reason)
     if expected_sha256 is not None and actual_sha256 != expected_sha256:
@@ -1067,6 +1069,9 @@ def load_calibration(
         raise ValueError(
             "refusing to restore incomplete calibration with RunFor infrastructure error"
         )
+
+    if validate_only:
+        return None
 
     if payload["cache_key"] not in (cache_key, legacy_cache_key):
         if expected_sha256 is not None:

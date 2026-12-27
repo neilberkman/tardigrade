@@ -200,14 +200,18 @@ def test_item352_requires_build_prints_build_command_when_artifact_missing(tmp_p
     assert "make -C examples/deliberate_crash_report" in msg
 
 
-def test_item352_every_unmarked_tracked_profile_passes_pre_renode_check() -> None:
-    """CI gate: every tracked profile passes check_profile(), unless explicitly marked requires_build."""
+def test_tracked_profiles_validate_inputs_or_refuse_compiled_map_mismatch() -> None:
+    """Tracked inputs remain loadable; full checks can refuse their compiled geometry."""
     tracked = subprocess.check_output(
         ["git", "ls-files", "profiles/*.yaml", "examples/**/*.yaml", "examples/*.yaml"],
         cwd=str(ROOT),
         text=True,
     ).splitlines()
 
+    expected_mismatches = {
+        "profiles/mcuboot_head_move_nrf52_seccounter_downgrade_rc_injection.yaml",
+    }
+    mismatches = set()
     checked = 0
     unmarked_failures: list[tuple[str, str]] = []
     marked_without_hint: list[tuple[str, str]] = []
@@ -223,6 +227,9 @@ def test_item352_every_unmarked_tracked_profile_passes_pre_renode_check() -> Non
         req_build = raw.get("requires_build")
         try:
             ab.check_profile(p, repo_root=ROOT)
+        except ab.AuditPreflightRefusal as exc:
+            assert exc.geometry["status"] == "mismatch"
+            mismatches.add(rel)
         except Exception as exc:
             msg = str(exc)
             if not req_build:
@@ -230,6 +237,7 @@ def test_item352_every_unmarked_tracked_profile_passes_pre_renode_check() -> Non
             elif str(req_build) not in msg:
                 marked_without_hint.append((rel, msg))
 
+    assert mismatches == expected_mismatches
     assert checked >= 280, f"Expected >=280 tracked profiles, found {checked}"
     assert unmarked_failures == [], (
         "Tracked profile(s) failed pre-Renode check without requires_build:\n"
