@@ -4,9 +4,7 @@ Extracted from audit_bootloader.py to avoid circular imports and provide a
 single source of truth for fault-type constants used across the audit tool.
 """
 
-from __future__ import annotations
-
-from typing import Any
+# Shared with the Renode runner under IronPython 2.7.
 
 
 # Fault types that require full execute-mode handling in the runtime runner
@@ -164,7 +162,7 @@ MULTI_FAULT_STAGE_FAULT_TYPES = frozenset(
 )
 
 
-def multi_fault_stage_code(fault_type: Any) -> str:
+def multi_fault_stage_code(fault_type):
     """Return the multi-fault stage wire code for a single-fault result type.
 
     The stage code is the base wire code (``w:sp`` -> ``w``, ``b:7`` -> ``b``,
@@ -210,7 +208,7 @@ _OTP_WIRE_CODE_TO_BLOW_MODE = {
 _OTP_WIRE_CODES = frozenset(_OTP_WIRE_CODE_TO_BLOW_MODE.keys())
 
 
-def _fault_type_label(code: Any) -> str:
+def _fault_type_label(code):
     """Convert a wire code (possibly compound) to a human-readable label."""
     code = str(code or "w")
     mapping = {
@@ -320,7 +318,7 @@ _PROGRAM_OPERATION_CODES = frozenset(
 )
 
 
-def operation_kind_for_fault_type(fault_type: Any):
+def operation_kind_for_fault_type(fault_type):
     """Return 'program', 'erase', or None for a fault type code or name."""
     raw = str(fault_type or "").strip().lower()
     if not raw or raw == "control":
@@ -340,3 +338,24 @@ def operation_kind_for_fault_type(fault_type: Any):
     if base in _PROGRAM_OPERATION_CODES:
         return "program"
     return None
+
+
+def operation_kind_for_row(row):
+    """Prefer recorded evidence, then classify the fault type for reporting."""
+    explicit = str(row.get("operation_kind") or "").strip().lower()
+    if explicit:
+        return explicit
+    fault_type = row.get("fault_type") or row.get("fault_requested_type")
+    if row.get("is_control") or fault_type == "control":
+        return "control"
+    evidence = row.get("mram_fault_evidence")
+    if isinstance(evidence, dict) and evidence.get("operation_kind"):
+        return evidence["operation_kind"]
+    marginal = row.get("marginal_operations")
+    if isinstance(marginal, dict):
+        operations = marginal.get("operations")
+        if isinstance(operations, (list, tuple)) and operations:
+            first = operations[0]
+            if isinstance(first, dict) and first.get("operation_kind"):
+                return first["operation_kind"]
+    return operation_kind_for_fault_type(fault_type) or "other"

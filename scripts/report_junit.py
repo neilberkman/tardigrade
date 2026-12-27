@@ -7,6 +7,7 @@ import json
 import re
 import xml.etree.ElementTree as ET
 
+from fault_types import operation_kind_for_row
 from flash_wear import run_wear_evidence
 from report_points import point_time, suite_time
 
@@ -42,18 +43,8 @@ def junit_report(runs):
             case_metadata = {}
             if "fault_at" in row and not row.get("is_control") and row.get("fault_type") != "control":
                 case_metadata["fault_at"] = row.get("fault_at")
-                raw_op = str(row.get("operation_kind") or "").strip().lower()
-                ft = str(row.get("fault_type") or ("e" if raw_op == "erase" else "w"))
-                ft_base = ft.split(":", 1)[0].strip().lower()
-                op_kind = str(
-                    row.get("operation_kind")
-                    or (
-                        "erase"
-                        if ft_base in ("e", "a", "interrupted_erase", "multi_sector_atomicity")
-                        else "program"
-                    )
-                )
-                case_metadata["fault_type"] = ft
+                op_kind = operation_kind_for_row(row)
+                case_metadata["fault_type"] = row.get("fault_type") or ("e" if op_kind == "erase" else "w")
                 case_metadata["operation_kind"] = op_kind
             if isinstance(row.get("mram_fault_evidence"), dict):
                 case_metadata["fault_evidence"] = row["mram_fault_evidence"]

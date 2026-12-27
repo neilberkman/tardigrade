@@ -1669,6 +1669,10 @@ or a `Changelog: none` line in the PR description or commit message).
   write all fail with the same diagnostic across readers. Replay requires
   erase timing, and cache reuse refuses decreasing erase write counts.
 
+- JUnit, SARIF, HTML and audit evidence use the runtime's operation labels.
+  Nested erase codes and names such as `m:e` and `phase2_interrupted_erase`
+  resolve to `erase` when the row omits `operation_kind`. Unknown operations
+  resolve to `other` (`scripts/fault_types.py`, `docs/report-formats.md`).
 - Planned `command_drop` and OTP points now count under `single_cut_program`
   together with their results. An evaluated point of either type no longer
   fails `fault_sweep.require_evaluated_points_per_kind` for a missing `other`

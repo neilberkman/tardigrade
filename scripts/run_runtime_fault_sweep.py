@@ -1911,16 +1911,10 @@ def _select_point_torn_word(fault_at, fault_type=None):
     global torn_word
     if not torn_word_choices:
         return None
-    kind_fn = globals().get('_operation_kind_for_fault_type')
-    operation_kind = (
-        kind_fn(fault_type) if callable(kind_fn) else None
-    )
+    from fault_types import operation_kind_for_fault_type
+    operation_kind = operation_kind_for_fault_type(fault_type)
     if operation_kind is None and fault_type is not None:
-        operation_kind = (
-            'erase'
-            if str(fault_type).split(':', 1)[0] in ('e', 'a')
-            else 'program'
-        )
+        operation_kind = 'program'
     lookup_kind = operation_kind or 'program'
     point_modes = globals().get('torn_word_point_modes') or {}
     torn_word = point_modes.get((lookup_kind, int(fault_at)))
@@ -2220,16 +2214,10 @@ def _select_point_mram_torn_word(fault_at, fault_type=None):
     globals()['_adjacent_torn_word_record'] = None
     if not mram_torn_word_choices:
         return None
-    kind_fn = globals().get('_operation_kind_for_fault_type')
-    operation_kind = (
-        kind_fn(fault_type) if callable(kind_fn) else None
-    )
+    from fault_types import operation_kind_for_fault_type
+    operation_kind = operation_kind_for_fault_type(fault_type)
     if operation_kind is None and fault_type is not None:
-        operation_kind = (
-            'erase'
-            if str(fault_type).split(':', 1)[0] in ('e', 'a')
-            else 'program'
-        )
+        operation_kind = 'program'
     lookup_kind = operation_kind or 'program'
     point_modes = globals().get('torn_word_point_modes') or {}
     mram_torn_word = point_modes.get((lookup_kind, int(fault_at)))
@@ -23687,32 +23675,6 @@ def _finalize_recovery_marker_precondition_result(result):
     return result
 
 
-def _operation_kind_for_fault_type(fault_type):
-    raw = str(fault_type or '').strip().lower()
-    if not raw or raw == 'control':
-        return None
-    leaf = raw
-    for prefix in ('m:', 'h:', 'p2:', 'cc:', 'c:'):
-        if leaf.startswith(prefix):
-            leaf = leaf.rsplit(':', 1)[-1]
-            break
-    base = leaf.split(':', 1)[0]
-    if base in ('e', 'a', 'interrupted_erase', 'multi_sector_atomicity'):
-        return 'erase'
-    if base in (
-        'w', 'b', 's', 'g', 'x', 'd', 'l', 'r', 'k',
-        'op', 'os', 'od', 'oo', 'on',
-        'power_loss', 'swap_progress', 'security_state_erase',
-        'bit_corruption', 'bit_corruption_clustered', 'silent_write_failure',
-        'driver_error', 'rc_injection', 'write_disturb',
-        'wear_leveling_corruption', 'write_rejection', 'command_drop',
-        'otp_partial_program', 'otp_stuck_bit', 'otp_read_disturb',
-        'otp_overblow', 'otp_blow_nop',
-    ):
-        return 'program'
-    return None
-
-
 def _assemble_boot_time_breakdown(
     boot_ctx,
     p2_status,
@@ -24093,22 +24055,6 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
             result['error_peripheral'] = runfor_error_status[
                 'error_peripheral'
             ]
-    _op_kind_fn = globals().get('_operation_kind_for_fault_type')
-    if callable(_op_kind_fn):
-        _op_kind = _op_kind_fn(fault_type)
-    else:
-        _ft_raw = str(fault_type or '').strip().lower()
-        _ft_leaf = _ft_raw.rsplit(':', 1)[-1] if _ft_raw.startswith(('m:', 'h:', 'p2:', 'cc:', 'c:')) else _ft_raw
-        _ft_base = _ft_leaf.split(':', 1)[0]
-        if _ft_base in ('e', 'a', 'interrupted_erase', 'multi_sector_atomicity'):
-            _op_kind = 'erase'
-        elif _ft_base in ('w', 'b', 's', 'g', 'x', 'd', 'l', 'r', 'k', 'op', 'os', 'od', 'oo', 'on'):
-            _op_kind = 'program'
-        else:
-            _op_kind = None
-    if _op_kind is not None:
-        result['operation_kind'] = _op_kind
-        signals['operation_kind'] = _op_kind
     if signals.get('matched_image') is not None:
         result['matched_image'] = signals.get('matched_image')
     if signals.get('matched_allowed_image') is not None:
@@ -24355,6 +24301,9 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
 
     if extra_fields:
         result.update(extra_fields)
+    from fault_types import operation_kind_for_row
+    result['operation_kind'] = operation_kind_for_row(result)
+    signals['operation_kind'] = result['operation_kind']
     _encode_pre_fn = globals().get('_encode_pre_recovery_state')
     if callable(_encode_pre_fn) and fault_snapshot_bytes is not None and int(fault_at) >= 0:
         _encoded_pre_state = _encode_pre_fn(

@@ -69,7 +69,6 @@ def _load_runtime_evidence_namespace(globals_dict: Dict[str, Any] | None = None)
         "collect_mram_fault_evidence",
         "collect_mram_erase_fault_evidence",
         "_deferred_mram_replay_fault_evidence",
-        "_operation_kind_for_fault_type",
     }
     selected_nodes = [
         node

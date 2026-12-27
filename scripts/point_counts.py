@@ -24,7 +24,11 @@ from fault_classification import (
     result_is_skipped,
     result_is_timeout,
 )
-from fault_types import FAULT_TYPE_NAME_TO_CODE, operation_kind_for_fault_type
+from fault_types import (
+    FAULT_TYPE_NAME_TO_CODE,
+    operation_kind_for_fault_type,
+    operation_kind_for_row,
+)
 
 
 POINT_COUNT_SCHEMA_VERSION = 2
@@ -205,12 +209,6 @@ def _state_search_first_operation(result: Mapping[str, Any]) -> str:
     )
 
 
-def _point_operation(result: Mapping[str, Any]) -> str:
-    return str(result.get("operation_kind") or "").strip().lower() or (
-        operation_kind_for_fault_type(result.get("fault_type") or "w") or "other"
-    )
-
-
 def classify_point_kind(result: Mapping[str, Any], profile: Any = None) -> str:
     """Return the accounting kind for a planned point or a returned row."""
     if bool(result.get("is_control")):
@@ -239,7 +237,7 @@ def classify_point_kind(result: Mapping[str, Any], profile: Any = None) -> str:
         result.get("read_fault"), Mapping
     ):
         return "read_fault"
-    operation = _point_operation(result)
+    operation = operation_kind_for_row(result)
     if operation in ("erase", "program"):
         return "single_cut_" + operation
     return "other"
@@ -457,7 +455,7 @@ def _direct_calibration_cuts(
             continue
         if result.get("fault_injected") is not True:
             continue
-        operation = _point_operation(result)
+        operation = operation_kind_for_row(result)
         if operation not in cuts:
             continue
         try:
@@ -502,7 +500,7 @@ def _populate_calibration(
                     or _is_skipped(result)
                 ):
                     continue
-                if _point_operation(result) != operation:
+                if operation_kind_for_row(result) != operation:
                     continue
                 try:
                     successful_representatives.add(int(result.get("fault_at")))
