@@ -97,26 +97,44 @@ waive either empty-corpus refusal), an unreadable or malformed `corpus.path`
 file, `corpus.path` set while `state_search.enabled: false`,
 `state_search.replay_only: true` without `corpus.path`, and chain corpora on
 multi-component profiles. It prints `OK <profile.name>` for each valid profile
-and exits `0` when all pass or `2` with the refusal message on stderr when any
-profile fails.
+and exits `0` when all pass. It checks every supplied profile and includes the
+profile path in each diagnostic on stderr. If both kinds of refusal occur,
+a profile error takes precedence over an infrastructure failure.
 
 `tardigrade audit --check-only --profile profile.yaml` validates the effective
 run after applying every audit option. Output paths are optional in this mode;
 when supplied, their destinations are validated and left untouched. Success prints
-one `OK <profile.name>` line and exits 0. A host refusal prints the message and
-exits with the status the audit gives for it. Initial-state matrices validate
+one `OK <profile.name>` line and exits 0. Initial-state matrices validate
 every selected child, and multiple profiles validate before a shared session
 is created.
 
-`check` uses the same host checks with the audit defaults, including Robot
-variable rendering, corpus replay and shard validation, checkpoint destinations
-and restored notice data,
-and fault plans that need no emulator observations. Neither check mode creates
-transport files, corpus envelopes, process registries, caches, locks,
-checkpoints, sessions or reports.
+`check` uses the audit defaults for Robot variable rendering, corpus and
+shard validation, and fault plans that need no emulator observations.
+`audit --check-only` also validates any requested checkpoint destinations
+and restored notices. Neither check mode creates transport files, corpus
+envelopes, process registries, caches, locks, checkpoints, sessions or reports.
 
-For a compiled flash-map mismatch, `audit` and `audit --check-only` exit 1,
-or 0 with `--no-assert-verdict`; `check` exits 2.
+`audit`, `audit --check-only` and `check` use the same rules for refusals
+during preparation.
+
+- `PROFILE ERROR` (exit 2) identifies a problem with the profile, the files
+  it names or the audit options. Examples include a strict asset outside the
+  permitted roots, conflicting output paths and a replay-only search without
+  a configured corpus path.
+- `INFRASTRUCTURE FAILURE` (exit 3) identifies a problem with the runner,
+  emulator, host or data from an earlier run. Examples include an invalid
+  runner specification, a rejected calibration cache, a checkpoint that
+  does not match the search, and an unreadable, malformed or required but
+  empty corpus.
+
+Exit 2 means you must change the profile, a file it names or an option,
+while exit 3 means the profile and options may be valid and you need to
+repair the runner or host or regenerate a cache, checkpoint or corpus.
+
+A compiled flash-map mismatch is a profile error in both check modes.
+`audit --check-only` produces no verdict and exits 2 even with
+`--no-assert-verdict`. A full audit writes an `INCONCLUSIVE` report for
+this mismatch and exits 1, or 0 with `--no-assert-verdict`.
 
 Both check modes validate runner syntax but skip executable and Docker
 availability, runner version and Docker image identity probes, and the
@@ -211,12 +229,13 @@ usage/profile refusals and infrastructure or incomplete-evidence errors:
 | Command and case | Exit | Notes / output |
 | --- | ---: | --- |
 | `tardigrade doctor` | `0` / `1` / `2` | `0` if local Renode + Python deps pass or Docker answers with no broken local Renode; `1` otherwise; `2` on usage error |
-| `tardigrade check` | `0` / `2` | `0` when all profiles pass; `2` with `PROFILE ERROR (...)` on stderr (writes no files) |
+| `tardigrade check` and `tardigrade audit --check-only` | `0` / `2` / `3` | `0` on success, `2` on usage or `PROFILE ERROR` (including a compiled flash-map mismatch), `3` on `INFRASTRUCTURE FAILURE`. Neither command writes a report. |
 | `tardigrade init` | `0` / `2` | `0` when profile is written; `2` on usage, bad input, or incomplete layout; with `--control`, returns the clean-control audit's exit status |
 | `tardigrade audit` — `PASS` verdict (or `FAIL` with `--no-assert-verdict`) | `0` | Report written; prints `Verdict:` and `Report:` (or JSON with `--summary-json`) |
 | `tardigrade audit` — expectation/assertion `FAIL` (complete campaign) | `1` | Report written |
-| `tardigrade audit` — usage error, missing profile file, `PROFILE ERROR`, or preflight refusal | `2` | Prints `PROFILE ERROR:` (or usage error); no report written |
-| `tardigrade audit` — runner/infrastructure error, `CLEAN CONTROL FAILED`, `ERROR`/`INCONCLUSIVE` verdict, or incomplete evidence (`campaign_complete: false` / missing results) | `3` | Prints `INFRASTRUCTURE FAILURE:` or `CLEAN CONTROL FAILED:`; writes error report when a runner fails after profile load |
+| `tardigrade audit` — compiled flash-map mismatch | `1` / `0` | Writes an `INCONCLUSIVE` report. Returns `0` with `--no-assert-verdict`. |
+| `tardigrade audit` — usage error or `PROFILE ERROR` (including a missing profile file) | `2` | Prints `PROFILE ERROR:` (or usage error); no report written |
+| `tardigrade audit` — runner, host or saved data failure, `CLEAN CONTROL FAILED`, other `ERROR`/`INCONCLUSIVE` verdict, or incomplete evidence (`campaign_complete: false` / missing results) | `3` | Prints `INFRASTRUCTURE FAILURE:` or `CLEAN CONTROL FAILED:`; writes error report when a runner fails after profile load |
 | `tardigrade audit --timeout N` hard-kill backstop | `124` | Prints `tardigrade audit: audit exceeded Ns; no report written` (graceful `--sweep-deadline-s` stops write a report and return the audit's own status) |
 | `tardigrade audit` interrupted by `SIGINT` / `SIGTERM` | `128 + sig` | `130` (`SIGINT`) or `143` (`SIGTERM`); prints `interrupted; stopped N Renode process(es)` |
 | `tardigrade report --rejudge` | `0` / `1` / `2` | `0` on `PASS`, `1` on non-`PASS` verdict, `2` on refusal or missing/malformed input |

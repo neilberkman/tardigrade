@@ -41,7 +41,7 @@ from fault_classification import (  # noqa: E402
     result_issue_reasons,
 )
 from invariants import run_invariants  # noqa: E402
-from profile_loader import ExpectConfig, load_profile  # noqa: E402
+from profile_loader import ExpectConfig, ProfileError, load_profile  # noqa: E402
 from result_checks import annotate_result_checks  # noqa: E402
 from sweep import (  # noqa: E402
     _multi_component_issue_annotation,
@@ -1146,7 +1146,7 @@ def test_strict_runtime_containment_rejects_asset_symlink(tmp_path) -> None:
         encoding="utf-8",
     )
     profile = load_profile(profile_path, strict=True)
-    with pytest.raises(RuntimeError, match="escapes repository root"):
+    with pytest.raises(ProfileError, match="escapes repository root"):
         _validate_profile_asset_containment(profile, root)
 
 
@@ -1189,7 +1189,7 @@ def test_strict_runtime_containment_rejects_partial_staging_symlink(
         encoding="utf-8",
     )
     profile = load_profile(profile_path, strict=True)
-    with pytest.raises(RuntimeError, match="escapes repository root"):
+    with pytest.raises(ProfileError, match="escapes repository root"):
         _validate_profile_asset_containment(profile, root)
 
 

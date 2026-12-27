@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -858,27 +859,216 @@ def test_audit_check_only_validates_campaigns_without_creating_sessions(tmp_path
         assert len(result.stdout.splitlines()) == 1
 
 
-def test_check_and_audit_check_only_refuse_real_compiled_map_mismatch(tmp_path):
+_SEARCH_PROFILE = ROOT / "examples/phase2_mram_parity/profile_state_search.yaml"
+
+
+def _assert_preparation_refusal(tmp_path, profile, status, message, *options,
+                                root=ROOT, audit_only=False, runner="absent-runner"):
+    output = tmp_path / "report.json"
+    commands = [["audit", "--output", output], ["audit", "--check-only", "--output", output]]
+    if not audit_only:
+        commands.append(["check"])
+    label = {2: "PROFILE ERROR", 3: "INFRASTRUCTURE FAILURE"}[status]
+    results = []
+    for command in commands:
+        args = [*command, "--repo-root", root, "--profile", profile, *options]
+        result = subprocess.run(
+            [sys.executable, "-m", "tardigrade.cli", *map(str, args)],
+            cwd=ROOT, env={**os.environ, "RENODE_TEST": runner}, capture_output=True, text=True,
+        )
+        results.append((command, result))
+    for command, result in results:
+        prefix = f"{label} ({profile})" if command[0] == "check" else label
+        assert result.returncode == status, (command, result.stderr)
+        assert f"{prefix}: {message}" in result.stderr, (command, result.stderr)
+        assert not output.exists()
+
+
+@pytest.mark.parametrize("asset", ["escape", "directory", "missing"])
+def test_strict_asset_refusal_is_a_profile_error(tmp_path, asset):
+    root = tmp_path / "project"
+    root.mkdir()
+    target = root / "device.cs"
+    if asset == "escape":
+        outside = tmp_path / "outside.cs"
+        outside.touch()
+        target.symlink_to(outside)
+        message = "strict profile asset escapes repository root: extra_peripherals[0]=device.cs"
+    elif asset == "directory":
+        target.mkdir()
+        message = "strict profile asset is not a file: extra_peripherals[0]=device.cs"
+    else:
+        message = "[Errno 2] No such file or directory"
+    data = load_profile_raw(_SEARCH_PROFILE)
+    data["extra_peripherals"] = [target.name]
+    profile = _write_profile(root, data)
+    _assert_preparation_refusal(tmp_path, profile, 2, message, "--strict-profile", root=root)
+
+
+@pytest.mark.parametrize("invalid", ["directory", "encoding"])
+def test_unreadable_profile_is_a_profile_error(tmp_path, invalid):
+    profile = tmp_path / "profile.yaml"
+    if invalid == "directory":
+        profile.mkdir()
+        message = "[Errno 21] Is a directory"
+    else:
+        profile.write_bytes(b"\xff" + _SEARCH_PROFILE.read_bytes())
+        message = "'utf-8' codec can't decode byte"
+    _assert_preparation_refusal(tmp_path, profile, 2, message)
+
+
+@pytest.mark.parametrize("options", [(), ("--no-assert-verdict",)], ids=["assert", "no_assert"])
+def test_compiled_map_mismatch_is_a_profile_error_only_when_checking(tmp_path, options):
     profile = ROOT / "profiles/mcuboot_head_move_nrf52_seccounter_downgrade_rc_injection.yaml"
-    for command, expected in [(_check_only_command(profile, "--output", tmp_path / "report.json"), 1),
-                              ([sys.executable, "-m", "tardigrade.cli", "check", "--profile", str(profile),
-                                "--repo-root", str(ROOT)], 2)]:
+    output = tmp_path / "report.json"
+    message = "geometry preflight mismatch: compiled flash map does not match declared slot layout"
+    audit = [sys.executable, "-m", "tardigrade.cli", "audit", "--profile", str(profile),
+             "--repo-root", str(ROOT), "--output", str(output), "--renode-test", "/usr/bin/true", *options]
+    result = subprocess.run(audit, cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == (0 if options else 1), result.stderr
+    assert json.loads(output.read_text())["summary"]["geometry_preflight"]["status"] == "mismatch"
+    output.unlink()
+    for command in ([sys.executable, "-m", "tardigrade.cli", "check", "--profile", str(profile),
+                     "--repo-root", str(ROOT)], audit + ["--check-only"]):
         result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
-        assert result.returncode == expected
-        assert "geometry preflight mismatch: compiled flash map does not match declared slot layout" in result.stdout + result.stderr
-        assert not (tmp_path / "report.json").exists()
+        assert result.returncode == 2, result.stderr
+        assert result.stderr.startswith("PROFILE ERROR") and message in result.stderr
+        assert not result.stdout
+        assert not output.exists()
 
 
-def test_audit_check_only_preserves_malformed_runner_refusal(tmp_path):
-    profile = _write_profile(tmp_path, _base_profile())
-    result = subprocess.run(_check_only_command(profile, "--renode-test", "docker://"),
-                            cwd=ROOT, capture_output=True, text=True)
-    assert result.returncode == 3
-    assert "docker renode-test spec must use docker://IMAGE" in result.stderr
+@pytest.mark.parametrize("case", ["required", "replay", "malformed", "nontext_key", "unreadable"])
+def test_saved_corpus_refusal_is_infrastructure_failure(tmp_path, case):
+    from chain_corpus import empty_corpus, write_corpus_atomic
+
+    corpus = tmp_path / "chains.yaml"
+    if case == "unreadable":
+        corpus.mkdir()
+        message = "cannot read chain corpus"
+    else:
+        write_corpus_atomic(corpus, empty_corpus())
+        message = "recovery_state_search.corpus.entries_available must be nonzero"
+        if case == "malformed":
+            corpus.write_text(corpus.read_text() + "unknown_field: true\n")
+            message = "chain corpus has unknown keys: unknown_field"
+        elif case == "nontext_key":
+            corpus.write_text(corpus.read_text() + "1: true\n")
+            message = "sequence item 0: expected str instance"
+    data = load_profile_raw(_SEARCH_PROFILE)
+    search = data["fault_sweep"]["phase2_fault"]["state_search"]
+    search["corpus"] = {"path": str(corpus)}
+    search["replay_only"] = case == "replay"
+    options = ["--require-complete-state-search"] if case == "required" else []
+    _assert_preparation_refusal(tmp_path, _write_profile(tmp_path, data), 3, message, *options)
+
+
+def test_malformed_runner_is_infrastructure_failure_in_both_checks_and_audit(tmp_path):
+    _assert_preparation_refusal(tmp_path, _SEARCH_PROFILE, 3,
+                                "docker renode-test spec must use docker://IMAGE", runner="docker://")
+
+
+@pytest.mark.parametrize("case, option, value, message", [
+    ("multi_component_dual_mcu", "--no-control", None,
+     "multi-component sweeps require observed clean controls for every component"),
+    ("search", "--robot-var", "missing-value", "--robot-var must use KEY:VALUE"),
+    ("search", "--junit", "report.checkpoint.json", "state search checkpoint must be distinct"),
+    ("search", "--junit", "report.partial.json", "state search partial report must be distinct"),
+    ("authorization", "--trace", "missing.json", "[Errno 2] No such file or directory"),
+    ("authorization", "--trace", "bad.json", "trace {} must contain a JSON object"),
+], ids=["no_control", "robot_var", "checkpoint", "partial_report", "missing_trace", "invalid_trace"])
+def test_audit_option_refusal_is_a_profile_error(tmp_path, case, option, value, message):
+    profile = _SEARCH_PROFILE
+    if case == "multi_component_dual_mcu":
+        profile = ROOT / "profiles/examples/multi_component_dual_mcu.yaml"
+    if case == "authorization":
+        profile = ROOT / "profiles/authorization_review_fixed.yaml"
+        (tmp_path / "bad.json").write_text("[]")
+    if option in ("--junit", "--trace"):
+        value = tmp_path / value
+        message = message.format(value)
+    options = [option, value] if value else [option]
+    _assert_preparation_refusal(tmp_path, profile, 2, message, *options, audit_only=True)
+
+
+@pytest.mark.parametrize("matrix", [False, True])
+def test_state_search_output_requires_a_filename(tmp_path, matrix):
+    data = load_profile_raw(_SEARCH_PROFILE)
+    if matrix:
+        states = load_profile_raw(ROOT / "examples/seeded_initial_states.yaml")
+        data["initial_states"] = states["initial_states"][:1]
+    profile = _write_profile(tmp_path, data)
+    command = [sys.executable, "-m", "tardigrade.cli", "audit", "--profile", str(profile),
+               "--repo-root", str(ROOT), "--output", tmp_path.anchor, "--renode-test", "absent-runner"]
+    for options in ([], ["--check-only"]):
+        result = subprocess.run(command + options, cwd=ROOT, capture_output=True, text=True)
+        assert result.returncode == 2, result.stderr
+        assert result.stderr.startswith("PROFILE ERROR:") and "empty name" in result.stderr
+
+
+@pytest.mark.parametrize("case", [
+    "missing", "final", "version", "mismatch", "initial_state", "unknown_state",
+    "missing_image", "search_profile", "corpus_path", "corpus_digest", "plan_only", "replay_only",
+])
+def test_resume_distinguishes_saved_data_from_option_conflicts(tmp_path, case):
+    import audit_bootloader as audit
+    from test_recovery_checkpoint import model
+
+    profile = _SEARCH_PROFILE
+    if case in ("initial_state", "unknown_state"):
+        profile = ROOT / "examples/seeded_initial_states.yaml"
+    elif case == "missing_image":
+        profile = _write_profile(tmp_path, load_profile_raw(profile))
+    elif case == "search_profile":
+        profile = ROOT / "profiles/examples/multi_component_dual_mcu.yaml"
+    elif case in ("corpus_digest", "replay_only"):
+        data = load_profile_raw(profile)
+        data["fault_sweep"]["phase2_fault"]["state_search"]["corpus"] = {
+            "path": str(tmp_path / "missing.yaml"), "seed_chains": ["w[0]"]
+        }
+        profile = _write_profile(tmp_path, data)
+    loaded = load_profile(profile, repo_root=ROOT)
+    inputs = audit._state_search_inputs(loaded, ROOT)
+    checkpoint = model().checkpoint(inputs, elapsed_s=0)
+    saved = tmp_path / "saved.checkpoint.json"
+    options = ["--resume-state-search", saved]
+    status = 3
+    if case == "missing":
+        message = "[Errno 2] No such file or directory"
+    elif case == "final":
+        checkpoint["final"] = True
+        message = "state search checkpoint is final"
+    elif case == "version":
+        checkpoint["version"] += 1
+        message = "unsupported state search checkpoint version"
+    elif case == "mismatch":
+        checkpoint["inputs"]["firmware_sha256"] = "different"
+        message = "state search checkpoint mismatch: firmware_sha256"
+    elif case in ("initial_state", "search_profile"):
+        message = "state search checkpoint mismatch: " + case
+    elif case == "unknown_state":
+        checkpoint["inputs"]["initial_state"] = "unknown"
+        message = "initial state 'unknown' was not declared exactly once"
+    elif case == "missing_image":
+        data = load_profile_raw(profile)
+        data["images"]["exec"] = "missing.bin"
+        _write_profile(tmp_path, data)
+        status = 2
+        message = "[Errno 2] No such file or directory"
+    elif case in ("corpus_path", "corpus_digest"):
+        checkpoint["inputs"]["chain_corpus_sha256"] = "different"
+        reason = "path is missing" if case == "corpus_path" else "contents changed"
+        message = "state search checkpoint mismatch: chain corpus " + reason
+    else:
+        status = 2
+        options.append("--" + case.replace("_", "-"))
+        message = case + " cannot resume a state search checkpoint"
+    if case != "missing":
+        saved.write_text(json.dumps(checkpoint))
+    _assert_preparation_refusal(tmp_path, profile, status, message, *options, audit_only=True)
 
 
 @pytest.mark.parametrize("check_only", [False, True])
-def test_corpus_checkpoint_base_refusal_is_a_profile_error_before_calibration(tmp_path, check_only):
+def test_corpus_checkpoint_base_refusal_is_infrastructure_failure(tmp_path, check_only):
     import hashlib
     import json
     import audit_bootloader as audit
@@ -911,8 +1101,8 @@ def test_corpus_checkpoint_base_refusal_is_a_profile_error_before_calibration(tm
     if check_only:
         command.append("--check-only")
     result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
-    assert result.returncode == 2, result.stderr
-    assert "PROFILE ERROR: chain corpus has unknown keys: unknown_field" in result.stderr
+    assert result.returncode == 3, result.stderr
+    assert "INFRASTRUCTURE FAILURE: chain corpus has unknown keys: unknown_field" in result.stderr
     assert not (tmp_path / "report.json").exists()
 
 

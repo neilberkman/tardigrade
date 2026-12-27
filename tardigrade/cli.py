@@ -1351,14 +1351,14 @@ def main(argv=None):
     if args.command == "check":
         sys.path.insert(0, str(RUNTIME / "scripts"))
         import audit_bootloader
-        from profile_loader import ProfileError, format_profile_warnings_as_lines
+        from profile_loader import format_profile_warnings_as_lines
 
         explicit_repo_root = (
             args.repo_root.expanduser().resolve()
             if args.repo_root is not None
             else None
         )
-        any_failed = False
+        failures = []
         for raw_profile in args.profile:
             resolved_profile = raw_profile.expanduser().resolve()
             workdir = _audit_workdir(resolved_profile, repo_root=explicit_repo_root)
@@ -1373,21 +1373,11 @@ def main(argv=None):
                         require_complete_state_search=bool(args.require_complete_state_search),
                         allow_empty_corpus=bool(args.allow_empty_corpus),
                     )
-            except ProfileError as exc:
-                print(
-                    f"PROFILE ERROR ({raw_profile}): {exc}",
-                    file=sys.stderr,
-                )
-                any_failed = True
-            except (OSError, ValueError, RuntimeError) as exc:
-                print(
-                    f"PROFILE ERROR ({raw_profile}): {exc}",
-                    file=sys.stderr,
-                )
-                any_failed = True
+            except audit_bootloader.AUDIT_REFUSALS as exc:
+                failures.append(audit_bootloader.report_audit_refusal(exc, profile_path=raw_profile))
             else:
                 print(f"OK {loaded.name}")
-        return 2 if any_failed else 0
+        return audit_bootloader._combine_multi_profile_exit_codes(failures)
     if args.command == "export-repro":
         if not math.isfinite(args.timeout) or args.timeout <= 0:
             export_repro.error("--timeout must be a finite positive number")

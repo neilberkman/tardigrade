@@ -117,14 +117,14 @@ def _make_keyed_entry(func: str = "store_word", idx: int = 1) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Item 320 & Item 322: check_profile() parity + single-line PROFILE ERROR
+# Item 320 & Item 322: check_profile() parity and single-line diagnostics
 # ---------------------------------------------------------------------------
 
 
 def test_item320_and_322_replay_only_empty_corpus_refused_identically_by_check_and_audit(
     tmp_path: Path, capsys
 ) -> None:
-    """Item 320 AT #1 + Item 322 AT #1: replay_only + empty corpus exits 2 with matching message and 1 stderr line."""
+    """Item 320 AT #1 + Item 322 AT #1: replay_only + empty corpus exits 3 with matching message and 1 stderr line."""
     empty_corpus = _write_empty_corpus(tmp_path / "empty.yaml")
     profile_path = _write_minimal_runnable_profile(
         tmp_path,
@@ -157,8 +157,8 @@ def test_item320_and_322_replay_only_empty_corpus_refused_identically_by_check_a
             audit_rc = ab.main()
         audit_io = capsys.readouterr()
 
-    assert check_rc == 2
-    assert audit_rc == 2
+    assert check_rc == 3
+    assert audit_rc == 3
     assert not output_json.exists()
 
     expected_fragment = (
@@ -168,13 +168,13 @@ def test_item320_and_322_replay_only_empty_corpus_refused_identically_by_check_a
     assert expected_fragment in check_io.err
     assert expected_fragment in audit_io.err
 
-    # Item 322 AT #1: audit emits exactly ONE stderr line starting PROFILE ERROR:, no --keep-run-artifacts
+    # Item 322 AT #1: audit emits exactly ONE stderr line starting INFRASTRUCTURE FAILURE:, no --keep-run-artifacts
     audit_err_lines = [line for line in audit_io.err.splitlines() if line.strip()]
     assert len(audit_err_lines) == 1, f"Expected single stderr line, got: {audit_err_lines!r}"
-    assert audit_err_lines[0].startswith("PROFILE ERROR:")
+    assert audit_err_lines[0].startswith("INFRASTRUCTURE FAILURE:")
     assert str(empty_corpus.resolve()) in audit_err_lines[0]
     assert "--keep-run-artifacts" not in audit_io.err
-    assert "INFRASTRUCTURE FAILURE" not in audit_io.err
+    assert "PROFILE ERROR" not in audit_io.err
 
 
 def test_item320_sharded_empty_corpus_respects_require_complete_and_allow_empty(
@@ -194,7 +194,7 @@ def test_item320_sharded_empty_corpus_respects_require_complete_and_allow_empty(
         },
     )
 
-    # With --require-complete-state-search -> exit 2 matching audit message
+    # With --require-complete-state-search -> exit 3 matching audit message
     rc_req = cli.main([
         "check",
         "--profile",
@@ -204,7 +204,7 @@ def test_item320_sharded_empty_corpus_respects_require_complete_and_allow_empty(
         "--require-complete-state-search",
     ])
     io_req = capsys.readouterr()
-    assert rc_req == 2
+    assert rc_req == 3
     assert "recovery_state_search.corpus.entries_available must be nonzero" in io_req.err
 
     # Without --require-complete-state-search -> exit 0
@@ -347,7 +347,10 @@ def test_item320_every_pre_calibration_audit_refusal_matches_check_profile(
 
     with mock.patch.object(ab, "ensure_tool", side_effect=AssertionError("must not start emulator")):
         # 1. check_profile()
-        with pytest.raises(ProfileError) as check_exc:
+        corpus_failure = case_name in {
+            "replay_only_empty_corpus", "require_complete_empty_corpus", "malformed_corpus_file"
+        }
+        with pytest.raises(cc.ChainCorpusError if corpus_failure else ProfileError) as check_exc:
             ab.check_profile(
                 profile_path,
                 repo_root=ROOT,
@@ -370,9 +373,10 @@ def test_item320_every_pre_calibration_audit_refusal_matches_check_profile(
             audit_rc = ab.main()
         audit_io = capsys.readouterr()
 
-    assert audit_rc == 2
+    assert audit_rc == (3 if corpus_failure else 2)
     assert expected_substring in str(check_exc.value)
-    assert f"PROFILE ERROR: {check_exc.value}" in audit_io.err
+    label = "INFRASTRUCTURE FAILURE" if corpus_failure else "PROFILE ERROR"
+    assert f"{label}: {check_exc.value}" in audit_io.err
     assert "--keep-run-artifacts" not in audit_io.err
 
 

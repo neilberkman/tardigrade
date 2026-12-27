@@ -62,7 +62,8 @@ validate one or more profiles without launching Renode.
 **Exit statuses:**
 
 - `0`: All supplied profiles passed pre-Renode validation.
-- `2`: Usage error or profile / runtime-input / corpus preflight refusal.
+- `2`: Usage error, invalid profile or input, or compiled flash-map mismatch.
+- `3`: Runner, host or saved corpus failure.
 
 ## `tardigrade init`
 
@@ -169,9 +170,9 @@ option against the caller's working directory):
 **Exit statuses:**
 
 - `0`: Audit passed all configured assertions.
-- `1`: Clean assertion, verdict, expectation, or corpus-policy failure.
-- `2`: Usage error, invalid environment variable, missing/invalid profile, or preflight refusal.
-- `3`: Infrastructure/runner failure, CLEAN CONTROL FAILED, INCONCLUSIVE, or incomplete evidence.
+- `1`: Clean assertion, verdict, expectation or corpus-policy failure, or reported flash-map mismatch.
+- `2`: Usage error, invalid environment variable, profile, input or option, or flash-map mismatch with --check-only.
+- `3`: Infrastructure failure (including saved cache, checkpoint or corpus), CLEAN CONTROL FAILED, INCONCLUSIVE or incomplete evidence.
 - `124`: tardigrade audit --timeout hard-kill backstop expired before child exited.
 - `128+N`: Interrupted by signal N (for example 130 on SIGINT).
 
@@ -542,9 +543,9 @@ Boolean variables accept `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`
 | Command | Exit statuses |
 | --- | --- |
 | `tardigrade doctor` | `0`: Renode and Python dependencies passed, or Docker answered with no broken local Renode.; `1`: Environment check failed.; `2`: Usage error. |
-| `tardigrade check` | `0`: All supplied profiles passed pre-Renode validation.; `2`: Usage error or profile / runtime-input / corpus preflight refusal. |
+| `tardigrade check` | `0`: All supplied profiles passed pre-Renode validation.; `2`: Usage error, invalid profile or input, or compiled flash-map mismatch.; `3`: Runner, host or saved corpus failure. |
 | `tardigrade init` | `0`: Starter profile written (and clean control passed if --control was set).; `2`: Usage error, invalid input, or incomplete layout.; `other`: With --control, propagates the audit exit status (1, 2, 3, 124, or 128+signal). |
-| `tardigrade audit` | `0`: Audit passed all configured assertions.; `1`: Clean assertion, verdict, expectation, or corpus-policy failure.; `2`: Usage error, invalid environment variable, missing/invalid profile, or preflight refusal.; `3`: Infrastructure/runner failure, CLEAN CONTROL FAILED, INCONCLUSIVE, or incomplete evidence.; `124`: tardigrade audit --timeout hard-kill backstop expired before child exited.; `128+N`: Interrupted by signal N (for example 130 on SIGINT). |
+| `tardigrade audit` | `0`: Audit passed all configured assertions.; `1`: Clean assertion, verdict, expectation or corpus-policy failure, or reported flash-map mismatch.; `2`: Usage error, invalid environment variable, profile, input or option, or flash-map mismatch with --check-only.; `3`: Infrastructure failure (including saved cache, checkpoint or corpus), CLEAN CONTROL FAILED, INCONCLUSIVE or incomplete evidence.; `124`: tardigrade audit --timeout hard-kill backstop expired before child exited.; `128+N`: Interrupted by signal N (for example 130 on SIGINT). |
 | `tardigrade demo` | `0`: Both demo profiles matched their expected verdicts.; `1`: Demo smoke check failed.; `2`: Usage error, setup error, or renode-test not found. |
 | `tardigrade bisect` | `0`: Unique first-changed commit found.; `2`: Usage error, invalid input, or inconclusive bisection.; `130`: Interrupted (repeat command to resume). |
 | `tardigrade report` | `0`: Report rendered, summarized, or rejudged cleanly.; `1`: --markdown-summary --fail-on-error saw a failing report, or --rejudge failed verdict assertions.; `2`: Usage error, mode/option conflict, or missing/malformed input report or profile. |

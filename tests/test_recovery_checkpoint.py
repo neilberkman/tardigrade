@@ -281,14 +281,12 @@ def test_cli_names_host_input_mismatch_before_calibration(tmp_path, monkeypatch,
     inputs = audit._state_search_inputs(audit.load_profile(path), ROOT)
     inputs[key] = "different"
     source = tmp_path / "first.checkpoint.json"
-    source.write_text(json.dumps({
-        "version": 1, "inputs": inputs, "limits": {}, "elapsed_s": 0,
-    }))
+    source.write_text(json.dumps(model().checkpoint(inputs, elapsed_s=0)))
     monkeypatch.setattr(sys, "argv", ["audit", "--profile", str(path), "--output", str(tmp_path / "run.json"),
                                       "--resume-state-search", str(source), "--no-assert-verdict"])
     monkeypatch.setattr(audit, "ensure_tool", lambda *_args: pytest.fail("started runner selection"))
-    assert audit.main() == audit.EXIT_USAGE_OR_PROFILE_ERROR
-    assert "state search checkpoint mismatch: " + key in capsys.readouterr().err
+    assert audit.main() == audit.EXIT_INFRA_FAILURE
+    assert "INFRASTRUCTURE FAILURE: state search checkpoint mismatch: " + key in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("mode", ["plan_only", "replay_only"])
