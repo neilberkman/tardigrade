@@ -6612,7 +6612,7 @@ class ProfileConfig:
             "Unknown update_trigger type '{}'.".format(trigger.type)
         )
 
-    def robot_vars(self, repo_root: Path) -> List[str]:
+    def robot_vars(self, repo_root: Path, *, materialize: bool = True) -> List[str]:
         """Generate Robot Framework --variable arguments for this profile."""
         mem = self.memory
         if mem.vbat_present:
@@ -7175,10 +7175,12 @@ class ProfileConfig:
                 )
 
         # Pre-boot state.
-        pre_boot_bin = self.generate_pre_boot_bin()
+        pre_boot_bin = self.generate_pre_boot_bin() if materialize else None
         if pre_boot_bin:
             vars_list.append("PRE_BOOT_STATE_BIN:{}".format(pre_boot_bin))
-        update_sequence_file = self.generate_update_sequence_file(repo_root)
+        update_sequence_file = self.generate_update_sequence_file(repo_root) if materialize else None
+        if not materialize:
+            self.update_sequence_runtime_payload(repo_root)
         if update_sequence_file:
             vars_list.append("UPDATE_SEQUENCE_FILE:{}".format(update_sequence_file))
 

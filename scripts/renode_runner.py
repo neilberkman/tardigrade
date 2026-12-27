@@ -293,13 +293,17 @@ def _relative_tool_diagnostic(message: str) -> str:
     )
 
 
+def validate_runner_spec(path: str) -> None:
+    """Validate runner syntax without looking for an installed executable."""
+    if path.startswith(DOCKER_RENODE_PREFIX) and not path[len(DOCKER_RENODE_PREFIX):].strip():
+        raise ValueError(
+            "docker renode-test spec must use docker://IMAGE, got {!r}".format(path)
+        )
+
+
 def ensure_tool(path: str) -> str:
+    validate_runner_spec(path)
     if path.startswith(DOCKER_RENODE_PREFIX):
-        image = path[len(DOCKER_RENODE_PREFIX):].strip()
-        if not image:
-            raise ValueError(
-                "docker renode-test spec must use docker://IMAGE, got {!r}".format(path)
-            )
         if shutil.which("docker") is None:
             raise FileNotFoundError(
                 "docker is required for dockerized renode-test spec '{}'".format(path)

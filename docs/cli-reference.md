@@ -122,6 +122,7 @@ option against the caller's working directory):
 
 | Option | Type / Choices | Default | Role | Description |
 | --- | --- | --- | --- | --- |
+| `--check-only` | flag | `false` | `flag` | Validate the effective audit inputs without starting Renode or writing files. |
 | `--junit` | path | — | `output_path` | Also write a JUNIT report to FILE. |
 | `--sarif` | path | — | `output_path` | Also write a SARIF report to FILE. |
 | `--html` | path | — | `output_path` | Also write a HTML report to FILE. |

@@ -1627,6 +1627,10 @@ def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
         epilog=format_command_epilog("audit"),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument(
+        "--check-only", action="store_true",
+        help="Validate the effective audit inputs without starting Renode or writing files.",
+    )
     _mark_path_action(
         parser.add_argument(
             "--profile", action="append", required=True,
@@ -2055,7 +2059,7 @@ def validate_parsed_args(
     args.outputs = [str(o) for o in raw_outputs] if raw_outputs else None
     if args.outputs and args.output_dir is not None:
         parser.error("--output and --output-dir are mutually exclusive")
-    if not args.outputs and args.output_dir is None:
+    if not args.outputs and args.output_dir is None and not args.check_only:
         parser.error("either --output or --output-dir is required")
     if args.outputs:
         if len(args.outputs) != len(args.profiles):
@@ -3239,6 +3243,21 @@ def _state_search_shard_inputs(profile, repo_root, robot_overrides=(), no_hash_b
     }
 
 
+def _state_search_checkpoint_paths(args, component=None):
+    """Validate checkpoint destinations without creating their directories."""
+    report = Path(args.output).resolve()
+    stem = report.stem if component is None else "{}.component-{}".format(report.stem, component)
+    output = report.with_name(stem + ".checkpoint.json")
+    partial_report = report.with_name(stem + ".partial.json")
+    reserved_paths = [args.profile, report] + [getattr(args, fmt, None) for fmt in FORMATS]
+    if any(output == Path(path).resolve() for path in reserved_paths if path):
+        raise ValueError("state search checkpoint must be distinct from the profile and report outputs")
+    reserved_paths.append(args.resume_state_search)
+    if any(partial_report == Path(path).resolve() for path in reserved_paths if path):
+        raise ValueError("state search partial report must be distinct from the profile, resume source and report outputs")
+    return output, partial_report
+
+
 def _state_search_checkpoint_vars(
     profile: ProfileConfig, repo_root: Path, args: argparse.Namespace,
     robot_vars: List[str], previous: Optional[Dict[str, Any]] = None,
@@ -3280,16 +3299,7 @@ def _state_search_checkpoint_vars(
     if chain_corpus_context is not None:
         inputs["chain_corpus_sha256"] = chain_corpus_context["input_sha256"]
     config["checkpoint_inputs"] = inputs
-    report = Path(args.output).resolve()
-    stem = report.stem if component is None else "{}.component-{}".format(report.stem, component)
-    output = report.with_name(stem + ".checkpoint.json")
-    partial_report = report.with_name(stem + ".partial.json")
-    reserved_paths = [args.profile, report] + [getattr(args, fmt, None) for fmt in FORMATS]
-    if any(output == Path(path).resolve() for path in reserved_paths if path):
-        raise ValueError("state search checkpoint must be distinct from the profile and report outputs")
-    reserved_paths.append(args.resume_state_search)
-    if any(partial_report == Path(path).resolve() for path in reserved_paths if path):
-        raise ValueError("state search partial report must be distinct from the profile, resume source and report outputs")
+    output, partial_report = _state_search_checkpoint_paths(args, component)
     output.parent.mkdir(parents=True, exist_ok=True)
     additions = [
         "STATE_SEARCH_CHECKPOINT:" + str(output),
@@ -3479,6 +3489,74 @@ def _renode_cache_identity(
         except (OSError, subprocess.SubprocessError):
             pass
     return json.dumps(identity, sort_keys=True, separators=(",", ":"))
+
+
+def _needs_trace_calibration(args, profile, eval_mode):
+    fs = profile.fault_sweep
+    distinct = fs.sweep_strategy == "distinct_states" or fs.phase2_fault.state_search.first_cut_mode == "distinct_states"
+    return eval_mode == "execute" and (
+        (not args.no_trace_replay and _trace_replay_eligible_fault_types(fs.fault_types))
+        or distinct or _first_cut_accounting_needs_erase_trace(profile, eval_mode, fs.fault_types)
+        or fs.phase2_fault.state_search.enabled
+    )
+
+
+def _prepare_uncalibrated_fault_plan(args, profile, repo_root, eval_mode, *, component=False):
+    """Run the canonical planner when its inputs need no emulator observations."""
+    if profile.is_multi_component:
+        for candidate in profile.component_profiles():
+            _prepare_uncalibrated_fault_plan(
+                args, candidate, repo_root, candidate.fault_sweep.evaluation_mode or eval_mode,
+                component=True,
+            )
+        return
+    if profile.memory.flash_timing:
+        return
+    zero = not component and eval_mode == "execute" and (
+        _requested_zero_fault_points(args)
+        or _profile_requests_zero_fault_points(profile.fault_sweep.max_writes)
+    )
+    if not component and not zero and (
+        should_auto_discover_trigger(profile, eval_mode)
+        or _needs_trace_calibration(args, profile, eval_mode)
+    ):
+        return
+    count = profile.fault_sweep.max_writes
+    if count == "auto":
+        if zero:
+            count = profile.fault_sweep.max_writes_cap
+        elif eval_mode == "state" and "exec" in profile.memory.slots:
+            count = profile.memory.slots["exec"].size // profile.memory.write_granularity
+        elif not component and _can_skip_auto_calibration(profile, eval_mode):
+            count = 0
+        else:
+            return
+    count = min(int(count), profile.fault_sweep.max_writes_cap)
+    import contextlib
+    import io
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        build_fault_plan(
+            profile=profile, calibration=CalibrationInputs(max_writes=count, backend_name=profile.flash_backend),
+            quick=args.quick, fault_step=args.fault_step,
+            fault_start=0 if zero else args.fault_start,
+            fault_end=0 if zero else args.fault_end,
+            max_cuts=args.max_cuts, repo_root=repo_root,
+        )
+
+
+def _uses_calibration_cache(args, profile, eval_mode):
+    """Whether this run reaches cache loading before its first calibration."""
+    fs = profile.fault_sweep
+    if not args.reuse_calibration or profile.is_multi_component:
+        return False
+    zero = eval_mode == "execute" and (
+        _requested_zero_fault_points(args) or _profile_requests_zero_fault_points(fs.max_writes)
+    )
+    if zero or should_auto_discover_trigger(profile, eval_mode):
+        return False
+    if fs.max_writes == "auto":
+        return not (eval_mode == "state" and "exec" in profile.memory.slots) and not _can_skip_auto_calibration(profile, eval_mode)
+    return _needs_trace_calibration(args, profile, eval_mode)
 
 
 def _load_calibration_cache(args, profile, repo_root, renode_test, robot_vars, work_dir):
@@ -4037,7 +4115,7 @@ def _validate_pre_calibration_profile(
     validate_profile_runtime_inputs(profile, repo_root)
 
 
-def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
+def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None, *, materialize=True):
     search = profile.fault_sweep.phase2_fault.state_search
     configured = search.corpus
     raw_path = args.corpus if args.corpus is not None else configured.path
@@ -4113,12 +4191,6 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
     }
     if profile.driver_functions and getattr(search, "strip_driver_functions", True):
         envelope["driver_functions"] = list(profile.driver_functions)
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", suffix=".json",
-        prefix="tardigrade_chain_corpus_", delete=False,
-    ) as stream:
-        envelope_path = Path(stream.name)
-        json.dump(envelope, stream, sort_keys=True, separators=(",", ":"))
     command = build_chain_corpus_symbol_command(
         sys.executable,
         str(Path(__file__).resolve().with_name("chain_corpus_symbols.py")),
@@ -4128,10 +4200,6 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
     encoded_command = base64.b64encode(
         json.dumps(command, separators=(",", ":")).encode("utf-8")
     ).decode("ascii")
-    robot_vars.extend([
-        "CHAIN_CORPUS_FILE:" + str(envelope_path),
-        "CHAIN_CORPUS_SYMBOL_COMMAND_B64:" + encoded_command,
-    ])
     context = {
         "path": path, "output_path": output_path, "base": corpus, "config": configured,
         "file_sha256": file_sha256, "input_sha256": input_sha256,
@@ -4152,7 +4220,6 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
         delta_path = output_path.with_name(
             output_path.name + ".shard-{}.delta.yaml".format(search.shard_index)
         )
-        delta_path.parent.mkdir(parents=True, exist_ok=True)
         # Invalidate any successful delta left by an earlier run before this
         # audit starts. A timeout or crash can then leave only an explicitly
         # unpublishable pending delta behind.
@@ -4170,7 +4237,21 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None):
             "producer_run_id": producer_run_id,
             "delta_phase": "pending_claimed",
         })
-        _write_owned_chain_corpus_delta(context, pending, claim=True)
+    if not materialize:
+        return context
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", suffix=".json",
+        prefix="tardigrade_chain_corpus_", delete=False,
+    ) as stream:
+        envelope_path = Path(stream.name)
+        json.dump(envelope, stream, sort_keys=True, separators=(",", ":"))
+    robot_vars.extend([
+        "CHAIN_CORPUS_FILE:" + str(envelope_path),
+        "CHAIN_CORPUS_SYMBOL_COMMAND_B64:" + encoded_command,
+    ])
+    if "delta" in context:
+        context["delta_path"].parent.mkdir(parents=True, exist_ok=True)
+        _write_owned_chain_corpus_delta(context, context["delta"], claim=True)
     return context
 
 
@@ -4968,6 +5049,198 @@ def _preserve_failure_artifacts(
     return dest_dir
 
 
+class AuditPreflightRefusal(RuntimeError):
+    """A host refusal retaining the audit's verdict and exit status."""
+
+    def __init__(self, profile, geometry):
+        self.profile = profile
+        self.geometry = geometry
+        super().__init__("geometry preflight mismatch: {}".format(
+            geometry.get("reason") or "compiled map differs from profile"
+        ))
+
+
+def _emit_preflight_refusal(args, refusal, repo_root):
+    if not getattr(args, "check_only", False):
+        _write_geometry_preflight_failure(
+            args=args, profile=refusal.profile, repo_root=repo_root,
+            geometry=refusal.geometry,
+        )
+    else:
+        _emit_audit_output(args, refusal.profile.name, "INCONCLUSIVE — " + str(refusal), {
+            "profile": refusal.profile.name,
+            "verdict": "INCONCLUSIVE — " + str(refusal),
+            "summary": {"geometry_preflight": refusal.geometry,
+                        "verdict_causes": [_verdict_cause("geometry_preflight", str(refusal))]},
+        })
+    return 0 if args.no_assert_verdict else EXIT_ASSERTION_FAILURE
+
+
+def _prepare_audit_profile(args, repo_root, *, preloaded_profile=None):
+    """Prepare effective inputs through the last read-only host preflight."""
+    strict_root = repo_root if args.repo_root else None
+    if preloaded_profile is not None:
+        profile = preloaded_profile
+    else:
+        load_kwargs: Dict[str, Any] = {
+            "strict": args.strict_profile,
+            "strict_root": strict_root,
+            "repo_root": repo_root,
+        }
+        if args.allow_unknown_keys:
+            load_kwargs["allow_unknown_keys"] = True
+        try:
+            with format_profile_warnings_as_lines():
+                profile = load_profile(args.profile, **load_kwargs)
+        except FileNotFoundError as exc:
+            raise ProfileError(str(exc)) from exc
+    if args.target_revision is not None:
+        profile._target_revision_override = args.target_revision
+    _apply_cli_profile_overrides(profile, args, repo_root)
+    try:
+        previous = _checkpoint_header(args.resume_state_search)
+    except (OSError, ValueError) as exc:
+        raise ProfileError(str(exc)) from exc
+    if previous and profile.initial_states and not args.initial_state:
+        args.initial_state = previous["inputs"].get("initial_state")
+        if not args.initial_state:
+            raise ProfileError("state search checkpoint mismatch: initial_state")
+    if args.initial_state:
+        matches = [
+            state
+            for state in profile.initial_states
+            if state.name == args.initial_state
+        ]
+        if len(matches) != 1:
+            raise ProfileError(
+                "initial state {!r} was not declared exactly once by {}".format(
+                    args.initial_state, args.profile
+                )
+            )
+        profile = profile.resolve_initial_state(matches[0])
+    if args.target_revision is not None:
+        profile._target_revision_override = args.target_revision
+    _apply_cli_profile_overrides(profile, args, repo_root)
+    if args.strict_profile:
+        _validate_profile_asset_containment(profile, repo_root)
+    if previous:
+        target = profile
+        if profile.is_multi_component:
+            target = next((p for p in profile.component_profiles()
+                           if p.name == previous["inputs"].get("search_profile")), None)
+            if target is None:
+                raise ProfileError("state search checkpoint mismatch: search_profile")
+        try:
+            validate_checkpoint(previous, _state_search_inputs(target, repo_root), host_only=True)
+        except ValueError as exc:
+            raise ProfileError(str(exc)) from exc
+        if not target.fault_sweep.phase2_fault.state_search.enabled:
+            raise ProfileError("--resume-state-search requires an enabled phase2_fault.state_search")
+    authorization_review_analysis = None
+    if getattr(profile, "authorization_review", None) is not None:
+        authorization_traces = [load_trace(path) for path in args.authorization_review_traces]
+        authorization_review_analysis = analyze_authorization_review(
+            profile.authorization_review, authorization_traces
+        )
+    elif args.authorization_review_traces:
+        raise ProfileError("authorization-review traces were provided but profile has no authorization_review block")
+
+    # Resolve evaluation mode: CLI override, else profile default.
+    eval_mode = args.evaluation_mode or profile.fault_sweep.evaluation_mode or "state"
+    _validate_pre_calibration_profile(
+        profile,
+        repo_root,
+        eval_mode=eval_mode,
+        strict=bool(args.strict_profile),
+        no_control=bool(args.no_control),
+        args=args,
+        previous=previous,
+    )
+    # Render the same inputs without creating the runtime transport files.
+    # Rendering validates reset regions, image hashes and phase payloads too.
+    for candidate in profile.component_profiles() or [profile]:
+        candidate_mode = (
+            candidate.fault_sweep.evaluation_mode or eval_mode
+            if profile.is_multi_component else eval_mode
+        )
+        if profile.is_multi_component:
+            _validate_pre_calibration_profile(
+                candidate, repo_root, eval_mode=candidate_mode,
+                strict=bool(args.strict_profile), no_control=bool(args.no_control),
+                args=args, previous=previous,
+            )
+        candidate.robot_vars(repo_root, materialize=False)
+    if profile.is_multi_component and args.no_control:
+        raise RuntimeError("multi-component sweeps require observed clean controls for every component")
+    for index, candidate in enumerate(profile.component_profiles() or [profile]):
+        search = candidate.fault_sweep.phase2_fault.state_search
+        if search.enabled:
+            mode = "plan_only" if search.plan_only else "replay_only" if search.replay_only else None
+            if mode and previous is not None:
+                raise ValueError("{} cannot resume a state search checkpoint".format(mode))
+            if not mode and args.output:
+                _state_search_checkpoint_paths(args, index if profile.is_multi_component else None)
+    from renode_runner import validate_runner_spec
+    validate_runner_spec(args.renode_test)
+    parse_robot_vars(args.robot_var)
+    _resolve_progress_stall_timeout(args, profile)
+    if profile.is_multi_component and (
+        args.corpus is not None
+        or any(p.fault_sweep.phase2_fault.state_search.corpus.enabled
+               for p in profile.component_profiles())
+    ):
+        raise ProfileError("chain corpus does not support multi-component state searches")
+    try:
+        context = None if profile.is_multi_component else _chain_corpus_context(
+            args, profile, repo_root, [], previous, materialize=False
+        )
+    except (ValueError, ChainCorpusError) as exc:
+        raise ProfileError(str(exc)) from exc
+    if profile.fault_sweep.phase2_fault.state_search.replay_only and context is None:
+        raise ProfileError("state_search.replay_only requires corpus.path or --corpus")
+    if previous is not None and previous.get("notices") is not None:
+        from script_notices import merge_notices
+        merge_notices(previous["notices"])
+    if not profile.is_multi_component and (
+        not should_auto_discover_trigger(profile, eval_mode)
+        or _requested_zero_fault_points(args)
+        or _profile_requests_zero_fault_points(profile.fault_sweep.max_writes)
+    ):
+        geometry = validate_compiled_flash_map(profile, repo_root)
+        profile._geometry_preflight = geometry
+        if geometry.get("status") == "mismatch" and args.check_only:
+            raise AuditPreflightRefusal(profile, geometry)
+    if _uses_calibration_cache(args, profile, eval_mode):
+        import contextlib
+        import io
+        diagnostics = contextlib.nullcontext() if args.check_only else contextlib.redirect_stderr(io.StringIO())
+        with diagnostics:
+            load_calibration(
+                args.reuse_calibration, "", repo_root,
+                expected_sha256=args.reuse_calibration_sha256 or None,
+                allow_unsigned=args.trust_unsigned_calibration_cache,
+                hmac_key=None if args.reuse_calibration_sha256 else get_local_calibration_hmac_key(create=False),
+                recalibrate_on_unauthenticated=args.recalibrate_on_unauthenticated_cache,
+                validate_only=True,
+            )
+    _prepare_uncalibrated_fault_plan(args, profile, repo_root, eval_mode)
+    return profile, previous, authorization_review_analysis, eval_mode
+
+
+def _prepare_audit_campaign(args, profile, repo_root):
+    """Validate every initial-state child before any campaign starts."""
+    if profile.initial_states and not (args.initial_state or args.resume_state_search):
+        for index, state in enumerate(profile.initial_states):
+            child_args = copy.copy(args)
+            child_args.initial_state = state.name
+            search_profiles = profile.component_profiles() or [profile]
+            if args.output and any(p.fault_sweep.phase2_fault.state_search.enabled for p in search_profiles):
+                child_args.output = str(Path(args.output).resolve().with_suffix(".state-{:04d}.json".format(index)))
+            _prepare_audit_profile(child_args, repo_root, preloaded_profile=profile)
+    else:
+        _prepare_audit_profile(args, repo_root, preloaded_profile=profile)
+
+
 def _main_single(
     parsed_args: Optional[argparse.Namespace] = None,
     *,
@@ -4988,11 +5261,7 @@ def _main_single(
     previous_periph_cache_env = os.environ.get("TARDIGRADE_PERIPHERAL_CACHE_DIR")
     pgid_registry_owned = False
     pgid_registry_dir: Optional[Path] = None
-    if not os.environ.get(PGID_REGISTRY_ENV, "").strip():
-        pgid_registry_dir = Path(tempfile.mkdtemp(prefix="tardigrade_pgids_"))
-        os.environ[PGID_REGISTRY_ENV] = str(pgid_registry_dir)
-        pgid_registry_owned = True
-    else:
+    if os.environ.get(PGID_REGISTRY_ENV, "").strip():
         pgid_registry_dir = Path(os.environ[PGID_REGISTRY_ENV])
     interrupted_signal: List[int] = []
     prev_sigterm = None
@@ -5009,24 +5278,12 @@ def _main_single(
             installed_sigterm = True
         except (ValueError, OSError):
             installed_sigterm = False
-        if preloaded_profile is not None:
-            profile = preloaded_profile
-        else:
-            load_kwargs: Dict[str, Any] = {
-                "strict": args.strict_profile,
-                "strict_root": strict_root,
-                "repo_root": repo_root,
-            }
-            if args.allow_unknown_keys:
-                load_kwargs["allow_unknown_keys"] = True
-            try:
-                with format_profile_warnings_as_lines():
-                    profile = load_profile(args.profile, **load_kwargs)
-            except FileNotFoundError as exc:
-                raise ProfileError(str(exc)) from exc
-        if args.target_revision is not None:
-            profile._target_revision_override = args.target_revision
-        _apply_cli_profile_overrides(profile, args, repo_root)
+        profile, previous, authorization_review_analysis, eval_mode = _prepare_audit_profile(
+            args, repo_root, preloaded_profile=preloaded_profile
+        )
+        if getattr(args, "check_only", False):
+            print("OK {}".format(profile.name))
+            return 0
         if args.point_budget_s is not None:
             os.environ["OTA_RENODE_POINT_TIMEOUT_S"] = str(args.point_budget_s)
         if args.control_budget_s is not None:
@@ -5035,66 +5292,11 @@ def _main_single(
             os.environ["TARDIGRADE_PERIPHERAL_CACHE_DIR"] = str(
                 Path(args.peripheral_cache_dir).expanduser().resolve()
             )
-        try:
-            previous = _checkpoint_header(args.resume_state_search)
-        except (OSError, ValueError) as exc:
-            raise ProfileError(str(exc)) from exc
-        if previous and profile.initial_states and not args.initial_state:
-            args.initial_state = previous["inputs"].get("initial_state")
-            if not args.initial_state:
-                raise ProfileError("state search checkpoint mismatch: initial_state")
-        if args.initial_state:
-            matches = [
-                state
-                for state in profile.initial_states
-                if state.name == args.initial_state
-            ]
-            if len(matches) != 1:
-                raise ProfileError(
-                    "initial state {!r} was not declared exactly once by {}".format(
-                        args.initial_state, args.profile
-                    )
-                )
-            profile = profile.resolve_initial_state(matches[0])
-        if args.target_revision is not None:
-            profile._target_revision_override = args.target_revision
-        _apply_cli_profile_overrides(profile, args, repo_root)
-        if args.strict_profile:
-            _validate_profile_asset_containment(profile, repo_root)
-        if previous:
-            target = profile
-            if profile.is_multi_component:
-                target = next((p for p in profile.component_profiles()
-                               if p.name == previous["inputs"].get("search_profile")), None)
-                if target is None:
-                    raise ProfileError("state search checkpoint mismatch: search_profile")
-            try:
-                validate_checkpoint(previous, _state_search_inputs(target, repo_root), host_only=True)
-            except ValueError as exc:
-                raise ProfileError(str(exc)) from exc
-            if not target.fault_sweep.phase2_fault.state_search.enabled:
-                raise ProfileError("--resume-state-search requires an enabled phase2_fault.state_search")
-        authorization_review_analysis = None
-        if getattr(profile, "authorization_review", None) is not None:
-            authorization_traces = [load_trace(path) for path in args.authorization_review_traces]
-            authorization_review_analysis = analyze_authorization_review(
-                profile.authorization_review, authorization_traces
-            )
-        elif args.authorization_review_traces:
-            raise ProfileError("authorization-review traces were provided but profile has no authorization_review block")
         robot_suite = args.robot_suite or DEFAULT_ROBOT_SUITE
-
-        # Resolve evaluation mode: CLI override, else profile default.
-        eval_mode = args.evaluation_mode or profile.fault_sweep.evaluation_mode or "state"
-        _validate_pre_calibration_profile(
-            profile,
-            repo_root,
-            eval_mode=eval_mode,
-            strict=bool(args.strict_profile),
-            no_control=bool(args.no_control),
-            args=args,
-            previous=previous,
-        )
+        if not os.environ.get(PGID_REGISTRY_ENV, "").strip():
+            pgid_registry_dir = Path(tempfile.mkdtemp(prefix="tardigrade_pgids_"))
+            os.environ[PGID_REGISTRY_ENV] = str(pgid_registry_dir)
+            pgid_registry_owned = True
         if profile.success_criteria.image_hash:
             print("Discovery mode: image hash validation enabled.", file=sys.stderr)
         if profile.update_trigger:
@@ -5155,29 +5357,13 @@ def _main_single(
             stall_timeout_configured=stall_timeout_configured,
             extra_robot_vars=extra_robot_vars,
         )
-        if profile.is_multi_component and (
-            args.corpus is not None
-            or any(
-                component.to_profile_config(profile).fault_sweep.phase2_fault.state_search.corpus.enabled
-                for component in profile.multi_component.components
-            )
-        ):
-            raise ProfileError("chain corpus does not support multi-component state searches")
         try:
             chain_corpus_context = (
-                None
-                if profile.is_multi_component
-                else _chain_corpus_context(args, profile, repo_root, robot_vars, previous)
+                None if profile.is_multi_component else
+                _chain_corpus_context(args, profile, repo_root, robot_vars, previous)
             )
         except (ValueError, ChainCorpusError) as exc:
             raise ProfileError(str(exc)) from exc
-        if (
-            profile.fault_sweep.phase2_fault.state_search.replay_only
-            and chain_corpus_context is None
-        ):
-            raise ProfileError(
-                "state_search.replay_only requires corpus.path or --corpus"
-            )
         _clear_stale_output_report(args.output)
         # Follow-up children intentionally reuse the candidate initial-state
         # profile while overriding only the fixed transport value.  Echo the
@@ -5518,7 +5704,7 @@ def _main_single(
                 file=sys.stderr,
             )
         else:
-            geometry_preflight = validate_compiled_flash_map(profile, repo_root)
+            geometry_preflight = profile._geometry_preflight
             if geometry_preflight.get("status") == "mismatch":
                 _write_geometry_preflight_failure(
                     args=args,
@@ -5594,15 +5780,7 @@ def _main_single(
         if include_erase_trace:
             robot_vars.append("FAULT_TYPES:both")
 
-        should_calibrate_for_trace = eval_mode == "execute" and (
-            (
-                not args.no_trace_replay
-                and _trace_replay_eligible_fault_types(fault_types)
-            )
-            or distinct_states_active
-            or first_cut_accounting_active
-            or profile.fault_sweep.phase2_fault.state_search.enabled
-        )
+        should_calibrate_for_trace = _needs_trace_calibration(args, profile, eval_mode)
         # Prepare hash bypass for faulted sweep runs only.  Calibration and
         # clean controls always execute without bypass so they remain a
         # trustworthy baseline.
@@ -7576,6 +7754,8 @@ def _main_single(
 
         return 0
 
+    except AuditPreflightRefusal as exc:
+        return _emit_preflight_refusal(args, exc, repo_root)
     except ProfileError as exc:
         print("PROFILE ERROR: {}".format(exc), file=sys.stderr)
         if getattr(args, "debug", False):
@@ -7734,7 +7914,7 @@ def _main_single(
                     pass
                 if shared_session_holder.get("session") is active_session:
                     shared_session_holder["session"] = None
-        if shared_session_holder is None:
+        if shared_session_holder is None and not getattr(args, "check_only", False):
             terminate_registered_process_groups(pgid_registry_dir, grace_s=1.0)
         if pgid_registry_owned and pgid_registry_dir is not None:
             os.environ.pop(PGID_REGISTRY_ENV, None)
@@ -8272,28 +8452,13 @@ def check_profile(
     if allow_unknown_keys:
         load_kwargs["allow_unknown_keys"] = True
     profile = load_profile(profile_path, **load_kwargs)
-    candidates = (
-        [profile.resolve_initial_state(state) for state in profile.initial_states]
-        if getattr(profile, "initial_states", None)
-        else [profile]
-    )
-    from types import SimpleNamespace
-
-    corpus_args = SimpleNamespace(
-        corpus=None,
-        require_complete_state_search=bool(require_complete_state_search),
-        allow_empty_corpus=bool(allow_empty_corpus),
-    )
-    for candidate in candidates:
-        eval_mode = candidate.fault_sweep.evaluation_mode or "execute"
-        _validate_pre_calibration_profile(
-            candidate,
-            resolved_repo_root,
-            eval_mode=eval_mode,
-            strict=bool(strict),
-            no_control=False,
-            args=corpus_args,
-        )
+    args = parse_args(["--profile", str(profile_path), "--check-only"])
+    args.repo_root = str(resolved_repo_root) if resolved_strict_root is not None else None
+    args.strict_profile = bool(strict)
+    args.allow_unknown_keys = bool(allow_unknown_keys)
+    args.require_complete_state_search = bool(require_complete_state_search)
+    args.allow_empty_corpus = bool(allow_empty_corpus)
+    _prepare_audit_campaign(args, profile, resolved_repo_root)
     return profile
 
 
@@ -8387,8 +8552,8 @@ def _run_multi_profile_audit(
     if args.outputs:
         output_paths = [Path(o) for o in args.outputs]
     else:
-        assert args.output_dir is not None
-        out_dir = Path(args.output_dir).expanduser()
+        assert args.output_dir is not None or args.check_only
+        out_dir = Path(args.output_dir or ".").expanduser()
         seen_names = set()
         for raw_profile, prof in loaded_profiles:
             if prof.name in seen_names:
@@ -8402,6 +8567,25 @@ def _run_multi_profile_audit(
                 return EXIT_USAGE_OR_PROFILE_ERROR
             seen_names.add(prof.name)
             output_paths.append(out_dir / "{}.json".format(prof.name))
+
+    for (raw_profile, prof), output_path in zip(loaded_profiles, output_paths):
+        per_args = copy.copy(args)
+        per_args.profile = raw_profile
+        per_args.output = str(output_path)
+        try:
+            _prepare_audit_campaign(per_args, prof, repo_root)
+        except AuditPreflightRefusal as exc:
+            return _emit_preflight_refusal(args, exc, repo_root)
+        except ProfileError as exc:
+            print("PROFILE ERROR: {}".format(exc), file=sys.stderr)
+            return EXIT_USAGE_OR_PROFILE_ERROR
+        except (OSError, ValueError, RuntimeError) as exc:
+            print("INFRASTRUCTURE FAILURE: {}".format(exc), file=sys.stderr)
+            return EXIT_INFRA_FAILURE
+
+    if args.check_only:
+        print("OK {} profile(s)".format(len(loaded_profiles)))
+        return 0
 
     periph_cache_env_was_set = "TARDIGRADE_PERIPHERAL_CACHE_DIR" in os.environ
     previous_periph_cache_env = os.environ.get("TARDIGRADE_PERIPHERAL_CACHE_DIR")
@@ -8555,6 +8739,19 @@ def main() -> int:
         args.outputs = [args.output]
     if not getattr(profile, "initial_states", None):
         return _main_single(args, preloaded_profile=profile)
+    try:
+        _prepare_audit_campaign(args, profile, repo_root)
+    except AuditPreflightRefusal as exc:
+        return _emit_preflight_refusal(args, exc, repo_root)
+    except ProfileError as exc:
+        print("PROFILE ERROR: {}".format(exc), file=sys.stderr)
+        return EXIT_USAGE_OR_PROFILE_ERROR
+    except (OSError, ValueError, RuntimeError) as exc:
+        print("INFRASTRUCTURE FAILURE: {}".format(exc), file=sys.stderr)
+        return EXIT_INFRA_FAILURE
+    if args.check_only:
+        print("OK {}".format(profile.name))
+        return 0
     search_profiles = profile.component_profiles() or [profile]
     per_state_reports = any(p.fault_sweep.phase2_fault.state_search.enabled for p in search_profiles)
     return _run_initial_state_matrix(args, profile, per_state_reports)

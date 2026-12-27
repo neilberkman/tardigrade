@@ -604,6 +604,12 @@ def run_audit(
         runner,
         *extra_list,
     ])
+    if "--check-only" in extra_list:
+        try:
+            return subprocess.run(command, cwd=str(workdir), check=False, timeout=timeout).returncode
+        except subprocess.TimeoutExpired:
+            print(f"tardigrade audit: audit exceeded {_format_timeout(timeout)}s; no report written", file=sys.stderr)
+            return EXIT_TIMEOUT
     env = os.environ.copy()
     env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
     pgid_registry_dir = Path(tempfile.mkdtemp(prefix="tardigrade_pgids_"))
