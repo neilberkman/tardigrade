@@ -1349,8 +1349,9 @@ def explain_recovery_failures(
     snapshot_for_row=None,
     calibration_operations=None,
     dwarf_cache_dir=None,
+    input_entries=(),
 ):
-    source = SourceLocations(elf, root, cache_dir=dwarf_cache_dir)
+    source = SourceLocations(elf, root, cache_dir=dwarf_cache_dir, input_entries=input_entries)
     if selected is not None:
         _prepare_report_row(selected, source, driver_functions)
         reasons = result_issue_reasons(selected, expected)

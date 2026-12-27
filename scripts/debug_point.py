@@ -46,6 +46,7 @@ from fault_inject import decode_multi_fault_sequence, decode_multi_fault_stage_t
 from fault_types import FAULT_TYPE_NAME_TO_CODE  # noqa: E402
 from point_counts import classify_point_kind  # noqa: E402
 from profile_loader import (  # noqa: E402
+    InputDigestError,
     ProfileConfig,
     _resolve_profile_input_path,
     load_profile,
@@ -1114,6 +1115,8 @@ def _load_profile_and_elf(
             elf_candidate = elf_candidate.resolve()
         if not elf_candidate.is_file():
             raise DebugError(f"bootloader ELF not found: {explicit_elf}")
+        from input_digests import check_pinned_file
+        check_pinned_file(getattr(profile, "input_entries", ()), elf_candidate)
         return profile, elf_candidate
 
     if not profile.bootloader_elf:
@@ -3092,7 +3095,7 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
             repo_root=effective_root,
         )
         return 0
-    except (DebugError, OSError, ValueError, RuntimeError) as exc:
+    except (DebugError, InputDigestError, OSError, ValueError, RuntimeError) as exc:
         prefix = prog or parser.prog
         parser.exit(2, f"{prefix}: {exc}\n")
 

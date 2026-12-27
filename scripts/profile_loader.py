@@ -22,6 +22,7 @@ import base64
 import difflib
 import fnmatch
 import hashlib
+import io
 import json
 import math
 import re
@@ -55,6 +56,7 @@ from platform_repl import (
     parse_platform_repl,
 )
 from verdicts import EXPECTATION_MODES, expectation_mode
+from input_digests import InputPins, check_pinned_file, read_input_bytes
 from profile_schema import strict_keys as _schema_strict_keys
 from update_protocol_analyzer import (
     UpdateProtocolError,
@@ -1057,6 +1059,10 @@ def _resolve_base_profile(
 
 class ProfileError(Exception):
     """Raised when a profile is invalid or unsupported."""
+
+
+class InputDigestError(ProfileError):
+    """A pinned input could not be verified."""
 
 
 class ProfileWarning(UserWarning):
@@ -4598,6 +4604,7 @@ class UpdatePhase:
         "description",
         "images",
         "start_images",
+        "image_keys",
         "setup_script",
         "setup_phases",
         "setup_on_recovery",
@@ -4641,6 +4648,7 @@ class UpdatePhase:
         self.description = description
         self.images = images or {}
         self.start_images = start_images or {}
+        self.image_keys: Dict[str, str] = {}
         self.setup_script = str(setup_script).strip() if setup_script else None
         self.setup_phases: Tuple[str, ...] = tuple(
             str(p).strip() for p in (setup_phases or ()) if str(p).strip()
@@ -4804,7 +4812,9 @@ def resolve_image_header_vector_offset(
         profile_path=profile_path,
         ctx=field,
     )
-    blob = image_path.read_bytes()
+    image_key = ctx.removesuffix("success_criteria") + "images.{}".format(name)
+    entries = _LOAD_PINS.entries.values() if _LOAD_PINS else ()
+    blob = read_input_bytes(image_path, entries, source_key=image_key)
     start = 0
     while start < len(blob) and blob[start] == 0xFF:
         start += 1
@@ -4827,7 +4837,7 @@ def _resolve_elf_symbol_address(
             "Install it with: pip install -r requirements.txt".format(ctx)
         )
     try:
-        with elf_path.open("rb") as handle:
+        with _open_symbol_elf(elf_path) as handle:
             elf = ELFFile(handle)
             symtab = elf.get_section_by_name(".symtab")
             if symtab is None:
@@ -4877,6 +4887,7 @@ def resolve_image_check_symbols(
     profile_path: Optional[Path],
     ctx: str,
     symbol_source: Optional[str] = None,
+    image_keys: Optional[Dict[str, str]] = None,
 ) -> None:
     """Resolve symbol checks from the profile source or each allowed image ELF."""
     for kind, checks in (
@@ -4922,7 +4933,12 @@ def resolve_image_check_symbols(
                     img_rel,
                     profile_path=profile_path,
                 )
-                if candidate.is_file() and candidate.read_bytes()[:4] == b"\x7fELF":
+                key = image_keys[img_name] if image_keys else "images.{}".format(img_name)
+                image = b""
+                if candidate.is_file():
+                    entries = _LOAD_PINS.entries.values() if _LOAD_PINS else ()
+                    image = read_input_bytes(candidate, entries, source_key=key)
+                if image[:4] == b"\x7fELF":
                     elf_path = candidate
                 else:
                     elf_rel = str(Path(img_rel).with_suffix(".elf"))
@@ -4931,6 +4947,10 @@ def resolve_image_check_symbols(
                         profile_path=profile_path,
                         ctx="{} ({})".format(field, img_name),
                     )
+                    if _LOAD_PINS is not None:
+                        _LOAD_PINS.bind(
+                            key.replace("images.", "image_symbols_elf.", 1), elf_rel, elf_path
+                        )
                 resolved_by_image[img_name] = _resolve_elf_symbol_address(
                     elf_path,
                     check.symbol,
@@ -5901,6 +5921,10 @@ class ProfileConfig:
             field_sources=getattr(self, "_input_field_sources", None),
             value_sources=getattr(self, "_input_value_sources", None),
         )
+        if getattr(self, "input_entries", None) and raw_value in (
+            self.bootloader_elf, self.symbols_elf, self.firmware_elf
+        ):
+            check_pinned_file(self.input_entries, resolved)
         return str(resolved)
 
     def resolve_path(self, repo_root: Path, value: str) -> str:
@@ -6097,6 +6121,9 @@ class ProfileConfig:
                 targets.append(approved.slot)
         return targets
 
+    def _read_image_bytes(self, path: Path) -> bytes:
+        return read_input_bytes(path, getattr(self, "input_entries", ()))
+
     def image_hash_extents(
         self,
         repo_root: Path,
@@ -6122,7 +6149,7 @@ class ProfileConfig:
                 continue
             path = Path(self.resolve_path(repo_root, rel))
             if path.is_file():
-                blobs[name] = path.read_bytes()
+                blobs[name] = self._read_image_bytes(path)
         targets = self._image_hash_target_slots(criteria)
         extents: Dict[str, Tuple[int, str]] = {}
         for slot_name, slot in self.memory.slots.items():
@@ -6228,8 +6255,7 @@ class ProfileConfig:
         digests: Dict[str, str] = {}
         for img_name, img_path in images.items():
             resolved = self.resolve_path(repo_root, img_path)
-            with open(resolved, "rb") as fh:
-                raw = fh.read()
+            raw = self._read_image_bytes(Path(resolved))
             data_size, _extent_path = self._resolve_slot_hash_extent(
                 repo_root, raw, raw_extents=raw_extents, criteria=criteria
             )
@@ -6329,7 +6355,7 @@ class ProfileConfig:
         def _relocated_slot_bytes_and_digest(image_rel: str, image_key: str) -> Tuple[bytes, int, str, str]:
             resolved_path = self.resolve_path(repo_root, image_rel)
             raw_bytes = _strip_erased_prefix_before_mcuboot_header(
-                Path(resolved_path).read_bytes(), slot.size
+                self._read_image_bytes(Path(resolved_path)), slot.size
             )
             d_extent, d_source = self._resolve_slot_hash_extent(
                 repo_root,
@@ -9865,7 +9891,7 @@ def _resolve_boundary_symbol(
         raise ProfileError("{}: symbol resolution requires pyelftools".format(field))
     name = symbol.strip()
     try:
-        with elf_path.open("rb") as handle:
+        with _open_symbol_elf(elf_path) as handle:
             symtab = ELFFile(handle).get_section_by_name(".symtab")
             if symtab is None:
                 raise ProfileError("{}: ELF '{}' has no .symtab".format(field, elf_path))
@@ -11685,6 +11711,8 @@ def _parse_recovery_coverage(
         )
 
     repo_root = _LOAD_REPO_ROOT or Path(__file__).resolve().parent.parent
+    if resolved_elf is not None:
+        _check_load_input(resolved_elf)
     try:
         cfg.scope = build_recovery_coverage_scope(
             elf_path=str(resolved_elf) if resolved_elf is not None else None,
@@ -12072,6 +12100,22 @@ def _count_instruction_skip_fault_points(
 _LOAD_REPO_ROOT: Optional[Path] = None
 _LOAD_FIELD_SOURCES: Optional[Dict[str, Path]] = None
 _LOAD_VALUE_SOURCES: Optional[Dict[str, Path]] = None
+_LOAD_PINS: Optional[InputPins] = None
+
+
+def _check_load_input(path: Path) -> Optional[str]:
+    if _LOAD_PINS is not None:
+        return check_pinned_file(_LOAD_PINS.entries.values(), path)
+    return None
+
+
+def _open_symbol_elf(path: Path):
+    """Parse the same bytes that passed the pin check."""
+    if _LOAD_PINS is not None and any(
+        entry["resolved"].resolve() == path.resolve() for entry in _LOAD_PINS.entries.values()
+    ):
+        return io.BytesIO(read_input_bytes(path, _LOAD_PINS.entries.values()))
+    return path.open("rb")
 
 
 def _declaring_profile_for_input(
@@ -12253,7 +12297,7 @@ def _resolve_existing_profile_path(
 
 
 @lru_cache(maxsize=None)
-def _load_elf_function_symbols(elf_path: str) -> List[Tuple[str, int, Optional[int]]]:
+def _load_elf_function_symbols(elf_path: str, digest: Optional[str] = None) -> List[Tuple[str, int, Optional[int]]]:
     if ELFFile is None:
         raise ProfileError(
             "instruction_skip_config symbol resolution requires pyelftools. "
@@ -12261,7 +12305,7 @@ def _load_elf_function_symbols(elf_path: str) -> List[Tuple[str, int, Optional[i
         )
     elf_file_path = Path(elf_path)
     try:
-        with elf_file_path.open("rb") as handle:
+        with _open_symbol_elf(elf_file_path) as handle:
             elf = ELFFile(handle)
             symtab = elf.get_section_by_name(".symtab")
             if symtab is None:
@@ -12378,7 +12422,8 @@ def _resolve_instruction_skip_symbol_targets(
         profile_path=profile_path,
         ctx="bootloader.elf",
     )
-    functions = _load_elf_function_symbols(str(elf_path))
+    # Include the verified digest in the symbol cache key across profile loads.
+    functions = _load_elf_function_symbols(str(elf_path), _check_load_input(elf_path))
     available_symbols = sorted({name for name, _, _ in functions})
     query_matches = [
         (name, start, end)
@@ -15673,6 +15718,8 @@ def _parse_update_sequence(
         )
 
     current_images = dict(images)
+    # Preserve the declaration even when a clean phase moves an image to exec.
+    image_keys = {name: "images.{}".format(name) for name in images}
     if not current_images and not phases[0].images:
         raise ProfileError(
             "update_sequence[0]: no initial images available; add top-level images or phase images"
@@ -15685,6 +15732,9 @@ def _parse_update_sequence(
                 "update_sequence[{}]: phase has no effective start images".format(idx)
             )
         phase.start_images = start_images
+        for name in phase.images:
+            image_keys[name] = "update_sequence[{}].images.{}".format(idx, name)
+        phase.image_keys = dict(image_keys)
         _validate_success_image_names(
             phase.success_criteria,
             start_images,
@@ -15707,12 +15757,14 @@ def _parse_update_sequence(
                     "is not present in the phase images".format(idx, expected_name)
                 )
             current_images["exec"] = start_images[expected_name]
+            image_keys["exec"] = image_keys[expected_name]
         elif (
             approved_running is not None
             and len(approved_running.images) == 1
             and not is_last
             and not phase.fault_injection
         ):
+            image_keys[approved_running.slot] = image_keys[approved_running.images[0]]
             current_images[approved_running.slot] = start_images[
                 approved_running.images[0]
             ]
@@ -17776,6 +17828,7 @@ def _resolve_atomicity_control_fault_site(
         if _LOAD_REPO_ROOT is not None
         else (profile_path.parent if profile_path is not None else Path.cwd())
     )
+    _check_load_input(elf_path)
     locator = SourceLocations(elf_path, root)
     resolved_spans: List[Tuple[int, int]] = []
     if symbol_name is not None:
@@ -19060,14 +19113,15 @@ def _load_profile(
         _field_sources=field_sources,
         _value_sources=value_sources,
     )
-    global _LOAD_FIELD_SOURCES, _LOAD_VALUE_SOURCES
+    global _LOAD_FIELD_SOURCES, _LOAD_VALUE_SOURCES, _LOAD_PINS
+    prev_pins = _LOAD_PINS
     prev_field_sources = _LOAD_FIELD_SOURCES
     prev_value_sources = _LOAD_VALUE_SOURCES
     _LOAD_FIELD_SOURCES = field_sources
     _LOAD_VALUE_SOURCES = value_sources
     try:
-        from input_digests import input_entries, expected_digests
-        expected = expected_digests(data)
+        pins = InputPins(data, path, _LOAD_REPO_ROOT)
+        _LOAD_PINS = pins if pins.expected else None
         profile = _load_profile_body(
             data,
             path=path,
@@ -19080,10 +19134,10 @@ def _load_profile(
             allow_unknown_keys=allow_unknown_keys,
             validate_runtime=validate_runtime,
         )
-        profile.input_sha256 = expected
-        profile.input_entries = input_entries(data) if expected else []
+        pins.finish(profile, _LOAD_REPO_ROOT or Path(__file__).resolve().parents[1])
         return profile
     finally:
+        _LOAD_PINS = prev_pins
         _LOAD_FIELD_SOURCES = prev_field_sources
         _LOAD_VALUE_SOURCES = prev_value_sources
 
@@ -19579,6 +19633,7 @@ def _load_profile_after_header(
             profile_path=path,
             ctx="update_sequence[{}].success_criteria".format(index),
             symbol_source=symbol_source,
+            image_keys=phase.image_keys,
         )
         _validate_image_scoped_checks(
             phase.success_criteria, memory.slots, fault_sweep, success_criteria_overrides,
@@ -19830,7 +19885,7 @@ def _load_profile_after_header(
         profile_path=path,
     )
     if multi_component is not None:
-        for component in multi_component.components:
+        for index, component in enumerate(multi_component.components):
             _validate_success_criteria_slot_names(
                 component.success_criteria,
                 component.memory.slots,
@@ -19842,6 +19897,10 @@ def _load_profile_after_header(
                 profile_path=path,
                 ctx="multi_component.{}.success_criteria".format(component.name),
                 symbol_source=symbol_source,
+                image_keys={
+                    name: "multi_component.components[{}].images.{}".format(index, name)
+                    for name in component.images
+                },
             )
             _validate_image_scoped_checks(
                 component.success_criteria, component.memory.slots,

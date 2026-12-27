@@ -867,6 +867,28 @@ def _next_slot_boundary_offset(profile: ProfileConfig, slot_name: str) -> Option
     return None
 
 
+def _offset_base_image(path: Path) -> Optional[Path]:
+    if path.name.endswith("_offsetslot.bin"):
+        return path.with_name(path.name.replace("_offsetslot.bin", ".bin"))
+    return None
+
+
+def offset_image_input(profile: ProfileConfig, repo_root: Path):
+    """Return the optional unplaced image that MCUboot discovery can load."""
+    if (profile.is_multi_component or _detect_bootloader_family(profile) != "mcuboot"
+            or not should_auto_discover_trigger(profile, profile.fault_sweep.evaluation_mode)
+            or profile.fault_sweep.max_writes == 0):
+        return None
+    slot = _default_update_slot(profile)
+    if not _next_slot_boundary_offset(profile, slot):
+        return None
+    raw = _offset_base_image(Path(profile.images[slot]))
+    if raw is None:
+        return None
+    resolved = _offset_base_image(Path(profile.resolve_path(repo_root, profile.images[slot])))
+    return "offset_image." + slot, str(raw), resolved
+
+
 def _offset_strategy_image_path(
     profile: ProfileConfig,
     repo_root: Path,
@@ -876,10 +898,11 @@ def _offset_strategy_image_path(
     if not image_path:
         return None, "no image configured for slot '{}'".format(slot_name)
     resolved = Path(profile.resolve_path(repo_root, image_path))
-    if resolved.name.endswith("_offsetslot.bin"):
-        base_name = resolved.name.replace("_offsetslot.bin", ".bin")
-        candidate = resolved.with_name(base_name)
+    candidate = _offset_base_image(resolved)
+    if candidate is not None:
         if candidate.exists():
+            from input_digests import check_pinned_file
+            check_pinned_file(getattr(profile, "input_entries", ()), candidate)
             return str(candidate), None
         return None, "offset placement requested but base image '{}' is missing".format(candidate)
     return str(resolved), None

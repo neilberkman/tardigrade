@@ -232,18 +232,17 @@ it is when provenance is gathered: a file rewritten between its load and that
 moment is recorded with its later contents. These file digests are separate
 from recovered slot-content hashes.
 
-A profile can state expected raw digests in `input_sha256`; see
-[writing profiles](writing-profiles.md#pinning-image-and-elf-contents).
-The audit checks each pin before calibration, then compares matching paths in
-these load records. A differing digest writes an ERROR report with
-its rows and an infrastructure verdict cause naming the key, path, expected
-and loaded digest; exit status is 3 even with `--no-assert-verdict`.
-Only digests are compared. Identical bytes with different timestamps or file
-metadata remain the same input.
+See [Pinning image and ELF contents](writing-profiles.md#pinning-image-and-elf-contents)
+for the supported `input_sha256` keys. The audit checks each pin before
+calibration, then compares it with the digest in each matching load record.
+If a recorded digest differs, the audit keeps the rows in an ERROR report
+and exits with status 3 even with `--no-assert-verdict`. The infrastructure
+verdict cause names the key, path, expected digest and loaded digest.
+Changes to timestamps or other metadata do not affect the comparison.
 
-Symbol-only ELFs, unused phase images, original inputs replaced by generated
-staging paths and inputs absent from runtime records have only the preflight
-check. Plan-only and interrupted runs may have no load evidence.
+An ELF used only for symbols, an unused phase image or an input replaced by
+a generated staging file may have no matching load record. Plan-only and
+interrupted runs may have no load records at all.
 
 `image_loads` appears in single-profile audit JSON, including update-sequence
 and state-search runs and individual shard reports. Multi-component audit JSON
@@ -252,10 +251,12 @@ corresponding field into each `initial_state_results` entry. Raw worker results
 carry `image_loads` on result rows, which the audit aggregates. Partial search
 reports and JUnit, SARIF, HTML and Markdown outputs omit both fields.
 
-`report --rejudge` loads the profile, including symbol and image-header
-resolution. Comparing pins with the saved load records reads no firmware bytes.
-A differing recorded digest refuses rejudge with exit 2. Missing records do not
-refuse rejudge: one stderr warning lists all unchecked pin keys. Profiles
-without pins are rejudged without this digest comparison. Rejudge requires a
-`runtime_sweep_results` list; multi-component reports contain `combined_results`
-instead and cannot be rejudged.
+`report --rejudge` checks the pins on local files it reads to resolve
+symbols or image headers. It also compares pins with saved load records.
+That comparison alone requires no local firmware files. If either check
+finds a mismatch, the command exits with status 2. A single warning on
+stderr lists pins without matching records, even if rejudging checked a
+local file. Missing records do not prevent rejudging.
+
+Rejudge requires a `runtime_sweep_results` list. Multi-component reports
+contain `combined_results` instead and cannot be rejudged.

@@ -54,6 +54,7 @@ from peripheral_sources import (  # noqa: E402
     resolve_platform_peripherals,
 )
 from profile_loader import (  # noqa: E402
+    InputDigestError,
     ProfileError,
     load_profile_raw,
     mcuboot_validated_image_extent,
@@ -2246,7 +2247,7 @@ def _slot_scrub_extent(
         path = Path(path_text)
         if not path.is_file():
             return slot_size, "slot"
-        blob = path.read_bytes()
+        blob = prof._read_image_bytes(path)
         occupied = mcuboot_validated_image_extent(blob, slot_size=slot_size)
         if occupied is None:
             occupied = len(blob)
@@ -6904,7 +6905,7 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
         )
         print(str(out_path), flush=True)
         return 0
-    except (ExportReproError, DebugError, OSError, ValueError, RuntimeError) as exc:
+    except (ExportReproError, DebugError, InputDigestError, OSError, ValueError, RuntimeError) as exc:
         prefix = prog or parser.prog
         parser.exit(2, f"{prefix}: {exc}\n")
 
