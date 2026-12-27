@@ -18,8 +18,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import action_helpers  # noqa: E402
 import report_formats  # noqa: E402
-from audit_report import compute_verdict  # noqa: E402
-from merge_runtime_sweep_reports import merge_runtime_sweep_payloads  # noqa: E402
+from audit_report import compute_verdict, summarize_runtime_sweep  # noqa: E402
 from partial_staging import PartialStagingResult, TruncationPoint, summarize_partial_staging  # noqa: E402
 from profile_loader import ExpectConfig, load_profile, load_profile_raw  # noqa: E402
 from self_test import check_verdict  # noqa: E402
@@ -1199,24 +1198,40 @@ def test_unavailable_configured_calibration_coverage_remains_inconclusive():
     assert aggregate["status"] == "INCONCLUSIVE"
 
 
-def _merged_report(tmp_path, *, findings=False):
-    saved = json.loads((ROOT / "tests/fixtures/report_formats_mram.json").read_text())
+def _audit_report(tmp_path, *, findings=False, partial_staging=None):
+    from verdicts import is_pass_verdict
+
+    report = json.loads((ROOT / "tests/fixtures/report_formats_mram.json").read_text())
+    rows = report["runtime_sweep_results"]
+    *cuts, control = rows
     if not findings:
         # Give the injected points the successful observations of the clean control.
-        *cuts, control = saved["runtime_sweep_results"]
         for cut in cuts:
             for field in ("boot_outcome", "boot_slot", "fault_class", "signals"):
                 cut[field] = control[field]
-        saved["expect"]["should_find_issues"] = False
-    report = merge_runtime_sweep_payloads([saved])
-    runtime = report["summary"]["runtime_sweep"]
+        report["expect"]["should_find_issues"] = False
+        path = tmp_path / "clean.yaml"
+        path.write_text(yaml.safe_dump({
+            "base_profile": str(ROOT / report["profile_path"]),
+            "expect": report["expect"],
+        }))
+        report["profile_path"] = str(path)
     profile = load_profile(ROOT / report["profile_path"])
     trace = tmp_path / "writes.csv"
     trace.write_text("write_index,flash_offset,value\n1,0,0\n")
-    runtime["calibration_coverage"] = summarize_calibration_coverage(
+    coverage = summarize_calibration_coverage(
         str(trace), None, profile.memory.slots["exec"].base, profile.memory.slots
     )
-    report["verdict"] = compute_verdict(runtime, ExpectConfig(**report["expect"]))
+    runtime = summarize_runtime_sweep(
+        rows, profile=profile, expected_fault_points=len(cuts), calibration_coverage=coverage
+    )
+    report["summary"] = {"runtime_sweep": runtime}
+    if partial_staging is not None:
+        report["summary"]["partial_staging"] = partial_staging
+    report["verdict"] = compute_verdict(
+        runtime, profile.expect, partial_staging_summary=partial_staging
+    )
+    assert is_pass_verdict(report["verdict"])
     return report
 
 
@@ -1272,7 +1287,7 @@ def _check_integrity_readers(tmp_path, monkeypatch, report, field, *, findings=F
     )),
 ])
 def test_readers_reject_each_integrity_counter(tmp_path, monkeypatch, field):
-    report = _merged_report(tmp_path)
+    report = _audit_report(tmp_path)
     assert build_security_aggregate(report)["status"] == "CLEAN"
     section = report["summary"]["runtime_sweep"]
     if "." in field:
@@ -1289,7 +1304,7 @@ def test_readers_reject_each_integrity_counter(tmp_path, monkeypatch, field):
     ("runner_errors", 0.0), ("missing_results", "0"),
 ])
 def test_readers_reject_invalid_integrity_counts(tmp_path, monkeypatch, field, value):
-    report = _merged_report(tmp_path)
+    report = _audit_report(tmp_path)
     runtime = report["summary"]["runtime_sweep"]
     section = runtime if field in runtime else runtime["campaign_integrity"]
     assert section[field] == 0
@@ -1301,19 +1316,18 @@ def test_readers_reject_invalid_integrity_counts(tmp_path, monkeypatch, field, v
 
 @pytest.mark.parametrize("field", ["infrastructure_error", "timeout", "complete_image_failed"])
 def test_readers_reject_partial_staging_errors(tmp_path, monkeypatch, field):
-    report = _merged_report(tmp_path)
     partial = summarize_partial_staging([
         PartialStagingResult(TruncationPoint(0, "empty", ""), "success", "exec", "safe_fallback"),
         PartialStagingResult(TruncationPoint(1, "full", ""), "success", "exec", "complete_image_ok"),
     ])
-    report["summary"]["partial_staging"] = partial
+    report = _audit_report(tmp_path, partial_staging=partial)
     assert build_security_aggregate(report)["status"] == "CLEAN"
     partial[field] = 1
     _check_integrity_readers(tmp_path, monkeypatch, report, field)
 
 
 def test_readers_preserve_findings_with_incomplete_evidence(tmp_path, monkeypatch):
-    report = _merged_report(tmp_path, findings=True)
+    report = _audit_report(tmp_path, findings=True)
     assert build_security_aggregate(report)["inconclusive_reasons"] == []
     report["summary"]["runtime_sweep"]["campaign_integrity"]["runner_errors"] = 1
     _check_integrity_readers(tmp_path, monkeypatch, report, "runner_errors", findings=True)
@@ -1322,7 +1336,7 @@ def test_readers_preserve_findings_with_incomplete_evidence(tmp_path, monkeypatc
 def test_readers_require_a_recorded_failure_for_a_self_test_override(tmp_path):
     from verdicts import verdict_summary_fields
 
-    report = _merged_report(tmp_path, findings=True)
+    report = _audit_report(tmp_path, findings=True)
     profile = ROOT / report["profile_path"]
     raw = load_profile_raw(profile)
     runtime = report["summary"]["runtime_sweep"]
@@ -1367,7 +1381,7 @@ def test_readers_use_the_raw_verdict(tmp_path, monkeypatch, valid, invalid):
     from tardigrade import cli
     from verdicts import is_pass_verdict, verdict_summary_fields
 
-    report = _merged_report(tmp_path)
+    report = _audit_report(tmp_path)
     path = tmp_path / "report.json"
     outputs = tmp_path / "outputs"
     profile = ROOT / report["profile_path"]
@@ -1438,7 +1452,7 @@ def test_readers_use_the_raw_auxiliary_verdict(tmp_path, campaign):
     from test_boundary_campaigns import _campaign, _observed
     from verdicts import is_pass_verdict
 
-    report = _merged_report(tmp_path)
+    report = _audit_report(tmp_path)
     if campaign == "authorization_review_analysis":
         profile = load_profile(ROOT / "profiles/authorization_review_fixed.yaml")
         child = analyze_authorization_review(

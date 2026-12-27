@@ -1127,6 +1127,7 @@ def build_point_counts(
     *,
     planned_fault_types: Optional[Sequence[Any]] = None,
     planned_torn_word_modes: Optional[Sequence[Optional[str]]] = None,
+    configured_torn_word_modes: Optional[Sequence[str]] = None,
     expected_fault_points: Optional[int] = None,
     expected_control_points: int = 1,
     profile: Any = None,
@@ -1138,7 +1139,10 @@ def build_point_counts(
     result_list: List[Mapping[str, Any]] = list(results)
     counts = _new_counts()
     counts["kinds"]["control"]["requested"] = max(0, int(expected_control_points))
-    configured_modes = _configured_torn_word_modes(profile)
+    configured_modes = (
+        _configured_torn_word_modes(profile)
+        if configured_torn_word_modes is None else configured_torn_word_modes
+    )
     if configured_modes:
         counts["configured_modes"] = list(configured_modes)
         for row in counts["kinds"].values():

@@ -474,14 +474,7 @@ def compute_first_cut_states(
 
     completed_erases = 0
     prefix = initial_state
-    seen_by_identity = {}
-    representatives = []
-    cut_to_state = {}
-    cut_to_representative = {}
-    cut_to_torn_word = {}
-    candidate_counts = {"write": 0, "erase": 0}
-    duplicate_counts = {"write": 0, "erase": 0}
-
+    candidates = []
     allowed_writes = (
         None if allowed_write_indices is None else set(int(i) for i in allowed_write_indices)
     )
@@ -513,9 +506,6 @@ def compute_first_cut_states(
             fault_code = erase_fault_type
 
         if is_candidate:
-            candidate_counts[kind] += 1
-            if phases:
-                phases[phase_idx]["candidate_cuts"] += 1
             operation_kind = "erase" if kind == "erase" else "program"
             mode_key = (operation_kind, op_index)
             planned_modes = torn_word_modes or {}
@@ -544,10 +534,6 @@ def compute_first_cut_states(
                 page_size=page_size,
                 program_unit=program_unit,
             )
-            state_id = candidate_state.identity_hex()
-            cut_key = (kind, op_index)
-            cut_to_state[cut_key] = state_id
-            cut_to_torn_word[cut_key] = mode
             cut_record = {
                 "operation": kind,
                 "operation_index": op_index,
@@ -559,43 +545,62 @@ def compute_first_cut_states(
                 "phase_index": phase_idx,
                 "region": phase_region,
             }
-            if state_id not in seen_by_identity:
-                rep_record = {
-                    "state_identity": state_id,
-                    "operation": kind,
-                    "operation_index": op_index,
-                    "fault_type": "e" if kind == "erase" else "w",
-                    "sequence": seq,
-                    "offset": offset,
-                    "address": "0x{:08X}".format(address),
-                    "torn_word": mode,
-                    "phase_index": phase_idx,
-                    "region": phase_region,
-                    "uncorrectable_words": len(candidate_state.uncorrectable_words),
-                    "duplicate_cuts": [],
-                    "duplicate_count": 0,
-                    "represented_cuts": [cut_record],
-                    "selected": True,
-                }
-                seen_by_identity[state_id] = rep_record
-                representatives.append(rep_record)
-                cut_to_representative[cut_key] = (kind, op_index)
-            else:
-                rep_record = seen_by_identity[state_id]
-                rep_record["duplicate_cuts"].append(cut_record)
-                rep_record["duplicate_count"] += 1
-                rep_record["represented_cuts"].append(cut_record)
-                duplicate_counts[kind] += 1
-                cut_to_representative[cut_key] = (
-                    rep_record["operation"],
-                    int(rep_record["operation_index"]),
-                )
+            candidates.append((
+                cut_record, candidate_state.identity_hex(), len(candidate_state.uncorrectable_words)
+            ))
 
         prefix = apply_completed_operation(
             prefix, operation, erase_fill=erase_fill
         )
         if kind == "erase":
             completed_erases += 1
+
+    return summarize_first_cut_states(candidates, phases, {
+        "initial_state_identity": initial_state.identity_hex(),
+        "final_state_identity": prefix.identity_hex(),
+        "backend_kind": backend_kind,
+        "torn_word_mode": torn_word_mode,
+        "torn_word_choices": [
+            {"mode": str(m), "weight": int(w)} for m, w in (torn_word_choices or ())
+        ],
+        "torn_word_seed": int(torn_word_seed),
+        "cap": None if cap is None else int(cap),
+    })
+
+
+def summarize_first_cut_states(candidates, phases, context):
+    """Group trace-ordered (cut, state identity, uncorrectable count) observations."""
+    cap = context.get("cap")
+    seen_by_identity = {}
+    representatives = []
+    cut_to_state = {}
+    cut_to_representative = {}
+    cut_to_torn_word = {}
+    candidate_counts = {"write": 0, "erase": 0}
+    duplicate_counts = {"write": 0, "erase": 0}
+
+    for phase in phases:
+        phase["candidate_cuts"] = 0
+    for cut, state_id, uncorrectable in candidates:
+        kind = cut["operation"]
+        cut_key = (kind, cut["operation_index"])
+        candidate_counts[kind] += 1
+        if phases:
+            phases[cut["phase_index"]]["candidate_cuts"] += 1
+        cut_to_state[cut_key] = state_id
+        cut_to_torn_word[cut_key] = cut["torn_word"]
+        if state_id not in seen_by_identity:
+            rep = dict(cut, state_identity=state_id, uncorrectable_words=uncorrectable,
+                       duplicate_cuts=[], duplicate_count=0, represented_cuts=[cut], selected=True)
+            seen_by_identity[state_id] = rep
+            representatives.append(rep)
+        else:
+            rep = seen_by_identity[state_id]
+            rep["duplicate_cuts"].append(cut)
+            rep["duplicate_count"] += 1
+            rep["represented_cuts"].append(cut)
+            duplicate_counts[kind] += 1
+        cut_to_representative[cut_key] = (rep["operation"], rep["operation_index"])
 
     selected_reps = select_capped_states_across_phases(
         representatives, phases, cap=cap
@@ -627,16 +632,8 @@ def compute_first_cut_states(
     total_duplicates = duplicate_counts["write"] + duplicate_counts["erase"]
     total_capped = total_distinct - total_selected
 
-    return {
-        "initial_state_identity": initial_state.identity_hex(),
-        "final_state_identity": prefix.identity_hex(),
-        "backend_kind": backend_kind,
-        "torn_word_mode": torn_word_mode,
-        "torn_word_choices": [
-            {"mode": str(m), "weight": int(w)} for m, w in (torn_word_choices or ())
-        ],
-        "torn_word_seed": int(torn_word_seed),
-        "cap": None if cap is None else int(cap),
+    result = dict(context)
+    result.update({
         "candidate_cuts": total_candidates,
         "distinct_states": total_distinct,
         "selected_states": total_selected,
@@ -678,7 +675,8 @@ def compute_first_cut_states(
             )
             for k, v in sorted(cut_to_representative.items())
         },
-    }
+    })
+    return result
 
 
 def format_first_cut_states_for_report(

@@ -1724,6 +1724,15 @@ or a `Changelog: none` line in the PR description or commit message).
   failure count blocks a clean result and marks SARIF execution unsuccessful.
   Confirmed findings remain visible alongside the incomplete evidence.
 
+- `scripts/merge_runtime_sweep_reports.py` judges the merged cuts against
+  the audit expectations in either input order. Previously a passing first
+  slice could hide a brick in a later slice. Merging without the profile also
+  checks `expect.findings_per_mode` using the saved configured modes and
+  names checks it lacks the configuration to apply. Sweep and state-search
+  mergers now compare repeated boots by their judgments and name the
+  decision that differs. Host timings, snapshot paths and register samples
+  that leave the judgment unchanged can differ (`docs/report-formats.md`).
+
 - `boot_registers_match` compares `success_criteria.boot_register_values`
   with the registers of every boot a row recorded (`scripts/invariants.py`,
   `scripts/rejudge_report.py`). With `fault_sweep.boot_cycles` above 1 each
