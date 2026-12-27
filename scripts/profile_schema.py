@@ -358,7 +358,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
         path="setup_script",
         title="`setup_script` (mapping form)",
         fields=(
-            _f("path", "string (path)", "required", "always", "Path to the Python setup hook script."),
+            _f("path", "string (path)", "required", "always", "Path to the Python setup hook script; call `record_notice(text)` to include informational text in the audit report."),
             _f("phases", "list<string>", "none", "always", "Phases where the setup script runs."),
             _f("on_recovery", "bool", "`false`", "always", "Whether to re-run the setup script on recovery boots."),
         ),

@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
 
 from report_points import ReportRun
@@ -72,10 +73,21 @@ def profile_run(args, data, profile, root, name=None):
 
 def write_audit_report(args, data, profile, root, runs=None):
     from clause_evidence import clause_evidence
+    from script_notices import notice_lines, read_notices
+    directory = vars(args).get("_notice_dir")
+    if directory:
+        notices = read_notices(directory)
+        if notices["entries"] or notices["omitted_calls"]:
+            data["notices"] = notices
     data = {**data, "clause_evidence": clause_evidence(data, vars(args).get("clause_mapping"))}
     path = Path(args.output)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+    printed = vars(args).setdefault("_printed_notice_lines", set())
+    for line in notice_lines(data.get("notices")):
+        if line not in printed:
+            print(line, file=sys.stderr)
+            printed.add(line)
     if requested(args):
         if runs is None:
             runs = [profile_run(args, data, profile, root)]

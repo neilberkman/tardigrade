@@ -32,6 +32,7 @@ Root keys emitted by `tardigrade audit`, `tardigrade report --rejudge`, `tardigr
 
 | Field | Type | Stability | Required | Allowed values | Description |
 | --- | --- | --- | :---: | --- | --- |
+| `notices` | object | `stable` | no | — | Informational script notices; absent when none were recorded. Does not set has_warnings or change the verdict. |
 | `report_schema_version` | integer | `stable` | no | `1` | Version of the audit report JSON format (independent of profile schema_version). |
 | `schema_version` | integer \\| null | `stable` | no | — | Profile schema version copied from the input profile YAML (profile.schema_version). |
 | `engine` | string \\| null | `stable` | no | — | Execution engine identifier (for example 'renode-test'). |

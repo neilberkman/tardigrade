@@ -1783,3 +1783,157 @@ def test_app_slot_wfi_stall_without_vtor_evaluates_real_image_hash_and_catches_c
     assert slot_forbid == "staging"
     assert sum_forbid["issue_points"] == 1
     assert verdict_forbid.startswith("FAIL")
+
+
+def test_setup_notice_uses_runtime_globals_and_preserves_script_exceptions(tmp_path):
+    import threading
+    import pytest
+    from script_notices import NoticeRecorder, read_notices
+
+    namespace = _load_runtime_functions(
+        'record_notice', '_include_phase_setup', '_publish_setup_hook_context',
+        globals_dict={
+            'NoticeRecorder': NoticeRecorder,
+            '_notice_recorders': {}, '_notice_lock': threading.RLock(),
+            'get_optional_var': lambda name, default: str(tmp_path) if name == 'notice_dir' else default,
+            'monitor': SimpleNamespace(Machine=None), 'bus': None,
+            'setup_once_per_machine': False, '_phase_setup_runs': set(),
+        },
+    )
+    script = tmp_path / 'setup.py'
+    script.write_text("record_notice('input not verified')\n")
+    namespace['_include_phase_setup'](str(script), 'profile')
+    namespace['_include_phase_setup'](str(script), 'update:install')
+    assert read_notices(str(tmp_path))['entries'] == [
+        {'text': 'input not verified', 'calls': 2},
+    ]
+    script.write_text("record_notice('recorded before failure')\nraise RuntimeError('setup failed')\n")
+    with pytest.raises(RuntimeError, match='setup failed'):
+        namespace['_include_phase_setup'](str(script), 'profile')
+    assert 'recorded before failure' in [e['text'] for e in read_notices(str(tmp_path))['entries']]
+    script.write_text("record_notice('')\n")
+    with pytest.raises(ValueError, match='must not be empty'):
+        namespace['_include_phase_setup'](str(script), 'profile')
+
+
+def test_setup_notices_reach_passing_audit_report(tmp_path):
+    import json
+    import os
+    import shutil
+    import subprocess
+    import pytest
+    import yaml
+
+    renode_test = os.environ.get('RENODE_TEST') or shutil.which('renode-test')
+    if not renode_test:
+        pytest.skip('requires Renode')
+    setup = tmp_path / 'setup.py'
+    setup.write_text(
+        "import os\n"
+        "record_notice('input not verified')\n"
+        "first = setup_args['notice_marker']\n"
+        "if not os.path.exists(first):\n"
+        "    record_notice('first boot only')\n"
+        "    with open(first, 'w') as stream:\n"
+        "        stream.write('recorded')\n"
+    )
+    data = yaml.safe_load((ROOT / 'examples/phase2_mram_parity/profile_followup.yaml').read_text())
+    data['setup_script'] = {'path': str(setup), 'on_recovery': True}
+    data['setup_args'] = {'notice_marker': str(tmp_path / 'first-boot')}
+    profile = tmp_path / 'profile.yaml'
+    profile.write_text(yaml.safe_dump(data))
+    for workers, suffix in [(1, '.py'), (2, '.py'), (1, '.resc')]:
+        if suffix == '.resc':
+            monitor_setup = setup.with_suffix('.resc')
+            monitor_source = setup.read_text().replace("setup_args['notice_marker']", repr(str(tmp_path / 'first-boot')))
+            monitor_setup.write_text('python \"\"\"\n' + monitor_source + '\"\"\"\n')
+            data['setup_script']['path'] = str(monitor_setup)
+            profile.write_text(yaml.safe_dump(data))
+        (tmp_path / 'first-boot').unlink(missing_ok=True)
+        output = tmp_path / 'audit-{}{}.json'.format(workers, suffix)
+        completed = subprocess.run([
+            sys.executable, str(ROOT / 'scripts/audit_bootloader.py'),
+            '--profile', str(profile), '--repo-root', str(ROOT),
+            '--renode-test', renode_test, '--output', str(output),
+            '--workers', str(workers),
+        ], cwd=ROOT, capture_output=True, text=True, timeout=900)
+        output.with_suffix('.stdout.log').write_text(completed.stdout)
+        output.with_suffix('.stderr.log').write_text(completed.stderr)
+        assert completed.returncode == 0, completed.stderr
+        report = json.loads(output.read_text())
+        assert report['summary']['verdict_status'] == 'pass'
+        assert not report['summary']['has_warnings']
+        entries = report['notices']['entries']
+        assert [entry['text'] for entry in entries] == ['first boot only', 'input not verified']
+        assert entries[0]['calls'] == 1
+        assert entries[1]['calls'] > 1
+        assert report['notices']['omitted_calls'] == 0
+        assert completed.stderr.count('NOTICE: "first boot only"') == 1
+        assert completed.stderr.count('NOTICE: "input not verified"') == 1
+
+    profiles = []
+    for label in ['first', 'second']:
+        data['name'] = 'setup_notices_' + label
+        data['setup_script']['path'] = str(setup)
+        data['setup_args']['notice_marker'] = str(tmp_path / ('first-boot-' + label))
+        path = tmp_path / (label + '.yaml')
+        path.write_text(yaml.safe_dump(data))
+        profiles.extend(['--profile', str(path)])
+    output_dir = tmp_path / 'multi-profile'
+    completed = subprocess.run([
+        sys.executable, str(ROOT / 'scripts/audit_bootloader.py'), *profiles,
+        '--repo-root', str(ROOT), '--renode-test', renode_test,
+        '--output-dir', str(output_dir), '--workers', '1',
+    ], cwd=ROOT, capture_output=True, text=True, timeout=900)
+    (tmp_path / 'multi-profile.stderr.log').write_text(completed.stderr)
+    (tmp_path / 'multi-profile.stdout.log').write_text(completed.stdout)
+    assert completed.returncode == 0, completed.stderr
+    reports = [json.loads(path.read_text()) for path in sorted(output_dir.glob('*.json'))]
+    assert len(reports) == 2
+    for report in reports:
+        assert report['summary']['verdict_status'] == 'pass'
+        assert not report['summary']['has_warnings']
+        assert [entry['text'] for entry in report['notices']['entries']] == [
+            'first boot only', 'input not verified',
+        ]
+        assert report['notices']['entries'][0]['calls'] == 1
+    assert completed.stderr.count('NOTICE: "first boot only"') == 2
+    assert completed.stderr.count('NOTICE: "input not verified"') == 2
+
+
+def test_warm_calibration_cache_preserves_calibration_only_notice(tmp_path):
+    import json
+    import os
+    import shutil
+    import subprocess
+    import pytest
+    import yaml
+
+    renode_test = os.environ.get('RENODE_TEST') or shutil.which('renode-test')
+    if not renode_test:
+        pytest.skip('requires Renode')
+    setup = tmp_path / 'setup.py'
+    setup.write_text("if calibration_mode:\n    record_notice('calibration input not verified')\n")
+    data = yaml.safe_load((ROOT / 'examples/phase2_mram_parity/profile_followup.yaml').read_text())
+    data['setup_script'] = {'path': str(setup)}
+    profile = tmp_path / 'profile.yaml'
+    profile.write_text(yaml.safe_dump(data))
+    reports = []
+    for label in ['cold', 'warm']:
+        output = tmp_path / (label + '.json')
+        completed = subprocess.run([
+            sys.executable, str(ROOT / 'scripts/audit_bootloader.py'), '--profile', str(profile),
+            '--repo-root', str(ROOT), '--renode-test', renode_test, '--workers', '1',
+            '--reuse-calibration', str(tmp_path / 'cache'), '--output', str(output),
+        ], cwd=ROOT, capture_output=True, text=True, timeout=900)
+        (tmp_path / (label + '.stderr.log')).write_text(completed.stderr)
+        assert completed.returncode == 0, completed.stderr
+        report = json.loads(output.read_text())
+        assert report['summary']['verdict_status'] == 'pass'
+        assert [entry['text'] for entry in report['notices']['entries']] == ['calibration input not verified']
+        assert completed.stderr.count('NOTICE: "calibration input not verified"') == 1
+        reports.append(report)
+    assert reports[0]['calibration']['performed'] is True
+    assert reports[1]['calibration']['performed'] is False
+    assert reports[1]['calibration']['source'] == 'cache'
+    assert reports[0]['notices'] == reports[1]['notices']

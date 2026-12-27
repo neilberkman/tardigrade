@@ -2647,6 +2647,58 @@ sibling profile fields). Tardigrade automatically adds the script directory,
 `REPRO_BUNDLE_DIR`, and `repo_root` to `sys.path` and traces transitive local
 Python helpers during standalone reproducer export.
 
+**Setup-script notices.** Python setup scripts can call the runtime global
+`record_notice(text)` without an import:
+
+```python
+record_notice("input not verified")
+```
+
+The call records informational text for the audit host. It works on calibration,
+control, fault, follow-up, recovery, update-sequence and component boots, including
+state evaluation when setup runs, trace replay and state search. Workers share
+an audit transport directory; shard mergers deduplicate the resulting report
+entries. State-search checkpoints preserve notices for resumed runs. A reused
+calibration cache carries its recorded calibration notices and call counts into
+the current audit even though it executes no replacement setup boot.
+
+Each retained distinct text appears once on audit stderr as `NOTICE: "text"`
+and in the top-level `notices` report field, independent of verdict. JSON
+escaping keeps a multiline text on one output line. Texts are compared exactly,
+without trimming or case folding, and ordered by Unicode code point. Notices
+change no boot outcome, verdict, exit status or `summary.has_warnings` value.
+That flag describes timeouts and audit-check warnings, rather than script
+commentary. Rejudging preserves the recorded notices.
+
+Text must be nonblank and at most 512 Unicode characters. Nontext values raise
+`TypeError`; blank or oversized text raises `ValueError` in the script. An
+exception in a native `.py` setup propagates out of execution and keeps the
+existing boot/session failure handling. A `.resc` setup keeps Renode's monitor
+include behavior: the monitor reports Python errors, and an include that returns
+without throwing does not itself change the boot outcome. The report and printed
+output retain the first 64 distinct texts in Unicode order across all producers. Each entry
+records its number of recording calls; `notices.omitted_calls` counts calls
+whose text is outside that set, including repeated omitted texts. This count
+is intentionally a count of calls, not an estimate of distinct omitted texts.
+A limit summary is printed when calls are omitted.
+
+The call is available in both native `.py` setup globals and the shared monitor
+Python environment used by `.resc` scripts. Callbacks created by setup scripts
+can retain it and use the same transport. Python boot-cycle hooks, state probes
+and standalone stimulus modules receive their own explicit environments and do
+not receive this binding directly; a script that obtains it from the shared
+monitor environment can use it fully during the audit. The audit-runtime binding
+requires an audit transport and raises if it is unavailable. Exported standalone
+reproducers define the same `record_notice(text)` API and validation, and print
+each distinct text once as `NOTICE: "text"` in their own output. They have no
+audit report in which to list notices. The 64-entry audit report cap does not
+limit reproducer output.
+A custom Robot suite must forward the internal `NOTICE_DIR` variable to the
+monitor's `notice_dir` variable, as the bundled suite does; otherwise a call
+raises rather than losing its text. A transport write failure also raises.
+`NOTICE_DIR` is owned by the harness and is refused as a boundary campaign's
+`setup_environment`; it cannot transport the candidate parameter.
+
 Scripts can use `stimulus.cancel_pending(boot_index=None, reason="...", intentional=False, owner=None)` to cancel only
 undelivered frames while retaining earlier events, boot observations, and
 `once()` keys. Both `stimulus.queue_frame(..., owner=None)` and
@@ -6781,7 +6833,11 @@ calibration Robot variables are included. The runner identity includes its
 available version and binary hashes, or the Docker image digest or locally
 resolved image ID. A mutable image tag must resolve to an image ID.
 
-Cache files use JSON schema version 7 with a 256 MiB input limit, bounded
+Version 8 requires the recorded calibration notice aggregate, including when it
+is empty. Earlier versions are refused with a regenerate message; their missing
+notice history is not treated as an empty set.
+
+Cache files use JSON schema version 8 with a 256 MiB input limit, bounded
 counters, per-artifact digests, and agreement checks between CSV and binary
 traces. Exact MRAM program traces and writeback barrier diagnostics are also
 validated. A missing unpinned cache or an explicitly trusted unsigned cache
@@ -7486,7 +7542,7 @@ Renode emulation clock settings.
 
 | Key | Type | Default | Condition | Description |
 | --- | --- | --- | --- | --- |
-| `path` | string (path) | required | always | Path to the Python setup hook script. |
+| `path` | string (path) | required | always | Path to the Python setup hook script; call `record_notice(text)` to include informational text in the audit report. |
 | `phases` | list<string> | none | always | Phases where the setup script runs. |
 | `on_recovery` | bool | `false` | always | Whether to re-run the setup script on recovery boots. |
 

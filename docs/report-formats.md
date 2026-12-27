@@ -32,6 +32,43 @@ By default, `tardigrade audit` (and `scripts/audit_bootloader.py`) prints `Verdi
 
 See [Exit status](installed-command.md#exit-status) for the full table covering every subcommand and `./demo`.
 
+## Script notices
+
+An audit that records script notices adds one top-level `notices` object:
+
+```json
+{
+  "notices": {
+    "entries": [{"text": "input not verified", "calls": 1}],
+    "omitted_calls": 0
+  }
+}
+```
+
+The field is absent when no notice was recorded. `entries` contains at most 64
+texts, each at most 512 Unicode characters, sorted by Unicode code point and
+deduplicated by exact text across boots, phases, components and workers.
+`calls` counts recordings of the retained text. `omitted_calls` counts recording
+calls whose text falls outside the retained set, including repeat recordings of
+an omitted text. Merging sums these call counts and applies the same bound;
+merging the same source twice counts its calls twice but lists each text once.
+The retained set and counts are independent of source order and merge grouping.
+Counts are additive source contributions, not identities of individual calls.
+Overlapping histories can count a call twice: shards can share cached calibration
+history, and a resumed audit can import both its checkpoint aggregate and the
+same cached calibration. A fresh warm-cache audit imports its calibration
+aggregate once, without also recording a replacement calibration.
+Audit stderr prints each retained text once with a `NOTICE:` prefix and JSON
+string escaping, followed by an omitted-call count when nonzero.
+
+Notices are informational. They do not change outcomes, verdicts, exit status or
+`summary.has_warnings`, which describes timeouts and warnings from audit checks.
+State-search checkpoints and their diagnostic partial reports carry the same
+bounded aggregate. Checkpoints preserve it for resumption; runtime-slice and
+state-search shard mergers carry it to their output, and `report --rejudge`
+keeps it unchanged. Initial-state matrix reports merge their children's notices.
+See [setup-script notices](writing-profiles.md) for the script API and validation.
+
 ## Rejudging a saved report
 
 To re-evaluate saved report rows against an updated profile without booting

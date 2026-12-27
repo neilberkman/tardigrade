@@ -519,3 +519,10 @@ expect:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_boundary_candidate_cannot_overwrite_notice_transport():
+    import pytest
+
+    with pytest.raises(BoundaryCampaignError, match='setup_environment cannot use NOTICE_DIR.*notice transport'):
+        _campaign(setup_environment='NOTICE_DIR')

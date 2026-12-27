@@ -581,3 +581,69 @@ def test_initial_state_matrix_asserts_expected_points_despite_no_assert_verdict(
     monkeypatch.setattr(audit.subprocess, "run", child)
     monkeypatch.setattr(audit, "git_metadata", lambda _root: {})
     assert audit._run_initial_state_matrix(args, profile) == audit.EXIT_ASSERTION_FAILURE
+
+
+def test_audit_report_collects_notices_without_changing_verdict_or_warnings(tmp_path, capsys):
+    from script_notices import NoticeRecorder
+
+    recorder = NoticeRecorder(str(tmp_path))
+    recorder.record('input not verified')
+    recorder.record('input not verified')
+    from tests.test_report_rejudge import _base_profile_dict, _build_saved_audit_report
+    import yaml
+    profile_path = tmp_path / 'profile.yaml'
+    profile_path.write_text(yaml.safe_dump(_base_profile_dict()))
+    data = _build_saved_audit_report(profile_path)
+    verdict, summary = data['verdict'], copy.deepcopy(data['summary'])
+    args = argparse.Namespace(output=tmp_path / 'report.out', _notice_dir=str(tmp_path),
+                              junit=None, sarif=None, html=None)
+    write_audit_report(args, data, None, ROOT)
+    write_audit_report(args, data, None, ROOT)
+    actual = json.loads(args.output.read_text())
+    assert actual['notices']['entries'] == [{'text': 'input not verified', 'calls': 2}]
+    assert actual['verdict'] == verdict
+    assert actual['summary'] == summary
+    assert capsys.readouterr().err.splitlines() == ['NOTICE: "input not verified"']
+
+
+def test_initial_state_matrix_collects_notice_entries_from_child_reports(tmp_path, monkeypatch, capsys):
+    import audit_bootloader as audit
+    import yaml
+    from types import SimpleNamespace
+    from profile_loader import load_profile
+    from script_notices import NoticeRecorder
+    from tests.test_report_rejudge import _base_profile_dict, _build_saved_audit_report
+
+    profile_data = _base_profile_dict()
+    profile_data['initial_states'] = [{'name': 'first'}, {'name': 'second'}]
+    profile_path = tmp_path / 'profile.yaml'
+    profile_path.write_text(yaml.safe_dump(profile_data))
+    profile = load_profile(profile_path, repo_root=ROOT)
+    reports = []
+    for text in ['zeta', 'alpha']:
+        report = _build_saved_audit_report(profile_path)
+        recorder = NoticeRecorder(str(tmp_path))
+        recorder.record(text)
+        recorder.record('shared')
+        report['notices'] = recorder.summary
+        reports.append(report)
+    output = tmp_path / 'matrix.out'
+    arguments = ['audit', '--profile', str(profile_path), '--repo-root', str(ROOT),
+                 '--output', str(output)]
+    monkeypatch.setattr(sys, 'argv', arguments)
+    args = audit.parse_args()
+    def child(command, **kwargs):
+        if command[0] == 'git':
+            return SimpleNamespace(returncode=1, stdout='', stderr='')
+        destination = Path(command[command.index('--output') + 1])
+        destination.write_text(json.dumps(reports.pop(0)))
+        return SimpleNamespace(returncode=0, stdout='', stderr='')
+    monkeypatch.setattr(audit.subprocess, 'run', child)
+    assert audit._run_initial_state_matrix(args, profile) == 0
+    result = json.loads(output.read_text())
+    assert result['notices']['entries'] == [
+        {'text': 'alpha', 'calls': 1}, {'text': 'shared', 'calls': 2}, {'text': 'zeta', 'calls': 1},
+    ]
+    assert capsys.readouterr().err.splitlines() == [
+        'NOTICE: "alpha"', 'NOTICE: "shared"', 'NOTICE: "zeta"',
+    ]

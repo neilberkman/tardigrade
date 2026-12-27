@@ -37,6 +37,7 @@ ${IMAGE_RECOVERY_LOAD_ADDR}    ${SLOT_RECOVERY_BASE}
 ${PRE_BOOT_STATE_BIN}          ${EMPTY}
 ${UPDATE_SEQUENCE_FILE}        ${EMPTY}
 ${SETUP_SCRIPT}                ${EMPTY}
+${NOTICE_DIR}                  ${EMPTY}
 ${SETUP_PHASES}                ${EMPTY}
 ${SETUP_ON_RECOVERY}           true
 ${PROFILE_REPO_ROOT}           ${EMPTY}
@@ -354,6 +355,7 @@ Run Runtime Fault Point
     Execute Command    $pre_boot_state_bin="${PRE_BOOT_STATE_BIN}"
     Run Keyword If    '${UPDATE_SEQUENCE_FILE}' != ''    Execute Command    $update_sequence_file="${UPDATE_SEQUENCE_FILE}"
     Execute Command    $setup_script="${SETUP_SCRIPT}"
+    Execute Command    $notice_dir="${NOTICE_DIR}"
     Execute Command    $setup_phases="${SETUP_PHASES}"
     Execute Command    $setup_on_recovery="${SETUP_ON_RECOVERY}"
     Execute Command    $profile_repo_root="${PROFILE_REPO_ROOT}"

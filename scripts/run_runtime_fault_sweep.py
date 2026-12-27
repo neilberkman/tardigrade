@@ -9,6 +9,7 @@ import os
 import struct
 import sys
 import time as _time
+import threading
 _SCRIPT_IMPORT_STARTED_EPOCH_S = _time.time()
 from collections import deque
 
@@ -17,6 +18,8 @@ from Antmicro.Renode.Peripherals.CPU import RegisterValue
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__)) if '__file__' in globals() else os.path.join(os.getcwd(), 'scripts')
 if _SCRIPT_DIR and _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
+
+from script_notices import NoticeRecorder, merge_notices, read_notices
 
 from thumb_instructions import build_instruction_skip_patch_plan
 from read_fault_translation import (
@@ -5152,6 +5155,27 @@ setup_script = str(monitor.GetVariable('setup_script')).strip()
 if setup_script:
     enable_machine_snapshots = False
 _phase_setup_runs = set()
+
+
+_notice_directory = get_optional_var('notice_dir', '').strip()
+_notice_recorders = {}
+_notice_lock = threading.RLock()
+
+
+def record_notice(text):
+    """Record informational text in the current audit without changing its verdict."""
+    directory = globals().get('_notice_directory') or get_optional_var('notice_dir', '').strip()
+    with _notice_lock:
+        recorder = _notice_recorders.get(directory)
+        if recorder is None:
+            recorder = NoticeRecorder(directory)
+            _notice_recorders[directory] = recorder
+        recorder.record(text)
+
+
+_monitor_notice_globals = globals().get('_tardigrade_monitor_globals')
+if isinstance(_monitor_notice_globals, dict):
+    _monitor_notice_globals['record_notice'] = record_notice
 
 
 def _publish_setup_hook_context():
@@ -35970,6 +35994,11 @@ def run_recovery_state_search():
         # Carry the cost of the previous write so that a resumed search
         # starts with a fitting watchdog allowance and save interval.
         checkpoint['checkpoint_write_s'] = cadence.write_s
+        _notice_dir = get_optional_var('notice_dir', '').strip()
+        if _notice_dir:
+            _notices = read_notices(_notice_dir)
+            if _notices['entries'] or _notices['omitted_calls']:
+                checkpoint['notices'] = _notices
         if incremental_writer is not None:
             incremental_writer.write_delta(checkpoint)
         else:
@@ -35980,7 +36009,8 @@ def run_recovery_state_search():
             # The row count ties this file to the checkpoint it describes.
             name = os.path.relpath(checkpoint_path, os.path.dirname(partial_path) or '.')
             _write_state_search_json(partial_path, partial_report(
-                explorer.summary, name, booted, elapsed_s, explorer.budget.longest_s
+                explorer.summary, name, booted, elapsed_s, explorer.budget.longest_s,
+                notices=checkpoint.get('notices'),
             ))
         cadence.saved(started, clock(), booted if recurring else None)
 
@@ -39403,6 +39433,7 @@ def _reset_machine_for_calibration_phase():
 def _execute_main_dispatch():
     global progress_stall_timeout_s
     if calibration_mode:
+        _notice_recorders.pop(globals().get('_notice_directory'), None)
         _begin_fault_point()
         if evaluation_mode == 'state':
             result = {
@@ -40141,6 +40172,8 @@ def _execute_main_dispatch():
         result = annotate_boot_span_result(result)
         result['calibration_boot_outcome'] = result.get('final_boot_outcome') or result.get('boot_outcome')
         result['image_loads'] = image_load_provenance()
+        _cal_notices = _notice_recorders.get(globals().get('_notice_directory'))
+        result['notices'] = merge_notices(_cal_notices.summary if _cal_notices is not None else None)
         with open(result_file, 'w') as f:
             f.write(_json_dump_text(result))
         log('calibration done: total_writes={}'.format(result.get('total_writes', '?')))

@@ -292,6 +292,7 @@ def _build_reconfigure_payload(
         "PRE_BOOT_STATE_BIN",
         "UPDATE_SEQUENCE_FILE",
         "SETUP_SCRIPT",
+        "NOTICE_DIR",
         "PROFILE_REPO_ROOT",
         "BOOT_CYCLE_HOOK",
         "STATE_PROBE",

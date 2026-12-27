@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from renode_runner import CalibrationResult, validate_barrier_audit
+from script_notices import merge_notices
 from trace_utils import (
     is_supported_write_trace_width,
     parse_exact_program_trace_csv,
@@ -38,7 +39,7 @@ from writeback_reconstruction import (
 )
 
 
-CACHE_VERSION = 7
+CACHE_VERSION = 8
 MAX_CACHE_BYTES = 256 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
 MAX_COUNTER = 100_000_000
@@ -64,6 +65,7 @@ CACHE_FIELDS = {
     "total_i2c_transactions",
     "total_otp_blows",
     "barrier_audit",
+    "notices",
     "trace_file_b64",
     "trace_file_sha256",
     "trace_call_context_file_b64",
@@ -418,6 +420,12 @@ def _validate_call_context_artifact(
 def _validate_cache_payload(payload: Any) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("calibration cache must contain a JSON object")
+    if type(payload.get("version")) is not int or payload.get("version") != CACHE_VERSION:
+        raise ValueError(
+            "unsupported calibration cache version {}; regenerate the cache".format(
+                payload.get("version")
+            )
+        )
     required_fields = CACHE_FIELDS - OPTIONAL_CACHE_FIELDS
     if not required_fields.issubset(payload) or not set(payload).issubset(
         CACHE_FIELDS
@@ -432,12 +440,6 @@ def _validate_cache_payload(payload: Any) -> Dict[str, Any]:
         )
     for field in OPTIONAL_CACHE_FIELDS:
         payload.setdefault(field, None)
-    if type(payload["version"]) is not int or payload["version"] != CACHE_VERSION:
-        raise ValueError(
-            "unsupported calibration cache version {}; regenerate the cache".format(
-                payload["version"]
-            )
-        )
     if (
         not isinstance(payload["cache_key"], str)
         or not payload["cache_key"]
@@ -513,6 +515,9 @@ def _validate_cache_payload(payload: Any) -> Dict[str, Any]:
         raise ValueError("has_peak_rss must be a boolean or null")
     payload["has_peak_rss"] = peak_rss_bytes is not None
     validate_barrier_audit(payload["barrier_audit"])
+    if payload["notices"] is None:
+        raise ValueError("calibration cache notices must be a recorded aggregate")
+    payload["notices"] = merge_notices(payload["notices"])
 
     trace_csv = _decode_artifact(payload, "trace_file_b64")
     trace_context = _decode_artifact(payload, "trace_call_context_file_b64")
@@ -922,6 +927,7 @@ def save_calibration(
         "total_i2c_transactions": cal.total_i2c_transactions,
         "total_otp_blows": cal.total_otp_blows,
         "barrier_audit": validate_barrier_audit(cal.barrier_audit),
+        "notices": merge_notices(cal.notices),
         "trace_file_b64": trace_b64,
         "trace_file_sha256": trace_sha256,
         "trace_call_context_file_b64": trace_context_b64,
@@ -1137,4 +1143,5 @@ def load_calibration(
         total_i2c_transactions=payload.get("total_i2c_transactions", 0),
         total_otp_blows=payload.get("total_otp_blows", 0),
         barrier_audit=validate_barrier_audit(payload.get("barrier_audit")),
+        notices=payload["notices"],
     )

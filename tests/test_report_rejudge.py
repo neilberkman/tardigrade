@@ -1397,3 +1397,26 @@ def test_geometry_preflight_failure_report_names_its_cause(run_stubbed_audit):
         }
     ]
     assert "runtime_sweep_results" not in saved
+
+
+def test_rejudge_cli_keeps_recorded_notices_and_valid_report_field(tmp_path):
+    from script_notices import NoticeRecorder
+    from report_schema import build_audit_report_schema
+    from fastjsonschema import compile as compile_schema
+
+    profile_path = tmp_path / 'profile.yaml'
+    profile_path.write_text(yaml.safe_dump(_base_profile_dict()))
+    original = _build_saved_audit_report(profile_path)
+    recorder = NoticeRecorder(str(tmp_path))
+    recorder.record('input not verified')
+    original['notices'] = recorder.summary
+    source = tmp_path / 'original.json'
+    source.write_text(json.dumps(original))
+    output = tmp_path / 'rejudged.json'
+    rc = cli.main(['report', '--rejudge', '--profile', str(profile_path),
+                   '--repo-root', str(ROOT), str(source), '--output', str(output)])
+    assert rc == 0
+    rejudged = json.loads(output.read_text())
+    assert rejudged['notices'] == original['notices']
+    schema = build_audit_report_schema()['properties']['notices']
+    compile_schema(schema)(rejudged['notices'])

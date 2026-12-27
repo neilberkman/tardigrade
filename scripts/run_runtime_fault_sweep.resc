@@ -47,6 +47,7 @@ $max_writes_cap?=100000
 $pre_boot_state_bin?=""
 $update_sequence_file?=""
 $setup_script?=""
+$notice_dir?=""
 $setup_phases?=""
 $setup_on_recovery?="true"
 $profile_repo_root?=""
@@ -264,6 +265,7 @@ while True:
     _sweep_globals = dict(_tg_base_globals)
     _sweep_globals['__file__'] = _sweep_py
     _sweep_globals['__name__'] = '__main__'
+    _sweep_globals['_tardigrade_monitor_globals'] = globals()
     _sweep_globals['observed_image_loads'] = _tg_observed_image_loads
     try:
         _sweep_globals['bus'] = monitor.Machine.SystemBus

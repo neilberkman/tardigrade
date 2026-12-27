@@ -1107,6 +1107,20 @@ def build_audit_report_schema() -> Dict[str, Any]:
             "result_row": _result_row_schema(),
         },
         "properties": {
+            "notices": _prop(
+                "object", "Informational script notices; absent when none were recorded. Does not set has_warnings or change the verdict.",
+                stability="stable", required=["entries", "omitted_calls"], additionalProperties=False,
+                properties={
+                    "entries": _prop("array", "At most 64 distinct texts in Unicode order, independent of producer scheduling.", stability="stable", maxItems=64, items={
+                        "type": "object", "required": ["text", "calls"], "additionalProperties": False,
+                        "properties": {
+                            "text": {"type": "string", "minLength": 1, "maxLength": 512},
+                            "calls": {"type": "integer", "minimum": 1},
+                        },
+                    }),
+                    "omitted_calls": _nonneg_int("Recording calls whose text is outside the retained 64; repeated omitted texts count on every call.", stability="stable"),
+                },
+            ),
             "report_schema_version": _enum_prop(
                 [report_enums.REPORT_SCHEMA_VERSION],
                 "Version of the audit report JSON format (independent of profile schema_version).",

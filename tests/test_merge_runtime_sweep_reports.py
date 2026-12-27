@@ -324,3 +324,38 @@ def test_merge_recomputes_exact_cut_expectation_without_profile_file() -> None:
     assert "matched_allowed_image" in merged["verdict"]
     assert merged["summary"]["runtime_sweep"]["expected_points_error"]
     assert merged["execution"]["not_requested_expected_points"] == []
+
+
+def test_merge_keeps_notices_from_duplicate_rows_and_sorts_producers(tmp_path):
+    from script_notices import NoticeRecorder
+    from tests.test_report_rejudge import _base_profile_dict, _build_saved_audit_report
+    import yaml
+
+    profile_path = tmp_path / 'profile.yaml'
+    profile_path.write_text(yaml.safe_dump(_base_profile_dict()))
+    a, b = NoticeRecorder(str(tmp_path)), NoticeRecorder(str(tmp_path))
+    a.record('zeta')
+    a.record('shared')
+    b.record('alpha')
+    b.record('shared')
+    first = _build_saved_audit_report(profile_path)
+    second = json.loads(json.dumps(first))
+    first['notices'], second['notices'] = a.summary, b.summary
+    merged = merge_runtime_sweep_payloads([first, second])
+    assert merged['notices'] == merge_runtime_sweep_payloads([second, first])['notices']
+    assert merged['notices']['entries'] == [
+        {'text': 'alpha', 'calls': 1}, {'text': 'shared', 'calls': 2},
+        {'text': 'zeta', 'calls': 1},
+    ]
+
+    import subprocess
+    paths = [tmp_path / 'first.json', tmp_path / 'second.json']
+    for path, report in zip(paths, [first, second]):
+        path.write_text(json.dumps(report))
+    output = tmp_path / 'merged.json'
+    completed = subprocess.run([
+        sys.executable, str(Path(__file__).resolve().parents[1] / 'scripts/merge_runtime_sweep_reports.py'),
+        *(str(path) for path in paths), '--output', str(output),
+    ], capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(output.read_text())['notices'] == merged['notices']

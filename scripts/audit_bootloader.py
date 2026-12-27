@@ -3123,6 +3123,8 @@ def _checkpoint_header(path: Optional[Path]) -> Optional[Dict[str, Any]]:
     if saved.get("final"):
         raise ValueError("state search checkpoint is final")
     header = {key: saved[key] for key in ("version", "inputs", "limits", "elapsed_s")}
+    if "notices" in saved:
+        header["notices"] = saved["notices"]
     if "chain_corpus_write" in saved:
         header["chain_corpus_write"] = saved["chain_corpus_write"]
     return header
@@ -3345,6 +3347,9 @@ def _cache_robot_var_material(
         if not separator:
             entry["raw"] = str(raw)
             material.append(entry)
+            continue
+        if key in ("NOTICE_DIR", "MULTI_MOUNT_NOTICES"):
+            # Notice transport locations do not change the emulated input.
             continue
         if key in PERIPHERAL_COMPILE_ROBOT_VARS:
             # Peripheral compilation lists and per-work-dir cache directories
@@ -4974,6 +4979,7 @@ def _main_single(
     repo_root = Path(args.repo_root) if args.repo_root else REPO_ROOT
     strict_root = repo_root if args.repo_root else None
     temp_ctx: Optional[tempfile.TemporaryDirectory[str]] = None
+    notice_ctx = None
     point_budget_env_was_set = "OTA_RENODE_POINT_TIMEOUT_S" in os.environ
     previous_point_budget_env = os.environ.get("OTA_RENODE_POINT_TIMEOUT_S")
     control_budget_env_was_set = "OTA_RENODE_CONTROL_TIMEOUT_S" in os.environ
@@ -5123,7 +5129,24 @@ def _main_single(
             or any(a.startswith("--progress-stall-timeout") for a in sys.argv)
             or getattr(args, "_progress_stall_env_explicit", False)
         )
+        from script_notices import merge_notices
+        notice_parent = (
+            Path(shared_session_holder["work_dir"]).resolve()
+            if shared_session_holder is not None and shared_session_holder.get("work_dir")
+            else None
+        )
+        if notice_parent is None:
+            notice_ctx = tempfile.TemporaryDirectory(prefix="tardigrade_notices_")
+        else:
+            notice_ctx = tempfile.TemporaryDirectory(prefix="tardigrade_notices_", dir=notice_parent)
+        args._notice_dir = str(Path(notice_ctx.name).resolve())
+        if previous is not None and previous.get("notices") is not None:
+            seed = merge_notices(previous["notices"])
+            Path(notice_ctx.name, "resumed.json").write_text(json.dumps(seed), encoding="utf-8")
         extra_robot_vars = parse_robot_vars(args.robot_var)
+        extra_robot_vars.append("NOTICE_DIR:" + args._notice_dir)
+        if notice_parent is not None:
+            extra_robot_vars.append("MULTI_MOUNT_NOTICES:" + str(notice_parent))
         robot_vars = _common_robot_vars(
             profile,
             repo_root,
@@ -5982,6 +6005,11 @@ def _main_single(
                         ),
                         file=sys.stderr,
                     )
+
+        if calibration_source_override == "cache" and cal is not None:
+            Path(args._notice_dir, "cached-calibration.json").write_text(
+                json.dumps(merge_notices(cal.notices)), encoding="utf-8"
+            )
 
         # Apply safety cap.
         reported_writes = (
@@ -7733,6 +7761,15 @@ def _main_single(
                 os.unlink(generated_overrides_name)
             except FileNotFoundError:
                 pass
+        if notice_ctx is not None:
+            try:
+                notice_ctx.cleanup()
+            except OSError as exc:
+                print("WARNING: could not remove temporary notice directory {}: {}".format(
+                    notice_ctx.name, exc
+                ), file=sys.stderr)
+            vars(args).pop("_notice_dir", None)
+        vars(args).pop("_printed_notice_lines", None)
         if temp_ctx is not None:
             try:
                 temp_ctx.cleanup()
@@ -7923,6 +7960,7 @@ def _run_initial_state_matrix(
     """Run and aggregate every declared initial state through the real CLI."""
     repo_root = Path(args.repo_root).resolve() if args.repo_root else REPO_ROOT
     entries: List[Dict[str, Any]] = []
+    notice_sources = []
     runs = []
     with tempfile.TemporaryDirectory(prefix="tardigrade_initial_states_") as td:
         temp_root = Path(td)
@@ -7962,6 +8000,7 @@ def _run_initial_state_matrix(
             else:
                 parse_error = "child report was not created"
 
+            notice_sources.append(child_payload.get("notices"))
             if requested(args):
                 state_profile = profile.resolve_initial_state(state)
                 name = f"{profile.name}/{state.name}"
@@ -8009,6 +8048,7 @@ def _run_initial_state_matrix(
                                         follow_payload = loaded_follow
                                 except (OSError, ValueError):
                                     pass
+                            notice_sources.append(follow_payload.get("notices"))
                             if requested(args):
                                 evidence = follow_payload or {"verdict": "INCONCLUSIVE", "error": "missing follow-up report"}
                                 runs.append(profile_run(args, evidence, state_profile, repo_root, name + "/follow_up"))
@@ -8127,6 +8167,8 @@ def _run_initial_state_matrix(
         getattr(profile, "ownership_plan", None)
     )
     verdict = qualify_ownership_verdict(verdict, ownership_plan)
+    from script_notices import merge_notices
+    notices = merge_notices(*notice_sources)
     for entry in entries:
         entry.pop("_child_payload", None)
 
@@ -8173,6 +8215,8 @@ def _run_initial_state_matrix(
         "emulation": _report_emulation_provenance(profile),
         **_report_provenance(profile, repo_root),
     }
+    if notices["entries"] or notices["omitted_calls"]:
+        payload["notices"] = notices
     attach_security_aggregate(payload)
     write_audit_report(args, payload, profile, repo_root, runs)
     _emit_audit_output(
