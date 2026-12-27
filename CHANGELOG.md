@@ -1682,6 +1682,12 @@ or a `Changelog: none` line in the PR description or commit message).
   together with their results. An evaluated point of either type no longer
   fails `fault_sweep.require_evaluated_points_per_kind` for a missing `other`
   point (`scripts/point_counts.py`).
+
+- The self-test, security aggregate, GitHub Action and SARIF now check the
+  same flat and nested campaign integrity counters. A nonzero or invalid
+  failure count blocks a clean result and marks SARIF execution unsuccessful.
+  Confirmed findings remain visible alongside the incomplete evidence.
+
 - `boot_registers_match` compares `success_criteria.boot_register_values`
   with the registers of every boot a row recorded (`scripts/invariants.py`,
   `scripts/rejudge_report.py`). With `fault_sweep.boot_cycles` above 1 each

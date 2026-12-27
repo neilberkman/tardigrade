@@ -10,6 +10,7 @@ from itertools import chain
 
 from fault_types import operation_kind_for_row
 from flash_wear import run_wear_evidence
+from report_integrity import report_integrity_reasons
 from report_points import reproduction
 from source_locations import SourceLocations
 from trigger_discovery import selected_trigger_record
@@ -59,41 +60,8 @@ def _sarif_execution_diagnostics(run, observed_points):
             f"campaign missing {missing_total} result(s)",
         )
 
-    summary = run.data.get("summary") or {}
-    if isinstance(summary, dict):
-        sections = [
-            (name, section)
-            for name in (
-                "runtime_sweep",
-                "multi_fault_runtime_sweep",
-                "terminal_error_campaign",
-                "combined",
-                "partial_staging",
-            )
-            if isinstance(section := summary.get(name), dict)
-        ]
-        if not sections:
-            sections = [("summary", summary)]
-        for section_name, section in sections:
-            for key in (
-                "infrastructure_error_points",
-                "control_infrastructure_error_points",
-                "runner_error_points",
-                "protocol_error_points",
-                "infrastructure_error",
-            ):
-                count = int(section.get(key, 0) or 0)
-                if count > 0:
-                    _append_unique(
-                        execution_errors,
-                        f"{section_name} recorded {count} {key.replace('_', ' ')}",
-                    )
-            missing_points = int(section.get("missing_result_points", 0) or 0)
-            if missing_points > 0:
-                _append_unique(
-                    execution_errors,
-                    f"{section_name} missing {missing_points} result point(s)",
-                )
+    for reason in report_integrity_reasons(run.data):
+        _append_unique(execution_errors, reason)
 
     verdict = str(run.data.get("verdict", "") or "").strip()
     if verdict.startswith("ERROR"):

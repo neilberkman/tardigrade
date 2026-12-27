@@ -71,6 +71,7 @@ from read_fault_translation import (
     read_fault_warning,
 )
 from recovery_coverage import summarize_recovery_coverage
+from report_integrity import RUNTIME_INTEGRITY_COUNTERS
 from report_points import annotate_point_ids, point_label
 from verdicts import (
     expectation_requires_findings,
@@ -4383,27 +4384,6 @@ class _VerdictState:
             self.replace("INCONCLUSIVE", reason, cause)
 
 
-# ``campaign_integrity`` counts that are zero in a campaign whose every
-# requested result came back usable.
-RUNTIME_INTEGRITY_COUNT_FIELDS = (
-    "incomplete",
-    "missing_results",
-    "extra_results",
-    "protocol_errors",
-    "runner_errors",
-    "malformed_results",
-    "malformed_controls",
-    "infrastructure_errors",
-    "control_infrastructure_errors",
-    "timeouts",
-    "control_timeouts",
-    "skipped_results",
-    "control_skipped",
-    "not_injected",
-    "faulted_controls",
-)
-
-
 def _required_object(parent: Mapping[str, Any], key: str, path: str) -> Mapping[str, Any]:
     value = parent.get(key)
     if not isinstance(value, dict):
@@ -4463,17 +4443,13 @@ def require_clean_bounded_state_search_evidence(runtime: Any) -> None:
     for field in ("control_points", "expected_control_points"):
         if _required_int(integrity, field, "campaign_integrity") != 1:
             raise ValueError("campaign_integrity.{} must equal one".format(field))
-    for field in RUNTIME_INTEGRITY_COUNT_FIELDS + ("intentionally_skipped",):
-        _require_zero(integrity, field, "campaign_integrity")
-
-    for field in (
-        "infrastructure_error_points", "timeout_points", "protocol_error_points",
-        "runner_error_points", "malformed_result_points", "malformed_control_points",
-        "missing_result_points", "extra_result_points", "incomplete_fault_points",
-        "skipped_fault_points", "control_infrastructure_error_points",
-        "control_timeout_points", "control_skipped_points", "faulted_control_points",
-        "intentionally_skipped_fault_points", "discarded_no_fault_fired",
-    ):
+    for flat, nested, required in RUNTIME_INTEGRITY_COUNTERS:
+        if nested and (required or nested in integrity):
+            _require_zero(integrity, nested, "campaign_integrity")
+        if flat and (required or flat in runtime):
+            _require_zero(runtime, flat, "runtime_sweep")
+    _require_zero(integrity, "intentionally_skipped", "campaign_integrity")
+    for field in ("intentionally_skipped_fault_points", "discarded_no_fault_fired"):
         _require_zero(runtime, field, "runtime_sweep")
 
     search = _required_object(runtime, "recovery_state_search", "runtime_sweep")

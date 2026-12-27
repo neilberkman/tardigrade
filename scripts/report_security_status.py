@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, Mapping, MutableMapping, Sequence, Set, Tuple
 
+from report_integrity import report_integrity_reasons
 from verdicts import (
     EXPECTATION_MODES,
     expectation_mode,
@@ -157,29 +158,6 @@ def _runtime_incomplete_reasons(
     runtime: Mapping[str, Any], source: str
 ) -> List[str]:
     reasons: List[str] = []
-    if runtime.get("campaign_complete") is False:
-        reasons.append("{} campaign is incomplete".format(source))
-    integrity = runtime.get("campaign_integrity")
-    if integrity is not None:
-        integrity = _mapping(integrity, "{} campaign_integrity".format(source))
-        if integrity.get("complete") is False:
-            reasons.append("{} campaign integrity is incomplete".format(source))
-    for key in (
-        "infrastructure_error_points",
-        "timeout_points",
-        "missing_result_points",
-        "extra_result_points",
-        "malformed_result_points",
-        "control_infrastructure_error_points",
-        "control_timeout_points",
-        "control_skipped_points",
-        "malformed_control_points",
-        "faulted_control_points",
-        "skipped_fault_points",
-        "terminal_error_unresolved_points",
-    ):
-        if key in runtime and _nonnegative_int(runtime, key, context=source) > 0:
-            reasons.append("{} reports {}".format(source, key))
     if "candidate_findings" in runtime and _nonnegative_int(runtime, "candidate_findings", context=source) > 0:
         reasons.append(
             "{} has {} unconfirmed candidate finding(s)".format(
@@ -205,6 +183,17 @@ def _runtime_incomplete_reasons(
                     )
                 )
     return reasons
+
+
+def _unreliable_points(section: Mapping[str, Any], fields: Sequence[str], issues: int) -> int:
+    """Bound overlap with untrustworthy results when no exact count was saved."""
+    total = 0
+    for key in fields:
+        count = section.get(key, 0)
+        if type(count) is not int or count < 0:
+            return issues
+        total += count
+    return min(total, issues)
 
 
 def _collect_runtime(
@@ -243,13 +232,8 @@ def _collect_runtime(
             if key in failure_outcomes
         )
     else:
-        unreliable_issue_points = min(
-            issues,
-            sum(
-                _nonnegative_int(runtime, key, context=source)
-                for key in ("infrastructure_error_points", "timeout_points")
-                if key in runtime
-            ),
+        unreliable_issue_points = _unreliable_points(
+            runtime, ("infrastructure_error_points", "timeout_points"), issues
         )
     fault_issues = max(0, issues - min(issues, unreliable_issue_points))
 
@@ -260,16 +244,16 @@ def _collect_runtime(
         reported_control_issues = _nonnegative_int(
             control, "issue_count", context="{} control".format(source)
         )
-        unreliable_control = any(
-            _nonnegative_int(runtime, key, context=source) > 0
-            for key in (
+        unreliable_control = _unreliable_points(
+            runtime,
+            (
                 "control_infrastructure_error_points",
                 "control_timeout_points",
                 "control_skipped_points",
                 "malformed_control_points",
                 "faulted_control_points",
-            )
-            if key in runtime
+            ),
+            reported_control_issues,
         )
         if not unreliable_control:
             # A control summary describes one observed control point even if
@@ -454,31 +438,10 @@ def _collect_summary(
         partial_issues = _nonnegative_int(
             partial, "issue_count", context=partial_context
         )
-        unreliable_partial = sum(
-            _nonnegative_int(partial, key, context=partial_context)
-            for key in ("infrastructure_error", "timeout", "complete_image_failed")
-            if key in partial
+        unreliable_partial = _unreliable_points(
+            partial, ("infrastructure_error", "timeout", "complete_image_failed"), partial_issues
         )
-        _record_findings(
-            state,
-            partial_context,
-            max(0, partial_issues - min(partial_issues, unreliable_partial)),
-        )
-        if partial.get("campaign_complete") is False:
-            _record_inconclusive(state, "{}.partial_staging campaign is incomplete".format(prefix))
-        for key in (
-            "infrastructure_error",
-            "timeout",
-            "complete_image_failed",
-            "missing_result_points",
-            "extra_result_points",
-        ):
-            if key in partial and _nonnegative_int(
-                partial, key, context="{}.partial_staging".format(prefix)
-            ) > 0:
-                _record_inconclusive(
-                    state, "{}.partial_staging reports {}".format(prefix, key)
-                )
+        _record_findings(state, partial_context, partial_issues - unreliable_partial)
 
     state_fuzz = summary.get("state_fuzz")
     if state_fuzz is not None:
@@ -1211,7 +1174,7 @@ def build_security_aggregate(report_value: Any) -> Dict[str, Any]:
         "brick_rates": [],
         "finding_sources": {},
         "security_bypass_sources": {},
-        "inconclusive_reasons": [],
+        "inconclusive_reasons": report_integrity_reasons(report),
     }
     _validate_multi_component_point_evidence(report)
     _collect_summary(state, report.get("summary"), prefix="summary")
