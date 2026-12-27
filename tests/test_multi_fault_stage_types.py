@@ -72,7 +72,9 @@ def _runtime_nodes():
     tree = ast.parse((SCRIPTS / "run_runtime_fault_sweep.py").read_text(encoding="utf-8"))
     nodes = []
     for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name in _RUNTIME_NAMES:
+        if isinstance(node, ast.ImportFrom) and node.module == "fault_types":
+            nodes.append(node)
+        elif isinstance(node, ast.FunctionDef) and node.name in _RUNTIME_NAMES:
             nodes.append(node)
         elif isinstance(node, ast.Assign) and any(
             isinstance(t, ast.Name) and t.id in _RUNTIME_NAMES for t in node.targets

@@ -1669,6 +1669,11 @@ or a `Changelog: none` line in the PR description or commit message).
   write all fail with the same diagnostic across readers. Replay requires
   erase timing, and cache reuse refuses decreasing erase write counts.
 
+- Recovery boot roles now resolve fault names and wire codes from the same
+  table as the host (`scripts/fault_types.py`). A name-only cut such as
+  `otp_stuck_bit` retains its own code, and an unknown name raises an error.
+  Parameterized codes keep their suffix in `preceding_cut.fault_code`.
+  The HTML grid uses the same fault names for its point labels.
 - JUnit, SARIF, HTML and audit evidence use the runtime's operation labels.
   Nested erase codes and names such as `m:e` and `phase2_interrupted_erase`
   resolve to `erase` when the row omits `operation_kind`. Unknown operations

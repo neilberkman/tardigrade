@@ -22,7 +22,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 from audit_report import categorize_failure, summarize_runtime_sweep  # noqa: E402
 from fault_plan import CalibrationInputs, build_fault_plan  # noqa: E402
-from fault_types import operation_kind_for_fault_type  # noqa: E402
+from fault_types import FAULT_TYPE_NAME_TO_CODE, operation_kind_for_fault_type  # noqa: E402
 from profile_loader import ProfileError, load_profile  # noqa: E402
 from render_results_html import render_fault_evidence_panel, render_fault_grid  # noqa: E402
 from report_junit import junit_report  # noqa: E402
@@ -67,6 +67,13 @@ def test_runtime_result_uses_the_host_operation_kind(copy_guard_boot) -> None:
             row = point("exec", code, "staging")
             kind = "control" if code == "control" else expected or "other"
             assert row["operation_kind"] == row["signals"]["operation_kind"] == kind, code
+
+
+def test_html_grid_names_registered_faults(copy_guard_boot) -> None:
+    _, _, point = copy_guard_boot
+    for name, code in FAULT_TYPE_NAME_TO_CODE.items():
+        row = point("exec", code, "staging")
+        assert f"type={name} " in render_fault_grid([row]), code
 
 
 def test_report_formats_resolve_operations_and_preserve_evidence(tmp_path: Path) -> None:

@@ -153,6 +153,10 @@ specifies a kind, the report uses the fault code or name. For example,
 If the report cannot identify a `program` or `erase` operation, it uses
 `other`.
 
+The HTML grid shows the fault name for each wire code next to the point
+ID. For example, it displays `otp_stuck_bit` for `os` and
+`hook_command_drop` for `h:0:k`.
+
 ## JUnit XML
 
 Each profile run has a suite. Each returned runtime record has a case, including its campaign's clean control. The case class includes the canonical point kind. Explicit pairs, ordered chains and searched states include their cut indices and fault types. For a runtime sweep, the suite's test count is `point_counts.totals.run`. A suite property carries the entire canonical accounting block, including requested, missing and reused counts. Reused paths reference an already evaluated state. Only that state's execution produces a case.

@@ -35,7 +35,9 @@ def _load_sweep_defs(names: set[str], namespace: dict) -> None:
     tree = ast.parse(source, filename=str(SWEEP_PATH))
     selected = []
     for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name in names:
+        if isinstance(node, ast.ImportFrom) and node.module == "fault_types":
+            selected.append(node)
+        elif isinstance(node, ast.FunctionDef) and node.name in names:
             selected.append(node)
         elif isinstance(node, ast.Assign):
             for target in node.targets:
@@ -263,7 +265,8 @@ def test_setup_script_runs_on_recovery_with_boot_role_after_snapshot_and_marks_r
     }
     _load_sweep_defs(
         {
-            "_FAULT_NAME_TO_CODE",
+            "_FAULT_CODE_TO_NAME",
+            "_base_fault_type_code",
             "_set_monitor_hook_var",
             "_build_boot_role_cut",
             "_copy_boot_role",
@@ -652,7 +655,7 @@ def test_computed_source_and_live_recovery_boots_share_identical_hook_sequence_a
         }
         _load_sweep_defs(
             {
-                "_FAULT_NAME_TO_CODE",
+                "_FAULT_CODE_TO_NAME",
                 "_base_fault_type_code",
                 "_reset_trial_boot_history",
                 "_sync_boot_reset_kinds_from_domain",
@@ -929,7 +932,6 @@ def test_build_boot_role_cut_resolves_fault_type_from_fault_code() -> None:
     _load_sweep_defs(
         {
             "_FAULT_CODE_TO_NAME",
-            "_FAULT_NAME_TO_CODE",
             "_base_fault_type_code",
             "_build_boot_role_cut",
         },
@@ -1399,7 +1401,6 @@ def test_live_and_replay_recovery_boot_role_cut_parity(
         _load_sweep_defs(
             {
                 "_FAULT_CODE_TO_NAME",
-                "_FAULT_NAME_TO_CODE",
                 "_base_fault_type_code",
                 "_decode_exact_program_bytes",
                 "_program_bytes_hex",

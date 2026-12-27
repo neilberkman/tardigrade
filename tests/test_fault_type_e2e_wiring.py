@@ -48,38 +48,13 @@ from profile_loader import (  # noqa: E402
     OTP_FAULT_TYPE_CODES,
 )
 
-# audit_bootloader.py now imports directly from fault_types.py —
-# no separate copies to sync.
+from test_recovery_boot_path_parity import _load_sweep_defs  # noqa: E402
 
 # ---------------------------------------------------------------------------
-# Read the runtime .resc file as text for dispatch-table verification.
-# We parse the Python-in-IronPython source with regex rather than executing
-# it -- these are structural checks, not behavioral ones.
+# Load only the runtime tables and cut builders, without starting Renode.
 # ---------------------------------------------------------------------------
 RESC_PATH = ROOT / "scripts" / "run_runtime_fault_sweep.py"
 _resc_text = RESC_PATH.read_text(encoding="utf-8")
-
-
-def _extract_resc_dict(varname: str) -> dict:
-    """Extract a dict literal assigned to *varname* in the .resc source."""
-    # Match: varname = { ... }  (possibly multi-line)
-    pattern = re.compile(
-        r"^" + re.escape(varname) + r"\s*=\s*\{([^}]+)\}",
-        re.MULTILINE,
-    )
-    m = pattern.search(_resc_text)
-    if not m:
-        return {}
-    body = m.group(1)
-    result = {}
-    # Find all 'key': value pairs (handles both single-line and multi-line dicts).
-    for kv in re.finditer(r"'([^']+)'\s*:\s*([^,}]+)", body):
-        key = kv.group(1)
-        val = kv.group(2).strip().strip("'\"")
-        # Skip comments embedded after values.
-        val = val.split("#")[0].strip().strip("'\"")
-        result[key] = val
-    return result
 
 
 def _extract_resc_frozenset(varname: str) -> set:
@@ -95,10 +70,19 @@ def _extract_resc_frozenset(varname: str) -> set:
     return {s.strip().strip("'\"") for s in body.split(",") if s.strip().strip("'\"").strip()}
 
 
-# Parsed runtime tables.
-RESC_FAULT_CODE_TO_NAME = _extract_resc_dict("_FAULT_CODE_TO_NAME")
-RESC_WRITE_FAULT_MODE = _extract_resc_dict("_WRITE_FAULT_MODE")
-RESC_I2C_WIRE_TO_TYPE = _extract_resc_dict("_I2C_WIRE_CODE_TO_FAULT_TYPE")
+_runtime = {}
+_load_sweep_defs(
+    {
+        "_FAULT_CODE_TO_NAME", "_FAULT_NAME_TO_CODE", "_WRITE_FAULT_MODE",
+        "_I2C_WIRE_CODE_TO_FAULT_TYPE", "_OTP_WIRE_CODES",
+        "_multi_fault_stage_state", "_build_boot_role_cut", "_base_fault_type_code",
+        "_debug_cut_role_record",
+    },
+    _runtime,
+)
+RESC_FAULT_CODE_TO_NAME = _runtime["_FAULT_CODE_TO_NAME"]
+RESC_WRITE_FAULT_MODE = _runtime["_WRITE_FAULT_MODE"]
+RESC_I2C_WIRE_TO_TYPE = _runtime["_I2C_WIRE_CODE_TO_FAULT_TYPE"]
 RESC_EXECUTE_ONLY = _extract_resc_frozenset("_EXECUTE_ONLY_FAULT_TYPES")
 RESC_TRACE_REPLAY_SUPPORTED = _extract_resc_frozenset("_TRACE_REPLAY_SUPPORTED_FAULT_TYPES")
 
@@ -281,7 +265,42 @@ class TestRuntimeDispatchCoverage(unittest.TestCase):
         """Composite fault families must resolve to override keys, not subtypes."""
         self.assertEqual(RESC_FAULT_CODE_TO_NAME.get("m"), "metadata_fault")
         self.assertEqual(RESC_FAULT_CODE_TO_NAME.get("p2"), "phase2_fault")
+        self.assertEqual(RESC_FAULT_CODE_TO_NAME.get("pc"), "phase2_fault")
         self.assertEqual(RESC_FAULT_CODE_TO_NAME.get("h"), "hook_fault")
+
+    def test_documented_fault_types_round_trip_through_boot_roles(self):
+        docs = (ROOT / "docs" / "writing-profiles.md").read_text(encoding="utf-8")
+        table = docs.split("| Fault type ", 1)[1].split("\n\n", 1)[0]
+        names = re.findall(r"^\|\s*`([a-z0-9_]+)`\s*\|", table, re.MULTILINE)
+        self.assertCountEqual(names, list(FT_NAME_TO_CODE))
+        build_cut = _runtime["_build_boot_role_cut"]
+        for name in names:
+            code = FT_NAME_TO_CODE[name]
+            self.assertEqual(ft_label(code), name)
+            stage = _runtime["_multi_fault_stage_state"](0, 0, code)
+            self.assertEqual(stage["fault_type"], name)
+            del stage["fault_code"]
+            encoded = build_cut(stage)
+            self.assertEqual(encoded["fault_code"], code, name)
+            if name in OTP_FAULT_TYPE_CODES:
+                self.assertEqual(encoded["operation"], "otp")
+            if name in I2C_FAULT_TYPE_CODES:
+                self.assertEqual(encoded["operation"], "i2c")
+            del encoded["fault_type"]
+            self.assertEqual(build_cut(encoded)["fault_type"], name)
+
+    def test_unknown_boot_role_name_raises_even_with_an_operation(self):
+        stage = _runtime["_multi_fault_stage_state"](0, 0, "unregistered")
+        del stage["fault_code"]
+        for operation in (None, "write", "erase"):
+            with self.assertRaises(ValueError):
+                _runtime["_build_boot_role_cut"](dict(stage, operation=operation))
+
+    def test_boot_role_preserves_parameterized_wire_codes_in_fault_type(self):
+        for code in ("b:7", "w:ss:0", "i:0x1000"):
+            record = _runtime["_debug_cut_role_record"](0, 3, code)
+            cut = _runtime["_build_boot_role_cut"](record)
+            self.assertEqual(cut["fault_code"], code)
 
     def test_write_mode_types_have_mode_codes(self):
         """Write-mode fault types (b, s, r, g, x, d, l) must appear in _WRITE_FAULT_MODE."""
