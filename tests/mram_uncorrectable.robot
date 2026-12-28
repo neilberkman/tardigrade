@@ -22,7 +22,7 @@ Read Normalized Bool
     RETURN    ${text}
 
 *** Test Cases ***
-NVMemory Cut Snapshot Excludes Later Units That Reach Post Segment Memory
+NVMemory Cut Snapshot Matches Post Segment Memory And ECC Marks
     Load MRAM Peripherals
     Execute Command    mach create
     Execute Command    machine LoadPlatformDescription @${ROOT}/platforms/cortex_m0_mram.repl
@@ -41,6 +41,28 @@ FaultFlash Cut Snapshot Records The Audited Boundary
     Execute Command    mach create
     Execute Command    machine LoadPlatformDescription @${ROOT}/tests/fixtures/power_cut_capture/flash.repl
     Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/probe.py'); probe_capture('faultFlash', '${CAPTURE_OUTPUT}')"
+    FOR    ${model}    IN    STM32F4FlashController    STM32F4FastFlash    STM32H7FlashController    SPINORFlash    I2CEEPROM
+        Execute Command    include "${ROOT}/peripherals/${model}.cs"
+    END
+    Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/post_cut.py'); probe_other_models('${CAPTURE_OUTPUT}.other.json')"
+
+NVMemory Stops Programs And Erases At Power Cuts And Continues Other Faults
+    Load MRAM Peripherals
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescription @${ROOT}/platforms/cortex_m0_mram.repl
+    Execute Command    machine LoadPlatformDescriptionFromString 'alias: Memory.NVMemory @ sysbus 0x10200000 { size: 0x4000; AliasTarget: mram }; ctl: NVMemoryController @ sysbus 0x40000000 { Nvm: mram; NvmBaseAddress: 0x10100000; NvReadOffset: 0 }'
+    Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/post_cut.py'); probe_mram_paths('${CAPTURE_OUTPUT}.mram-paths.json')"
+
+Intercepted Flash Stops Programs After A Power Cut And Continues Corruption
+    Load MRAM Peripherals
+    Execute Command    include "${ROOT}/peripherals/STM32F4FlashController.cs"
+    Execute Command    include "${ROOT}/peripherals/STM32F4FlashInterceptor.cs"
+    Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/post_cut.py'); probe_other_models('${CAPTURE_OUTPUT}.intercepted.json', 'intercepted')"
+
+H7 Stops Erases After Program And Erase Power Cuts
+    Load MRAM Peripherals
+    Execute Command    include "${ROOT}/peripherals/STM32H7FlashController.cs"
+    Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/post_cut.py'); probe_other_models('${CAPTURE_OUTPUT}.h7-erase.json', 'h7_erase')"
 
 NVMemory Uncorrectable Cut Marks Word Raises Bus Error On CPU Read And Clears On Program Or Erase
     Load MRAM Peripherals
@@ -95,6 +117,7 @@ NVMemory Uncorrectable Cut Marks Word Raises Bus Error On CPU Read And Clears On
     Should Be Equal As Numbers    ${read_word_addr}    0x10100000
 
     # Programming the word clears the mark, and a subsequent CPU read succeeds without faulting.
+    Execute Command    mram FaultEverFired false
     Execute Command    mram FaultAtWordWrite 0x7FFFFFFF
     Execute Command    sysbus WriteQuadWord 0x10100000 0xDEADBEEFCAFEBABE
     ${after_prog_cnt}=    Execute Command    mram UncorrectableWordCount

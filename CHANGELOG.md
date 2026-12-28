@@ -1707,6 +1707,12 @@ or a `Changelog: none` line in the PR description or commit message).
 - The STM32H743 fast platform connects RCC to the NVIC so clearing reset
   flags through RCC_RSR completes without a null reference.
 
+- The `mram` model suppresses guest programs and erases after a program power
+  cut, preserving bytes and ECC marks until the fault state is cleared.
+  Continuing corruption, driver errors and wear rejection permit later
+  programs. STM32F4 intercepted programs and STM32H7 erases also stop after
+  program or erase power cuts.
+
 - Recovery-search chain keys and write sites resolve from function and unwind
   data prepared on the host, including in the Renode runner image. The emulator
   starts no symbol helper. Checkpoint resume includes the prepared input;

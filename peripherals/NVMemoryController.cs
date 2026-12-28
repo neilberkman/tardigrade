@@ -1370,6 +1370,11 @@ namespace Antmicro.Renode.Peripherals.Memory
 
         private void CompleteEraseSpan(long offset, int spanSize, ulong wearPc)
         {
+            if(TrackingStarted && FaultRequiresImmediateStop)
+            {
+                // A power cut suppresses later erases and their wear accounting.
+                return;
+            }
             if(readSetTracker.Enabled)
             {
                 readSetTracker.RecordWrite(offset, spanSize, false);
@@ -1379,12 +1384,6 @@ namespace Antmicro.Renode.Peripherals.Memory
             {
                 EraseSectorRaw(offset, spanSize);
                 if(worn) ApplyWear(offset, spanSize);
-                return;
-            }
-
-            if(eraseFaultFired)
-            {
-                // Power has already been cut during an erase; suppress further erases.
                 return;
             }
 
@@ -1689,9 +1688,9 @@ namespace Antmicro.Renode.Peripherals.Memory
                 return;
             }
 
-            if(eraseFaultFired)
+            if(FaultRequiresImmediateStop)
             {
-                // Power has already been cut during an erase; suppress post-cut writes.
+                // Power has already been cut; suppress post-cut programs.
                 return;
             }
 

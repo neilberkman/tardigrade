@@ -594,6 +594,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void HandleTrackedErase(Bank bank, long sectorOffset, int eraseSize, ulong wearPc)
         {
+            if(FaultRequiresImmediateStop)
+            {
+                return;
+            }
             EnsureShadow();
 
             var pc = CurrentCpuPc();

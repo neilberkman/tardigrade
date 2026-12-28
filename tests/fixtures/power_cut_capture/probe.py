@@ -114,9 +114,13 @@ def probe_capture(kind, output, unit=8):
             if kind != 'faultFlash':
                 assert units[record['cut_unit']]['frozen'] == record['interrupted_post_fault']
             if kind == 'mram':
-                assert record['later_units_changed'], 'legacy MRAM probe must expose later stores'
+                assert bytearray(frozen) == bytearray(post), 'MRAM must suppress post-cut stores'
+                assert record['fault_uncorrectable_words'] == record['post_uncorrectable_words']
             elif kind == 'mramTracker':
                 assert all(u['frozen'] == u['post_segment'] for u in units), 'mapped MRAM must suppress post-cut stores'
+                assert record['fault_uncorrectable_words'] == record['post_uncorrectable_words']
+            else:
+                assert record['later_units_changed'], 'mapped flash probe must expose post-cut stores'
             records.append(record)
             # The next segment starts from the frozen cut state, as a live pair must.
             raw = frozen
