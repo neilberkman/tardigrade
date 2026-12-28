@@ -178,7 +178,7 @@ class TestExternalNvmModelContracts(unittest.TestCase):
             self.assertIn("I2CEEPROM.cs", text, robot_name)
 
         ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertIn("tests/external_nvm_peripherals.robot", ci_text)
+        self.assertIn("for suite in tests/*.robot; do", ci_text)
 
 
 class TestExternalNvmProfileLoaderAndStateSearch(unittest.TestCase):

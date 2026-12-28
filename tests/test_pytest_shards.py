@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 import pytest
@@ -142,6 +144,73 @@ def test_cli_list_covers_every_discovered_test_file_once(capsys) -> None:
     assert sorted(listed) == sorted(discovered)
 
 
+@pytest.mark.parametrize(
+    ("workflow_name", "job_name"),
+    [("ci.yml", "renode-tests"), ("renode-latest-canary.yml", "canary")],
+)
+def test_robot_suite_discovery_includes_added_suites_once(
+    tmp_path: Path, workflow_name: str, job_name: str,
+) -> None:
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows" / workflow_name).read_text(encoding="utf-8")
+    )
+    job = workflow["jobs"][job_name]
+    selection = next(
+        (step for step in job["steps"] if step.get("id") == "suites"), None
+    )
+    assert selection is not None, "Robot suites must be discovered from the directory"
+    assert selection["env"]["ROBOT_SHARD"] == "${{ matrix.shard }}"
+    suite_dir = tmp_path / "tests"
+    suite_dir.mkdir()
+    for suite in (ROOT / "tests").glob("*.robot"):
+        (suite_dir / suite.name).write_bytes(suite.read_bytes())
+    (suite_dir / "future_peripheral.robot").write_bytes(
+        (ROOT / "tests/flash_wear.robot").read_bytes()
+    )
+    audit_entries = {"ota_fault_point.robot", "generic_fault_point.robot", "audit.robot"}
+    expected = sorted(
+        "tests/" + path.name
+        for path in suite_dir.glob("*.robot") if path.name not in audit_entries
+    )
+    ordinary = [
+        path for path in expected
+        if path not in ("tests/export_repro_bundle.robot", "tests/nativeaot_runfor_bug.robot")
+    ]
+    selected = []
+    for entry in job["strategy"]["matrix"]["include"]:
+        shard = entry["shard"]
+        output = tmp_path / (shard + ".out")
+        result = subprocess.run(
+            ["bash", "-c", selection["run"]], cwd=tmp_path,
+            env=dict(os.environ, ROBOT_SHARD=shard, GITHUB_OUTPUT=str(output)),
+            text=True, capture_output=True, check=True,
+        )
+        suites = result.stdout.splitlines()
+        assert output.read_text().strip() == "suites=" + " ".join(suites)
+        if shard.startswith("peripherals-"):
+            assert suites == ordinary[int(shard.rsplit("-", 1)[1])::2]
+            build = next(step for step in job["steps"] if step.get("name") == "Build example firmware")
+            assert entry["build_examples"] is True
+            assert build["if"] == "matrix.build_examples"
+            assert "make -C examples/reset_cause" in build["run"]
+        elif shard == "repro-bundle":
+            assert suites == ["tests/export_repro_bundle.robot"]
+        elif shard == "nativeaot":
+            assert suites == ["tests/nativeaot_runfor_bug.robot"]
+        selected.extend(suites)
+    assert sorted(selected) == expected
+    assert len(selected) == len(set(selected))
+    run = next(step for step in job["steps"] if step.get("env", {}).get("ROBOT_SUITES"))
+    assert run["env"]["ROBOT_SUITES"] == "${{ steps.suites.outputs.suites }}"
+    assert '"${suites[@]}"' in run["run"]
+    probe = next(
+        step for step in job["steps"]
+        if step.get("uses") == "./.github/actions/check-nativeaot-probe"
+    )
+    assert probe["if"] == "matrix.shard == 'nativeaot'"
+    assert probe["with"]["suite"] == "${{ steps.suites.outputs.suites }}"
+
+
 def test_ci_workflow_sharded_jobs_cover_all_suites_with_unique_artifacts() -> None:
     workflow = yaml.safe_load(
         (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -161,21 +230,8 @@ def test_ci_workflow_sharded_jobs_cover_all_suites_with_unique_artifacts() -> No
     renode_entries = renode_job["strategy"]["matrix"]["include"]
     renode_shard_names = [entry["shard"] for entry in renode_entries]
     assert len(renode_shard_names) == len(set(renode_shard_names)) >= 2
-    configured_suites = [
-        suite for entry in renode_entries for suite in entry["suites"].split()
-    ]
-    expected_suites = [
-        "tests/nvm_peripheral.robot",
-        "tests/generic_nvm_controller.robot",
-        "tests/flash_timing.robot",
-        "tests/cmsdk_apb_watchdog.robot",
-        "tests/write_trace_widths.robot",
-        "tests/stm32f1_l4_flash.robot",
-        "tests/external_nvm_peripherals.robot",
-        "tests/export_repro_bundle.robot",
-    ]
-    assert sorted(configured_suites) == sorted(expected_suites)
-    assert len(configured_suites) == len(expected_suites)
+    assert all("suites" not in entry for entry in renode_entries)
+    assert renode_job["timeout-minutes"] == 45
     renode_artifact_steps = [
         step
         for step in renode_job["steps"]
@@ -194,7 +250,6 @@ def test_ci_workflow_sharded_jobs_cover_all_suites_with_unique_artifacts() -> No
         step.get("run", "") for step in e2e_job["steps"] if isinstance(step, dict)
     )
     for required in (
-        "tests/stm32h7_platforms.robot",
         "examples/runtime_self_update/profile.yaml",
         "tests/run_mram_tracker_plain_name.py",
         "tests/run_debug_reset_entry.py",

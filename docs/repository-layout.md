@@ -21,6 +21,32 @@ Where things live in the repository and which workflows run.
 See [MCUboot canary results](zero-day-results.md) for recorded runs of
 `mcuboot-head-zero-day.yml`. The current matrix dispatches eight profiles.
 
+The `renode-tests` job in `ci.yml` discovers `tests/*.robot` on every pull
+request and push to `main`. In filename order, ordinary suites alternate
+between `peripherals-0` and `peripherals-1`. Each peripheral shard builds the
+example firmware, including `examples/reset_cause` for reset and retention
+tests. The reproducer-bundle suite has its own `repro-bundle` shard and audit
+dependencies. Each job has a 45-minute limit; ordinary Robot runs have a
+30-minute limit.
+
+The `nativeaot` shard runs the NVMemory instruction-fetch probe with the
+existing upstream-defect check: the built-in mapped-memory control must pass
+and the dynamically compiled fetch-path case must fail. Missing reports,
+different outcomes and an unexpected success fail the job. Robot records
+both cases and retains their logs.
+
+Three parameterized audit entry points are outside standalone discovery:
+`ota_fault_point.robot` is the default audit suite, `generic_fault_point.robot`
+serves OSS validation, and `audit.robot` is the legacy state-fuzz harness
+selected explicitly with `--robot-suite`. They require audit inputs rather
+than standalone test setup.
+
+The scheduled and dispatched `renode-latest-canary.yml` uses the same discovery
+rule and shards against the latest Renode release. Its reproducer shard also
+audits MCUboot. The runtime self-update job in `ci.yml` runs reset-gated
+campaigns and live emulator pytest cases; the discovered peripheral shards
+cover the STM32H7 platform Robot suite.
+
 OSS validation entries with a managed `source_checkout` can declare
 `prepare_commands` for workspace initialization that must happen before the
 source repository exists. Preparation runs before the managed detached
