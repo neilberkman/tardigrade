@@ -27275,7 +27275,9 @@ def run_phase2_fault(p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type=
     # Snapshot faulted NVM from Phase 1.
     if backend['kind'] == 'mram':
         mram_size = int(backend['data'].Size)
-        saved_flash_p1 = backend['data'].ReadBytes(0, mram_size)
+        saved_flash_p1 = getattr(backend['data'], 'FaultFlashSnapshot', None)
+        if saved_flash_p1 is None:
+            saved_flash_p1 = backend['data'].ReadBytes(0, mram_size)
     else:
         saved_flash_p1 = backend['data'].FaultFlashSnapshot
         if saved_flash_p1 is None:
@@ -27536,7 +27538,12 @@ def run_phase2_fault(p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type=
     p3_status = None
     if p2_injected:
         if backend['kind'] == 'mram':
-            saved_flash_p2 = backend['data'].ReadBytes(0, mram_size)
+            saved_flash_p2 = (
+                getattr(backend['data'], 'FaultFlashSnapshot', None)
+                if p2_fault_type in ('w', 'e', 'a') else None
+            )
+            if saved_flash_p2 is None:
+                saved_flash_p2 = backend['data'].ReadBytes(0, mram_size)
         else:
             saved_flash_p2 = backend['data'].FaultFlashSnapshot
             if saved_flash_p2 is None:

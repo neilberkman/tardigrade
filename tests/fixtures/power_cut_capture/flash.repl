@@ -1,0 +1,16 @@
+cpu: CPU.CortexM @ sysbus
+    cpuType: "cortex-m4"
+    nvic: nvic
+nvic: IRQControllers.NVIC @ sysbus 0xE000E000
+    -> cpu@0
+boot: Memory.MappedMemory @ sysbus 0
+    size: 0x1000
+sram: Memory.MappedMemory @ sysbus 0x20000000
+    size: 0x2000
+nvm: Memory.MappedMemory @ sysbus 0x10100000
+    size: 0x2000
+faultFlash: Miscellaneous.NRF52NVMC @ sysbus 0x4001E000
+    Flash: nvm
+    FlashBaseAddress: 0x10100000
+    FlashSize: 0x2000
+    PageSize: 0x1000

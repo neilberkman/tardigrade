@@ -265,6 +265,12 @@ is resolved to that report's row when exactly one row carries the block, and
 is then replayed and verified like `--point`; `export-repro` resolves it the
 same way.
 
+Live two-cut MRAM audits and replays use the snapshot frozen when each cut
+fires. Guest writes that execute after the cut do not enter the persistent
+state restored for the next boot. The same boundary applies to single cuts,
+state-search points and explicit chains. Flash-controller live pairs use
+that controller's fault snapshot.
+
 ### GDB port
 
 `--port` accepts integers from 0 through 65535. For a native runner,

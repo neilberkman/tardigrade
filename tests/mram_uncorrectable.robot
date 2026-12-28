@@ -3,6 +3,7 @@ Library    String
 
 *** Variables ***
 ${ROOT}    ${CURDIR}/..
+${CAPTURE_OUTPUT}    /tmp/power-cut-capture.json
 
 *** Keywords ***
 Load MRAM Peripherals
@@ -21,6 +22,26 @@ Read Normalized Bool
     RETURN    ${text}
 
 *** Test Cases ***
+NVMemory Cut Snapshot Excludes Later Units That Reach Post Segment Memory
+    Load MRAM Peripherals
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescription @${ROOT}/platforms/cortex_m0_mram.repl
+    Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/probe.py'); probe_capture('mram', '${CAPTURE_OUTPUT}', 4); probe_capture('mram', '${CAPTURE_OUTPUT}', 8); probe_capture('mram', '${CAPTURE_OUTPUT}', 16)"
+
+MappedMRAMTracker Cut Snapshot Matches Post Segment Memory
+    Load MRAM Peripherals
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescription @${ROOT}/platforms/cortex_m0_self_update.repl
+    Execute Command    mramTracker ProgramUnitSize 8
+    Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/probe.py'); probe_capture('mramTracker', '${CAPTURE_OUTPUT}', 4); probe_capture('mramTracker', '${CAPTURE_OUTPUT}', 8); probe_capture('mramTracker', '${CAPTURE_OUTPUT}', 16)"
+
+FaultFlash Cut Snapshot Records The Audited Boundary
+    Load MRAM Peripherals
+    Execute Command    include "${ROOT}/peripherals/NRF52NVMC.cs"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescription @${ROOT}/tests/fixtures/power_cut_capture/flash.repl
+    Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/probe.py'); probe_capture('faultFlash', '${CAPTURE_OUTPUT}')"
+
 NVMemory Uncorrectable Cut Marks Word Raises Bus Error On CPU Read And Clears On Program Or Erase
     Load MRAM Peripherals
     Execute Command    mach create

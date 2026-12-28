@@ -438,6 +438,60 @@ class _Phase2Runtime:
         )
 
 
+@pytest.mark.parametrize("recovery_fault", ["w", "b"])
+def test_live_pair_restores_cut_snapshots_and_keeps_continuing_recovery_writes(recovery_fault):
+    from recovery_state import PersistentState, apply_interrupted_operation, decode_pre_recovery_state
+
+    initial = PersistentState.from_bytes(bytes([0x3C] * 64), base_address=0x10000000)
+    first = apply_interrupted_operation(initial, {
+        "kind": "write", "offset": 8, "width": 8, "write_index": 1, "value": 0xA5A5A5A5A5A5A5A5,
+    }, backend_kind="mram", torn_word_mode="half", erase_fill=0)
+    second = apply_interrupted_operation(first, {
+        "kind": "write", "offset": 16, "width": 8, "write_index": 2, "value": 0xA5A5A5A5A5A5A5A5,
+    }, fault_type="power_loss" if recovery_fault == "w" else "bit_corruption",
+       backend_kind="mram", torn_word_mode="half", erase_fill=0)
+    snapshots = [bytes(state.materialize()["nvm"]) for state in (first, second)]
+    post_segment = bytes([0xA5] * 64)
+
+    class CapturedMram(_FakeMram):
+        def ReadBytes(self, offset, count):
+            # Guest stores that reach the model after its fault callback.
+            return post_segment[offset:offset + count]
+
+    class SnapshotRuntime(_Phase2Runtime):
+        def _run_until_done(self, cpu, *, label, **kwargs):
+            status = super()._run_until_done(cpu, label=label, **kwargs)
+            if "_p1_" in label:
+                self.nvm.FaultFlashSnapshot = snapshots[0]
+            elif "_p2_" in label:
+                self.nvm.FaultFlashSnapshot = snapshots[1]
+                if recovery_fault == "b":
+                    status["reason"] = "vtor_captured"
+            return status
+
+        def _restore_flash_and_boot(self, saved_flash):
+            restored.append(bytes(saved_flash))
+            super()._restore_flash_and_boot(saved_flash)
+
+    restored = []
+    runtime = SnapshotRuntime()
+    runtime.nvm = CapturedMram()
+    runtime.data = runtime.nvm
+    runtime.ns["backend"]["data"] = runtime.nvm
+    runtime.ns["flash_geometry"] = lambda: (0x10000000, 64)
+    runtime.ns["mram_torn_word"] = "half"
+    tree = ast.parse(RUNNER.read_text())
+    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+             and node.name == "_encode_pre_recovery_state"]
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(RUNNER), "exec"), runtime.ns)
+    result = runtime.ns["run_phase2_fault"](0, 1, p2_fault_type=recovery_fault)
+    expected = second if recovery_fault == "w" else PersistentState.from_bytes(
+        post_segment, base_address=0x10000000,
+    )
+    assert restored == [snapshots[0], bytes(expected.materialize()["nvm"])]
+    assert decode_pre_recovery_state(result["_pre_recovery_state"]).identity_hex() == expected.identity_hex()
+
+
 def test_execute_phase2_fault_uses_controller_storage_for_all_segments() -> None:
     runtime = _Phase2Runtime(backend_kind="slow")
 
