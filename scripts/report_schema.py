@@ -1010,6 +1010,7 @@ def _result_row_schema() -> Dict[str, Any]:
             "fault_type": _prop("string", "Canonical wire/planner fault type code (for example w, e, control, rs, p2:..., mf:...).", stability="stable", nullable=True),
             "fault_requested_type": _prop("string", "Requested fault type code before runtime normalization.", stability="diagnostic", nullable=True),
             "fault_observed_type": _prop("string", "Runtime's own observed fault label.", stability="diagnostic", nullable=True),
+            "cascade": _prop("object", "Cascading write/erase cut evidence; stage_bounds records the recovery erase operation, measured count, null cap, and planned_range.", stability="diagnostic", additionalProperties=True),
             "operation_kind": _enum_prop(
                 report_enums.OPERATION_KINDS,
                 "Operation domain of the row (program, erase, control, or other).",

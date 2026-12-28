@@ -1755,6 +1755,12 @@ or a `Changelog: none` line in the PR description or commit message).
   remain authoritative. SPI NOR and I2C EEPROM inspection windows discard
   CPU writes while permitting monitor and runner provisioning.
 
+- Explicit cascading write/erase points measure the recovery erase range
+  before arming the second cut and refuse unreachable indices. Results
+  record the measurement in `cascade.stage_bounds`. Points sharing a first-cut
+  prefix and torn-word outcome reuse its completed, uncapped measurement.
+  Missing frozen cut snapshots retain their infrastructure error.
+
 - Multi-fault plans measure each stage after its cut prefix, bound generated
   indices by the measured range, and refuse unreachable explicit indices.
   Plan diagnostics record measured counts and caps. Controller-backed state

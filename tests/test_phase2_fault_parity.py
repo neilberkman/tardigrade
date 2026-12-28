@@ -73,6 +73,7 @@ def _load_phase2_fault_chain(namespace: dict) -> None:
         "_phase2_chain_skip_result",
         "_phase2_chain_evaluated_result",
         "run_phase2_fault_chain",
+        "run_cascading_fault",
         "_recovery_tracking_start",
     }
     functions = [
@@ -263,6 +264,8 @@ class _Phase2Runtime:
             "disarm_write_fault": lambda: None,
             "disarm_erase_fault": lambda: None,
             "was_fault_injected": lambda: self.last_injected,
+            "was_write_fault_injected": lambda: self.last_injected,
+            "was_erase_fault_injected": lambda: self.last_injected,
             "get_total_writes": lambda: self.nvm.TotalWordWrites,
             "get_total_erases": lambda: self.nvm.TotalPageErases,
             "get_last_write_address": lambda: 0x10000000 + self.current_cut * 8,
@@ -311,6 +314,7 @@ class _Phase2Runtime:
         _load_phase2_fault_chain(self.ns)
 
     def _restore_phase1(self) -> None:
+        self.current_cut = 0
         self.nvm.marks.clear()
         self.nvm.fault_marks.clear()
         self.nvm.reads.clear()
@@ -533,11 +537,12 @@ def test_live_pair_rejects_a_missing_frozen_cut_snapshot(backend_kind, cut, oper
 @pytest.mark.parametrize("cut", [1, 2])
 def test_cascade_rejects_a_missing_frozen_cut_snapshot(cut):
     runtime = _Phase2Runtime(backend_kind="fast", missing_snapshot_cut=cut)
+    runtime.measurement_erases = 2
     result = runtime.ns["run_cascading_fault"](0, 1)
     assert result.get("infrastructure_error") is True
     assert result["error_kind"] == "missing_power_cut_snapshot"
     assert "cascade cut {}".format(cut) in result["error"]
-    assert len(runtime.restored_flash) == cut - 1
+    assert len(runtime.restored_flash) == 2 * (cut - 1)
 
 
 @pytest.mark.parametrize("exact_stop", [False, True])
@@ -649,6 +654,41 @@ def test_execute_phase2_fault_uses_controller_storage_for_all_segments() -> None
     assert result["phase2_fault"]["p1_injected"] is True
     assert result["phase2_fault"]["p2_injected"] is True
     assert result["boot_outcome"] == "success"
+
+
+@pytest.mark.parametrize("measured", [0, 1, 4])
+def test_cascade_refuses_an_erase_index_outside_the_measured_recovery(measured):
+    runtime = _Phase2Runtime(backend_kind="fast")
+    runtime.measurement_erases = measured
+    with pytest.raises(RuntimeError, match="erase index {} is outside measured count {}".format(measured, measured)):
+        runtime.ns["run_cascading_fault"](0, measured)
+    if measured:
+        row = runtime.ns["run_cascading_fault"](0, measured - 1)
+        assert row["fault_injected"] is True
+        assert row["cascade"]["stage_bounds"] == {
+            "operation": "erase", "measured": measured, "cap": None,
+            "planned_range": measured,
+        }
+
+
+def test_cascade_measures_a_shared_first_cut_once():
+    runtime = _Phase2Runtime(backend_kind="fast")
+    runtime.measurement_erases = 2
+    for index in (0, 1):
+        row = runtime.ns["run_cascading_fault"](0, index)
+        assert row["fault_injected"] is True
+    assert runtime.boot_labels.count("secondary_cascade_measurement") == 1
+
+
+def test_cascade_remeasures_a_prefix_when_its_torn_word_outcome_changes():
+    runtime = _Phase2Runtime(backend_kind="fast")
+    runtime.measurement_erases = 2
+    assert runtime.ns["run_cascading_fault"](0, 1)["fault_injected"] is True
+    runtime.ns["mram_torn_word"] = "untouched"
+    runtime.measurement_erases = 1
+    with pytest.raises(RuntimeError, match="erase index 1 is outside measured count 1"):
+        runtime.ns["run_cascading_fault"](0, 1)
+    assert runtime.boot_labels.count("secondary_cascade_measurement") == 2
 
 
 def test_execute_phase2_fault_chain_sequences_every_cut_before_final_boot() -> None:

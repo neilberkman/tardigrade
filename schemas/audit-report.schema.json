@@ -2010,6 +2010,12 @@
           "description": "Runtime's own observed fault label.",
           "x-stability": "diagnostic"
         },
+        "cascade": {
+          "type": "object",
+          "description": "Cascading write/erase cut evidence; stage_bounds records the recovery erase operation, measured count, null cap, and planned_range.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
         "operation_kind": {
           "type": [
             "string",
