@@ -17,7 +17,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from audit_report import summarize_runtime_sweep  # noqa: E402
-from recovery_state import completed_writes_before_cut  # noqa: E402
+from recovery_state import _corrupt_torn_bytes, completed_writes_before_cut  # noqa: E402
 
 
 def _runtime_functions(*names: str, globals_dict=None):
@@ -496,12 +496,9 @@ def _run_mapped_mram_tracker_case(
 ) -> tuple[bytes, list[int]]:
     code = _translate_csharp_case_to_python(cases.get(mode, cases["default"]))
     marked: list[int] = []
-    corrupt_ns = _runtime_functions("_corrupt_mram_torn_bytes")
 
     def _apply_corrupted(buf: bytearray, wi: int, off: int, seed_val: int) -> None:
-        buf[:] = corrupt_ns["_corrupt_mram_torn_bytes"](
-            bytes(buf), wi, off, seed_val
-        )
+        buf[:] = _corrupt_torn_bytes(bytes(buf), wi, off, seed_val)
 
     ns = {
         "ProgramUnitSize": len(intended),
@@ -539,15 +536,14 @@ def _run_nvmemory_case(
         else bytearray(new_word)
     )
     marked: list[int] = []
-    corrupt_ns = _runtime_functions("_corrupt_mram_torn_bytes")
 
     def _program_word(ws: int, merged: bytearray) -> None:
         initial_storage[ws : ws + len(merged)] = merged
 
     def _apply_corrupted_at(ws: int, intended_buf: bytearray, wi: int) -> None:
-        initial_storage[ws : ws + len(intended_buf)] = corrupt_ns[
-            "_corrupt_mram_torn_bytes"
-        ](bytes(intended_buf), wi, ws, seed)
+        initial_storage[ws : ws + len(intended_buf)] = _corrupt_torn_bytes(
+            bytes(intended_buf), wi, ws, seed
+        )
 
     ns = {
         "WordSize": len(new_word),
@@ -590,11 +586,8 @@ def test_mram_torn_word_modes_across_trace_replay_and_csharp_peripherals() -> No
     test_seed = 0x12345678
 
     # 1. Verify trace replay across all seven modes with distinct old and new upper halves.
-    replay_ns = _runtime_functions(
-        "_corrupt_mram_torn_bytes", "_trace_replay_mram_torn_value"
-    )
+    replay_ns = _runtime_functions("_trace_replay_mram_torn_value")
     replay_fn = replay_ns["_trace_replay_mram_torn_value"]
-    corrupt_bytes_fn = replay_ns["_corrupt_mram_torn_bytes"]
     prev_u128 = int.from_bytes(pre_program, "little")
     new_u128 = int.from_bytes(intended, "little")
     expected_half_retain_u128 = int.from_bytes(
@@ -623,7 +616,7 @@ def test_mram_torn_word_modes_across_trace_replay_and_csharp_peripherals() -> No
     )
     assert 3 <= bin(corrupted_u128 ^ new_u128).count("1") <= 5
     assert corrupted_u128 == int.from_bytes(
-        corrupt_bytes_fn(new_u128.to_bytes(16, "little"), 1, 0, test_seed),
+        _corrupt_torn_bytes(new_u128.to_bytes(16, "little"), 1, 0, test_seed),
         "little",
     )
 
@@ -657,7 +650,7 @@ def test_mram_torn_word_modes_across_trace_replay_and_csharp_peripherals() -> No
     nvm_fast_cases = _parse_csharp_switch_cases(nvm_switches[0])
     nvm_word_cases = _parse_csharp_switch_cases(nvm_switches[1])
 
-    expected_corrupted = corrupt_bytes_fn(intended, 1, 0, test_seed)
+    expected_corrupted = _corrupt_torn_bytes(intended, 1, 0, test_seed)
     assert 3 <= sum(bin(a ^ b).count("1") for a, b in zip(intended, expected_corrupted)) <= 5
 
     for erase_fill in (0x00, 0xFF):

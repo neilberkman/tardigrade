@@ -21,6 +21,7 @@ from profile_loader import ProfileError, load_profile  # noqa: E402
 from recovery_state import (  # noqa: E402
     PersistentState,
     apply_interrupted_operation,
+    merge_operation_traces,
 )
 from writeback_reconstruction import (  # noqa: E402
     flash_torn_erase_bytes,
@@ -46,8 +47,6 @@ OUTCOMES = ("fixed", "untouched", "programmed", "partial_bits")
 
 def _runtime_helpers():
     names = {
-        "_trace_replay_next_lcg",
-        "_flash_torn_partial_value",
         "_trace_replay_flash_torn_value",
         "_trace_replay_flash_torn_erase",
         "_mram_torn_word_for_point",
@@ -290,6 +289,49 @@ def test_each_backend_wires_every_erase_outcome(
         assert value != old
         assert value != b"\xff" * len(old)
         assert all((before | after) == after for before, after in zip(old, value))
+
+
+def test_partial_bits_match_fixed_program_and_erase_vectors():
+    # The last two cuts have the same transitions, seed, index and offset.
+    # Only the operation selects a different stream of bits.
+    for kind, previous, target, width, fill, seed, index, offset, expected in [
+        ("write", 0xFF, 0xFB, 1, 0xFF, 77, 9, 3, 0xFB),
+        ("write", 0xFFFFFFFF, 0x13579BDF, 4, 0xFF, 0, 1, 16, 0x5F579FDF),
+        ("erase", 0x1234, 0xFFFF, 2, 0xFF, 0xFFFFFFFF, 1, 16, 0x5A3F),
+        ("erase", 0x8000000000000000, 0, 8, 0, 0, 3, 64, 0),
+        ("write", 0, 0xFFFFFFFF, 4, 0, 0, 1, 16, 0x2AA42280),
+        ("erase", 0, 0xFFFFFFFF, 4, 0xFF, 0, 1, 16, 0xEAB2FBEE),
+    ]:
+        before = previous.to_bytes(width, "little")
+        if kind == "write":
+            operation, = merge_operation_traces(
+                [dict(write_index=index, offset=offset, value=target, width=width)], []
+            )
+            replay = RUNTIME_HELPERS["_trace_replay_flash_torn_value"](
+                previous, target, width, fill, "partial_bits", seed, index, offset
+            ).to_bytes(width, "little")
+            writeback = flash_torn_program_bytes(
+                before, target.to_bytes(width, "little"), fill, "partial_bits", seed, index, offset
+            )
+        else:
+            operation, = merge_operation_traces(
+                [], [dict(erase_index=index, offset=offset, erase_size=width, writes_at_this_point=0)]
+            )
+            replay = RUNTIME_HELPERS["_trace_replay_flash_torn_erase"](
+                before, offset, fill, width, "partial_bits", seed, index
+            )
+            writeback = flash_torn_erase_bytes(
+                before, fill, width, "partial_bits", seed, index, offset
+            )
+        state = apply_interrupted_operation(
+            PersistentState.from_bytes(bytes(offset) + before, name="nvm"),
+            operation, backend_kind="flash", torn_word_mode="partial_bits",
+            erase_fill=fill, corruption_seed=seed, program_unit=width,
+        )
+        pinned = expected.to_bytes(width, "little")
+        assert replay == pinned
+        assert writeback == pinned
+        assert state.read("nvm", offset, width) == pinned
 
 
 @pytest.mark.parametrize("outcome", OUTCOMES)

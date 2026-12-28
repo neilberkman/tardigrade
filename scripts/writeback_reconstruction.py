@@ -8,7 +8,7 @@ unit-testable.
 import csv
 from collections import deque
 
-from recovery_state import completed_writes_before_cut
+from recovery_state import _partial_bit_value, completed_writes_before_cut
 from torn_word import VALID_TORN_WORD_MODES
 
 
@@ -380,43 +380,6 @@ KNOWN_SIMPLE_FAULT_CODES = (
     "i", "op", "os", "od", "oo", "on", "tb", "nv", "in", "it", "ib",
     "ic", "iw",
 )
-
-
-def _next_lcg(seed):
-    return (int(seed) * 1103515245 + 12345) & 0xFFFFFFFF
-
-
-def _partial_bit_value(previous_value, target_value, width, seed,
-                       operation_index, offset, domain):
-    value_mask = (1 << (8 * int(width))) - 1
-    previous_value = int(previous_value) & value_mask
-    target_value = int(target_value) & value_mask
-    changed = [
-        bit for bit in range(int(width) * 8)
-        if ((previous_value ^ target_value) & (1 << bit)) != 0
-    ]
-    if not changed:
-        return previous_value
-    state = int(seed) & 0xFFFFFFFF
-    if state == 0:
-        state = 0x5A3C96A5
-    state ^= ((int(operation_index) & 0xFFFFFFFF) * 2654435761) & 0xFFFFFFFF
-    state ^= ((int(offset) & 0xFFFFFFFF) * 2246822519) & 0xFFFFFFFF
-    state ^= int(domain) & 0xFFFFFFFF
-    state &= 0xFFFFFFFF
-    if state == 0:
-        state = 0x9E3779B9
-    state = _next_lcg(state)
-    selected_count = 1 if len(changed) == 1 else 1 + state % (len(changed) - 1)
-    result = previous_value
-    for index in range(selected_count):
-        state = _next_lcg(state)
-        swap_index = index + state % (len(changed) - index)
-        selected_bit = changed[swap_index]
-        changed[swap_index], changed[index] = changed[index], selected_bit
-        mask = 1 << selected_bit
-        result = (result & ~mask) | (target_value & mask)
-    return result & value_mask
 
 
 def flash_torn_program_bytes(previous, requested, erase_fill, mode, seed,

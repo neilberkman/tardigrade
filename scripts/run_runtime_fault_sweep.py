@@ -29529,33 +29529,6 @@ def _trace_replay_erase_region(image, offset, size, erase_fill):
     image[start:start + size] = bytearray([fill]) * size
 
 
-def _corrupt_mram_torn_bytes(intended_bytes, write_index, offset, seed=0):
-    """Return intended bytes with 3-5 deterministic bits flipped (ECC miscorrection)."""
-    buf = bytearray(intended_bytes)
-    total_bits = len(buf) * 8
-    if total_bits <= 0:
-        return bytes(buf)
-    state = int(seed) & 0xFFFFFFFF
-    if state == 0:
-        state = 0x5A3C96A5
-    state ^= ((int(write_index) & 0xFFFFFFFF) * 2654435761) & 0xFFFFFFFF
-    state ^= ((int(offset) & 0xFFFFFFFF) * 2246822519) & 0xFFFFFFFF
-    state &= 0xFFFFFFFF
-    if state == 0:
-        state = 0x9E3779B9
-    state = (state * 1103515245 + 12345) & 0xFFFFFFFF
-    flip_count = min(total_bits, 3 + (state % 3))
-    flipped = [False] * total_bits
-    for _ in range(flip_count):
-        state = (state * 1103515245 + 12345) & 0xFFFFFFFF
-        bit_pos = state % total_bits
-        while flipped[bit_pos]:
-            bit_pos = (bit_pos + 1) % total_bits
-        flipped[bit_pos] = True
-        buf[bit_pos // 8] ^= (1 << (bit_pos % 8))
-    return bytes(buf)
-
-
 def _trace_replay_mram_torn_value(
     value,
     width,
@@ -29587,16 +29560,9 @@ def _trace_replay_mram_torn_value(
     if normalized_mode == 'programmed':
         return int(value) & mask
     if normalized_mode == 'corrupted':
-        raw = bytearray(width)
-        for byte_index in range(width):
-            raw[byte_index] = (int(value) >> (8 * byte_index)) & 0xFF
-        corrupted_bytes = _corrupt_mram_torn_bytes(
-            raw, write_index, offset, seed=seed
-        )
-        out = 0
-        for byte_index, bval in enumerate(bytearray(corrupted_bytes)):
-            out |= (int(bval) & 0xFF) << (8 * byte_index)
-        return out & mask
+        from recovery_state import _corrupt_torn_bytes, _little_endian_bytes, _little_endian_value
+        raw = _little_endian_bytes(value, width)
+        return _little_endian_value(_corrupt_torn_bytes(raw, write_index, offset, seed))
     if normalized_mode == 'erased':
         erased = 0
         for byte_index in range(width):
@@ -29639,44 +29605,6 @@ def _trace_replay_keep_one_to_zero_transitions(old_word, new_word, keep_mask,
     return old_word & ~actually_flipped & value_mask
 
 
-def _trace_replay_next_lcg(seed):
-    return (int(seed) * 1103515245 + 12345) & 0xFFFFFFFF
-
-
-def _flash_torn_partial_value(previous_value, target_value, width, seed,
-                              operation_index, offset, domain):
-    width = int(width)
-    value_mask = (1 << (8 * width)) - 1
-    previous_value = int(previous_value) & value_mask
-    target_value = int(target_value) & value_mask
-    changed = [
-        bit for bit in range(width * 8)
-        if ((previous_value ^ target_value) & (1 << bit)) != 0
-    ]
-    if not changed:
-        return previous_value
-    state = int(seed) & 0xFFFFFFFF
-    if state == 0:
-        state = 0x5A3C96A5
-    state ^= ((int(operation_index) & 0xFFFFFFFF) * 2654435761) & 0xFFFFFFFF
-    state ^= ((int(offset) & 0xFFFFFFFF) * 2246822519) & 0xFFFFFFFF
-    state ^= int(domain) & 0xFFFFFFFF
-    state &= 0xFFFFFFFF
-    if state == 0:
-        state = 0x9E3779B9
-    state = _trace_replay_next_lcg(state)
-    selected_count = 1 if len(changed) == 1 else 1 + state % (len(changed) - 1)
-    result = previous_value
-    for index in range(selected_count):
-        state = _trace_replay_next_lcg(state)
-        swap_index = index + state % (len(changed) - index)
-        selected_bit = changed[swap_index]
-        changed[swap_index], changed[index] = changed[index], selected_bit
-        mask = 1 << selected_bit
-        result = (result & ~mask) | (target_value & mask)
-    return result & value_mask
-
-
 def _trace_replay_flash_torn_value(previous_value, requested_value, width,
                                    erase_fill, mode, seed, operation_index,
                                    offset):
@@ -29699,7 +29627,8 @@ def _trace_replay_flash_torn_value(previous_value, requested_value, width,
     ) & value_mask
     if normalized == 'programmed':
         return programmed
-    return _flash_torn_partial_value(
+    from recovery_state import _partial_bit_value
+    return _partial_bit_value(
         previous, programmed, width, seed, operation_index, offset, 0x50524F47
     )
 
@@ -29726,6 +29655,7 @@ def _trace_replay_flash_torn_erase(previous_bytes, offset, erase_fill,
         return result
     if normalized != 'partial_bits':
         raise ValueError('unknown flash torn erase mode {!r}'.format(normalized))
+    from recovery_state import _partial_bit_value
     unit = max(1, min(8, int(program_unit)))
     for relative in range(0, len(result), unit):
         width = min(unit, len(result) - relative)
@@ -29734,7 +29664,7 @@ def _trace_replay_flash_torn_erase(previous_bytes, offset, erase_fill,
         for byte_index in range(width):
             previous |= (int(result[relative + byte_index]) & 0xFF) << (8 * byte_index)
             erased |= (int(erase_fill) & 0xFF) << (8 * byte_index)
-        partial = _flash_torn_partial_value(
+        partial = _partial_bit_value(
             previous, erased, width, seed, operation_index,
             int(offset) + relative, 0x45524153
         )
@@ -29755,6 +29685,7 @@ def _trace_replay_build_seed(offset, write_index, total_page_erases, corruption_
 def _trace_replay_apply_write_fault(image, flash_off, value, fault_type, write_index,
                                     total_page_erases, page_size, corruption_seed=0,
                                     width=4):
+    from recovery_state import _next_lcg
     flash_off = int(flash_off)
     width = int(width)
     page_size = max(width, int(page_size))
@@ -29764,7 +29695,7 @@ def _trace_replay_apply_write_fault(image, flash_off, value, fault_type, write_i
 
     if fault_type == 'b':
         seed = _trace_replay_build_seed(flash_off, write_index, total_page_erases, corruption_seed)
-        keep_mask = _trace_replay_next_lcg(seed)
+        keep_mask = _next_lcg(seed)
         corrupted = _trace_replay_keep_one_to_zero_transitions(
             old_word, new_word, keep_mask, value_mask=value_mask
         )
@@ -29788,7 +29719,7 @@ def _trace_replay_apply_write_fault(image, flash_off, value, fault_type, write_i
             if neighbor_off < 0 or neighbor_off > len(image) - width:
                 continue
             neighbor_word = _trace_replay_read_value(image, neighbor_off, width)
-            seed = _trace_replay_next_lcg(seed)
+            seed = _next_lcg(seed)
             disturbed = neighbor_word & (~(seed & disturb_mask) & value_mask)
             _trace_replay_write_value(image, neighbor_off, disturbed, width)
         return new_word
@@ -29800,16 +29731,16 @@ def _trace_replay_apply_write_fault(image, flash_off, value, fault_type, write_i
         error_count = 2 + min(10, int(total_page_erases) // 8)
         seed = _trace_replay_build_seed(flash_off, write_index, total_page_erases, corruption_seed)
         for _ in range(error_count):
-            seed = _trace_replay_next_lcg(seed)
+            seed = _next_lcg(seed)
             idx = seed % words_per_page
             target_off = page_start + idx * width
             if target_off < 0 or target_off > len(image) - width:
                 continue
             word = _trace_replay_read_value(image, target_off, width)
-            seed = _trace_replay_next_lcg(seed)
+            seed = _next_lcg(seed)
             mask = seed & sum(0x01 << (8 * index) for index in range(width))
             if mask == 0:
-                seed = _trace_replay_next_lcg(seed)
+                seed = _next_lcg(seed)
                 mask = 1 << (seed % (8 * width))
             aged = word & (~mask & value_mask)
             _trace_replay_write_value(image, target_off, aged, width)

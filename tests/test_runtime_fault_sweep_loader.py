@@ -1492,7 +1492,6 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
             "_trace_replay_read_value",
             "_trace_replay_write_value",
             "_trace_replay_keep_one_to_zero_transitions",
-            "_trace_replay_next_lcg",
             "_trace_replay_build_seed",
             "_trace_replay_apply_write_fault",
             "_build_trace_replay_write_fault_snapshot",

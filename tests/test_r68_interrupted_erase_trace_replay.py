@@ -446,28 +446,6 @@ def _erase_cut_states(
     return replayed, computed
 
 
-def _nvmemory_corrupted_word(word: bytes, erase_index: int, word_offset: int, seed: int) -> bytes:
-    """NVMemory.ApplyCorruptedTornWord, transcribed from NVMemoryController.cs."""
-    out = bytearray(word)
-    total_bits = len(out) * 8
-    state = seed if seed != 0 else 0x5A3C96A5
-    state ^= (erase_index * 2654435761) & 0xFFFFFFFF
-    state ^= (word_offset * 2246822519) & 0xFFFFFFFF
-    if state == 0:
-        state = 0x9E3779B9
-    state = (state * 1103515245 + 12345) & 0xFFFFFFFF
-    flip_count = min(total_bits, 3 + state % 3)
-    flipped = [False] * total_bits
-    for _ in range(flip_count):
-        state = (state * 1103515245 + 12345) & 0xFFFFFFFF
-        bit = state % total_bits
-        while flipped[bit]:
-            bit = (bit + 1) % total_bits
-        flipped[bit] = True
-        out[bit // 8] ^= 1 << (bit % 8)
-    return bytes(out)
-
-
 def test_erase_cut_on_an_nvmemory_backend_uses_its_word_size() -> None:
     """NVMemory declares WordSize and no ProgramUnitSize; its erase cut works in WordSize units."""
 
@@ -491,14 +469,14 @@ def test_erase_cut_on_an_nvmemory_backend_uses_its_word_size() -> None:
     # "corrupted": the span is filled with EraseFill, then each WordSize unit
     # gets 3 to 5 bit flips seeded by the one-based erase index and the unit
     # offset.
-    expected = bytearray(initial)
-    for unit in range(0, 32, 8):
-        expected[unit : unit + 8] = _nvmemory_corrupted_word(b"\x00" * 8, 1, unit, seed)
+    expected = bytes.fromhex(
+        "c001000002000000 0042010000800000 0000c00100000200 0000004201000000"
+    ) + initial[32:]
     for result in _erase_cut_states(
         NVMemory(), "mram", initial, erase_trace,
         erase_fill=0x00, page_size=32, mram_torn_word="corrupted", seed=seed,
     ):
-        assert result == (bytes(expected), [])
+        assert result == (expected, [])
 
 
 def test_erase_cut_on_cfiflash_leaves_the_sector_as_the_peripheral_does() -> None:
