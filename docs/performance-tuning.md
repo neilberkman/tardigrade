@@ -473,6 +473,12 @@ and the campaign percentiles under
 }
 ```
 
+Each follow-up boot records these rates in its own `boot_time_breakdown`
+under `boot_cycles`. A numeric instruction count in text form counts as a
+number. An invalid count leaves `executed_instructions` and
+`instructions_per_host_s` null. A zero host duration leaves throughput null,
+and a zero emulated duration leaves `host_to_emulated_ratio` null.
+
 How to read those fields:
 
 - **Host-paced (idle-bound) boot:** `host_to_emulated_ratio` is near or above

@@ -1662,6 +1662,10 @@ or a `Changelog: none` line in the PR description or commit message).
   in the audit. This avoids querying every process on a busy host for each
   sample, including during short fault batches.
 
+- Follow-up boots use the same emulation rates for cold and snapshot starts.
+  Numeric instruction counts supplied as text are counted. Invalid counts
+  leave the count and throughput unavailable instead of raising an error.
+
 - Exact MRAM program traces now reject address and offset spans beyond
   32 bits on both the host and runtime. Replay and cache validation require
   contiguous records from index one and aligned power-of-two program units.

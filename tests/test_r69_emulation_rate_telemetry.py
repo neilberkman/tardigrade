@@ -10,6 +10,7 @@ import json
 import math
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -217,6 +218,90 @@ def test_emulation_rate_handles_zero_and_missing_denominators_safely() -> None:
                 "runtime_sweep_results": [{"fault_at": 0, "fault_type": "rs", "boot_time_breakdown": bad_bd}],
             }
         )
+
+
+@pytest.mark.parametrize("snapshot", [False, True], ids=["cold", "snapshot"])
+@pytest.mark.parametrize(
+    ("count", "host_s", "emulated_s"),
+    [("100", 0.5, 1.0), ("bad", 0.5, 1.0), ("100", 0.0, 0.0)],
+)
+def test_followup_cycle_timing(snapshot, count, host_s, emulated_s):
+    from boot_cycle_analysis import analyze_boot_cycles
+    from snapshot_boot_start import SnapshotBootManager
+    from test_post_reset_success_window import (
+        ALLOWED_HASH, _build_integrated_harness, _load_runtime_functions,
+    )
+
+    clock = SimpleNamespace(seconds=0.0, time=lambda: clock.seconds)
+    restores = []
+
+    def step(state, *_):
+        state["instructions"] += 100
+        state["virtual_time"].seconds += 1.0
+        clock.seconds += host_s
+
+    runtime, _, _, cpu = _build_integrated_harness(
+        memory_specs=[], mem_values={}, image_hash_ref={"digest": ALLOWED_HASH}, step_fn=step,
+    )
+    runtime.update(_time=clock, success_terminal_after_reset=False)
+
+    def boot(cpu_ref, **kwargs):
+        status = runtime["run_until_done"](cpu_ref, max_iters=1, **kwargs)
+        # Exercise alternate counter representations on a real stop record.
+        return dict(status, executed_instructions=count, emulated_s=emulated_s)
+
+    def restore(source):
+        restores.append(source)
+        clock.seconds += 0.25
+
+    def probe(context):
+        if context["cycle"]:
+            clock.seconds += 0.125
+
+    manager = SnapshotBootManager(enabled=snapshot)
+    ns = _load_runtime_functions(
+        "run_followup_boot_cycles", "_continue_followup_boot_cycles",
+        "_boot_followup_cycle", "build_cycle_record",
+        extra_namespace={
+            "_time": clock,
+            "boot_cycles": 2,
+            "phase2_wall_timeout_s": 5.0,
+            "phase2_time_slice": "1",
+            "_hash_bypass_active": False,
+            "backend": {
+                "kind": "mram",
+                "data": SimpleNamespace(Size=4, ReadBytes=lambda _, size: bytes(size)),
+            },
+            "monitor": SimpleNamespace(Machine={"sysbus.cpu": cpu}),
+            "bus": runtime["bus"],
+            "as_int": int,
+            "run_boot_cycle_hook": lambda *_: None,
+            "_snapshot_mram_uncorrectable_offsets": list,
+            "_snapshot_mram_uncorrectable_addresses": list,
+            "_pending_followup_snapshot_ctx": {"snapshot_mgr": manager, "outer_cold_verified": True},
+            "_capture_followup_pre_first_read_snapshot": lambda *_: {"ok": True},
+            "_restore_pre_first_read_snapshot_state": lambda *a, **kw: restore("snapshot"),
+            "restore_flash_and_boot": lambda _: restore("cold"),
+            "reset_nvmc_for_recovery": lambda: None,
+            "arm_vtor_watchpoint": lambda: None,
+            "disarm_vtor_watchpoint": lambda: None,
+            "run_until_done": boot,
+            "evaluate_boot_outcome": runtime["evaluate_boot_outcome"],
+            "collect_semantic_state": probe,
+            "analyze_boot_cycles": lambda records: analyze_boot_cycles(records, 2),
+        },
+    )
+    records, _, elapsed_ms = ns["run_followup_boot_cycles"]("success", "exec", {})
+    assert restores == ["snapshot" if snapshot else "cold"]
+    assert "_followup_timing" not in records[1]
+    timing = records[1]["boot_time_breakdown"]
+    assert timing["cycle"] == 1
+    assert timing["machine_load_s"] == 0.25
+    assert timing["boot_wall_s"] == 0.25 + host_s
+    assert timing["measured_wall_s"] == 0.375 + host_s == elapsed_ms / 1000
+    assert timing["harness_and_stimulus_waits_s"] == timing["details"]["evaluate_and_record_s"] == 0.125
+    for key, value in compute_emulation_rate(count, emulated_s, host_s).items():
+        assert timing[key] == value
 
 
 def test_assemble_boot_time_breakdown_uses_stubbed_clocks_and_excludes_cal_phase1() -> None:

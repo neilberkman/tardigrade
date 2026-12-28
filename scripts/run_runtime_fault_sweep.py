@@ -109,7 +109,6 @@ from chain_corpus_command import validate_chain_corpus_symbol_command
 from boot_time_breakdown import (
     add_emulator_start_to_breakdown,
     build_boot_time_breakdown,
-    compute_emulation_rate,
 )
 from read_set_reuse import (
     _serialize_delta,
@@ -9954,6 +9953,8 @@ def _boot_followup_cycle(cycle_index, fault_injected, label, effective_criteria=
 
 
 def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injected, label, effective_criteria=None, cycle_wall_timeout=None):
+    from boot_time_breakdown import compute_emulation_rate
+
     cycle_records = list(cycle_records or ())
     if cycle_wall_timeout is None:
         cycle_wall_timeout = phase2_wall_timeout_s
@@ -10042,6 +10043,63 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
         globals()['_current_boot_reset_kind'] = saved_bt.get('current_reset_kind')
         globals()['_next_reset_kind'] = saved_bt.get('next_reset_kind')
 
+    def _record_followup_timing(record, cycle, started_t, counters0, pre_load_s):
+        ended_t = _time.time()
+        delta = (
+            _diff_fn(counters0, _snap_fn())
+            if (callable(_snap_fn) and callable(_diff_fn))
+            else {}
+        )
+        timing = record.pop('_followup_timing', None) or {}
+        wall = timing.get('wall_time_breakdown') or {}
+        load_s = pre_load_s + float(timing.get('load_extra_s', 0.0))
+        wait_s = max(0.0, float(wall.get('host_clock_wait_s', 0.0)))
+        pre_read_s = float(wall.get('pre_first_persistent_read_s', 0.0))
+        execution_s = float(wall.get('cut_boot_s', 0.0))
+        boot_s = load_s + wait_s + pre_read_s + execution_s
+        outside_s = float(wall.get('outside_run_for_s', 0.0))
+        settle_s = float(wall.get(
+            'non_stim_settle_s',
+            max(
+                0.0,
+                float(wall.get('settle_run_for_s', 0.0))
+                - float(wall.get('stimulus_in_settle_s', 0.0)),
+            ),
+        ))
+        post_eval_s = float(timing.get('post_eval_s', 0.0))
+        probe_s = float(delta.get('state_probe_s', 0.0))
+        hook_s = float(delta.get('boot_cycle_hook_s', 0.0))
+        setup_s = float(delta.get('setup_script_s', 0.0))
+        stimulus_s = float(delta.get('stimulus_wall_s', 0.0))
+        harness_s = hook_s + setup_s + stimulus_s + outside_s + settle_s + post_eval_s
+        host_s = wait_s + pre_read_s + execution_s
+        if not wall:
+            host_s = max(0.0, float(timing.get('elapsed_s') or 0.0))
+        breakdown = {
+            'cycle': int(cycle),
+            'measured_wall_s': round(max(0.0, ended_t - started_t), 6),
+            'boot_wall_s': round(boot_s, 6),
+            'machine_load_s': round(load_s, 6),
+            'host_clock_wait_s': round(wait_s, 6),
+            'pre_first_persistent_read_s': round(pre_read_s, 6),
+            'boot_execution_s': round(execution_s, 6),
+            'state_probe_s': round(probe_s, 6),
+            'harness_and_stimulus_waits_s': round(harness_s, 6),
+            'first_persistent_read': timing.get('first_persistent_read'),
+            'details': {
+                'outside_run_for_s': round(outside_s, 6),
+                'non_stim_settle_s': round(settle_s, 6),
+                'evaluate_and_record_s': round(post_eval_s, 6),
+                'boot_cycle_hook_s': round(hook_s, 6),
+                'setup_script_s': round(setup_s, 6),
+                'stimulus_callbacks_s': round(stimulus_s, 6),
+            },
+        }
+        breakdown.update(compute_emulation_rate(
+            timing.get('executed_instructions'), timing.get('emulated_s'), host_s
+        ))
+        record['boot_time_breakdown'] = breakdown
+
     def _run_one_followup_cycle_body(
         cycle_index_val,
         cur_flash_raw,
@@ -10105,97 +10163,9 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
             )
         finally:
             globals().pop('_pending_followup_initial_boot_entry_hits', None)
-        _cyc_t1 = _time.time()
-        _cyc_total_delta = (
-            _diff_fn(_c_counters0, _snap_fn())
-            if (callable(_snap_fn) and callable(_diff_fn))
-            else {}
+        _record_followup_timing(
+            _rec, cycle_index_val, _cyc_t0, _c_counters0, _cyc_pre_load_s
         )
-        _ft = _rec.pop('_followup_timing', None) or {}
-        _c_wt = _ft.get('wall_time_breakdown') or {}
-        _c_machine_load_s = _cyc_pre_load_s + float(_ft.get('load_extra_s', 0.0))
-        _c_host_clock_wait_s = max(0.0, float(_c_wt.get('host_clock_wait_s', 0.0)))
-        _c_pre_first_read_s = float(_c_wt.get('pre_first_persistent_read_s', 0.0))
-        _c_boot_exec_s = float(_c_wt.get('cut_boot_s', 0.0))
-        _c_boot_wall_s = _c_machine_load_s + _c_host_clock_wait_s + _c_pre_first_read_s + _c_boot_exec_s
-        _c_outside_rf_s = float(_c_wt.get('outside_run_for_s', 0.0))
-        _c_non_stim_settle_s = float(
-            _c_wt.get(
-                'non_stim_settle_s',
-                max(
-                    0.0,
-                    float(_c_wt.get('settle_run_for_s', 0.0))
-                    - float(_c_wt.get('stimulus_in_settle_s', 0.0)),
-                ),
-            )
-        )
-        _c_post_eval_s = float(_ft.get('post_eval_s', 0.0))
-        _c_probe_s = float(_cyc_total_delta.get('state_probe_s', 0.0))
-        _c_hook_s = float(_cyc_total_delta.get('boot_cycle_hook_s', 0.0))
-        _c_setup_s = float(_cyc_total_delta.get('setup_script_s', 0.0))
-        _c_stim_s = float(_cyc_total_delta.get('stimulus_wall_s', 0.0))
-        _c_harness_s = (
-            _c_hook_s
-            + _c_setup_s
-            + _c_stim_s
-            + _c_outside_rf_s
-            + _c_non_stim_settle_s
-            + _c_post_eval_s
-        )
-        _c_measured_s = max(0.0, _cyc_t1 - _cyc_t0)
-        _c_emul_host_s = _c_host_clock_wait_s + _c_pre_first_read_s + _c_boot_exec_s
-        if _c_emul_host_s <= 0.0 and not _c_wt and _ft.get('elapsed_s') is not None:
-            _c_emul_host_s = max(0.0, float(_ft.get('elapsed_s') or 0.0))
-        _c_rate_fn = globals().get('compute_emulation_rate')
-        if callable(_c_rate_fn):
-            _c_rate = _c_rate_fn(
-                _ft.get('executed_instructions'),
-                _ft.get('emulated_s'),
-                _c_emul_host_s,
-            )
-        else:
-            _c_insns = _ft.get('executed_instructions')
-            _c_emul_s = _ft.get('emulated_s')
-            _c_rate = {
-                'executed_instructions': int(_c_insns) if isinstance(_c_insns, int) and not isinstance(_c_insns, bool) and _c_insns >= 0 else None,
-                'emulated_s': round(float(_c_emul_s), 6) if _c_emul_s is not None and not isinstance(_c_emul_s, bool) and float(_c_emul_s) >= 0.0 else None,
-                'emulation_host_s': round(_c_emul_host_s, 6),
-                'instructions_per_host_s': (
-                    round(float(_c_insns) / _c_emul_host_s, 3)
-                    if (_c_insns is not None and not isinstance(_c_insns, bool) and float(_c_insns) >= 0.0 and _c_emul_host_s > 0.0)
-                    else None
-                ),
-                'host_to_emulated_ratio': (
-                    round(_c_emul_host_s / float(_c_emul_s), 6)
-                    if (_c_emul_s is not None and not isinstance(_c_emul_s, bool) and float(_c_emul_s) > 0.0)
-                    else None
-                ),
-            }
-        _rec['boot_time_breakdown'] = {
-            'cycle': int(cycle_index_val),
-            'measured_wall_s': round(_c_measured_s, 6),
-            'boot_wall_s': round(_c_boot_wall_s, 6),
-            'machine_load_s': round(_c_machine_load_s, 6),
-            'host_clock_wait_s': round(_c_host_clock_wait_s, 6),
-            'pre_first_persistent_read_s': round(_c_pre_first_read_s, 6),
-            'boot_execution_s': round(_c_boot_exec_s, 6),
-            'state_probe_s': round(_c_probe_s, 6),
-            'harness_and_stimulus_waits_s': round(_c_harness_s, 6),
-            'executed_instructions': _c_rate['executed_instructions'],
-            'emulated_s': _c_rate['emulated_s'],
-            'emulation_host_s': _c_rate['emulation_host_s'],
-            'instructions_per_host_s': _c_rate['instructions_per_host_s'],
-            'host_to_emulated_ratio': _c_rate['host_to_emulated_ratio'],
-            'first_persistent_read': _ft.get('first_persistent_read'),
-            'details': {
-                'outside_run_for_s': round(_c_outside_rf_s, 6),
-                'non_stim_settle_s': round(_c_non_stim_settle_s, 6),
-                'evaluate_and_record_s': round(_c_post_eval_s, 6),
-                'boot_cycle_hook_s': round(_c_hook_s, 6),
-                'setup_script_s': round(_c_setup_s, 6),
-                'stimulus_callbacks_s': round(_c_stim_s, 6),
-            },
-        }
         return _rec
 
     try:
@@ -10521,97 +10491,9 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
                     effective_criteria=effective_criteria,
                     wall_timeout=cycle_wall_timeout,
                 )
-                _cyc_t1 = _time.time()
-                _cyc_total_delta = (
-                    _diff_fn(_cyc_counters0, _snap_fn())
-                    if (callable(_snap_fn) and callable(_diff_fn))
-                    else {}
+                _record_followup_timing(
+                    cycle_record, cycle_index, _cyc_t0, _cyc_counters0, _cyc_pre_load_s
                 )
-                _ft = cycle_record.pop('_followup_timing', None) or {}
-                _c_wt = _ft.get('wall_time_breakdown') or {}
-                _c_machine_load_s = _cyc_pre_load_s + float(_ft.get('load_extra_s', 0.0))
-                _c_host_clock_wait_s = max(0.0, float(_c_wt.get('host_clock_wait_s', 0.0)))
-                _c_pre_first_read_s = float(_c_wt.get('pre_first_persistent_read_s', 0.0))
-                _c_boot_exec_s = float(_c_wt.get('cut_boot_s', 0.0))
-                _c_boot_wall_s = _c_machine_load_s + _c_host_clock_wait_s + _c_pre_first_read_s + _c_boot_exec_s
-                _c_outside_rf_s = float(_c_wt.get('outside_run_for_s', 0.0))
-                _c_non_stim_settle_s = float(
-                    _c_wt.get(
-                        'non_stim_settle_s',
-                        max(
-                            0.0,
-                            float(_c_wt.get('settle_run_for_s', 0.0))
-                            - float(_c_wt.get('stimulus_in_settle_s', 0.0)),
-                        ),
-                    )
-                )
-                _c_post_eval_s = float(_ft.get('post_eval_s', 0.0))
-                _c_probe_s = float(_cyc_total_delta.get('state_probe_s', 0.0))
-                _c_hook_s = float(_cyc_total_delta.get('boot_cycle_hook_s', 0.0))
-                _c_setup_s = float(_cyc_total_delta.get('setup_script_s', 0.0))
-                _c_stim_s = float(_cyc_total_delta.get('stimulus_wall_s', 0.0))
-                _c_harness_s = (
-                    _c_hook_s
-                    + _c_setup_s
-                    + _c_stim_s
-                    + _c_outside_rf_s
-                    + _c_non_stim_settle_s
-                    + _c_post_eval_s
-                )
-                _c_measured_s = max(0.0, _cyc_t1 - _cyc_t0)
-                _c_emul_host_s = _c_host_clock_wait_s + _c_pre_first_read_s + _c_boot_exec_s
-                if _c_emul_host_s <= 0.0 and not _c_wt and _ft.get('elapsed_s') is not None:
-                    _c_emul_host_s = max(0.0, float(_ft.get('elapsed_s') or 0.0))
-                _c_rate_fn = globals().get('compute_emulation_rate')
-                if callable(_c_rate_fn):
-                    _c_rate = _c_rate_fn(
-                        _ft.get('executed_instructions'),
-                        _ft.get('emulated_s'),
-                        _c_emul_host_s,
-                    )
-                else:
-                    _c_insns = _ft.get('executed_instructions')
-                    _c_emul_s = _ft.get('emulated_s')
-                    _c_rate = {
-                        'executed_instructions': int(_c_insns) if isinstance(_c_insns, int) and not isinstance(_c_insns, bool) and _c_insns >= 0 else None,
-                        'emulated_s': round(float(_c_emul_s), 6) if _c_emul_s is not None and not isinstance(_c_emul_s, bool) and float(_c_emul_s) >= 0.0 else None,
-                        'emulation_host_s': round(_c_emul_host_s, 6),
-                        'instructions_per_host_s': (
-                            round(float(_c_insns) / _c_emul_host_s, 3)
-                            if (_c_insns is not None and not isinstance(_c_insns, bool) and float(_c_insns) >= 0.0 and _c_emul_host_s > 0.0)
-                            else None
-                        ),
-                        'host_to_emulated_ratio': (
-                            round(_c_emul_host_s / float(_c_emul_s), 6)
-                            if (_c_emul_s is not None and not isinstance(_c_emul_s, bool) and float(_c_emul_s) > 0.0)
-                            else None
-                        ),
-                    }
-                cycle_record['boot_time_breakdown'] = {
-                    'cycle': int(cycle_index),
-                    'measured_wall_s': round(_c_measured_s, 6),
-                    'boot_wall_s': round(_c_boot_wall_s, 6),
-                    'machine_load_s': round(_c_machine_load_s, 6),
-                    'host_clock_wait_s': round(_c_host_clock_wait_s, 6),
-                    'pre_first_persistent_read_s': round(_c_pre_first_read_s, 6),
-                    'boot_execution_s': round(_c_boot_exec_s, 6),
-                    'state_probe_s': round(_c_probe_s, 6),
-                    'harness_and_stimulus_waits_s': round(_c_harness_s, 6),
-                    'executed_instructions': _c_rate['executed_instructions'],
-                    'emulated_s': _c_rate['emulated_s'],
-                    'emulation_host_s': _c_rate['emulation_host_s'],
-                    'instructions_per_host_s': _c_rate['instructions_per_host_s'],
-                    'host_to_emulated_ratio': _c_rate['host_to_emulated_ratio'],
-                    'first_persistent_read': _ft.get('first_persistent_read'),
-                    'details': {
-                        'outside_run_for_s': round(_c_outside_rf_s, 6),
-                        'non_stim_settle_s': round(_c_non_stim_settle_s, 6),
-                        'evaluate_and_record_s': round(_c_post_eval_s, 6),
-                        'boot_cycle_hook_s': round(_c_hook_s, 6),
-                        'setup_script_s': round(_c_setup_s, 6),
-                        'stimulus_callbacks_s': round(_c_stim_s, 6),
-                    },
-                }
             cycle_records.append(cycle_record)
             _pb_exc_post_fu = globals().get('_point_budget_is_exceeded')
             if (
