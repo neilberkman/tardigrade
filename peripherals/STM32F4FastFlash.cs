@@ -4,12 +4,10 @@
 //
 // Registered at 0x40023C00 (STM32F4 FLASH register base), size 0x20.
 // Counts program operations on PG 1->0 transitions (per-operation accurate).
-// No shadow scanning — when a snapshot is available, each PG deactivation
-// reports one aligned merged dword with an explicit four-byte event width.
-//
-// When WriteTraceEnabled or fault snapshot is needed, captures flash
-// on PG 0->1 and diffs on PG 1->0 to find the changed address.
-// Otherwise just increments the counter.
+// CPU stores locate each traced program, including unchanged words. Each PG
+// deactivation reports one aligned dword with an explicit four-byte width.
+// Monitor writes use snapshot differences. Fault targets capture a pre-write
+// snapshot; count-only runs increment the counter without scanning flash.
 //
 // Non-uniform sector erase geometry for STM32F407/F4xx:
 //   Sectors 0-3:  16 KB each
@@ -138,18 +136,23 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public bool DriverErrorRequiresReturnHook => true;
 
         public bool PerWriteAccurate => true;
-        // Diff-based tracing reconstructs the aligned dword affected by the
-        // programming operation and records it as an explicit four-byte event.
+        // Traces record the aligned dword containing the CPU store. Monitor
+        // writes reconstruct the same four-byte event from a snapshot diff.
         public bool WriteTraceWidthExplicit => true;
 
-        // Stored but always effectively true — no shadow scanning.
+        // Count-only runs skip scanning regardless of this setting.
         public bool SkipShadowScan { get; set; } = true;
         // Stored, no-op.
         public bool PassthroughMode { get; set; }
-        // Stored but ignored — always skip scan.
+        // Stored but ignored; CPU stores locate traced words directly.
         public int DiffLookahead { get; set; } = 32;
 
-        public void InvalidateShadow() { programBuffer.RefreshIfPrepared(Flash); }
+        public void InvalidateShadow()
+        {
+            traceShadow = null;
+            cpuStoresObserved = false;
+            programBuffer.RefreshIfPrepared(Flash);
+        }
 
         // --- Erase tracking ---
 
@@ -175,12 +178,27 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         // --- Write trace ---
 
-        public bool WriteTraceEnabled { get => tracker.WriteTraceEnabled; set => tracker.WriteTraceEnabled = value; }
+        public bool WriteTraceEnabled
+        {
+            get => tracker.WriteTraceEnabled;
+            set
+            {
+                tracker.WriteTraceEnabled = value;
+                traceShadow = null;
+                cpuStoresObserved = false;
+                UpdateTimedHook();
+            }
+        }
         public int WriteTraceCount => tracker.WriteTraceCount;
         public string WriteTraceToString() => tracker.WriteTraceToString();
         public IEnumerable<Tuple<ulong, int, ulong, int, ulong, string>> DrainWriteTraceContexts()
             => tracker.DrainWriteTraceContexts();
-        public void WriteTraceClear() => tracker.WriteTraceClear();
+        public void WriteTraceClear()
+        {
+            tracker.WriteTraceClear();
+            traceShadow = null;
+            cpuStoresObserved = false;
+        }
 
         // --- Erase trace ---
 
@@ -209,9 +227,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private int keySequence;
         private bool pgActive;
 
-        // Pre-fault snapshot: captured on PG 0->1 when the next write will
-        // trigger a fault OR when write trace is enabled.
+        // Fault targets capture a fresh pre-write snapshot. Ordinary traced
+        // CPU programs share a baseline shadow and update the observed word.
         private byte[] preFaultSnapshot;
+        private byte[] traceShadow;
+        private bool cpuStoresObserved;
+        private int programStart;
+        private int programEnd;
 
         // FLASH_CR bit definitions.
         private const uint PG_BIT    = 1U << 0;
@@ -322,6 +344,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             keySequence = 0;
             pgActive = false;
             preFaultSnapshot = null;
+            traceShadow = null;
+            cpuStoresObserved = false;
         }
 
         // ---------------------------------------------------------------
@@ -488,7 +512,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 }
                 return;
             }
-            if(!pgActive || op != MemoryOperation.MemoryWrite || (OperationTiming == FlashTiming.Off && !Wear.FailureEnabled))
+            if(op != MemoryOperation.MemoryWrite)
             {
                 return;
             }
@@ -499,11 +523,20 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
             if(offset >= 0 && offset <= FlashSize - width)
             {
+                if(!pgActive)
+                {
+                    traceShadow = null;
+                    cpuStoresObserved = false;
+                    return;
+                }
+                cpuStoresObserved = true;
+                programStart = Math.Min(programStart, checked((int)offset));
+                programEnd = Math.Max(programEnd, checked((int)(offset + width)));
                 if(OperationTiming != FlashTiming.Off)
                 {
                     ProgramStore(offset, (int)width, value, pc);
                 }
-                else
+                else if(Wear.FailureEnabled)
                 {
                     FilterWearStore(offset, (int)width, value, pc);
                 }
@@ -514,7 +547,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void UpdateTimedHook()
         {
-            bool enabled = (timing != FlashTiming.Off || Wear.FailureEnabled || (readObserver.Enabled && !readObserver.Observed)) && machine.IsRegistered(this);
+            bool enabled = (timing != FlashTiming.Off || Wear.FailureEnabled
+                || WriteTraceEnabled
+                || (readObserver.Enabled && !readObserver.Observed)) && machine.IsRegistered(this);
             if(enabled == timedHookInstalled) return;
             FlashDurations.SetCpuWriteHook(machine, this, enabled ? (Antmicro.Renode.Peripherals.CPU.MemoryAccessHook)OnCpuStore : null);
             timedHookInstalled = enabled;
@@ -522,6 +557,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void HandlePgActivation()
         {
+            programStart = int.MaxValue;
+            programEnd = -1;
+            UpdateTimedHook();
             if(OperationTiming != FlashTiming.Off || Wear.FailureEnabled)
             {
                 programBuffer.Prepare(Flash, FlashSize);
@@ -541,7 +579,18 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
             if(needSnapshot)
             {
-                preFaultSnapshot = Flash.ReadBytes(0, checked((int)FlashSize));
+                if(WriteTraceEnabled && TotalWordWrites + 1 != FaultAtWordWrite)
+                {
+                    if(traceShadow == null || !cpuStoresObserved)
+                    {
+                        traceShadow = Flash.ReadBytes(0, checked((int)FlashSize));
+                    }
+                    preFaultSnapshot = traceShadow;
+                }
+                else
+                {
+                    preFaultSnapshot = Flash.ReadBytes(0, checked((int)FlashSize));
+                }
             }
         }
 
@@ -560,30 +609,47 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
             if(preFaultSnapshot != null)
             {
-                // We have a pre-write snapshot — diff to find the changed word.
+                // CPU observations locate the word; monitor writes use a diff.
                 int flashLen = checked((int)FlashSize);
-                byte[] current = Flash.ReadBytes(0, flashLen);
+                byte[] current = null;
                 int changedOffset = -1;
+                uint wordValue = 0;
 
-                for(int off = 0; off <= flashLen - 4; off += 4)
+                // A CPU store supplies the address even when programming leaves
+                // the word unchanged. Such operations retain their trace index.
+                if(programEnd > programStart && (programStart & ~3) + 4 >= programEnd)
                 {
-                    if(current[off]     != preFaultSnapshot[off]
-                    || current[off + 1] != preFaultSnapshot[off + 1]
-                    || current[off + 2] != preFaultSnapshot[off + 2]
-                    || current[off + 3] != preFaultSnapshot[off + 3])
+                    changedOffset = programStart & ~3;
+                    wordValue = FaultTracker.ReadU32(Flash.ReadBytes(changedOffset, 4), 0);
+                }
+                else
+                {
+                    // Monitor writes do not pass through the CPU access hook.
+                    cpuStoresObserved = false;
+                    current = Flash.ReadBytes(0, flashLen);
+                    for(int off = 0; off <= flashLen - 4; off += 4)
                     {
-                        changedOffset = off;
-                        break;
+                        if(current[off]     != preFaultSnapshot[off]
+                        || current[off + 1] != preFaultSnapshot[off + 1]
+                        || current[off + 2] != preFaultSnapshot[off + 2]
+                        || current[off + 3] != preFaultSnapshot[off + 3])
+                        {
+                            changedOffset = off;
+                            wordValue = FaultTracker.ReadU32(current, changedOffset);
+                            break;
+                        }
                     }
                 }
 
                 if(changedOffset >= 0)
                 {
-                    uint wordValue = FaultTracker.ReadU32(current, changedOffset);
-
                     tracker.PendingPC = writePc;
                     if(tracker.RecordWriteAndCheckFault(changedOffset, wordValue, 4))
                     {
+                        if(current == null)
+                        {
+                            current = Flash.ReadBytes(0, flashLen);
+                        }
                         FaultFired = true;
                         LastFaultAddress = (uint)(FlashBaseAddress + changedOffset);
 
@@ -613,6 +679,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                             FaultFlashSnapshot = faultedCurrent;
                         }
                     }
+                    else if(WriteTraceEnabled)
+                    {
+                        traceShadow = preFaultSnapshot;
+                        FaultTracker.WriteU32(traceShadow, changedOffset, wordValue);
+                    }
                 }
                 else
                 {
@@ -627,6 +698,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                         LastFaultAddress = 0;
                         FaultFlashSnapshot = Flash.ReadBytes(0, flashLen);
                     }
+                }
+
+                if(WriteTraceEnabled && current != null && !AnyFaultFired)
+                {
+                    traceShadow = current;
                 }
 
                 preFaultSnapshot = null;
@@ -780,6 +856,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
 
             var pc = CurrentCpuPc();
+            traceShadow = null;
             bool worn = Wear.RecordErase(sector.Offset, sector.Size, wearPc);
 
             if(tracker.RecordEraseAndCheckFault(sector.Offset, sector.Size, pc))

@@ -454,6 +454,11 @@ The STM32H7, STM32F4, STM32F1, and STM32L4 platforms use dedicated flash control
 
 `flash_backend` must name the sysbus peripheral that tardigrade instruments for fault injection. This is required.
 
+On `platforms/stm32f4_fast.repl`, a firmware program retains its trace index,
+address, four-byte merged value and width even when the stored bytes equal
+their prior values. Replay cross-checks compare those operations with live
+cuts.
+
 The sweep chooses its MRAM or flash handling from the peripheral, not only from this name: a `MappedMRAMTracker` is an MRAM backend under any sysbus name (for example `tracker`), so `mram_torn_word`, the exact program trace, trace replay and the live cross-check apply to it exactly as they do to one named `mramTracker`.
 
 ## Memory layout
