@@ -38,6 +38,27 @@ class UpdateSequenceSchemaTest(unittest.TestCase):
         path.write_bytes(bytes([fill]) * 8192)
         return path
 
+    def test_update_phase_refuses_an_effect_missing_from_the_storage_model(self) -> None:
+        import yaml
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Derive a phase campaign from a tracked, loadable profile.
+            raw = yaml.safe_load((ROOT / "examples/phase2_mram_parity/profile_followup.yaml").read_text())
+            raw["update_sequence"] = [
+                {"name": "prepare", "fault_injection": False,
+                 "success_criteria": {"expected_image": "exec"}},
+                {"name": "campaign", "fault_injection": True,
+                 "fault_types": ["power_loss", "silent_write_failure"]},
+            ]
+            path = root / "profile.yaml"
+            path.write_text(yaml.safe_dump(raw))
+            with self.assertRaisesRegex(ProfileError, r"update_sequence\[1\].fault_types.*silent_write_failure.*NVMemory.*selected by"):
+                load_profile(path, repo_root=ROOT)
+            raw["update_sequence"][1]["fault_types"] = ["power_loss"]
+            path.write_text(yaml.safe_dump(raw))
+            self.assertTrue(load_profile(path, repo_root=ROOT))
+
     def test_update_sequence_infers_fault_phase_start_images_and_robot_payload(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tempdir = Path(td)
@@ -925,7 +946,7 @@ class UpdateSequenceSchemaTest(unittest.TestCase):
                 f"""
                 schema_version: 1
                 name: mram_digest_padding
-                platform: platforms/cortex_m4_flash_fast.repl
+                platform: platforms/cortex_m0_mram.repl
                 flash_backend: mram
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf

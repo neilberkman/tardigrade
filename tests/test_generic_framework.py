@@ -69,6 +69,7 @@ class GenericFrameworkTest(unittest.TestCase):
                 name: generic_profile
                 description: generic
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -129,6 +130,7 @@ class GenericFrameworkTest(unittest.TestCase):
                 name: optional_slot_profile
                 description: generic
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -188,6 +190,7 @@ class GenericFrameworkTest(unittest.TestCase):
                 name: provider_profile
                 description: provider
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -258,6 +261,7 @@ class GenericFrameworkTest(unittest.TestCase):
                 name: provider_profile
                 description: provider
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -330,6 +334,7 @@ class GenericFrameworkTest(unittest.TestCase):
                 name: staged_profile
                 description: generic
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -412,6 +417,7 @@ class GenericFrameworkTest(unittest.TestCase):
                 name: provider_profile
                 description: provider
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -495,6 +501,7 @@ class GenericFrameworkTest(unittest.TestCase):
                 name: probe_contract_profile
                 description: probe contract
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -550,6 +557,7 @@ class GenericFrameworkTest(unittest.TestCase):
                 name: settled_probe_contract_profile
                 description: probe contract
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -1044,6 +1052,7 @@ class GenericFrameworkTest(unittest.TestCase):
                     schema_version: 1
                     name: base_one
                     platform: platforms/cortex_m4_flash_fast.repl
+                    flash_backend: faultFlash
                     bootloader: { elf: examples/vulnerable_ota/firmware.elf, entry: 0x10000000 }
                     memory:
                       sram: { start: 0x20000000, end: 0x20020000 }
@@ -1064,6 +1073,7 @@ class GenericFrameworkTest(unittest.TestCase):
                     schema_version: 1
                     name: base_two
                     platform: platforms/cortex_m4_flash_fast.repl
+                    flash_backend: faultFlash
                     bootloader: { elf: examples/vulnerable_ota/firmware.elf, entry: 0x10000000 }
                     memory:
                       sram: { start: 0x20000000, end: 0x20020000 }
@@ -1127,6 +1137,7 @@ class GenericFrameworkTest(unittest.TestCase):
                     schema_version: 1
                     name: inherited_base
                     platform: platforms/cortex_m4_flash_fast.repl
+                    flash_backend: faultFlash
                     bootloader: { elf: examples/vulnerable_ota/firmware.elf, entry: 0x10000000 }
                     memory:
                       sram: { start: 0x20000000, end: 0x20020000 }
@@ -1189,6 +1200,7 @@ class GenericFrameworkTest(unittest.TestCase):
                     schema_version: 1
                     name: base_one
                     platform: platforms/cortex_m4_flash_fast.repl
+                    flash_backend: faultFlash
                     bootloader: { elf: examples/vulnerable_ota/firmware.elf, entry: 0x10000000 }
                     memory:
                       sram: { start: 0x20000000, end: 0x20020000 }
@@ -1209,6 +1221,7 @@ class GenericFrameworkTest(unittest.TestCase):
                     schema_version: 1
                     name: base_two
                     platform: platforms/cortex_m4_flash_fast.repl
+                    flash_backend: faultFlash
                     bootloader: { elf: examples/vulnerable_ota/firmware.elf, entry: 0x10000000 }
                     memory:
                       sram: { start: 0x20000000, end: 0x20020000 }

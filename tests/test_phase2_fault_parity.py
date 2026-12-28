@@ -17,12 +17,20 @@ RUNNER = ROOT / "scripts" / "run_runtime_fault_sweep.py"
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from fault_plan import CalibrationInputs, build_fault_plan  # noqa: E402
+from fault_types import _OTP_WIRE_CODE_TO_BLOW_MODE  # noqa: E402
 from profile_loader import load_profile  # noqa: E402
 from recovery_state import completed_writes_before_cut  # noqa: E402
 
 
 def _load_phase2_fault(namespace: dict) -> None:
     tree = ast.parse(RUNNER.read_text(encoding="utf-8"))
+    namespace["_OTP_WIRE_CODE_TO_BLOW_MODE"] = _OTP_WIRE_CODE_TO_BLOW_MODE
+    mapping = next(
+        node for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "_WRITE_FAULT_MODE" for target in node.targets)
+    )
+    exec(compile(ast.Module(body=[mapping], type_ignores=[]), str(RUNNER), "exec"), namespace)
     function = next(
         node
         for node in tree.body
@@ -228,7 +236,6 @@ class _Phase2Runtime:
             "max_writes_cap": 100,
             "completed_writes_before_cut": completed_writes_before_cut,
             "fault_points": [0, 1],
-            "_WRITE_FAULT_MODE": {"w": 0},
             "_hash_bypass_active": False,
             "apply_hash_bypass": lambda: None,
             "parse_duration_seconds": lambda default: default,

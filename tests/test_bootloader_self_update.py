@@ -281,7 +281,8 @@ class TestProfileLoadBootloaderRegion(unittest.TestCase):
             path = self._write_profile(tempdir, f"""
                 schema_version: 1
                 name: no_bl_region
-                platform: platforms/test.repl
+                platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                     elf: {elf}
                     entry: 0x0
@@ -305,7 +306,8 @@ class TestProfileLoadBootloaderRegion(unittest.TestCase):
             path = self._write_profile(tempdir, f"""
                 schema_version: 1
                 name: with_bl_region
-                platform: platforms/test.repl
+                platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                     elf: {elf}
                     entry: 0x0
@@ -334,7 +336,8 @@ class TestProfileLoadBootloaderRegion(unittest.TestCase):
             path = self._write_profile(tempdir, f"""
                 schema_version: 1
                 name: bl_integrity
-                platform: platforms/test.repl
+                platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                     elf: {elf}
                     entry: 0x0
@@ -364,7 +367,8 @@ class TestProfileLoadBootloaderRegion(unittest.TestCase):
             path = self._write_profile(tempdir, f"""
                 schema_version: 1
                 name: no_bl_integrity
-                platform: platforms/test.repl
+                platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                     elf: {elf}
                     entry: 0x0

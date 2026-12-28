@@ -60,6 +60,10 @@ class NVMemoryController:
     Flash = None
 
 
+class OTPMemory:
+    pass
+
+
 class NRF52NVMC:
     Flash = object()
     MramTornWordMode = "half"
@@ -102,12 +106,13 @@ def _replay_functions():
 def test_tracker_kind_does_not_depend_on_its_sysbus_name():
     for name in ("tracker", "sysbus.tracker", "images_tracker", "mramTracker", "mram"):
         assert _resolve_kind(name, MappedMRAMTracker()) == "mram", name
-    # Every other backend keeps the kind it had.
+    # Other models also select their own runtime path.
     assert _resolve_kind("nvm", NVMemory()) == "mram"
     assert _resolve_kind("mram", NVMemory()) == "mram"
     assert _resolve_kind("nvm_ctrl", NVMemoryController()) == "slow"
     assert _resolve_kind("faultFlash", NRF52NVMC()) == "fast"
-    assert _resolve_kind("otp", object()) == "otp"
+    assert _resolve_kind("otp", object()) == "fast"
+    assert _resolve_kind("fuses", OTPMemory()) == "otp"
 
 
 # (mode, erase fill, word size, bytes before the program, intended bytes,

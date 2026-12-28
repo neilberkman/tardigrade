@@ -437,7 +437,7 @@ def test_item314_every_verdict_stopped_reason_option_loads_strictly(tmp_path: Pa
                 tmp_path, field_name, sample_values.get(field_name, 2)
             )
             # Strict load must accept the exact option named by the verdict.
-            loaded = profile_loader.load_profile(prof_path, repo_root=ROOT, allow_unknown_keys=False)
+            loaded = profile_loader.load_profile(prof_path, repo_root=ROOT)
             assert getattr(loaded.fault_sweep.phase2_fault.state_search, field_name) == sample_values.get(
                 field_name, 2
             )

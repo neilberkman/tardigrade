@@ -239,7 +239,8 @@ class TestProfileLoadMetadataFaultRegions(unittest.TestCase):
             path = self._write_profile(tempdir, f"""
                 schema_version: 1
                 name: no_regions
-                platform: platforms/test.repl
+                platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                     elf: {elf}
                     entry: 0x0
@@ -263,7 +264,8 @@ class TestProfileLoadMetadataFaultRegions(unittest.TestCase):
             path = self._write_profile(tempdir, f"""
                 schema_version: 1
                 name: with_regions
-                platform: platforms/test.repl
+                platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                     elf: {elf}
                     entry: 0x0
@@ -299,7 +301,8 @@ class TestProfileLoadMetadataFaultRegions(unittest.TestCase):
             path = self._write_profile(tempdir, f"""
                 schema_version: 1
                 name: with_relative_regions
-                platform: platforms/test.repl
+                platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                     elf: {elf}
                     entry: 0x0
@@ -330,7 +333,8 @@ class TestProfileLoadMetadataFaultRegions(unittest.TestCase):
             path = self._write_profile(tempdir, f"""
                 schema_version: 1
                 name: robot_vars_test
-                platform: platforms/test.repl
+                platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                     elf: {elf}
                     entry: 0x0
@@ -361,7 +365,8 @@ class TestProfileLoadMetadataFaultRegions(unittest.TestCase):
             path = self._write_profile(tempdir, f"""
                 schema_version: 1
                 name: no_robot_vars
-                platform: platforms/test.repl
+                platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                     elf: {elf}
                     entry: 0x0

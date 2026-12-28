@@ -549,6 +549,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: discovery_profile
                 description: discovery
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -616,6 +617,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: phase2_timeout_profile
                 description: phase2 timeout
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -660,6 +662,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: invalid_phase2_timeout
                 description: phase2 timeout
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -689,6 +692,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: runfor_watchdog_profile
                 description: RunFor watchdog timeout
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -761,6 +765,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: phase1_timeout_profile
                 description: phase1 timeout
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -811,6 +816,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: invalid_phase1_timeout
                 description: phase1 timeout
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -855,6 +861,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: annotated_profile
                 description: discovery
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -910,6 +917,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: settled_state_profile
                 description: discovery
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -961,6 +969,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: observation_gap_profile
                 description: discovery
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -1012,6 +1021,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: wrong_image_profile
                 description: discovery
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -1057,6 +1067,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: timing_summary_profile
                 description: discovery
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -1111,6 +1122,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: fault_type_summary_profile
                 description: discovery
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -1191,6 +1203,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: rollback_profile
                 description: discovery
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -1244,6 +1257,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: rollback_missing_profile
                 description: discovery
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -1322,6 +1336,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: hook_rollback_pipeline
                 description: Hook-driven rollback integration test
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -1448,6 +1463,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: hook_oscillation_test
                 description: Hook with oscillating boots
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -1515,6 +1531,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: rollback_na_profile
                 description: discovery
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -1591,6 +1608,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: derived_pre_state_profile
                 description: discovery
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -1790,6 +1808,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: cleanup_profile
                 description: cleanup
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -1862,6 +1881,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: keep_artifacts_profile
                 description: cleanup
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -1931,6 +1951,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: control_profile
                 description: cleanup
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -1996,6 +2017,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: control_timeout_profile
                 description: cleanup
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -2065,6 +2087,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: runtime_budget_profile
                 description: cleanup
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -2098,6 +2121,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: long_run_duration_profile
                 description: cleanup
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -2164,6 +2188,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: progress_profile
                 description: progress
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -2242,6 +2267,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: split_fallback_profile
                 description: progress
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -2305,6 +2331,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: split_to_single_profile
                 description: progress
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -2364,6 +2391,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: initial_single_profile
                 description: one state-search plan entry
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -2426,6 +2454,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: single_timeout_profile
                 description: timeout
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -2482,6 +2511,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: isolated_instruction_skip_timeout_profile
                 description: timeout
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -2546,6 +2576,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: depth_limit_profile
                 description: timeout
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -2599,6 +2630,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: cleanup_batch_profile
                 description: cleanup
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -2658,6 +2690,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: shared_bundle_profile
                 description: cleanup
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -2716,6 +2749,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 name: chunk_bundle_profile
                 description: progress
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -2803,6 +2837,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                     name: timeout_batch_profile
                     description: timeout
                     platform: platforms/cortex_m4_flash_fast.repl
+                    flash_backend: faultFlash
                     bootloader:
                       elf: examples/vulnerable_ota/firmware.elf
                       entry: 0x10000000
@@ -2864,6 +2899,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                     name: long_run_duration_batch_profile
                     description: timeout
                     platform: platforms/cortex_m4_flash_fast.repl
+                    flash_backend: faultFlash
                     bootloader:
                       elf: examples/vulnerable_ota/firmware.elf
                       entry: 0x10000000
@@ -2933,6 +2969,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                     name: trace_replay_timeout_profile
                     description: timeout
                     platform: platforms/stm32f4.repl
+                    flash_backend: faultFlash
                     bootloader:
                       elf: examples/vulnerable_ota/firmware.elf
                       entry: 0x10000000
@@ -2997,6 +3034,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                     name: trace_replay_timeout_profile_bitflip
                     description: timeout
                     platform: platforms/stm32f4.repl
+                    flash_backend: faultFlash
                     bootloader:
                       elf: examples/vulnerable_ota/firmware.elf
                       entry: 0x10000000
@@ -3065,6 +3103,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                     name: single_point_timeout_profile
                     description: timeout
                     platform: platforms/cortex_m4_flash_fast.repl
+                    flash_backend: faultFlash
                     bootloader:
                       elf: examples/vulnerable_ota/firmware.elf
                       entry: 0x10000000
@@ -3131,6 +3170,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                     name: isolated_execute_timeout_profile
                     description: timeout
                     platform: platforms/cortex_m4_flash_fast.repl
+                    flash_backend: faultFlash
                     bootloader:
                       elf: examples/vulnerable_ota/firmware.elf
                       entry: 0x10000000
@@ -3990,7 +4030,8 @@ class MetadataFaultTest(unittest.TestCase):
     def _make_profile_yaml(self, metadata_fault_block):
         base = textwrap.dedent("""            schema_version: 1
             name: test_metadata_fault
-            platform: platforms/test.repl
+            platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: test.elf
               entry: 0x00000000

@@ -34,7 +34,6 @@ from profile_loader import (
     MetadataDeltaConfig,
     MetadataDeltaFieldConfig,
     ProfileError,
-    _warn_fault_backend_compat,
     _parse_metadata_delta,
     load_profile,
 )
@@ -675,36 +674,43 @@ class SummaryIntegrationTests(unittest.TestCase):
         self.assertEqual(summary["issue_points"], 1)
 
 
-class MetadataDeltaCompatibilityWarningTests(unittest.TestCase):
-    def test_instruction_skip_warns_metadata_delta_unsupported(self):
-        md = MetadataDeltaConfig(
-            enabled=True,
-            fields=[
-                MetadataDeltaFieldConfig(
-                    address=0x100,
-                    name="boot_count",
-                    min_delta=1,
-                    max_delta=1,
-                )
-            ],
-        )
-        fs = FaultSweepConfig(
-            mode="runtime",
-            evaluation_mode="execute",
-            fault_types=["instruction_skip"],
-            instruction_skip_config=InstructionSkipConfig(target_addresses=[(0x1000, 0x1002)]),
-            metadata_delta=md,
-            hook_fault=HookFaultConfig(enabled=False),
-        )
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            _warn_fault_backend_compat(fs, "platforms/cortex_m0_nvm.repl", None)
-        self.assertTrue(
-            any(
-                "metadata_delta only records execute/trace-replay boot cycles" in str(w.message)
-                for w in caught
-            )
-        )
+@pytest.mark.parametrize("setting,reason", [
+    ("mode", "fault_sweep.mode"),
+    ("state", "metadata_delta.*evaluation_mode"),
+    ("instruction_skip", "metadata_delta.*instruction_skip"),
+    ("hook_fault", "metadata_delta.*hook_fault"),
+])
+def test_metadata_delta_refuses_paths_without_collection(tmp_path, setting, reason):
+    import yaml
+    from profile_loader import load_profile_raw
+    raw = load_profile_raw(ROOT / "examples/phase2_mram_parity/profile_followup.yaml")
+    fs = {"mode": "runtime", "evaluation_mode": "execute", "fault_types": ["power_loss"],
+          "metadata_delta": {"enabled": True, "fields": [{"address": 0x10100100, "name": "boot_count", "min_delta": 1}]}}
+    raw["fault_sweep"] = fs
+    if setting == "mode":
+        fs["mode"] = "pre_state"
+    elif setting == "state":
+        fs["evaluation_mode"] = "state"
+    elif setting == "instruction_skip":
+        fs["fault_types"] = ["instruction_skip"]
+        fs["instruction_skip_config"] = {"target_addresses": [{"start": 0x10000000, "end": 0x10000002}]}
+    else:
+        fs.update(boot_cycles=2, boot_cycle_hook="examples/phase2_mram_parity/hook.py",
+                  hook_fault={"enabled": True})
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ProfileError, match=reason):
+        load_profile(path, repo_root=ROOT)
+    fs.update(mode="runtime", evaluation_mode="execute", fault_types=["power_loss"])
+    fs.pop("instruction_skip_config", None)
+    fs.pop("hook_fault", None)
+    path.write_text(yaml.safe_dump(raw))
+    loaded = load_profile(path, repo_root=ROOT)
+    if setting == "mode":
+        from profile_loader import validate_runtime_observation_compat
+        loaded.fault_sweep.mode = "pre_state"
+        with pytest.raises(ProfileError, match="metadata_delta.*fault_sweep.mode"):
+            validate_runtime_observation_compat(loaded)
 
 
 if __name__ == "__main__":

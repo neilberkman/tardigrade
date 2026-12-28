@@ -53,6 +53,7 @@ def _write_profile(
 schema_version: 1
 name: rotated
 platform: platform.repl
+flash_backend: mram
 bootloader: {{ elf: firmware.elf, entry: 0x10000000 }}
 memory:
   sram: {{ start: 0x20000000, end: 0x20001000 }}

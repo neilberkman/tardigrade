@@ -54,78 +54,23 @@ def test_item354_config_checks_range_min_max_suggests_nested_range_shape(tmp_pat
 
 
 # ---------------------------------------------------------------------------
-# Item 359: --allow-unknown-keys warns per unknown key & records summary field
+# Unknown profile keys are refused with close-match suggestions
 # ---------------------------------------------------------------------------
 
 
-def test_item359_allow_unknown_keys_warns_with_suggestions_and_records_summary(
-    tmp_path: Path, capsys
-) -> None:
+def test_unknown_keys_are_refused_with_suggestions(tmp_path: Path, capsys) -> None:
     overlay = {
-        "schema_version": 1,
         "base_profile": str(ROOT / "profiles/demo_mcuboot_offset_upgrade.yaml"),
-        "name": "allow_unknown_overlay",
-        "update_trigger": None,
-        "fault_sweep": {
-            "max_write": 5,
-            "bogus_knob": True,
-        },
+        "fault_sweep": {"max_write": 5},
     }
     p = tmp_path / "overlay.yaml"
-    p.write_text(yaml.safe_dump(overlay, sort_keys=False), encoding="utf-8")
-
-    # 1. Direct loader API emits one ProfileWarning per unknown key with suggestion and populates unknown_profile_keys
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        loaded = profile_loader.load_profile(p, repo_root=ROOT, allow_unknown_keys=True)
-
-    profile_warns = [str(w.message) for w in caught if issubclass(w.category, profile_loader.ProfileWarning)]
-    assert any("max_write" in m and "max_writes" in m for m in profile_warns)
-    assert any("bogus_knob" in m for m in profile_warns)
-    assert loaded.unknown_profile_keys == ["fault_sweep.bogus_knob", "fault_sweep.max_write"]
-
-    # 2. CLI (tardigrade check --allow-unknown-keys) formats warnings as PROFILE WARNING: lines
-    rc = cli.main(["check", "--profile", str(p), "--repo-root", str(ROOT), "--allow-unknown-keys"])
-    io = capsys.readouterr()
-    assert rc == 0
-    err_lines = [line for line in io.err.splitlines() if line.strip()]
-    assert any(
-        line.startswith("PROFILE WARNING:") and "max_write" in line and "max_writes" in line
-        for line in err_lines
-    )
-    assert any(
-        line.startswith("PROFILE WARNING:") and "bogus_knob" in line
-        for line in err_lines
-    )
-    assert "UserWarning" not in io.err
-
-    # 3. Rejudged / error audit summary records summary.unknown_profile_keys
-    out_report = tmp_path / "err_report.json"
-    with (
-        mock.patch.object(ab, "ensure_tool", return_value="renode-test"),
-        mock.patch.object(ab, "calibrate_flash_timing", side_effect=RuntimeError("boom")),
-        mock.patch.object(
-            sys,
-            "argv",
-            [
-                "audit_bootloader.py",
-                "--profile",
-                str(p),
-                "--output",
-                str(out_report),
-                "--repo-root",
-                str(ROOT),
-                "--allow-unknown-keys",
-            ],
-        ),
-    ):
-        ab.main()
-    capsys.readouterr()
-    report_data = json.loads(out_report.read_text(encoding="utf-8"))
-    assert report_data["summary"]["unknown_profile_keys"] == [
-        "fault_sweep.bogus_knob",
-        "fault_sweep.max_write",
-    ]
+    p.write_text(yaml.safe_dump(overlay))
+    with pytest.raises(profile_loader.ProfileError, match="max_write.*max_writes"):
+        profile_loader.load_profile(p, repo_root=ROOT)
+    assert cli.main(["check", "--profile", str(p), "--repo-root", str(ROOT)]) == 2
+    assert "max_write" in capsys.readouterr().err
+    p.write_text(p.read_text().replace("max_write", "max_writes"))
+    assert profile_loader.load_profile(p, repo_root=ROOT)
 
 
 # ---------------------------------------------------------------------------
@@ -149,15 +94,10 @@ def test_item364_cli_formats_dropped_fault_type_warning_as_profile_warning_line(
 
     rc = cli.main(["check", "--profile", str(p), "--repo-root", str(ROOT)])
     io = capsys.readouterr()
-    assert rc == 0
-    assert "OK dropped_i2c_warning" in io.out
-    warn_lines = [line for line in io.err.splitlines() if line.strip()]
-    assert len(warn_lines) == 1
-    assert warn_lines[0].startswith("PROFILE WARNING:")
-    assert "i2c_nack" in warn_lines[0]
-    assert "I2CFaultProxy" in warn_lines[0]
-    assert "UserWarning" not in io.err
-    assert "profile_loader.py:" not in io.err
+    assert rc == 2
+    assert "i2c_nack" in io.err
+    assert "I2CFaultProxy" in io.err
+    assert "fault_sweep.fault_types" in io.err
 
 
 # ---------------------------------------------------------------------------
@@ -314,21 +254,11 @@ def test_item376_non_erase_backend_drops_interrupted_erase_and_plans_zero_erase_
     p = tmp_path / "mram_no_erase.yaml"
     p.write_text(yaml.safe_dump(prof, sort_keys=False), encoding="utf-8")
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        loaded = profile_loader.load_profile(p, repo_root=ROOT, validate_runtime=True)
-
-    assert len(loaded.dropped_fault_types) == 1
-    assert loaded.dropped_fault_types[0]["fault_type"] == "interrupted_erase"
-    assert any("interrupted_erase" in str(w.message) for w in caught)
-
-    plan = fault_plan.build_fault_plan(
-        loaded,
-        fault_plan.CalibrationInputs(max_writes=4, total_erases=3),
-        repo_root=ROOT,
-    )
-    assert "e" not in (plan.fault_types_list or ())
-    assert len(plan.fault_points) == 4
+    with pytest.raises(profile_loader.ProfileError, match="interrupted_erase.*NVMemory"):
+        profile_loader.load_profile(p, repo_root=ROOT, validate_runtime=True)
+    prof["fault_sweep"]["fault_types"] = ["power_loss"]
+    p.write_text(yaml.safe_dump(prof))
+    assert profile_loader.load_profile(p, repo_root=ROOT, validate_runtime=True)
 
 
 # ---------------------------------------------------------------------------
@@ -336,10 +266,10 @@ def test_item376_non_erase_backend_drops_interrupted_erase_and_plans_zero_erase_
 # ---------------------------------------------------------------------------
 
 
-def test_item377_warns_when_known_findings_names_memory_check_in_failed_checks_and_migrated_rejudges(
+def test_memory_check_names_require_memory_finding_fields(
     tmp_path: Path,
 ) -> None:
-    """Item 377 AT #1 & #2: load warns naming class & check; migrated class rejudges saved report cleanly."""
+    """Memory checks require their dedicated finding fields at load time."""
     base_overlay = {
         "schema_version": 1,
         "base_profile": str(ROOT / "profiles/demo_mcuboot_offset_upgrade.yaml"),
@@ -364,19 +294,10 @@ def test_item377_warns_when_known_findings_names_memory_check_in_failed_checks_a
     p_old = tmp_path / "old_class.yaml"
     p_old.write_text(yaml.safe_dump(base_overlay, sort_keys=False), encoding="utf-8")
 
-    # AT #1: loading warns naming both the class and the memory check (both symbol-named and address-named)
+    # Loading refuses the generic field and names the class and memory check.
     with mock.patch.object(profile_loader, "_resolve_elf_symbol_address", return_value=0x20000100):
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            old_profile = profile_loader.load_profile(p_old, repo_root=ROOT)
-
-        warns = [str(w.message) for w in caught if issubclass(w.category, profile_loader.ProfileWarning)]
-        assert any(
-            "early_crash_before_tick" in m
-            and "tick_floor" in m
-            and "exactly_failed_memory_checks" in m
-            for m in warns
-        ), f"Expected migration warning, got: {warns!r}"
+        with pytest.raises(profile_loader.ProfileError, match="early_crash_before_tick.*tick_floor.*exactly_failed_memory_checks"):
+            profile_loader.load_profile(p_old, repo_root=ROOT)
 
         # AT #2: migrated class classifies the saved finding row via rejudge_report()
         migrated_overlay = dict(base_overlay)
@@ -436,9 +357,6 @@ def test_item377_warns_when_known_findings_names_memory_check_in_failed_checks_a
             },
         ],
     }
-
-    rejudged_old = rejudge_report.rejudge_report(saved_report, old_profile, repo_root=ROOT)
-    assert rejudged_old["summary"]["runtime_sweep"]["unclassified_findings"] == 1
 
     rejudged_new = rejudge_report.rejudge_report(saved_report, migrated_profile, repo_root=ROOT)
     assert rejudged_new["summary"]["runtime_sweep"]["unclassified_findings"] == 0

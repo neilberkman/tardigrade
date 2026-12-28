@@ -1390,7 +1390,6 @@ def _run_batch_worker(
     profile_initial_state_name: Optional[str] = None,
     profile_strict: bool = False,
     profile_strict_root: Optional[str] = None,
-    profile_allow_unknown_keys: bool = False,
     deadline_monotonic: Optional[float] = None,
     deadline_reserve_s: float = 0.0,
     min_retry_budget_s: float = 0.0,
@@ -1442,8 +1441,6 @@ def _run_batch_worker(
         "strict_root": profile_strict_root,
         "repo_root": repo_root,
     }
-    if profile_allow_unknown_keys:
-        load_kwargs["allow_unknown_keys"] = True
     with format_profile_warnings_as_lines(suppress=True):
         profile = load_profile(profile_path, **load_kwargs)
     if profile_initial_state_name:
@@ -1537,7 +1534,6 @@ def _run_partial_staging_worker(
     profile_initial_state_name: Optional[str] = None,
     profile_strict: bool = False,
     profile_strict_root: Optional[str] = None,
-    profile_allow_unknown_keys: bool = False,
 ) -> List[Dict[str, Any]]:
     """Worker function for parallel partial staging execution.
 
@@ -1579,8 +1575,6 @@ def _run_partial_staging_worker(
         "strict_root": profile_strict_root,
         "repo_root": repo_root,
     }
-    if profile_allow_unknown_keys:
-        load_kwargs["allow_unknown_keys"] = True
     with format_profile_warnings_as_lines(suppress=True):
         profile = load_profile(profile_path, **load_kwargs)
     if profile_initial_state_name:
@@ -1702,7 +1696,6 @@ def run_partial_staging_sweep(
     profile_initial_state_name: Optional[str] = None,
     profile_strict: bool = False,
     profile_strict_root: Optional[Path] = None,
-    profile_allow_unknown_keys: bool = False,
 ) -> Tuple[List[PartialStagingResult], List[Dict[str, Any]]]:
     """Run the partial staging sweep, optionally in parallel.
 
@@ -1763,7 +1756,6 @@ def run_partial_staging_sweep(
                         if profile_strict_root is not None
                         else None
                     ),
-                    profile_allow_unknown_keys=profile_allow_unknown_keys,
                 )
                 futures[f] = wid
 
@@ -2235,7 +2227,6 @@ def run_runtime_sweep(
     profile_initial_state_name: Optional[str] = None,
     profile_strict: bool = False,
     profile_strict_root: Optional[Path] = None,
-    profile_allow_unknown_keys: bool = False,
     audit_session: Optional[Any] = None,
     calibration_elapsed_s: Optional[float] = None,
     calibration_total_writes: Optional[int] = None,
@@ -2308,7 +2299,6 @@ def run_runtime_sweep(
             profile_initial_state_name=profile_initial_state_name,
             profile_strict=profile_strict,
             profile_strict_root=profile_strict_root,
-            profile_allow_unknown_keys=profile_allow_unknown_keys,
             audit_session=audit_session,
             calibration_elapsed_s=calibration_elapsed_s,
             calibration_total_writes=calibration_total_writes,
@@ -2356,7 +2346,6 @@ def _run_runtime_sweep_body(
     profile_initial_state_name: Optional[str],
     profile_strict: bool,
     profile_strict_root: Optional[Path],
-    profile_allow_unknown_keys: bool = False,
     audit_session: Optional[Any] = None,
     calibration_elapsed_s: Optional[float],
     calibration_total_writes: Optional[int],
@@ -2708,7 +2697,6 @@ def _run_runtime_sweep_body(
                         if profile_strict_root is not None
                         else None
                     ),
-                    profile_allow_unknown_keys=profile_allow_unknown_keys,
                     **(
                         {
                             "deadline_monotonic": deadline_monotonic,
@@ -3364,7 +3352,6 @@ def run_multi_component_sweep(
     checkpoint_vars=None,
     profile_strict: bool = False,
     profile_strict_root: Optional[Path] = None,
-    profile_allow_unknown_keys: bool = False,
     not_requested_expected_points: Optional[List[str]] = None,
     require_expected_points: bool = False,
 ) -> Dict[str, Any]:
@@ -3635,7 +3622,6 @@ def run_multi_component_sweep(
                 profile_component_name=comp_name,
                 profile_strict=profile_strict,
                 profile_strict_root=profile_strict_root,
-                profile_allow_unknown_keys=profile_allow_unknown_keys,
             )
         if point_mode_map:
             mode_field = (
@@ -4002,7 +3988,6 @@ def run_multi_fault_phase(
     trace_file: Optional[str] = None,
     profile_strict: bool = False,
     profile_strict_root: Optional[Path] = None,
-    profile_allow_unknown_keys: bool = False,
 ) -> MultiFaultPhaseResult:
     """Plan and optionally execute multi-fault sequences.
 
@@ -4146,7 +4131,6 @@ def run_multi_fault_phase(
         profile_initial_state_name=profile_initial_state_name,
         profile_strict=profile_strict,
         profile_strict_root=profile_strict_root,
-        profile_allow_unknown_keys=profile_allow_unknown_keys,
     )
 
     # The planner derives indices from the clean first-stage write trace, but
@@ -4269,7 +4253,6 @@ def run_multi_fault_phase(
                 profile_initial_state_name=profile_initial_state_name,
                 profile_strict=profile_strict,
                 profile_strict_root=profile_strict_root,
-                profile_allow_unknown_keys=profile_allow_unknown_keys,
             )
             if len(retry_results) != 1:
                 current_result["retarget_retry_cardinality_error"] = {

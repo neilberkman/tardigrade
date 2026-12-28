@@ -66,6 +66,7 @@ def _write_profile(tmp_path: Path, fault_sweep: str, repl: str | None = None) ->
 schema_version: 1
 name: mram_torn_word_choices
 platform: platform.repl
+flash_backend: mram
 bootloader: { elf: firmware.elf, entry: 0x10000000 }
 memory:
   sram: { start: 0x20000000, end: 0x20001000 }
@@ -220,8 +221,9 @@ def test_list_form_rejected_on_non_mram_backend_without_erase_points(tmp_path: P
     path = _write_profile(
         tmp_path,
         "  evaluation_mode: execute\n  mram_torn_word: [half, untouched]\n",
-        repl="flash: Memory.MappedMemory @ sysbus 0x10000000\n    size: 0x2000\n",
+        repl="faultFlash: Miscellaneous.NRF52NVMC @ sysbus 0x4001E000\n",
     )
+    path.write_text(path.read_text().replace("flash_backend: mram", "flash_backend: faultFlash"))
     with pytest.raises(ProfileError, match="fault_sweep.mram_torn_word.*MRAM"):
         load_profile(path, strict=True)
 

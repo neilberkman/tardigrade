@@ -29,7 +29,7 @@ RUNTIME = SCRIPTS_DIR / "run_runtime_fault_sweep.py"
 
 def _write_two_elf_profile(tmp_path: Path) -> tuple[Path, Path, Path]:
     repl = tmp_path / "board.repl"
-    repl.write_text("// minimal board\n", encoding="utf-8")
+    repl.write_text('using "platforms/cortex_m4_flash_fast.repl"\n', encoding="utf-8")
     from tests.test_resolve_symbol import _write_minimal_elf32
     loader_elf = _write_minimal_elf32(tmp_path / 'loader.elf', [('loader_entry', 0x10000001, 0x12)])
     app_elf = _write_minimal_elf32(tmp_path / 'app.elf', [('app_entry', 0x10000101, 0x12)])
@@ -45,6 +45,7 @@ def _write_two_elf_profile(tmp_path: Path) -> tuple[Path, Path, Path]:
                 "schema_version": 1,
                 "name": "two_elf_debug",
                 "platform": "board.repl",
+                "flash_backend": "faultFlash",
                 "bootloader": {"elf": "loader.elf", "entry": "0x00000000"},
                 "symbols_elf": "app.elf",
                 "memory": {

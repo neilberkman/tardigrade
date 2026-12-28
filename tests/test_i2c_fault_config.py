@@ -163,6 +163,8 @@ class I2CFaultProfileParsingTest(unittest.TestCase):
             textwrap.dedent("""\
                 using "platforms/cortex_m4_flash_fast.repl"
                 i2cProxy: I2C.I2CFaultProxy @ sysbus <0x40003000, +0x100>
+                myI2CProxy: I2C.I2CFaultProxy @ sysbus <0x40003100, +0x100>
+                secureI2C: I2C.I2CFaultProxy @ sysbus <0x40003200, +0x100>
             """),
             encoding="utf-8",
         )
@@ -205,7 +207,7 @@ class I2CFaultProfileParsingTest(unittest.TestCase):
                 td,
                 textwrap.dedent("""\
                     fault_sweep:
-                      fault_types: [i2c_nack]
+                      fault_types: [i2c_nack, i2c_timeout]
                       evaluation_mode: execute
                       i2c_fault_config:
                         peripheral_name: myI2CProxy
@@ -302,6 +304,8 @@ class I2CFaultRobotVarsTest(unittest.TestCase):
             textwrap.dedent("""\
                 using "platforms/cortex_m4_flash_fast.repl"
                 i2cProxy: I2C.I2CFaultProxy @ sysbus <0x40003000, +0x100>
+                myI2CProxy: I2C.I2CFaultProxy @ sysbus <0x40003100, +0x100>
+                secureI2C: I2C.I2CFaultProxy @ sysbus <0x40003200, +0x100>
             """),
             encoding="utf-8",
         )
@@ -376,10 +380,8 @@ class I2CFaultRobotVarsTest(unittest.TestCase):
                       evaluation_mode: execute
                 """),
             )
-            profile = load_profile(path)
-            vars_list = profile.robot_vars(ROOT)
-            i2c_vars = [v for v in vars_list if v.startswith("I2C_")]
-            self.assertEqual(i2c_vars, [])
+            with self.assertRaisesRegex(ProfileError, "i2c_fault_config.peripheral_name.*I2CFaultProxy"):
+                load_profile(path)
 
 
 if __name__ == "__main__":

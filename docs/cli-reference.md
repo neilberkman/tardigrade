@@ -54,7 +54,6 @@ validate one or more profiles without launching Renode.
 | --- | --- | --- | --- | --- |
 | `--profile` | required path repeatable | — | `input_path` | Profile YAML path to validate (repeatable). |
 | `--strict-profile` | flag | `false` | `flag` | Enable strict profile validation (asset containment and observable criteria). |
-| `--allow-unknown-keys` | flag | `false` | `flag` | Allow unknown profile keys during local migration (ignored with --strict-profile). |
 | `--repo-root` | path | — | `input_path` | Target checkout used to resolve relative paths inside the profile. |
 | `--require-complete-state-search` | flag | `false` | `flag` | Enforce complete state-search corpus preflight (refuse an empty configured corpus unless --allow-empty-corpus is set). |
 | `--allow-empty-corpus` | flag | `false` | `flag` | Allow a configured chain corpus with zero active entries under --require-complete-state-search or replay_only. |
@@ -160,7 +159,6 @@ option against the caller's working directory):
 | `--explain-multi-fault-plan` | flag | `false` | `flag` | Explain the generated multi-fault plan and skip executing the multi-fault sweep. |
 | `--fuzz-crash-dir` | path | — | `output_path` | Directory of fuzzer crash inputs to auto-convert into regression profiles and audit alongside the main profile. |
 | `--strict-profile` | flag | `false` | `flag` | Reject unknown profile fields, unsafe paths, and missing observable success criteria. |
-| `--allow-unknown-keys` | flag | `false` | `flag` | Allow unknown profile fields instead of rejecting them by default (ignored with --strict-profile). |
 | `--authorization-review-trace`, `--trace` | path repeatable | `[]` | `input_path` | Authorization-review trace JSON (repeatable; requires authorization_review). |
 | `--reuse-calibration` | path | — | `input_path` | Reuse a matching calibration cache JSON file or save a fresh calibration. The key covers platform descriptions reached through using and script includes. The runner identity covers installed files. If the audit cannot determine an input path, it skips caching or refuses a pinned cache. |
 | `--reuse-calibration-sha256` | string | — | `value` | Require --reuse-calibration to match this exact SHA-256 before loading it. Use this when the cache crosses a trust boundary. |

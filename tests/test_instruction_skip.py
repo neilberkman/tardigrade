@@ -422,6 +422,7 @@ class InstructionSkipSymbolResolutionTest(unittest.TestCase):
                 schema_version: 1
                 name: instruction_skip_symbol_profile
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: {self.EXAMPLE_ELF}
                   entry: 0x10000000
@@ -907,6 +908,7 @@ class VerificationProbeRobotVarsTest(unittest.TestCase):
                     schema_version: 1
                     name: instruction_skip_verification_probe_profile
                     platform: platforms/cortex_m4_flash_fast.repl
+                    flash_backend: faultFlash
                     bootloader:
                       elf: {self.EXAMPLE_ELF}
                       entry: 0x10000000
@@ -952,6 +954,7 @@ class VerificationProbeRobotVarsTest(unittest.TestCase):
                     schema_version: 1
                     name: instruction_skip_verification_bypass_probe_alias_profile
                     platform: platforms/cortex_m4_flash_fast.repl
+                    flash_backend: faultFlash
                     bootloader:
                       elf: {self.EXAMPLE_ELF}
                       entry: 0x10000000
@@ -998,6 +1001,7 @@ class VerificationProbeRobotVarsTest(unittest.TestCase):
                     schema_version: 1
                     name: instruction_skip_verification_probe_conflict_profile
                     platform: platforms/cortex_m4_flash_fast.repl
+                    flash_backend: faultFlash
                     bootloader:
                       elf: {self.EXAMPLE_ELF}
                       entry: 0x10000000
@@ -1044,63 +1048,6 @@ class VerificationProbeProfileFixtureTest(unittest.TestCase):
         self.assertEqual(labels, ["hash_validation", "slot_validation"])
         self.assertEqual(profile.fault_sweep.verification_probes[0].success_value, 0)
         self.assertEqual(profile.fault_sweep.verification_probes[1].success_value, 0)
-
-
-class BackendCompatWarningTest(unittest.TestCase):
-    """Verify warnings for instruction_skip config mismatches."""
-
-    def test_warn_config_without_fault_type(self) -> None:
-        from profile_loader import _warn_fault_backend_compat
-
-        isc = InstructionSkipConfig(target_addresses=[(0x1000, 0x2000)])
-        fs = FaultSweepConfig(
-            fault_types=["power_loss"],
-            instruction_skip_config=isc,
-        )
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _warn_fault_backend_compat(fs, "cortex_m4_flash_fast", "faultFlash")
-            skip_warnings = [x for x in w if "instruction_skip_config" in str(x.message)]
-            self.assertTrue(
-                len(skip_warnings) > 0,
-                "Expected warning about instruction_skip_config without fault type",
-            )
-
-    def test_warn_fault_type_without_config(self) -> None:
-        from profile_loader import _warn_fault_backend_compat
-
-        fs = FaultSweepConfig(
-            fault_types=["instruction_skip"],
-            instruction_skip_config=None,
-        )
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _warn_fault_backend_compat(fs, "cortex_m4_flash_fast", "faultFlash")
-            skip_warnings = [x for x in w if "instruction_skip" in str(x.message)]
-            self.assertTrue(
-                len(skip_warnings) > 0,
-                "Expected warning about instruction_skip without config",
-            )
-
-    def test_no_warn_when_both_present(self) -> None:
-        from profile_loader import _warn_fault_backend_compat
-
-        isc = InstructionSkipConfig(target_addresses=[(0x1000, 0x2000)])
-        fs = FaultSweepConfig(
-            fault_types=["instruction_skip"],
-            instruction_skip_config=isc,
-        )
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _warn_fault_backend_compat(fs, "cortex_m4_flash_fast", "faultFlash")
-            skip_warnings = [
-                x for x in w
-                if "instruction_skip" in str(x.message)
-            ]
-            self.assertEqual(
-                len(skip_warnings), 0,
-                "No instruction_skip warnings expected when both type and config are set",
-            )
 
 
 class FaultPointGenerationTest(unittest.TestCase):

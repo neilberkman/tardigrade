@@ -322,6 +322,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             tracker.PendingPC = CurrentCpuPc();
             if(tracker.RecordWriteAndCheckFault(checked((int)offset), value, width))
             {
+                if(WriteFaultMode != 0 && WriteFaultMode != 1 && WriteFaultMode != 3 && WriteFaultMode != 6)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(WriteFaultMode), WriteFaultMode,
+                        "Write fault mode is not implemented by the untimed direct-write path");
+                }
                 FaultFired = true;
                 LastFaultAddress = (uint)(FlashBaseAddress + offset);
 

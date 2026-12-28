@@ -1164,6 +1164,7 @@ def test_persistent_ranges_parsing_and_immutable_code_digest(tmp_path):
 schema_version: 1
 name: xip-mram-test
 platform: platforms/cortex_m0_self_update.repl
+flash_backend: mramTracker
 bootloader:
   elf: firmware/dummy.elf
   entry: 0x00000101

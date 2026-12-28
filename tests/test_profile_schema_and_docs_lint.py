@@ -190,8 +190,7 @@ def lint_markdown_text(text: str, *, source_name: str = "<string>") -> List[Tupl
 def _minimal_profile_dict(tmp_path: Path) -> Dict[str, object]:
     repl = tmp_path / "board.repl"
     repl.write_text(
-        'cpu: CPU.CortexM @ sysbus\n    cpuType: "cortex-m4"\n'
-        "flash: Memory.MappedMemory @ sysbus 0x00000000\n    size: 0x20000\n",
+        'using "platforms/cortex_m4_flash_fast.repl"\n',
         encoding="utf-8",
     )
     elf = tmp_path / "boot.elf"
@@ -202,6 +201,7 @@ def _minimal_profile_dict(tmp_path: Path) -> Dict[str, object]:
         "schema_version": 1,
         "name": "schema_test",
         "platform": str(repl.name),
+        "flash_backend": "faultFlash",
         "bootloader": {"elf": str(elf.name), "entry": 0x0},
         "memory": {
             "sram": {"start": 0x20000000, "end": 0x20010000},

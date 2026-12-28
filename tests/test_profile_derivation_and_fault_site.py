@@ -34,6 +34,7 @@ def test_state_search_address_ranges_and_metadata_regions_inherit_persistent_ran
             "name: range_derivation\n"
             "description: test\n"
             "platform: platforms/cortex_m4_flash_fast.repl\n"
+            "flash_backend: faultFlash\n"
             "bootloader:\n"
             "  elf: examples/vulnerable_ota/firmware.elf\n"
             "  entry: 0x10000000\n"
@@ -270,6 +271,7 @@ def test_symbolic_control_fault_site_file_line_and_symbol_dwarf_resolution(
             name: symbolic_fault_site_fl
             description: test
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/erase_before_program/firmware.elf
               entry: 0x10000000
@@ -346,6 +348,7 @@ def test_symbolic_control_fault_site_file_line_and_symbol_dwarf_resolution(
             name: symbolic_fault_site_sym
             description: test
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/erase_before_program/firmware.elf
               entry: 0x10000000
@@ -390,6 +393,7 @@ def test_symbolic_control_fault_site_file_line_and_symbol_dwarf_resolution(
                 name: bad_sym
                 description: test
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/erase_before_program/firmware.elf
                   entry: 0x10000000

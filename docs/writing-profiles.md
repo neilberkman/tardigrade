@@ -9,8 +9,8 @@ session, worker batches and debug runs. Launching the bundled Robot suite
 directly also applies supplied variables for metadata deltas, confirmation
 cycles, function-return probes, residual images and reset-vector bounds.
 
-Metadata-delta checks require execute evaluation with ordinary single-cut
-faults. Profiles refuse them with instruction skips, read bit flips, timed
+Metadata-delta checks require `fault_sweep.mode: runtime` and execute
+evaluation with ordinary single-cut faults. Profiles refuse them with instruction skips, read bit flips, timed
 resets, timed bit corruption, NVS corruption, phase-two faults (including
 recovery-state searches), hook faults, confirmation cycles, metadata faults,
 multi-fault sequences or marginal operations: these runs do not collect the
@@ -1267,7 +1267,7 @@ When an image binary is shorter than the slot's hash extent, image digests (in t
 2. Otherwise, MRAM backends (`mram`, `mramTracker`, or any platform/peripheral resolved as MRAM) pad with `0x00` (the bundled MRAM peripherals' default), and all other backends pad with `0xFF`.
 3. At runtime, before images load, `run_runtime_fault_sweep.py` compares the active padding byte against the live backend's `EraseFill` and stops with an error naming `memory.erase_fill` and both values if they differ.
 
-`image_hash` is evaluated only in `fault_sweep.evaluation_mode: execute`. When `evaluation_mode` is omitted, executable platforms default to `execute` and pure-NVMemory platforms default to `state`. State mode models a two-slot direct staging-to-exec copy without running the bootloader after the cut and judges the result by its vector table alone, so a digest declared there produces no evidence (and multi-slot layouts are rejected in state mode). The loader warns about `image_hash` in state mode, and the clean-control gate requires hash evidence only from execute-mode controls.
+`image_hash` is evaluated only in `fault_sweep.evaluation_mode: execute`. When `evaluation_mode` is omitted, executable platforms default to `execute` and pure-NVMemory platforms default to `state`. State mode models a two-slot direct staging-to-exec copy without running the bootloader after the cut and judges the result by its vector table alone, so a digest declared there produces no evidence (and multi-slot layouts are rejected in state mode). The loader refuses `image_hash` in state mode, and the clean-control gate requires hash evidence only from execute-mode controls.
 
 ### Approved image running
 
@@ -1563,11 +1563,8 @@ planning zero OTP points.
 Profile loading rejects unknown keys by default and suggests the closest known
 key when a field is misspelled (for example,
 `profile: unknown field(s): sucess_criteria; did you mean 'success_criteria'?`).
-Pass `--allow-unknown-keys` to `audit_bootloader.py` / `tardigrade audit` to
-allow unknown fields during local migration (ignored when `--strict-profile` or
-`strict_validation: true` is active); each unknown key emits a
-`PROFILE WARNING:` line with the same close-match suggestion and is recorded in
-`summary.unknown_profile_keys`.
+Unknown fields are refused because their values have no effect. The refusal
+includes a close-match suggestion when one is available.
 
 Before starting Renode, `audit_bootloader.py` also validates that declared
 input files (`platform`, `bootloader.elf`, `images.*`, `setup_script`, etc.)
@@ -1584,18 +1581,84 @@ pre-Renode input, `.repl`, slot, and mode checks without launching Renode or
 writing any files. Use `audit_bootloader.py --strict-profile` or set
 `strict_validation: true` in the YAML for CI-facing profiles. In addition to
 rejecting unknown fields, strict validation requires at least one observable
-success criterion, refuses conditional `fault_sweep` configuration blocks
+success criterion and requires platform, firmware, image, setup, probe,
+provider, hook, component, and phase asset paths to be relative and remain
+beneath the selected repository root.
+
+Every profile refuses conditional `fault_sweep` configuration blocks
 (`read_fault_config`, `instruction_skip_config`, `i2c_fault_config`,
 `rc_injection_config`, `timed_bit_corruption_config`, `nvs_corruption`,
 `fault_distribution`) and `max_heuristic_points` when their enabling fault
-type or `sweep_strategy` is not configured (default loading warns on these
-inert settings), and requires platform, firmware, image, setup, probe,
-provider, hook, component, and phase asset paths to be relative and remain
-beneath the selected repository root.
+type or `sweep_strategy` is not configured. `instruction_skip` requires
+`instruction_skip_config`; `verification_probes` requires `instruction_skip`.
+`boot_cycle_hook` requires `boot_cycles >= 2`. Memory-check names in
+`known_findings` require the memory-check matching keys, such as
+`exactly_failed_memory_checks`, instead of `exactly_failed_checks`.
 
 For `base_profile`, strict validation rejects empty or absolute paths and checks that the resolved target stays within the active directory boundary. `load_profile` accepts an optional `strict_root` boundary and defaults to the directory containing the child profile when `strict_root` is `None`. Relative `base_profile` paths may use `..` segments when the resolved target remains inside that boundary. `audit_bootloader.py` passes `--repo-root` as `strict_root` only when `--repo-root` is given on the command line, which allows a profile in a subdirectory to inherit from a base profile higher in the same repository tree.
 
 ### Fault types
+
+Profile loading resolves the selected `flash_backend` from the platform's
+peripheral declarations and local `using` includes, including memory aliases
+and separate NVM controllers. A missing platform or selected storage reference
+is refused. An include supplied by the emulator can remain unresolved when
+all selected backend, controller, OTP and I2C peripherals are declared in the
+resolved description. File names do not establish fault support.
+
+A storage type supplied by `extra_peripherals` can use `power_loss`,
+`swap_progress`, `security_state_erase` and `interrupted_erase`. Other native
+write, erase and read effects are refused because the tool cannot establish
+that the supplied type implements them. Bundled types use the capability
+table. `mram_torn_word` retains its runtime property checks.
+
+Every selected fault must have its requested effect on that model. Mixed
+fault lists containing an unsupported type are refused, including recovery
+cuts, hook and confirm faults, metadata faults, typed points, multi-fault
+sequences and faulted update phases. Inherited selections and command-line
+evaluation overrides receive the same checks. `--robot-var` cannot replace
+`PLATFORM_REPL`, `FLASH_BACKEND`, `NVM_CONTROLLER`, `OTP_PERIPHERAL`,
+`I2C_FAULT_PERIPHERAL`, `FAULT_TYPE_CSV`, `EVALUATION_MODE`, `FLASH_TIMING`,
+`MACHINE_PROPERTIES_B64`, `BOOT_CYCLES` or `BOOT_CYCLE_HOOK`: these bypass
+profile selections that establish fault and option support.
+`SWEEP_DIFF_LOOKAHEAD`, `NO_BOOT_MIN_EMULATED_S`, `NO_BOOT_ZERO_WRITE_SLICES`,
+`BACKEND_BUS_BASE` and `BACKEND_BUS_SIZE` remain usable. The bus variables
+supply address/size metadata for the selected backend; they do not select a
+different peripheral or change its bus registration. Select them in the profile. An explicitly listed
+`i2c_fault_config.fault_types` must be nonempty and match the I2C types in
+`fault_sweep.fault_types`; the latter list schedules the transactions.
+
+NVMemory supports power-loss, bit-corruption and driver-error writes. The
+mapped and custom MRAM trackers also support write rejection and return-code
+injection. CFI flash supports power-loss writes and interrupted erase, but
+refuses the other write effects and multi-sector atomicity. The STM32F4
+controller refuses wear-leveling corruption; its direct-write interceptor
+also refuses silent write failure and write disturb with operation timing off.
+With typical or maximum operation timing, those writes use the controller's
+timed program path and support both effects. EEPROM page writes do
+not provide erase faults. NVMemory refuses multi-sector atomicity and requires
+a wired erase controller or explicit erase fault points for interrupted erase.
+
+Read faults and timed bit corruption require read interception and a supported
+read-fault runner path. Mapped flash and MRAM tracker read-fault properties do
+not intercept reads. Serial flash and EEPROM read mutations exist at the bus
+level, but their fast runner path cannot arm `read_bit_flip`. Timed bit
+corruption can arm their bus read mutations. NVMemory aliases do not forward
+write-fault or read-fault arming. Selecting
+an alias, including through a controller, is refused for those faults. Select
+the target memory to arm them.
+`command_drop` requires `nvm_controller` selecting a command-based controller;
+hook and confirm command drops act on the hook bus and do not require that
+controller. Hook and confirm faults require a Python `boot_cycle_hook` and a
+direct-memory or fast backend; separate NVM controller backends are refused.
+Metadata preloads support power loss and bit corruption; `command_drop` is
+refused because the preload would stop as a power loss instead. Explicit
+`points` cannot encode `instruction_skip`, `timed_bit_corruption` or
+`nvs_corruption`: these require address or variant payloads generated from
+their campaign configuration. Explicit multi-fault sequence stages accept
+only the fault types their stage runner can arm; other types are refused. OTP faults require `otp_peripheral`
+selecting OTP memory. A peripheral elsewhere on the platform does not satisfy
+an omitted or incorrect selection.
 
 ```yaml
 fault_sweep:
@@ -1891,6 +1954,9 @@ For compatibility with older prompts and notes, tardigrade also accepts the lega
 ```yaml
 fault_sweep:
   fault_types: [instruction_skip]
+  instruction_skip_config:
+    target_addresses:
+      - { symbol: bootutil_img_validate }
   verification_bypass_probe:
     enabled: true
     probe_functions:
@@ -5769,8 +5835,7 @@ fault_sweep:
   i2c_fault_config:
     peripheral_name: sysbus.i2c_proxy
     target_address: 0x60
-    fault_types:
-      [i2c_nack, i2c_timeout, i2c_bit_flip, i2c_truncated, i2c_wrong_address]
+    fault_types: [i2c_nack, i2c_timeout]
 ```
 
 `peripheral_name` is the sysbus name of the `I2CFaultProxy.cs` peripheral. `target_address` is the 7-bit I2C address of the device to fault (0-127). The proxy intercepts I2C transactions to the target and injects the configured fault types. See [`docs/i2c-fault-model.md`](i2c-fault-model.md) for the I2C fault model.
@@ -8425,7 +8490,7 @@ Renode emulation clock settings.
 | --- | --- | --- | --- | --- |
 | `peripheral_name` | string | required | I2C fault type in fault types | Full Renode name of the `I2CFaultProxy` peripheral (e.g. `sysbus.i2c_proxy`). |
 | `target_address` | int (0..127) | `0` | I2C fault type in fault types | 7-bit I2C device address targeted for fault injection. |
-| `fault_types` | list<string> | from `fault_sweep.fault_types` | I2C fault type in fault types | Subset of I2C bus fault modes (`nack`, `corrupt_byte`, `truncate`, `clock_stretch`). |
+| `fault_types` | list<string> | from `fault_sweep.fault_types` | I2C fault type in fault types | When supplied, must be nonempty and match the I2C fault types in `fault_sweep.fault_types` (`i2c_nack`, `i2c_timeout`, `i2c_bit_flip`, `i2c_truncated`, `i2c_wrong_address`). |
 | `fault_at_transaction` | int (>= 0) | `0` | I2C fault type in fault types | Zero-based I2C transaction index to fault. |
 | `fault_seed` | int (uint32) | `0` | I2C fault type in fault types | PRNG seed for byte corruption. |
 

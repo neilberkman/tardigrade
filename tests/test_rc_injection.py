@@ -37,6 +37,7 @@ _BASE_PROFILE = textwrap.dedent("""\
     name: rc_injection_test
     description: rc_injection planner test
     platform: platforms/cortex_m4_flash_fast.repl
+    flash_backend: faultFlash
     bootloader:
       elf: examples/vulnerable_ota/firmware.elf
       entry: 0x00000000

@@ -623,6 +623,7 @@ schema_version: 1
 name: group_size_opt_in
 description: test
 platform: platforms/stm32f4_fast.repl
+flash_backend: faultFlash
 bootloader:
   elf: examples/vulnerable_ota/firmware.elf
   entry: 0x08000000

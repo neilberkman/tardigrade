@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import copy
 import tempfile
 import textwrap
@@ -55,6 +56,7 @@ class BootRegistersProfileParsingTest(unittest.TestCase):
                 schema_version: 1
                 name: test_boot_regs
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -99,6 +101,7 @@ class BootRegistersProfileParsingTest(unittest.TestCase):
                 schema_version: 1
                 name: test_no_boot_regs
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -129,6 +132,7 @@ class BootRegistersProfileParsingTest(unittest.TestCase):
                 schema_version: 1
                 name: test_robot_vars
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -165,6 +169,7 @@ class BootRegistersProfileParsingTest(unittest.TestCase):
                 schema_version: 1
                 name: test_bad_regs
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -308,6 +313,7 @@ class WriteOrderConstraintsProfileParsingTest(unittest.TestCase):
                 schema_version: 1
                 name: test_woc
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -347,6 +353,7 @@ class WriteOrderConstraintsProfileParsingTest(unittest.TestCase):
                 schema_version: 1
                 name: test_no_woc
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -505,6 +512,7 @@ class BootRegisterPreWritesProfileParsingTest(unittest.TestCase):
                 schema_version: 1
                 name: test_pre_writes
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -543,6 +551,7 @@ class BootRegisterPreWritesProfileParsingTest(unittest.TestCase):
                 schema_version: 1
                 name: test_no_pre_writes
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -572,6 +581,7 @@ class BootRegisterPreWritesProfileParsingTest(unittest.TestCase):
                 schema_version: 1
                 name: test_pre_writes_rv
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -608,6 +618,7 @@ class BootRegisterPreWritesProfileParsingTest(unittest.TestCase):
                 schema_version: 1
                 name: test_bad_pre_writes
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -638,6 +649,7 @@ class BootRegisterPreWritesProfileParsingTest(unittest.TestCase):
                 schema_version: 1
                 name: test_bad_pre_writes2
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -678,6 +690,7 @@ class BidirectionalWriteOrderConstraintParsingTest(unittest.TestCase):
                 schema_version: 1
                 name: test_bidir_woc
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -715,6 +728,7 @@ class BidirectionalWriteOrderConstraintParsingTest(unittest.TestCase):
                 schema_version: 1
                 name: test_default_bidir
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -838,6 +852,18 @@ class HookFaultCommandDropTest(unittest.TestCase):
         path.write_text(textwrap.dedent(body), encoding="utf-8")
         return path
 
+    def test_hook_bus_refuses_a_fault_it_cannot_apply(self) -> None:
+        runner = SCRIPTS / "run_runtime_fault_sweep.py"
+        tree = ast.parse(runner.read_text(encoding="utf-8"))
+        bus_class = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                         and node.name == "_FaultInjectingHookBus")
+        namespace = {"as_int": int}
+        exec(compile(ast.Module(body=[bus_class], type_ignores=[]), str(runner), "exec"), namespace)
+        bus = namespace["_FaultInjectingHookBus"]
+        with self.assertRaisesRegex(RuntimeError, "hook fault type s.*not implemented"):
+            bus(object(), 0, "s")
+        self.assertFalse(bus(object(), 0, "k").fired)
+
     def test_command_drop_accepted_in_hook_fault(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tempdir = Path(td)
@@ -847,6 +873,7 @@ class HookFaultCommandDropTest(unittest.TestCase):
                 schema_version: 1
                 name: test_hook_cmd_drop
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -864,7 +891,7 @@ class HookFaultCommandDropTest(unittest.TestCase):
                   should_find_issues: false
                 fault_sweep:
                   boot_cycles: 2
-                  boot_cycle_hook: scripts/run_runtime_fault_sweep.resc
+                  boot_cycle_hook: examples/phase2_mram_parity/hook.py
                   hook_fault:
                     enabled: true
                     fault_types: [command_drop]
@@ -893,6 +920,7 @@ class HookFaultMultiFaultWarningTest(unittest.TestCase):
                 schema_version: 1
                 name: test_hook_multi_warn
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -910,7 +938,7 @@ class HookFaultMultiFaultWarningTest(unittest.TestCase):
                   should_find_issues: false
                 fault_sweep:
                   boot_cycles: 2
-                  boot_cycle_hook: scripts/run_runtime_fault_sweep.resc
+                  boot_cycle_hook: examples/phase2_mram_parity/hook.py
                   hook_fault:
                     enabled: true
                     fault_types: [power_loss]
@@ -939,6 +967,7 @@ class HookFaultMultiFaultWarningTest(unittest.TestCase):
                 schema_version: 1
                 name: test_hook_only
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -956,7 +985,7 @@ class HookFaultMultiFaultWarningTest(unittest.TestCase):
                   should_find_issues: false
                 fault_sweep:
                   boot_cycles: 2
-                  boot_cycle_hook: scripts/run_runtime_fault_sweep.resc
+                  boot_cycle_hook: examples/phase2_mram_parity/hook.py
                   hook_fault:
                     enabled: true
                     fault_types: [power_loss]
@@ -975,6 +1004,7 @@ class HookFaultMultiFaultWarningTest(unittest.TestCase):
 
 _REGISTER_TARGET = {
     "platform": "platforms/cortex_m4_flash_fast.repl",
+    "flash_backend": "faultFlash",
     "bootloader": {
         "elf": "examples/vulnerable_ota/firmware.elf",
         "entry": 0x10000000,

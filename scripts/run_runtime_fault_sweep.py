@@ -1329,26 +1329,24 @@ def resolve_backend():
             'Check that the platform .repl registers this peripheral.'.format(flash_backend_var)
         )
 
-    # Classify the backend path.
-    if 'otp' in backend_name.lower():
+    # Bundled models have known paths; profile-supplied models expose their contract.
+    from fault_types import BUNDLED_STORAGE_MODELS
+    get_type = getattr(backend_obj, 'GetType', None)
+    model_name = str(get_type().Name) if get_type is not None else type(backend_obj).__name__
+    if model_name == 'OTPMemory':
         kind = 'otp'
-    elif (
-        'mram' in backend_name.lower()
-        # MappedMRAMTracker is an MRAM model whatever sysbus name the platform
-        # gives it.  It latches a power cut in FaultEverFired and applies
-        # MramTornWordMode to the interrupted program unit.  Only the MRAM
-        # reset path clears that latch and only the MRAM replay path applies
-        # that mode.
-        or 'MappedMRAMTracker' in str(type(backend_obj))
-        or 'CustomMemoryFaultTracker' in str(type(backend_obj))
-        or (
-            hasattr(backend_obj, 'EnforceWordWriteSemantics')
-            and hasattr(backend_obj, 'WordSize')
-            and not hasattr(backend_obj, 'Flash')
-        )
-    ):
+    elif model_name in ('NVMemory', 'MappedMRAMTracker', 'CustomMemoryFaultTracker'):
         kind = 'mram'
-    elif 'nvm_ctrl' in backend_name.lower():
+    elif model_name in ('NVMemoryController', 'GenericNvmController'):
+        kind = 'slow'
+    elif model_name in BUNDLED_STORAGE_MODELS:
+        kind = 'fast'
+    elif hasattr(backend_obj, 'BlowFaultMode') and hasattr(backend_obj, 'FaultAtBlow'):
+        kind = 'otp'
+    elif (hasattr(backend_obj, 'EnforceWordWriteSemantics')
+          and hasattr(backend_obj, 'WordSize') and not hasattr(backend_obj, 'Flash')):
+        kind = 'mram'
+    elif hasattr(backend_obj, 'Nvm'):
         kind = 'slow'
     else:
         kind = 'fast'
@@ -9252,6 +9250,8 @@ class _FaultInjectingHookBus(object):
         self._bus = real_bus
         self._fault_at = int(hook_fault_at)
         self._fault_type = str(hook_fault_type or 'w')
+        if self._fault_type not in ('w', 'b', 'k'):
+            raise RuntimeError('hook fault type {} is not implemented'.format(self._fault_type))
         self.ops = 0
         self.fired = False
         self.fault_address = 0
@@ -11429,6 +11429,15 @@ def get_total_erases():
     return int(getattr(b['data'], 'TotalPageErases', 0))
 
 def arm_fault(absolute_write_index, write_fault_mode=0):
+    from fault_types import (WRITE_FAULT_MODES_BY_MODEL, BUNDLED_STORAGE_MODELS,
+                             runtime_storage_model_name, unbundled_storage_effect_message)
+    model = runtime_storage_model_name(backend['data'], require_write_arming=True)
+    if model not in BUNDLED_STORAGE_MODELS and write_fault_mode != 0:
+        raise RuntimeError(unbundled_storage_effect_message(
+            'WriteFaultMode {}'.format(write_fault_mode), backend.get('backend_sysbus_name', backend.get('name', 'flash_backend')), model))
+    if write_fault_mode not in WRITE_FAULT_MODES_BY_MODEL.get(model, (0,)):
+        raise RuntimeError('WriteFaultMode {} is not implemented by storage model {}'.format(
+            write_fault_mode, model))
     if write_fault_mode == 0:
         _require_mram_torn_word_support()
         require_flash_torn_word = globals().get('_require_torn_word_support')
@@ -11473,6 +11482,15 @@ def arm_controller_fault(absolute_command_index, command_fault_mode=1):
         pass
 
 def arm_erase_fault(absolute_erase_index, erase_fault_mode=0):
+    from fault_types import (ERASE_FAULT_MODES_BY_MODEL, BUNDLED_STORAGE_MODELS,
+                             runtime_storage_model_name, unbundled_storage_effect_message)
+    model = runtime_storage_model_name(backend['data'])
+    if model not in BUNDLED_STORAGE_MODELS and erase_fault_mode != 0:
+        raise RuntimeError(unbundled_storage_effect_message(
+            'EraseFaultMode {}'.format(erase_fault_mode), backend.get('backend_sysbus_name', backend.get('name', 'flash_backend')), model))
+    if erase_fault_mode not in ERASE_FAULT_MODES_BY_MODEL.get(model, (0,)):
+        raise RuntimeError('EraseFaultMode {} is not implemented by storage model {}'.format(
+            erase_fault_mode, model))
     _apply_mram_torn_word_mode()
     _require_torn_word_support()
     if mram_torn_word == 'uncorrectable':
@@ -22920,6 +22938,8 @@ def run_nvs_corruption_fault(variant_idx):
 
 
 def run_metadata_fault(fault_at, fault_type='w'):
+    if fault_type not in ('w', 'b'):
+        raise RuntimeError('metadata fault type {} is not implemented; use power_loss or bit_corruption'.format(fault_type))
     eff_criteria = get_effective_criteria('m')
     cpu_ref = monitor.Machine['sysbus.cpu']
     fp_t0 = _time.time()
@@ -25243,7 +25263,9 @@ def run_execute_fault(
     is_non_power_write_fault = fault_base in ('b', 's', 'g', 'x', 'r', 'd', 'l', 'k')
     is_command_fault = fault_base == 'k'
     is_i2c_fault = fault_base in _I2C_WIRE_CODE_TO_FAULT_TYPE
-    is_otp_fault = fault_base in _OTP_WIRE_CODES and backend.get('otp') is not None
+    is_otp_fault = fault_base in _OTP_WIRE_CODES
+    if is_otp_fault and backend.get('otp') is None:
+        raise RuntimeError('OTP fault {} requires otp_peripheral; no OTP model is selected'.format(fault_type))
     log('fp={} type={} phase1_setup'.format(fault_at, fault_type))
 
     # Phase 1: Reset and set up for the faulted boot.
@@ -25296,7 +25318,7 @@ def run_execute_fault(
         disarm_write_fault()
         disarm_erase_fault()
     elif is_otp_fault:
-        blow_mode = _WRITE_FAULT_MODE.get(fault_base, 0)
+        blow_mode = _WRITE_FAULT_MODE[fault_base]
         base_blows = get_total_otp_blows()
         arm_at = base_blows + fault_at + 1
         if arm_at > base_blows + max_writes_cap:
@@ -25311,7 +25333,7 @@ def run_execute_fault(
         #   's' silent_write_failure (2), 'r' write_rejection (3),
         #   'd' write_disturb (4), 'l' wear_leveling_corruption (5),
         #   'g' driver_error (6), 'x' rc_injection (reuses mode 3).
-        write_mode = _WRITE_FAULT_MODE.get(fault_base, 0)
+        write_mode = 0 if fault_base == 'control' else _WRITE_FAULT_MODE[fault_base]
         # Arm the write after the completed ones, whatever the index: trace
         # replay stops before that same write, and the live cross-check
         # compares the two.
@@ -27077,7 +27099,7 @@ def run_phase2_fault(p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type=
         _fault_ctx_fn = globals().get('get_last_fault_call_context')
         p1_fault_call_context = _fault_ctx_fn() if callable(_fault_ctx_fn) else None
     else:
-        write_mode = _WRITE_FAULT_MODE.get(p1_fault_type, 0)
+        write_mode = _WRITE_FAULT_MODE[p1_fault_type]
         base_writes = get_total_writes()
         arm_at = base_writes + completed_writes_before_cut('write', p1_fault_at) + 1
         arm_fault(arm_at, write_fault_mode=write_mode)
@@ -27364,7 +27386,7 @@ def run_phase2_fault(p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type=
         _fault_ctx_fn = globals().get('get_last_fault_call_context')
         p2_fault_call_context = _fault_ctx_fn() if callable(_fault_ctx_fn) else None
     else:
-        write_mode = _WRITE_FAULT_MODE.get(p2_fault_type, 0)
+        write_mode = _WRITE_FAULT_MODE[p2_fault_type]
         base_writes = get_total_writes()
         arm_at = base_writes + completed_writes_before_cut('write', p2_fault_at) + 1
         arm_fault(arm_at, write_fault_mode=write_mode)
@@ -27890,7 +27912,7 @@ def _arm_multi_fault_stage(code, fault_at):
         return _arm_read_bit_flip(fault_at)['skip_reason']
     base_writes = get_total_writes()
     arm_at = base_writes + completed_writes_before_cut('write', fault_at) + 1
-    arm_fault(arm_at, write_fault_mode=_WRITE_FAULT_MODE.get(code, 0))
+    arm_fault(arm_at, write_fault_mode=_WRITE_FAULT_MODE[code])
     disarm_erase_fault()
     return None
 
@@ -30410,7 +30432,7 @@ def run_trace_replay_fault_native(fault_at, fault_type='w'):
                 stop_at,
                 page_size,
                 erase_fill,
-                int(_WRITE_FAULT_MODE.get(fault_base, 0)),
+                int(_WRITE_FAULT_MODE[fault_base]),
                 corruption_seed
             ))
         else:
@@ -30419,7 +30441,7 @@ def run_trace_replay_fault_native(fault_at, fault_type='w'):
                 stop_at,
                 page_size,
                 erase_fill,
-                int(_WRITE_FAULT_MODE.get(fault_base, 0)),
+                int(_WRITE_FAULT_MODE[fault_base]),
                 corruption_seed
             ))
     elif erase_trace_file_bin_path and _os_native.path.exists(erase_trace_file_bin_path):
@@ -36363,9 +36385,11 @@ def _debug_prepare_and_arm_cut(
         disarm_erase_fault()
         return arm_meta
 
-    if code in _OTP_WIRE_CODES and backend.get('otp') is not None:
+    if code in _OTP_WIRE_CODES:
+        if backend.get('otp') is None:
+            raise RuntimeError('OTP fault {} requires otp_peripheral; no OTP model is selected'.format(code))
         fault_base = _base_fault_type_code(code)
-        blow_mode = _WRITE_FAULT_MODE.get(fault_base, 0)
+        blow_mode = _WRITE_FAULT_MODE[fault_base]
         base_blows = get_total_otp_blows()
         arm_at = base_blows + cut_at + 1
         if arm_at > base_blows + max_writes_cap:
@@ -36401,7 +36425,7 @@ def _debug_prepare_and_arm_cut(
         enabled=_fault_uses_rc_injection_return_hook(code)
     )
     fault_base = _base_fault_type_code(code)
-    write_mode = _WRITE_FAULT_MODE.get(fault_base, 0)
+    write_mode = _WRITE_FAULT_MODE[fault_base]
     base_writes = get_total_writes()
     arm_at = base_writes + completed_writes_before_cut('write', cut_at) + 1
     arm_fault(arm_at, write_fault_mode=write_mode)

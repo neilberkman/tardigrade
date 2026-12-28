@@ -63,7 +63,7 @@ def _profile(
         "schema_version: 1",
         "name: image_hash_extent",
         "platform: {}".format(MRAM_PLATFORM if backend == "mram" else PAGED_PLATFORM),
-        "flash_backend: {}".format(backend),
+        "flash_backend: {}".format("mramTracker" if backend == "mram" else backend),
         "bootloader:",
         "  elf: examples/vulnerable_ota/firmware.elf",
         "  entry: 0x00000000",

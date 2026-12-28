@@ -282,7 +282,6 @@ CANONICAL_OPTION_ROLES: Dict[str, str] = {
     "--allow-deferred-corpus-replay": "flag",
     "--allow-empty-corpus": "flag",
     "--allow-mcuboot-state-evaluator": "flag",
-    "--allow-unknown-keys": "flag",
     "--archive": "flag",
     "--assert-expected-points": "flag",
     "--control": "flag",

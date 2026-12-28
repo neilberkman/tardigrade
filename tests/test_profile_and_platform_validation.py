@@ -2,7 +2,7 @@
 """Acceptance tests for Round 65 items 243, 244, and 256.
 
 - Item 243: unknown profile keys rejected by default with closest-key
-  suggestions, opt-out via --allow-unknown-keys, all tracked profiles load.
+  suggestions and tracked-profile validation.
 - Item 244: pre-Renode validation of input paths (with candidates checked),
   .repl flash_backend existence and type, slots inside platform memory regions,
   and success_criteria slot names, all exiting 2 before Renode starts.
@@ -158,27 +158,24 @@ def test_unknown_list_item_key_rejected_with_suggestion(tmp_path: Path) -> None:
     assert "did you mean 'symbol'?" in msg
 
 
-def test_allow_unknown_keys_opt_out_and_strict_precedence(tmp_path: Path) -> None:
-    path = _write_minimal_working_profile(
-        tmp_path,
-        extra_fault_sweep="  max_write: 5",
-    )
-    profile = load_profile(path, repo_root=ROOT, allow_unknown_keys=True)
-    assert profile.name == "validation_test"
-
-    # --strict-profile always rejects unknown keys even if allow_unknown_keys=True.
-    with pytest.raises(ProfileError, match="max_write"):
-        load_profile(path, repo_root=ROOT, strict=True, allow_unknown_keys=True)
+def test_unknown_keys_are_refused_with_a_suggestion_in_each_mode(tmp_path: Path) -> None:
+    path = _write_minimal_working_profile(tmp_path, extra_fault_sweep="  max_write: 5")
+    for strict in (False, True):
+        with pytest.raises(ProfileError, match="max_write.*max_writes"):
+            load_profile(path, repo_root=ROOT, strict=strict)
+    path.write_text(path.read_text().replace("  max_write: 5\n", ""))
+    assert load_profile(path, repo_root=ROOT)
 
 
-def test_cli_allow_unknown_keys_flag_present(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["audit_bootloader.py", "--profile", "p.yaml", "--output", "out.json", "--allow-unknown-keys"],
-    )
-    args = audit_bootloader.parse_args()
-    assert args.allow_unknown_keys is True
+def test_cli_refuses_the_removed_unknown_key_option(tmp_path: Path) -> None:
+    import subprocess
+    path = _write_minimal_working_profile(tmp_path)
+    for entry in ([sys.executable, str(ROOT / "scripts/audit_bootloader.py"), "--check-only"],
+                  [sys.executable, "-m", "tardigrade.cli", "check"]):
+        command = entry + ["--profile", str(path), "--repo-root", str(ROOT)]
+        refused = subprocess.run(command + ["--allow-unknown-keys"], capture_output=True, text=True)
+        assert refused.returncode == 2 and "--allow-unknown-keys" in refused.stderr
+        assert subprocess.run(command, capture_output=True).returncode == 0
 
 
 def test_every_tracked_profile_loads_with_default_unknown_key_rejection() -> None:
@@ -267,7 +264,7 @@ def test_missing_platform_repl_refused_before_renode(
     err = _run_audit_expect_preflight_exit2(tmp_path, path, monkeypatch, capsys)
     assert "platform" in err
     assert "platforms/no_such_board.repl" in err
-    assert "tried" in err
+    assert "cannot resolve platform description" in err
 
 
 def test_typo_flash_backend_refused_before_renode_with_suggestion(
@@ -304,7 +301,7 @@ def test_plain_mapped_memory_flash_backend_refused_before_renode(
     assert "flash_backend" in err
     assert "'flash'" in err
     assert "MappedMemory" in err
-    assert "faultFlash" in err
+    assert "not a supported fault-injection backend" in err
 
 
 def test_slot_outside_platform_memory_refused_before_renode(
@@ -359,6 +356,7 @@ def _write_storage_model_profile(tmp_path: Path, platform: Path, *, exec_base: i
         exec_slot="{{ base: 0x{:X}, size: 0x2000 }}".format(exec_base),
         staging_slot="{{ base: 0x{:X}, size: 0x2000 }}".format(exec_base + 0x2000),
         extra_top="extra_peripherals: [ExternalStorage.cs]",
+        extra_fault_sweep="  fault_types: []",
     )
 
 
@@ -479,34 +477,481 @@ def test_unsupported_only_fault_type_refused_at_load(
     assert expected_peripheral in msg
 
 
-def test_partial_unsupported_fault_types_warn_and_surface_in_verdict(tmp_path: Path) -> None:
+def test_mixed_unsupported_fault_types_are_refused(tmp_path: Path) -> None:
     path = _write_minimal_working_profile(
-        tmp_path,
-        platform="platforms/cortex_m4_flash_fast.repl",
-        flash_backend="faultFlash",
-        exec_slot="{ base: 0x0000C000, size: 0x1000 }",
-        staging_slot="{ base: 0x0000D000, size: 0x1000 }",
-        extra_fault_sweep="  fault_types: [power_loss, i2c_nack]",
+        tmp_path, extra_fault_sweep="  fault_types: [power_loss, i2c_nack]",
     )
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        profile = load_profile(path, repo_root=ROOT)
-    assert any("i2c_nack" in str(w.message) and "I2CFaultProxy" in str(w.message) for w in caught)
-    assert len(profile.dropped_fault_types) == 1
-    assert profile.dropped_fault_types[0]["fault_type"] == "i2c_nack"
+    with pytest.raises(ProfileError, match="fault_sweep.fault_types.*i2c_nack.*I2CFaultProxy.*flash_backend"):
+        load_profile(path, repo_root=ROOT)
+    path.write_text(path.read_text().replace(", i2c_nack", ""))
+    assert load_profile(path, repo_root=ROOT).dropped_fault_types == []
 
-    verdict = compute_verdict(
-        {
-            "total_fault_points": 3,
-            "issue_points": 0,
-            "bricks": 0,
-            "dropped_fault_types": profile.dropped_fault_types,
-        },
-        ExpectConfig(should_find_issues=False),
+
+def _profile_supplied_storage(tmp_path: Path, fault: str = "power_loss") -> Path:
+    platform = (ROOT / "platforms/cortex_m0_mram.repl").read_text()
+    (tmp_path / "platform.repl").write_text(
+        platform.replace("Memory.NVMemory", "Memory.ProfileStorage")
     )
-    assert verdict.startswith("PASS")
-    assert "i2c_nack" in verdict
-    assert "I2CFaultProxy" in verdict
+    # Profile loading checks the declaration and source path without compiling.
+    (tmp_path / "ProfileStorage.cs").write_text(textwrap.dedent("""\
+        namespace Antmicro.Renode.Peripherals.Memory
+        {
+            public class ProfileStorage
+            {
+                public long Size { get; set; }
+                public long WordSize { get; set; }
+                public bool EnforceWordWriteSemantics { get; set; }
+                public int WriteLatencyMicros { get; set; }
+                public ulong FaultAtWordWrite { get; set; }
+                public int WriteFaultMode { get; set; }
+                public bool FaultEverFired { get; set; }
+                public ulong FaultAtPageErase { get; set; }
+                public int EraseFaultMode { get; set; }
+                public object AliasTarget { get; set; }
+            }
+        }
+        """))
+    return _write_minimal_working_profile(
+        tmp_path, platform="platform.repl", flash_backend="mram",
+        elf=str(ROOT / "examples/heuristic_mram_trace/firmware.elf"),
+        staging_img=str(ROOT / "examples/heuristic_mram_trace/firmware.bin"),
+        exec_slot="{ base: 0x10100000, size: 0x2000 }",
+        staging_slot="{ base: 0x10102000, size: 0x2000 }",
+        extra_top="extra_peripherals: [ProfileStorage.cs]",
+        extra_fault_sweep="  fault_types: [{}]".format(fault),
+    )
+
+
+@pytest.mark.parametrize("fault", ["power_loss", "swap_progress", "security_state_erase", "interrupted_erase"])
+def test_profile_supplied_storage_keeps_mode_zero_faults(tmp_path: Path, fault: str) -> None:
+    path = _profile_supplied_storage(tmp_path, fault)
+    assert load_profile(path, repo_root=tmp_path)
+    repl = tmp_path / "platform.repl"
+    repl.write_text(repl.read_text() + "mram:\n    AliasTarget: mram\n")
+    assert load_profile(path, repo_root=tmp_path)
+
+
+@pytest.mark.parametrize("fault", ["bit_corruption", "silent_write_failure", "read_bit_flip", "multi_sector_atomicity", "timed_bit_corruption", "write_rejection", "rc_injection", "write_disturb", "wear_leveling_corruption", "driver_error"])
+def test_profile_supplied_storage_refuses_unestablished_effects(tmp_path: Path, fault: str) -> None:
+    path = _profile_supplied_storage(tmp_path, fault)
+    with pytest.raises(ProfileError) as exc:
+        load_profile(path, repo_root=tmp_path)
+    assert all(value in str(exc.value) for value in (fault, "mram", "ProfileStorage", "not a bundled storage model", "cannot establish"))
+
+
+def test_unresolved_emulator_include_keeps_declared_custom_storage(tmp_path: Path) -> None:
+    path = _profile_supplied_storage(tmp_path)
+    repl = tmp_path / "platform.repl"
+    repl.write_text('using "platforms/cpus/nrf52840.repl"\n' + repl.read_text())
+    assert load_profile(path, repo_root=tmp_path, validate_runtime=True)
+    path.write_text(path.read_text().replace("flash_backend: mram", "flash_backend: missing"))
+    with pytest.raises(ProfileError, match="flash_backend.*missing"):
+        load_profile(path, repo_root=tmp_path)
+
+
+@pytest.mark.parametrize("key", ["nvm_controller", "otp_peripheral"])
+def test_unresolved_include_requires_every_selected_peripheral(tmp_path: Path, key: str) -> None:
+    path = _profile_supplied_storage(tmp_path)
+    repl = tmp_path / "platform.repl"
+    repl.write_text('using "platforms/cpus/nrf52840.repl"\n' + repl.read_text())
+    path.write_text(path.read_text() + key + ": missing\n")
+    with pytest.raises(ProfileError, match=key + ".*missing.*resolved part"):
+        load_profile(path, repo_root=tmp_path)
+
+
+@pytest.mark.parametrize("variable", ["SWEEP_DIFF_LOOKAHEAD:1", "NO_BOOT_MIN_EMULATED_S:0.1", "NO_BOOT_ZERO_WRITE_SLICES:2", "BACKEND_BUS_BASE:0", "BACKEND_BUS_SIZE:4096"])
+def test_cli_keeps_runtime_budget_and_bus_geometry_overrides(tmp_path: Path, variable: str) -> None:
+    import subprocess
+    path = _write_minimal_working_profile(tmp_path)
+    command = [sys.executable, str(ROOT / "scripts/audit_bootloader.py"), "--profile", str(path),
+               "--repo-root", str(ROOT), "--check-only", "--robot-var", variable]
+    result = subprocess.run(command, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+# These are the transformations in the model sources, including the separate
+# direct-write entry point used by STM32F4FlashInterceptor.
+_MODEL_WRITE_MODES = {
+    "NVMemory": ("NVMemoryController.cs", {0, 1, 6}),
+    "MappedMRAMTracker": ("MappedMRAMTracker.cs", {0, 1, 3, 6}),
+    "CustomMemoryFaultTracker": ("CustomMemoryFaultTracker.cs", {0, 1, 3, 6}),
+    "CFIFlash": ("CFIFlash.cs", {0}),
+    "STM32F4FlashController": ("STM32F4FlashController.cs", {0, 1, 2, 3, 4, 6}),
+    "STM32F4FlashInterceptor": ("STM32F4FlashController.cs", {0, 1, 3, 6}),
+    **{name: (name + ".cs", set(range(7))) for name in (
+        "An521NvmInterceptor", "NRF52NVMC", "SPINORFlash", "I2CEEPROM",
+        "STM32F1FlashController", "STM32F4FastFlash", "STM32H7FastFlash",
+        "STM32H7FlashController", "STM32L4FlashController",
+    )},
+}
+
+
+@pytest.mark.parametrize("model", _MODEL_WRITE_MODES)
+def test_storage_write_effect_table_matches_source(model: str) -> None:
+    import re
+    from platform_repl import WRITE_FAULT_MODES_BY_MODEL, READ_FAULT_MODELS, ERASE_FAULT_MODES_BY_MODEL
+
+    filename, expected = _MODEL_WRITE_MODES[model]
+    source = (ROOT / "peripherals" / filename).read_text()
+    if model in {"SPINORFlash", "I2CEEPROM"}:
+        namespace = "SPI" if model == "SPINORFlash" else "I2C"
+        assert "public class {} : {}.{}".format(model, namespace, model) in source
+    assert bool(re.search(r"if\(!ReadFaultEnabled", source)) == (model in READ_FAULT_MODELS)
+    assert bool(re.search(r"EraseFaultMode == 1", source)) == (1 in ERASE_FAULT_MODES_BY_MODEL[model])
+    if model == "STM32F4FlashInterceptor":
+        source = source[source.index("public bool OnDirectFlashWrite"):source.index("// --- Erase trace ---")]
+    modes = {0}
+    modes.update(int(x) for x in re.findall(r"WriteFaultMode\s*==\s*([0-6])", source))
+    for switch in re.finditer(r"switch\((?:tracker\.)?WriteFaultMode\)\s*\{", source):
+        start = switch.end()
+        depth, end = 1, start
+        while depth:
+            depth += (source[end] == "{") - (source[end] == "}")
+            end += 1
+        modes.update(int(x) for x in re.findall(r"case ([0-6]):", source[start:end]))
+    # The direct path rejects an unsupported mode by suppressing the write;
+    # mode 3 has the requested rejection effect without a separate branch.
+    if model == "STM32F4FlashInterceptor":
+        assert "return false;" in source
+        modes.add(3)
+    assert modes == expected == set(WRITE_FAULT_MODES_BY_MODEL[model])
+
+
+def _model_profile(tmp_path: Path, model: str, sweep: str = "") -> Path:
+    platform = tmp_path / "storage.repl"
+    # CPU, executable boot storage and SRAM come from a real platform; the
+    # selected data peripheral uses the same declarations as platform files.
+    import re
+    filename = _MODEL_WRITE_MODES[model][0]
+    source = (ROOT / "peripherals" / filename).read_text()
+    namespace = re.search(r"namespace (Antmicro.Renode.Peripherals.[\w.]+)", source).group(1)
+    declaration = 'selected: {}.{} @ sysbus 0x10200000\n    Size: 0x4000\n'.format(namespace, model)
+    if model == "STM32F4FlashInterceptor":
+        declaration = (
+            'selected: Miscellaneous.STM32F4FlashController @ sysbus 0x40001000\n'
+            'view: Miscellaneous.STM32F4FlashInterceptor @ sysbus 0x10200000\n'
+            '    Controller: selected\n'
+        )
+    platform.write_text('using "platforms/cortex_m0_mram.repl"\n' + declaration)
+    return _write_minimal_working_profile(
+        tmp_path, platform=str(platform), flash_backend="selected",
+        exec_slot="{ base: 0x10100000, size: 0x1000 }",
+        staging_slot="{ base: 0x10101000, size: 0x1000 }",
+        extra_fault_sweep=sweep,
+    )
+
+
+@pytest.mark.parametrize("model,fault", [
+    (model, "silent_write_failure" if model in {
+        "NVMemory", "MappedMRAMTracker", "CustomMemoryFaultTracker", "CFIFlash",
+        "STM32F4FlashInterceptor",
+    } else "wear_leveling_corruption" if model == "STM32F4FlashController"
+     else "command_drop") for model in _MODEL_WRITE_MODES
+])
+def test_unsupported_effect_is_refused_for_each_storage_model(tmp_path: Path, model: str, fault: str) -> None:
+    path = _model_profile(tmp_path, model, "  fault_types: [power_loss, {}]".format(fault))
+    with pytest.raises(ProfileError) as exc:
+        load_profile(path, repo_root=ROOT)
+    message = str(exc.value)
+    expected_model = "STM32F4FlashController" if model == "STM32F4FlashInterceptor" else model
+    assert all(part in message for part in (expected_model, fault, "flash_backend", "fault_sweep.fault_types", "platform"))
+    path.write_text(path.read_text().replace(", " + fault, ""))
+    assert load_profile(path, repo_root=ROOT).flash_backend == "selected"
+    if model == "STM32F4FlashInterceptor":
+        import yaml
+        raw = yaml.safe_load(path.read_text())
+        raw["fault_sweep"]["fault_types"] = ["power_loss", "silent_write_failure", "write_disturb"]
+        raw["memory"]["flash_timing"] = "typical"
+        path.write_text(yaml.safe_dump(raw))
+        assert load_profile(path, repo_root=ROOT)
+
+
+@pytest.mark.parametrize("sweep,key", [
+    ("  fault_types: [power_loss, silent_write_failure]", "fault_sweep.fault_types"),
+    ("  phase2_fault: {enabled: true, fault_types: [silent_write_failure]}", "phase2_fault.fault_types"),
+    ("  phase2_fault: {enabled: true, pairs: [[0, [1, silent_write_failure]]]}", "phase2_fault.pairs"),
+    ("  phase2_fault: {enabled: true, chains: [[[0, power_loss], [1, interrupted_erase]]]}", "phase2_fault.chains"),
+    ("  points: [[0, silent_write_failure]]", "fault_sweep.points"),
+    ("  multi_fault: {enabled: true, strategy: explicit, sequences: [[[0, power_loss], [1, silent_write_failure]]]}", "multi_fault.sequences"),
+])
+def test_nested_fault_selections_refuse_unsupported_effect(tmp_path: Path, sweep: str, key: str) -> None:
+    model = "CFIFlash" if "bit_corruption" in sweep else "NVMemory"
+    path = _model_profile(tmp_path, model, sweep)
+    with pytest.raises(ProfileError) as exc:
+        load_profile(path, repo_root=ROOT)
+    assert key in str(exc.value)
+    assert model in str(exc.value)
+    path.write_text(path.read_text().replace("silent_write_failure", "power_loss").replace("bit_corruption", "power_loss").replace("interrupted_erase", "power_loss").replace("[power_loss, power_loss]", "[power_loss]"))
+    assert load_profile(path, repo_root=ROOT)
+
+
+@pytest.mark.parametrize("fault", ["read_bit_flip", "timed_bit_corruption", "multi_sector_atomicity"])
+def test_model_properties_without_an_effect_do_not_enable_faults(tmp_path: Path, fault: str) -> None:
+    model = "NVMemory" if fault == "multi_sector_atomicity" else "MappedMRAMTracker"
+    path = _model_profile(tmp_path, model, "  fault_types: [power_loss, {}]".format(fault))
+    with pytest.raises(ProfileError, match=fault + ".*" + model):
+        load_profile(path, repo_root=ROOT)
+    path.write_text(path.read_text().replace(", " + fault, ""))
+    assert load_profile(path, repo_root=ROOT)
+
+
+@pytest.mark.parametrize("model,view,reason", [
+    ("STM32F4FlashInterceptor", "view", "STM32F4FlashInterceptor.*fault-arming interface"),
+    ("STM32H7FlashController", "dual", "known storage model capabilities.*DualBankFlashView"),
+])
+def test_storage_views_require_their_injection_controller(tmp_path: Path, model: str, view: str, reason: str) -> None:
+    path = _model_profile(tmp_path, model)
+    platform = tmp_path / "storage.repl"
+    if view == "dual":
+        platform.write_text(platform.read_text() +
+                            "dual: Miscellaneous.STM32H7FlashController.DualBankFlashView @ sysbus 0x10400000\n")
+    source_path = ROOT / "peripherals" / ("STM32F4FlashInterceptor.cs" if view == "view" else "STM32H7FlashController.cs")
+    source = source_path.read_text()
+    if view == "dual":
+        source = source[source.index("public class DualBankFlashView"):]
+    assert "WriteFaultMode" not in source
+    path.write_text(path.read_text().replace("flash_backend: selected", "flash_backend: " + view))
+    with pytest.raises(ProfileError, match=reason):
+        load_profile(path, repo_root=ROOT)
+    path.write_text(path.read_text().replace("flash_backend: " + view, "flash_backend: selected"))
+    assert load_profile(path, repo_root=ROOT)
+
+
+@pytest.mark.parametrize("declaration", [
+    "using \"missing.repl\"\n",
+    "selected: Memory.NVMemory @ sysbus 0x10200000\n    AliasTarget: missing\n",
+    "selected: Memory.NVMemory @ sysbus 0x10200000\n    AliasTarget: selected\n",
+    "selected: Memory.NVMemoryController @ sysbus 0x40001000\n    Nvm: missing\n",
+])
+def test_unresolved_storage_selection_is_refused(tmp_path: Path, declaration: str) -> None:
+    path = _model_profile(tmp_path, "NVMemory")
+    platform = tmp_path / "storage.repl"
+    platform.write_text('using "platforms/cortex_m0_mram.repl"\n' + declaration)
+    with pytest.raises(ProfileError, match="(resolve|resolvable).*flash_backend|flash_backend.*(resolve|resolvable|not found)"):
+        load_profile(path, repo_root=ROOT)
+    platform.write_text('using "platforms/cortex_m0_mram.repl"\nselected: Memory.NVMemory @ sysbus 0x10200000\n    Size: 0x4000\n')
+    assert load_profile(path, repo_root=ROOT)
+
+
+@pytest.mark.parametrize("sweep,criteria,reason", [
+    ("  fault_types: [instruction_skip]", "", "instruction_skip.*instruction_skip_config"),
+    ("  verification_probes: [{symbol: '0x10000000'}]", "", "verification_probes.*instruction_skip"),
+    ("  boot_cycle_hook: examples/phase2_mram_parity/hook.py", "", "boot_cycle_hook.*boot_cycles"),
+    ("", "  image_hash: true", "image_hash.*evaluation_mode"),
+])
+def test_options_without_an_effect_are_refused(tmp_path: Path, sweep: str, criteria: str, reason: str) -> None:
+    path = _write_minimal_working_profile(tmp_path, extra_fault_sweep=sweep, extra_criteria=criteria)
+    if criteria:
+        path.write_text(path.read_text().replace("evaluation_mode: execute", "evaluation_mode: state"))
+    with pytest.raises(ProfileError, match=reason):
+        load_profile(path, repo_root=ROOT)
+    if "instruction_skip]" in sweep:
+        path.write_text(path.read_text() + "  instruction_skip_config: {target_addresses: [{start: 0x1000, end: 0x1002}]}\n")
+    elif "verification_probes" in sweep:
+        path.write_text(path.read_text().replace(sweep + "\n", ""))
+    elif "boot_cycle_hook" in sweep:
+        path.write_text(path.read_text() + "  boot_cycles: 2\n")
+    else:
+        path.write_text(path.read_text().replace("evaluation_mode: state", "evaluation_mode: execute"))
+    assert load_profile(path, repo_root=ROOT)
+
+
+def test_inherited_fault_and_alias_controller_use_the_effective_model(tmp_path: Path) -> None:
+    import yaml
+
+    path = _model_profile(tmp_path, "NVMemory", "  fault_types: [power_loss, silent_write_failure]")
+    inherited = tmp_path / "base.yaml"
+    path.rename(inherited)
+    path.write_text(yaml.safe_dump({"base_profile": "base.yaml", "flash_backend": "selected"}))
+    platform = tmp_path / "storage.repl"
+    platform.write_text(platform.read_text() +
+                        "alias: Memory.NVMemory @ sysbus 0x10300000\n    AliasTarget: selected\n"
+                        "controller: Miscellaneous.NVMemoryController @ sysbus 0x40001000\n    Nvm: alias\n")
+    for backend in ("selected", "alias", "controller"):
+        path.write_text(yaml.safe_dump({"base_profile": "base.yaml", "flash_backend": backend}))
+        reason = "silent_write_failure.*NVMemory" if backend == "selected" else "power_loss.*AliasTarget"
+        with pytest.raises(ProfileError, match=reason):
+            load_profile(path, repo_root=ROOT)
+        path.write_text(yaml.safe_dump({"base_profile": "base.yaml", "flash_backend": backend,
+                                       "fault_sweep": {"fault_types": ["interrupted_erase"]}}))
+        assert load_profile(path, repo_root=ROOT)
+
+
+def test_cli_evaluation_override_refuses_an_ineffective_image_hash(tmp_path: Path) -> None:
+    import subprocess
+
+    path = _write_minimal_working_profile(tmp_path, extra_criteria="  image_hash: true")
+    command = [sys.executable, str(ROOT / "scripts/audit_bootloader.py"), "--profile", str(path),
+               "--repo-root", str(ROOT), "--check-only", "--evaluation-mode"]
+    refused = subprocess.run(command + ["state"], capture_output=True, text=True)
+    assert refused.returncode == 2, refused.stdout + refused.stderr
+    assert "image_hash" in refused.stderr and "evaluation_mode" in refused.stderr
+    path.write_text(path.read_text().replace("evaluation_mode: execute", "evaluation_mode: state"))
+    supported = subprocess.run(command + ["execute"], capture_output=True, text=True)
+    assert supported.returncode == 0, supported.stdout + supported.stderr
+
+
+@pytest.mark.parametrize("variable", ["FAULT_TYPE_CSV:s", "flash backend:selected", "PLATFORM_REPL:missing.repl",
+                                         "NVM_CONTROLLER:missing", "OTP_PERIPHERAL:missing", "I2C_FAULT_PERIPHERAL:missing",
+                                         "EVALUATION_MODE:state", "FLASH_TIMING:off", "MACHINE_PROPERTIES_B64:e30=",
+                                         "BOOT_CYCLES:1", "BOOT_CYCLE_HOOK:ignored.py"])
+def test_cli_storage_variables_cannot_bypass_model_validation(tmp_path: Path, variable: str) -> None:
+    import subprocess
+
+    path = _write_minimal_working_profile(tmp_path)
+    command = [sys.executable, str(ROOT / "scripts/audit_bootloader.py"), "--profile", str(path),
+               "--repo-root", str(ROOT), "--check-only"]
+    refused = subprocess.run(command + ["--robot-var", variable], capture_output=True, text=True)
+    assert refused.returncode == 2, refused.stdout + refused.stderr
+    assert variable.split(":", 1)[0] in refused.stderr
+    assert "flash_backend" in refused.stderr and "fault_types" in refused.stderr
+    assert subprocess.run(command, capture_output=True).returncode == 0
+
+
+@pytest.mark.parametrize("controller", ["NVMemoryController", "GenericNvmController"])
+def test_separate_controller_forwards_only_implemented_storage_effects(tmp_path: Path, controller: str) -> None:
+    source = (ROOT / "peripherals" / ("NVMemoryController.cs" if controller == "NVMemoryController" else "GenericNvmController.cs")).read_text()
+    assert "Nvm.WriteFaultMode = value" in source
+    path = _model_profile(tmp_path, "NVMemory", "  fault_types: [power_loss, silent_write_failure]")
+    platform = tmp_path / "storage.repl"
+    platform.write_text(platform.read_text().replace("selected:", "data:") +
+                        "selected: Miscellaneous.{} @ sysbus 0x40001000\n    Nvm: data\n".format(controller))
+    with pytest.raises(ProfileError, match="silent_write_failure.*NVMemory"):
+        load_profile(path, repo_root=ROOT)
+    path.write_text(path.read_text().replace("silent_write_failure", "bit_corruption"))
+    assert load_profile(path, repo_root=ROOT)
+
+
+@pytest.mark.parametrize("fault", ["otp_partial_program", "otp_stuck_bit", "otp_read_disturb", "otp_overblow", "otp_blow_nop"])
+def test_otp_fault_uses_the_selected_peripheral(tmp_path: Path, fault: str) -> None:
+    import re
+    source = (ROOT / "peripherals/OTPMemory.cs").read_text()
+    switch = source[source.index("switch(BlowFaultMode)"):]
+    assert set(re.findall(r"case ([0-4]):", switch)) == set("01234")
+    path = _model_profile(tmp_path, "NVMemory", "  fault_types: [power_loss, {}]".format(fault))
+    platform = tmp_path / "storage.repl"
+    platform.write_text(platform.read_text() + "otp: Memory.OTPMemory @ sysbus 0x10400000\n    size: 0x1000\n")
+    path.write_text(path.read_text() + "otp_peripheral: missing\n")
+    with pytest.raises(ProfileError, match=fault + ".*otp_peripheral.*OTPMemory"):
+        load_profile(path, repo_root=ROOT)
+    path.write_text(path.read_text().replace("otp_peripheral: missing", "otp_peripheral: otp"))
+    assert load_profile(path, repo_root=ROOT)
+    path.write_text(path.read_text().replace("flash_backend: selected", "flash_backend: otp"))
+    with pytest.raises(ProfileError, match="power_loss.*OTPMemory.*flash_backend"):
+        load_profile(path, repo_root=ROOT)
+
+
+@pytest.mark.parametrize("fault", ["i2c_nack", "i2c_timeout", "i2c_bit_flip", "i2c_truncated", "i2c_wrong_address"])
+def test_i2c_fault_uses_the_selected_proxy(tmp_path: Path, fault: str) -> None:
+    import re
+    source = (ROOT / "peripherals/I2CFaultProxy.cs").read_text()
+    assert set(re.findall(r"case ([1-5]):", source)) == set("12345")
+    path = _model_profile(tmp_path, "NVMemory", "  fault_types: [power_loss, {}]\n  i2c_fault_config: {{peripheral_name: missing}}".format(fault))
+    platform = tmp_path / "storage.repl"
+    platform.write_text(platform.read_text() + "proxy: I2C.I2CFaultProxy @ sysbus 0x40003000\n")
+    with pytest.raises(ProfileError, match=fault + ".*i2c_fault_config.peripheral_name.*I2CFaultProxy"):
+        load_profile(path, repo_root=ROOT)
+    path.write_text(path.read_text().replace("peripheral_name: missing", "peripheral_name: proxy"))
+    assert load_profile(path, repo_root=ROOT)
+
+
+def test_metadata_command_drop_is_refused_even_with_command_controller(tmp_path: Path) -> None:
+    path = _model_profile(tmp_path, "NVMemory", "  metadata_fault: {enabled: true, fault_types: [command_drop]}")
+    platform = tmp_path / "storage.repl"
+    platform.write_text(platform.read_text() + "dropper: Miscellaneous.GenericNvmController @ sysbus 0x40001000\n    Nvm: selected\n")
+    path.write_text(path.read_text() + "nvm_controller: dropper\n")
+    with pytest.raises(ProfileError, match="metadata_fault.fault_types.*command_drop.*NVMemory"):
+        load_profile(path, repo_root=ROOT)
+    path.write_text(path.read_text().replace("fault_types: [command_drop]", "fault_types: [power_loss]"))
+    assert load_profile(path, repo_root=ROOT)
+
+
+@pytest.mark.parametrize("campaign", ["hook_fault", "confirm_cycle"])
+def test_bus_fault_campaign_refuses_separate_controller_path(tmp_path: Path, campaign: str) -> None:
+    spec = "enabled: true, fault_types: [bit_corruption]"
+    if campaign == "confirm_cycle":
+        spec += ", confirm_function: '0x10000000'"
+    path = _model_profile(tmp_path, "NVMemory", "  boot_cycles: 2\n  boot_cycle_hook: examples/phase2_mram_parity/hook.py\n  " + campaign + ": {" + spec + "}")
+    platform = tmp_path / "storage.repl"
+    platform.write_text(platform.read_text() + "nvm_ctrl: Miscellaneous.NVMemoryController @ sysbus 0x40001000\n    Nvm: selected\n")
+    path.write_text(path.read_text().replace("flash_backend: selected", "flash_backend: nvm_ctrl"))
+    with pytest.raises(ProfileError, match=campaign + ".*NVMemory"):
+        load_profile(path, repo_root=ROOT)
+    path.write_text(path.read_text().replace("flash_backend: nvm_ctrl", "flash_backend: selected"))
+    assert load_profile(path, repo_root=ROOT)
+
+
+@pytest.mark.parametrize("campaign", ["hook_fault", "confirm_cycle"])
+def test_faulted_bus_writes_require_a_python_hook(tmp_path: Path, campaign: str) -> None:
+    spec = "enabled: true, fault_types: [command_drop]"
+    if campaign == "confirm_cycle":
+        spec += ", confirm_function: '0x10000000'"
+    path = _model_profile(tmp_path, "NVMemory", "  boot_cycles: 2\n  boot_cycle_hook: scripts/run_runtime_fault_sweep.resc\n  " + campaign + ": {" + spec + "}")
+    with pytest.raises(ProfileError, match=campaign + ".*boot_cycle_hook"):
+        load_profile(path, repo_root=ROOT)
+    path.write_text(path.read_text().replace("scripts/run_runtime_fault_sweep.resc", "examples/phase2_mram_parity/hook.py"))
+    assert load_profile(path, repo_root=ROOT)
+
+
+@pytest.mark.parametrize("fault", ["instruction_skip", "timed_bit_corruption", "nvs_corruption"])
+def test_explicit_operation_index_cannot_encode_an_address_or_variant_fault(tmp_path: Path, fault: str) -> None:
+    path = _model_profile(tmp_path, "NVMemory", "  points: [[0, {}]]".format(fault))
+    with pytest.raises(ProfileError, match="fault_sweep.points.*" + fault + ".*NVMemory"):
+        load_profile(path, repo_root=ROOT)
+    path.write_text(path.read_text().replace(fault, "power_loss"))
+    assert load_profile(path, repo_root=ROOT)
+
+
+@pytest.mark.parametrize("fault", ["reset_at_time", "command_drop"])
+def test_multi_fault_sequence_refuses_types_its_stage_runner_cannot_arm(tmp_path: Path, fault: str) -> None:
+    path = _model_profile(tmp_path, "NVMemory", "  multi_fault: {enabled: true, strategy: explicit, sequences: [[[0, power_loss], [1, " + fault + "]]]}")
+    platform = tmp_path / "storage.repl"
+    platform.write_text(platform.read_text() + "dropper: Miscellaneous.GenericNvmController @ sysbus 0x40001000\n    Nvm: selected\n")
+    path.write_text(path.read_text() + "nvm_controller: dropper\n")
+    with pytest.raises(ProfileError, match="multi_fault.sequences.*" + fault + ".*NVMemory"):
+        load_profile(path, repo_root=ROOT)
+    path.write_text(path.read_text().replace(fault, "power_loss"))
+    assert load_profile(path, repo_root=ROOT)
+
+
+@pytest.mark.parametrize("types", ["[i2c_timeout]", "[]"])
+def test_i2c_config_type_list_cannot_disagree_with_the_scheduled_faults(tmp_path: Path, types: str) -> None:
+    path = _model_profile(tmp_path, "NVMemory", "  fault_types: [i2c_nack]\n  i2c_fault_config: {peripheral_name: proxy, fault_types: " + types + "}")
+    platform = tmp_path / "storage.repl"
+    platform.write_text(platform.read_text() + "proxy: I2C.I2CFaultProxy @ sysbus 0x40003000\n")
+    with pytest.raises(ProfileError, match="i2c_fault_config.fault_types.*fault_sweep.fault_types"):
+        load_profile(path, repo_root=ROOT)
+    path.write_text(path.read_text().replace("fault_types: " + types, "fault_types: [i2c_nack]"))
+    assert load_profile(path, repo_root=ROOT)
+
+
+@pytest.mark.parametrize("fault", ["power_loss", "bit_corruption", "driver_error"])
+@pytest.mark.parametrize("backend", ["alias", "controller"])
+def test_write_fault_arming_cannot_use_unforwarded_alias_properties(tmp_path: Path, fault: str, backend: str) -> None:
+    path = _model_profile(tmp_path, "NVMemory", "  fault_types: [{}]".format(fault))
+    platform = tmp_path / "storage.repl"
+    platform.write_text(platform.read_text() +
+                        "alias: Memory.NVMemory @ sysbus 0x10300000\n    AliasTarget: selected\n"
+                        "controller: Miscellaneous.NVMemoryController @ sysbus 0x40001000\n    Nvm: alias\n")
+    path.write_text(path.read_text().replace("flash_backend: selected", "flash_backend: " + backend))
+    with pytest.raises(ProfileError, match=fault + ".*AliasTarget.*flash_backend"):
+        load_profile(path, repo_root=ROOT)
+    path.write_text(path.read_text().replace("flash_backend: " + backend, "flash_backend: selected"))
+    assert load_profile(path, repo_root=ROOT)
+
+
+@pytest.mark.parametrize("backend", ["alias", "controller"])
+def test_read_fault_arming_cannot_use_unforwarded_alias_properties(tmp_path: Path, backend: str) -> None:
+    path = _model_profile(tmp_path, "NVMemory", "  fault_types: [read_bit_flip]\n  read_fault_config: {target_regions: [{start: 0x10200000, end: 0x10200004}]}")
+    platform = tmp_path / "storage.repl"
+    platform.write_text(platform.read_text() +
+                        "alias: Memory.NVMemory @ sysbus 0x10300000\n    AliasTarget: selected\n"
+                        "controller: Miscellaneous.NVMemoryController @ sysbus 0x40001000\n    Nvm: alias\n")
+    path.write_text(path.read_text().replace("flash_backend: selected", "flash_backend: " + backend))
+    with pytest.raises(ProfileError, match="read_bit_flip.*AliasTarget.*NVMemory"):
+        load_profile(path, repo_root=ROOT)
+    path.write_text(path.read_text().replace("flash_backend: " + backend, "flash_backend: selected"))
+    assert load_profile(path, repo_root=ROOT)
 
 
 def test_supported_fault_type_families_load_without_refusal(tmp_path: Path) -> None:
@@ -532,6 +977,7 @@ def test_supported_fault_type_families_load_without_refusal(tmp_path: Path) -> N
         platform="platforms/cortex_m0_nvm_generic_ctrl.repl",
         flash_backend="nvm_ctrl",
         extra_fault_sweep="  fault_types: [command_drop]",
+        extra_top="nvm_controller: nvm_ctrl",
     )
     gfc_prof.write_text(
         gfc_prof.read_text(encoding="utf-8").replace("evaluation_mode: execute", "evaluation_mode: state"),

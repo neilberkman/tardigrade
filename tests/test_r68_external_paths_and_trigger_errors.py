@@ -314,6 +314,7 @@ def test_item351_unresolved_input_errors_suggest_repo_root(tmp_path: Path) -> No
                 "schema_version": 1,
                 "name": "missing_elf",
                 "platform": "platforms/cortex_m4_flash_fast.repl",
+                "flash_backend": "faultFlash",
                 "bootloader": {"elf": "nonexistent/boot.elf", "entry": "0x08000000"},
                 "memory": {
                     "sram": {"start": "0x20000000", "end": "0x20020000"},

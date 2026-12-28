@@ -71,7 +71,6 @@ def _load_overlay(
     overlay: dict,
     *,
     strict: bool = False,
-    allow_unknown_keys: bool = False,
     validate_runtime: bool = False,
     remove_keys: tuple[str, ...] = (),
 ):
@@ -87,7 +86,6 @@ def _load_overlay(
     return load_profile(
         profile_path,
         strict=strict,
-        allow_unknown_keys=allow_unknown_keys,
         validate_runtime=validate_runtime,
         repo_root=ROOT,
     )
@@ -254,7 +252,6 @@ _SCALAR_PROBE_CASES = [
     [
         {"strict": True},
         {"strict": False},
-        {"strict": False, "allow_unknown_keys": True},
     ],
 )
 def test_wrong_typed_scalars_raise_profile_error_in_every_mode(
@@ -265,7 +262,11 @@ def test_wrong_typed_scalars_raise_profile_error_in_every_mode(
         loaded = _load_overlay(tmp_path, _set_dotted(enabling, dotted_key, None), **mode_kwargs)
         assert loaded.fault_sweep.max_heuristic_points is None
         return
-    if dotted_key in {"description", "flash_backend", "nvm_controller", "otp_peripheral"} and bad_value == "abc":
+    if dotted_key in {"flash_backend", "nvm_controller", "otp_peripheral"} and bad_value == "abc":
+        with pytest.raises(ProfileError, match=dotted_key + ".*abc"):
+            _load_overlay(tmp_path, _set_dotted(enabling, dotted_key, "abc"), **mode_kwargs)
+        return
+    if dotted_key == "description" and bad_value == "abc":
         loaded = _load_overlay(tmp_path, _set_dotted(enabling, dotted_key, "abc"), **mode_kwargs)
         assert getattr(loaded, dotted_key) == "abc"
         return
@@ -723,23 +724,18 @@ _CONDITIONAL_BLOCK_CASES = [
 
 
 @pytest.mark.parametrize("block_name,inactive_overlay,active_overlay", _CONDITIONAL_BLOCK_CASES)
-def test_conditional_block_warns_once_on_default_and_raises_on_strict(
+def test_conditional_block_without_enabler_is_refused(
     tmp_path: Path, block_name: str, inactive_overlay: dict, active_overlay: dict | None
 ) -> None:
-    # Default load emits exactly one warning naming the block.
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        _load_overlay(tmp_path, inactive_overlay, strict=False)
-    matching = [w for w in caught if block_name in str(w.message)]
-    assert len(matching) == 1, [str(w.message) for w in caught]
-
-    # Strict load raises ProfileError naming the block.
-    with pytest.raises(ProfileError, match=block_name):
-        _load_overlay(tmp_path, inactive_overlay, strict=True)
+    for strict in (False, True):
+        with pytest.raises(ProfileError, match=block_name):
+            _load_overlay(tmp_path, inactive_overlay, strict=strict)
 
     # When the enabling fault type/strategy is present, no warning for that block in either mode.
     if active_overlay is not None:
         combined = _deep_merge(inactive_overlay, active_overlay)
+        if block_name in {"read_fault_config", "timed_bit_corruption_config"}:
+            combined.update(platform="platforms/cortex_m0_mram.repl", flash_backend="mram")
         with warnings.catch_warnings(record=True) as active_caught:
             warnings.simplefilter("always")
             _load_overlay(tmp_path, combined, strict=True)
@@ -797,8 +793,7 @@ def test_phase2_and_metadata_fault_platform_compatibility_and_accurate_erase_rea
     assert "NVMemory" in msg
 
     # Mixed phase2_fault.fault_types -> warns naming actual peripheral type, not hardcoded prose.
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
+    with pytest.raises(ProfileError, match="phase2_fault.fault_types.*interrupted_erase.*NVMemory"):
         _load_overlay(
             tmp_path,
             _deep_merge(
@@ -817,16 +812,7 @@ def test_phase2_and_metadata_fault_platform_compatibility_and_accurate_erase_rea
             ),
             strict=False,
         )
-    phase2_warnings = [
-        str(w.message)
-        for w in caught
-        if "fault_sweep.phase2_fault.fault_types" in str(w.message)
-    ]
-    assert len(phase2_warnings) == 1
-    assert "NVMemory" in phase2_warnings[0]
-    assert "erase-less MRAM backend" not in phase2_warnings[0]
-
-    # metadata_fault with command_drop on platform without GenericNvmController -> refused.
+    # Metadata preloads do not implement command drops.
     with pytest.raises(ProfileError, match="fault_sweep.metadata_fault.fault_types"):
         _load_overlay(
             tmp_path,

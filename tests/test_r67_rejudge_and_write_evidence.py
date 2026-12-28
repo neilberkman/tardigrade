@@ -166,6 +166,7 @@ def test_item312_rejudge_marker_flip_updates_derived_outcomes_fault_class_and_fa
         "schema_version": 1,
         "name": "rejudge_marker_sync",
         "platform": "platforms/cortex_m4_flash_fast.repl",
+                       "flash_backend": "faultFlash",
         "bootloader": {"elf": "examples/vulnerable_ota/firmware.elf", "entry": 0x10000000},
         "memory": {
             "sram": {"start": 0x20000000, "end": 0x20020000},
@@ -263,6 +264,7 @@ def test_item312_rejudge_reads_and_counts_multi_fault_runtime_sweep(tmp_path: Pa
         "schema_version": 1,
         "name": "rejudge_multifault",
         "platform": "platforms/cortex_m4_flash_fast.repl",
+                       "flash_backend": "faultFlash",
         "bootloader": {"elf": "examples/vulnerable_ota/firmware.elf", "entry": 0x10000000},
         "memory": {
             "sram": {"start": 0x20000000, "end": 0x20020000},

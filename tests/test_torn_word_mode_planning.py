@@ -112,6 +112,7 @@ def _write_profile(tmp_path: Path, override_mode: str = "untouched") -> Path:
 schema_version: 1
 name: torn_override
 platform: platform.repl
+flash_backend: mram
 bootloader: { elf: firmware.elf, entry: 0x10000000 }
 memory:
   sram: { start: 0x20000000, end: 0x20001000 }

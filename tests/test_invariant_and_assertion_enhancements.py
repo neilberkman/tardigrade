@@ -110,6 +110,7 @@ def test_append_once_expected_delta_rejects_wrong_control_item_and_accepts_right
             name: append_once_expected_delta
             description: test
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -220,6 +221,7 @@ def test_append_once_expected_cycle_deltas_and_profile_validation(tmp_path: Path
             name: append_once_cycle_deltas
             description: test
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -292,6 +294,7 @@ def test_append_once_expected_cycle_deltas_and_profile_validation(tmp_path: Path
                 name: bad_repeat
                 description: test
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -331,6 +334,7 @@ def test_verify_only_direct_leaf_predicate_list_and_mapping(tmp_path: Path) -> N
             name: direct_verify_only
             description: test
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -436,6 +440,7 @@ def test_verify_only_direct_leaf_predicate_list_and_mapping(tmp_path: Path) -> N
                 name: bad_regex
                 description: test
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -561,6 +566,7 @@ def test_semantic_assertions_allowed_keys_under_control_clean_and_faulted(
             name: allowed_keys_reset
             description: test
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -684,7 +690,8 @@ def test_semantic_assertions_all_cycles_requires_complete_distinct_boot_cycles(
             """\
             schema_version: 1
             name: all_cycles_strict_test
-            platform: platforms/stm32f4_flash.repl
+            platform: platforms/stm32f4_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -854,7 +861,8 @@ def test_semantic_assertions_all_cycles_requires_complete_distinct_boot_cycles(
             """\
             schema_version: 1
             name: all_cycles_min_cycles_test
-            platform: platforms/stm32f4_flash.repl
+            platform: platforms/stm32f4_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000

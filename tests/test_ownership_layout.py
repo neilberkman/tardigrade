@@ -21,6 +21,7 @@ schema_version: 1
 name: ownership_test
 description: vendor-neutral durable-memory ownership fixture
 platform: platforms/cortex_m4_flash_fast.repl
+flash_backend: faultFlash
 bootloader:
   elf: firmware.elf
   entry: 0x08000000
@@ -188,10 +189,12 @@ multi_component:
   components:
     - name: first
       platform: platforms/cortex_m4_flash_fast.repl
+      flash_backend: faultFlash
       bootloader: { elf: first.elf, entry: 0x08000000 }
 %s
     - name: second
       platform: platforms/cortex_m4_flash_fast.repl
+      flash_backend: faultFlash
       bootloader: { elf: second.elf, entry: 0x08000000 }
 %s%s
 """ % (

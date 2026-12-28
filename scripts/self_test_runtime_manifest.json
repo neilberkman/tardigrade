@@ -152,7 +152,6 @@
     "naive_copy_small_image.yaml": 12.4,
     "naive_copy_with_marker.yaml": 24.4,
     "naive_partial_staging.yaml": 76.3,
-    "nxboot_style_hook_fault.yaml": 33,
     "nxboot_style_no_crc.yaml": 11.1,
     "nxboot_style_no_recovery.yaml": 18.0,
     "nxboot_style_no_revert.yaml": 9.2,

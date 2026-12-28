@@ -1078,7 +1078,7 @@ def test_calibration_key_hashes_transitive_platform_surface(tmp_path) -> None:
         'using "included.repl"\n', encoding="utf-8"
     )
     included = platforms / "included.repl"
-    included.write_text("first revision\n", encoding="utf-8")
+    included.write_text('using "platforms/cortex_m4_flash_fast.repl"\n// first revision\n', encoding="utf-8")
     (tmp_path / "boot.elf").write_bytes(b"ELF")
     (tmp_path / "image.bin").write_bytes(b"image")
     profile_path = tmp_path / "profile.yaml"
@@ -1088,6 +1088,7 @@ def test_calibration_key_hashes_transitive_platform_surface(tmp_path) -> None:
             schema_version: 1
             name: cache_transitive_platform
             platform: platforms/main.repl
+            flash_backend: faultFlash
             bootloader: { elf: boot.elf, entry: 0x10000000 }
             memory:
               sram: { start: 0x20000000, end: 0x20010000 }
@@ -1742,7 +1743,7 @@ def test_strict_runtime_containment_rejects_asset_symlink(tmp_path) -> None:
     outside = tmp_path / "outside"
     root.mkdir()
     outside.mkdir()
-    (outside / "platform.repl").write_text("mach create\n", encoding="utf-8")
+    (outside / "platform.repl").write_text('using "platforms/cortex_m4_flash_fast.repl"\n', encoding="utf-8")
     (root / "platform.repl").symlink_to(outside / "platform.repl")
     (root / "firmware.elf").write_bytes(b"ELF")
     (root / "image.bin").write_bytes(b"image")
@@ -1753,6 +1754,7 @@ def test_strict_runtime_containment_rejects_asset_symlink(tmp_path) -> None:
             schema_version: 1
             name: containment
             platform: platform.repl
+            flash_backend: faultFlash
             bootloader: { elf: firmware.elf, entry: 0x10000000 }
             memory:
               sram: { start: 0x20000000, end: 0x20010000 }
@@ -1780,7 +1782,7 @@ def test_strict_runtime_containment_rejects_partial_staging_symlink(
     outside = tmp_path / "outside"
     root.mkdir()
     outside.mkdir()
-    (root / "platform.repl").write_text("mach create\n", encoding="utf-8")
+    (root / "platform.repl").write_text('using "platforms/cortex_m4_flash_fast.repl"\n', encoding="utf-8")
     (root / "firmware.elf").write_bytes(b"ELF")
     (root / "image.bin").write_bytes(b"image")
     (outside / "partial.bin").write_bytes(b"partial")
@@ -1792,6 +1794,7 @@ def test_strict_runtime_containment_rejects_partial_staging_symlink(
             schema_version: 1
             name: partial_staging_containment
             platform: platform.repl
+            flash_backend: faultFlash
             bootloader: { elf: firmware.elf, entry: 0x10000000 }
             memory:
               sram: { start: 0x20000000, end: 0x20010000 }

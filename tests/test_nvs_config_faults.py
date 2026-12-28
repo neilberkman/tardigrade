@@ -254,6 +254,7 @@ class TestNvsRegionProfileParsing(unittest.TestCase):
         name: test_nvs
         description: test
         platform: platforms/cortex_m4_flash_fast.repl
+        flash_backend: faultFlash
         bootloader:
           elf: examples/vulnerable_ota/firmware.elf
           entry: 0x10000000
@@ -321,6 +322,7 @@ class TestNvsRegionProfileParsing(unittest.TestCase):
         name: test_nvs_checks
         description: test
         platform: platforms/cortex_m4_flash_fast.repl
+        flash_backend: faultFlash
         bootloader:
           elf: examples/vulnerable_ota/firmware.elf
           entry: 0x10000000
@@ -361,6 +363,7 @@ class TestNvsRegionProfileParsing(unittest.TestCase):
         name: test_nvs_fault_type
         description: test
         platform: platforms/cortex_m4_flash_fast.repl
+        flash_backend: faultFlash
         bootloader:
           elf: examples/vulnerable_ota/firmware.elf
           entry: 0x10000000

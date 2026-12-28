@@ -261,6 +261,7 @@ def test_profile_256k_setup_args_and_update_sequence_use_file_transport(
         "schema_version": 1,
         "name": "large_setup_args_test",
         "platform": str(ROOT / "platforms/cortex_m0_nvm.repl"),
+        "flash_backend": "nvm_ctrl",
         "bootloader": {"elf": str(elf_path), "entry": 0x10000000},
         "memory": {
             "sram": {"start": 0x20000000, "end": 0x20020000},

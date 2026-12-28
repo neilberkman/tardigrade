@@ -37,6 +37,7 @@ schema_version: 1
 name: hardening_test
 description: public regression fixture
 platform: platforms/cortex_m4_flash_fast.repl
+flash_backend: faultFlash
 bootloader:
   elf: examples/vulnerable_ota/firmware.elf
   entry: 0x10000000
@@ -559,6 +560,8 @@ fault_sweep:
     def test_timed_bit_corruption_is_encoded_as_declared(self) -> None:
         profile = self._load(
             """
+platform: platforms/cortex_m0_hybrid_nvm.repl
+flash_backend: nvm_ctrl
 fault_sweep:
   max_writes: 3
   fault_types: [timed_bit_corruption]
@@ -623,7 +626,9 @@ fault_sweep:
     def test_initial_state_resolution_preserves_all_execution_fields(self) -> None:
         profile = self._load(
             """
-nvm_controller: nvmController
+platform: platforms/cortex_m0_otp.repl
+flash_backend: nvm_ctrl
+nvm_controller: nvm_ctrl
 otp_peripheral: otp
 bootloader_region: { base: 0x0FFF0000, size: 0x800 }
 boot_register_pre_writes:
@@ -638,7 +643,7 @@ write_order_constraints:
         multi_component_marker = object()
         profile.multi_component = multi_component_marker
         resolved = profile.resolve_initial_state(InitialStateConfig(name="seeded"))
-        self.assertEqual(resolved.nvm_controller, "nvmController")
+        self.assertEqual(resolved.nvm_controller, "nvm_ctrl")
         self.assertEqual(resolved.otp_peripheral, "otp")
         self.assertIs(resolved.multi_component, multi_component_marker)
         self.assertIs(resolved.bootloader_region, profile.bootloader_region)
@@ -820,8 +825,9 @@ fault_sweep:
                 strict=True,
             )
         # Compatibility mode still accepts absolute paths for local development.
-        profile = self._load("platform: /tmp/platform.repl")
-        self.assertEqual(profile.platform, "/tmp/platform.repl")
+        platform = ROOT / "platforms/cortex_m4_flash_fast.repl"
+        profile = self._load("platform: " + str(platform))
+        self.assertEqual(profile.platform, str(platform))
 
     def test_structured_success_checks_are_encoded_for_runtime(self) -> None:
         profile = self._load(

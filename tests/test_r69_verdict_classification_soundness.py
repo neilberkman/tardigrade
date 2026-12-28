@@ -78,6 +78,7 @@ def test_item420_absent_faulted_semantic_path_fails_verdict_and_counts_in_securi
             name: r69_item420_absent
             description: absent semantic path test
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -138,6 +139,7 @@ def test_item420_list_index_out_of_range_affects_only_missing_row(tmp_path: Path
             name: r69_item420_list_index
             description: list index out of range test
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -193,6 +195,7 @@ def test_item420_control_scope_absent_path_fails_control_checks_and_timeout_not_
             name: r69_item420_control_and_timeout
             description: control scope and timeout test
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -236,6 +239,7 @@ _CONTROL_ASSERTION_PROFILE = """
     name: control_assertion_scope
     description: control semantic assertion scope
     platform: platforms/cortex_m4_flash_fast.repl
+    flash_backend: faultFlash
     bootloader:
       elf: examples/vulnerable_ota/firmware.elf
       entry: 0x10000000
@@ -330,6 +334,7 @@ def test_item421_clean_success_control_with_no_findings_fails(tmp_path: Path) ->
             name: r69_item421_clean_control
             description: clean control cannot pass allow_control_only_issues
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -387,6 +392,7 @@ def test_item421_control_probe_stuck_state_passes_and_coverage_gate_runs_first(t
             name: r69_item421_probe_control
             description: control probe finding passes when coverage holds
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -452,6 +458,7 @@ def test_item421_wrong_image_control_outcome_still_passes(tmp_path: Path) -> Non
             name: r69_item421_wrong_image_control
             description: broken control outcome wrong_image passes
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -569,6 +576,7 @@ def test_item428_required_issue_reasons_enforced_in_compute_verdict(tmp_path: Pa
             name: r69_item428_required_reason
             description: required issue reason test
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -629,6 +637,7 @@ def test_item428_ignored_issue_fault_types_enforced_in_summary_and_verdict(tmp_p
             name: r69_item428_ignored_ft
             description: ignored fault type test
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -682,6 +691,7 @@ _EXPECT_KEYS_PROFILE = """
     name: expect_issue_keys
     description: ignored fault types and required issue reasons
     platform: platforms/cortex_m4_flash_fast.repl
+    flash_backend: faultFlash
     bootloader:
       elf: examples/vulnerable_ota/firmware.elf
       entry: 0x10000000
@@ -961,6 +971,7 @@ def test_item429_previous_image_allowed_with_matched_digest_is_resilient_rollbac
             name: r69_item429_allowed
             description: previous image allowed
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -1010,6 +1021,7 @@ def test_item429_previous_image_excluded_or_unmatched_is_issue_point(tmp_path: P
             name: r69_item429_excluded
             description: previous image excluded
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000

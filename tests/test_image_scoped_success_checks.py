@@ -74,6 +74,7 @@ def _load(tmp_path, *, evaluation_mode="execute", strict=True, overrides=None, *
         "schema_version": 1,
         "name": "scoped_checks",
         "platform": "platforms/cortex_m0_self_update.repl",
+              "flash_backend": "mramTracker",
         "bootloader": {"elf": "boot.elf", "entry": 0},
         "memory": {
             "sram": {"start": 0x20000000, "end": 0x20002000},
@@ -256,6 +257,7 @@ def _unscoped_symbol_profile(tmp_path: Path, *, symbols_elf=True, overrides=None
         "schema_version": 1,
         "name": "unscoped_symbol_checks",
         "platform": "platforms/cortex_m0_self_update.repl",
+              "flash_backend": "mramTracker",
         "bootloader": {"elf": "boot.elf", "entry": 0},
         "memory": {
             "sram": {"start": 0x20000000, "end": 0x20008000},
@@ -377,7 +379,8 @@ def test_two_workers_reload_detached_per_image_profile_from_target_root(
     _write_test_elf(asset_dir / "update.elf", {"alive": 0x20000300})
     (asset_dir / "old.bin").write_bytes(b"old")
     (asset_dir / "update.bin").write_bytes(b"new")
-    (asset_dir / "platform.repl").write_text("using sysbus\n", encoding="utf-8")
+    (asset_dir / "platform.repl").write_text(
+        (ROOT / "examples/per_image_success/platform.repl").read_text(), encoding="utf-8")
 
     raw = yaml.safe_load(
         (ROOT / "examples" / "per_image_success" / "profile.yaml").read_text(

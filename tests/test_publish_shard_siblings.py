@@ -140,6 +140,7 @@ def _write_profile(tmp_path: Path, corpus_path: Path, *, shard_count: int = 3) -
             name: siblings_test
             description: test
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -495,6 +496,7 @@ def _write_profile_with_output(
             name: siblings_output_test
             description: test
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000

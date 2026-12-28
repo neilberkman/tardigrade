@@ -47,8 +47,7 @@ def _write_minimal_state_search_profile(
     repl = tmp_path / "board.repl"
     if not repl.exists():
         repl.write_text(
-            'cpu: CPU.CortexM @ sysbus\n    cpuType: "cortex-m4"\n'
-            "flash: Memory.MappedMemory @ sysbus 0x00000000\n    size: 0x20000\n",
+            'using "platforms/cortex_m4_flash_fast.repl"\n',
             encoding="utf-8",
         )
     elf = tmp_path / "boot.elf"
@@ -68,6 +67,7 @@ def _write_minimal_state_search_profile(
         "schema_version": 1,
         "name": name,
         "platform": str(repl.name),
+        "flash_backend": "faultFlash",
         "bootloader": {"elf": str(elf.name), "entry": 0x0},
         "memory": {
             "sram": {"start": 0x20000000, "end": 0x20010000},

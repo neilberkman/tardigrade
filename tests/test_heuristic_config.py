@@ -371,6 +371,7 @@ class TestMaxHeuristicPointsPlannerFallback:
                 schema_version: 1
                 name: heuristic_cap_profile
                 platform: platforms/stm32f4.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000

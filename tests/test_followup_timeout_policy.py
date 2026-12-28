@@ -32,6 +32,7 @@ def _write_profile(tmp_path: Path, extra: Dict[str, Any]) -> Path:
         "schema_version": 1,
         "name": "followup_timeout_policy_test",
         "platform": str(ROOT / "platforms/cortex_m0_nvm.repl"),
+        "flash_backend": "nvm_ctrl",
         "bootloader": {"elf": str(elf), "entry": 0x10000000},
         "memory": {
             "sram": {"start": 0x20000000, "end": 0x20020000},

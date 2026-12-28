@@ -1398,7 +1398,7 @@ def test_sampled_default_cross_check_includes_later_cuts_and_records_indices_in_
     from fault_plan import CalibrationInputs, build_fault_plan
     from renode_runner import CalibrationResult
 
-    (tmp_path / "platform.repl").write_text("mach create\n", encoding="utf-8")
+    (tmp_path / "platform.repl").write_text('using "platforms/stm32f4_fast.repl"\n', encoding="utf-8")
     (tmp_path / "boot.elf").write_bytes(b"\x7fELF" + b"\x00" * 60)
     (tmp_path / "slot.bin").write_bytes(b"\x11" * 256)
     (tmp_path / "setup.resc").write_text("# setup\n", encoding="utf-8")
@@ -1409,6 +1409,7 @@ def test_sampled_default_cross_check_includes_later_cuts_and_records_indices_in_
 schema_version: 1
 name: sampled_cross_check
 platform: platform.repl
+flash_backend: faultFlash
 bootloader:
   elf: boot.elf
   entry: 0x08000000
@@ -1624,7 +1625,7 @@ def test_position_based_cross_check_selection_every_sampled(tmp_path):
     assert plan_fl["erase_positions"] == [0, 4, 8, 11]
 
     # Profile YAML validation for fault_sweep.trace_replay_cross_check.
-    (tmp_path / "platform.repl").write_text("mach create\n", encoding="utf-8")
+    (tmp_path / "platform.repl").write_text('using "platforms/stm32f4_fast.repl"\n', encoding="utf-8")
     (tmp_path / "boot.elf").write_bytes(b"\x7fELF" + b"\x00" * 60)
     (tmp_path / "slot.bin").write_bytes(b"\x11" * 256)
     (tmp_path / "setup.resc").write_text("# setup\n", encoding="utf-8")
@@ -1632,6 +1633,7 @@ def test_position_based_cross_check_selection_every_sampled(tmp_path):
 schema_version: 1
 name: pos_cc_profile
 platform: platform.repl
+flash_backend: faultFlash
 bootloader:
   elf: boot.elf
   entry: 0x08000000
@@ -1679,7 +1681,7 @@ def test_configured_replay_cross_checks_enforce_execution_report_counts_and_hand
     """Item 192 AT1, AT2, AT3: enforce selected cross-checks when replayed, pass as not_applicable when all live, and report counts."""
     from audit_report import compute_verdict
 
-    (tmp_path / "platform.repl").write_text("mach create\n", encoding="utf-8")
+    (tmp_path / "platform.repl").write_text('using "platforms/stm32f4_fast.repl"\n', encoding="utf-8")
     (tmp_path / "boot.elf").write_bytes(b"\x7fELF" + b"\x00" * 60)
     (tmp_path / "slot.bin").write_bytes(b"\x11" * 256)
     (tmp_path / "setup.resc").write_text("# setup\n", encoding="utf-8")
@@ -1689,6 +1691,7 @@ def test_configured_replay_cross_checks_enforce_execution_report_counts_and_hand
 schema_version: 1
 name: first_last_cc
 platform: platform.repl
+flash_backend: faultFlash
 bootloader:
   elf: boot.elf
   entry: 0x08000000
@@ -1929,6 +1932,9 @@ class _CalibratedBootFlash:
     left unprogrammed while the flash is snapshotted and the boot stops.
     """
 
+    def GetType(self):
+        return type("PeripheralType", (), {"Name": "NRF52NVMC"})()
+
     FlashBaseAddress = 0
     FlashSize = _CALIBRATION_FLASH_SIZE
     PageSize = _CALIBRATION_PAGE_SIZE
@@ -2053,6 +2059,7 @@ def _calibrated_boot_harness(tmp_path, max_writes_cap):
     device = _CalibratedBootFlash()
     ns.update(_runtime_helper_imports("writeback_reconstruction"))
     _runtime_functions(
+        "_base_fault_type_code",
         "get_total_writes",
         "get_total_erases",
         "arm_fault",

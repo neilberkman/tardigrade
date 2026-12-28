@@ -265,6 +265,7 @@ class SlotHashExtentTest(unittest.TestCase):
                     schema_version: 1
                     name: synthetic_64k_trailer
                     platform: platforms/stm32f4.repl
+                    flash_backend: faultFlash
                     bootloader:
                       elf: examples/vulnerable_ota/firmware.elf
                       entry: 0x08000000

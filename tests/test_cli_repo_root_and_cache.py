@@ -34,7 +34,7 @@ def test_audit_and_corpus_merge_resolve_generated_profile_against_repo_root(
     repo = tmp_path / "consumer_repo"
     (repo / "assets").mkdir(parents=True)
     (repo / "corpora").mkdir(parents=True)
-    (repo / "assets" / "board.repl").write_text("// board\n", encoding="utf-8")
+    (repo / "assets" / "board.repl").write_text('using "platforms/cortex_m4_flash_fast.repl"\n', encoding="utf-8")
     (repo / "assets" / "boot.elf").write_bytes(
         (REPO_ROOT / "examples/phase2_mram_parity/firmware.elf").read_bytes()
     )
@@ -51,6 +51,7 @@ def test_audit_and_corpus_merge_resolve_generated_profile_against_repo_root(
                 "schema_version": 1,
                 "name": "generated_op",
                 "platform": "assets/board.repl",
+                "flash_backend": "faultFlash",
                 "bootloader": {"elf": "assets/boot.elf", "entry": "0x10000000"},
                 "memory": {
                     "sram": {"start": "0x20000000", "end": "0x20020000"},
@@ -364,6 +365,7 @@ schema_version: 1
 name: cal_recal_test
 description: test
 platform: platforms/cortex_m4_flash_fast.repl
+flash_backend: faultFlash
 bootloader:
   elf: {elf}
   entry: 0x10000000

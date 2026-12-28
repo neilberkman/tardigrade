@@ -232,7 +232,6 @@ def test_rejudge_own_report_with_own_profile_reproduces_verdict_and_counts(tmp_p
 
 
 def test_rejudge_exit_checks_the_complete_regenerated_verdict(tmp_path):
-    from profile_loader import check_fault_platform_compatibility, parse_platform_repl
     from verdicts import is_pass_verdict
 
     saved = json.loads((ROOT / "tests/fixtures/report_formats_mram.json").read_text())
@@ -245,11 +244,8 @@ def test_rejudge_exit_checks_the_complete_regenerated_verdict(tmp_path):
     assert is_pass_verdict(regenerated["verdict"]) and status == 0
 
     # Rejudge regenerates the verdict, including warnings from saved telemetry.
-    profile.fault_sweep.fault_types.append("i2c_nack")
-    dropped = check_fault_platform_compatibility(
-        profile.fault_sweep, parse_platform_repl(ROOT / profile.platform, ROOT),
-        platform=profile.platform, emit_warning=False,
-    )
+    # Recorded warning telemetry from the historical mixed-fault loader.
+    dropped = json.loads((ROOT / "tests/fixtures/dropped_fault_types_mram.json").read_text())
     dropped[0]["missing_peripheral"] += "\n"
     report["summary"]["runtime_sweep"]["dropped_fault_types"] = dropped
     path.write_text(json.dumps(report))
