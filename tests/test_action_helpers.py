@@ -1041,54 +1041,136 @@ class TestActionSourceBoundaries(unittest.TestCase):
         self.assertIn('cp -R "${report_dir}/." "${artifact_dir}/"', source)
         self.assertNotIn("--outputdir", source)
 
-    def test_pinned_renode_workflows_verify_the_archive(self):
+    def test_linux_renode_jobs_share_the_verified_install(self):
+        target = "./.github/actions/setup-renode"
+        action = yaml.safe_load((ROOT / target / "action.yml").read_text())
+        self.assertEqual(action["runs"]["using"], "composite")
+        dotnet, install, dependencies = action["runs"]["steps"]
+        self.assertTrue(dotnet["uses"].startswith("actions/setup-dotnet@"))
+        self.assertEqual(dotnet["with"]["dotnet-version"], "10.0.x")
+        self.assertEqual(install["env"], {
+            "RENODE_URL": "${{ inputs.renode-url }}",
+            "RENODE_SHA256": "${{ inputs.renode-sha256 }}",
+        })
+        self.assertIn("action_helpers.py download-renode", install["run"])
+        self.assertIn('--url "${RENODE_URL}" --sha256 "${RENODE_SHA256}"', install["run"])
+        self.assertIn("-c requirements-renode-constraints.txt", install["run"])
+        self.assertIn('-r "${RUNNER_TEMP}/renode/tests/requirements.txt"', install["run"])
+        self.assertIn('echo "${RUNNER_TEMP}/renode" >> "${GITHUB_PATH}"', install["run"])
+        self.assertEqual(dependencies["run"], "python3 -m pip install --user -r requirements.txt")
+
         workflows = ROOT / ".github" / "workflows"
-        for path in workflows.glob("*.yml"):
-            source = path.read_text(encoding="utf-8")
-            if "renode-1.17.1.linux.tar.gz" in source:
-                with self.subTest(workflow=path.name, archive="linux"):
-                    self.assertIn(
-                        "d47db2dbdea8f1c47cd6a2b6cfe08c19939d5429fad9a7939e87280387867bbe",
-                        source,
-                    )
-                    self.assertIn("action_helpers.py download-renode", source)
-                    self.assertIn("requirements-renode-constraints.txt", source)
-            if "renode-1.17.1.linux-portable.tar.gz" in source:
-                with self.subTest(workflow=path.name, archive="linux-portable"):
-                    self.assertIn(
-                        "ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c",
-                        source,
-                    )
-                    self.assertIn("action_helpers.py download-renode", source)
+        for name, job_id in (
+            ("mcuboot-head-exploratory", "exploratory"),
+            ("mcuboot-head-zero-day", "sweep"),
+            ("mcuboot-head-zero-day", "deep-state-search"),
+            ("nuttx-nxboot-multi-fault-canary", "sweep"),
+            ("nuttx-nxboot-real-exploratory", "exploratory"),
+            ("nuttx-nxboot-revert-canary", "canary"),
+            ("profile-sweep", "sweep"),
+            ("zephyr-fcb-head-hunt", "search"),
+        ):
+            with self.subTest(workflow=name, job=job_id):
+                source = (workflows / f"{name}.yml").read_text()
+                workflow = yaml.load(source, Loader=yaml.BaseLoader)
+                job = workflow["jobs"][job_id]
+                calls = [s["with"] for s in job["steps"] if s.get("uses") == target]
+                self.assertEqual(calls, [{
+                    "renode-url": "${{ env.RENODE_URL }}",
+                    "renode-sha256": "${{ env.RENODE_SHA256 }}",
+                }])
+                events = workflow["on"]
+                inputs = events["workflow_dispatch"]["inputs"]
+                for key, pin in (
+                    ("renode_url", "renode-1.17.1.linux.tar.gz"),
+                    ("renode_sha256", "d47db2dbdea8f1c47cd6a2b6cfe08c19939d5429fad9a7939e87280387867bbe"),
+                ):
+                    value = job["env"][key.upper()]
+                    if key in inputs:
+                        self.assertTrue(inputs[key]["default"].endswith(pin))
+                        self.assertIn(f"inputs.{key}", value)
+                    if key not in inputs or "schedule" in events:
+                        self.assertIn(pin, value)
 
-        ci_source = (workflows / "ci.yml").read_text(encoding="utf-8")
-        self.assertNotIn("actions/setup-dotnet", ci_source)
-        self.assertNotIn("renode-1.17.1.linux.tar.gz", ci_source)
+    def test_portable_renode_jobs_share_the_digest_cache(self):
+        target = "./.github/actions/setup-oss-validation"
+        action = yaml.safe_load((ROOT / target / "action.yml").read_text())
+        sources = "\n".join(p.read_text() for p in (ROOT / ".github").rglob("*.yml"))
+        self.assertNotIn("actions/setup-dotnet", str(action))
+        self.assertNotIn("renode-1.17.1.linux.tar.gz", (ROOT / ".github/workflows/ci.yml").read_text())
+        url = action["inputs"]["renode-url"]["default"]
+        digest = action["inputs"]["renode-sha256"]["default"]
+        self.assertTrue(url.endswith("/v1.17.1/renode-1.17.1.linux-portable.tar.gz"))
+        self.assertEqual(digest, "ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c")
+        for pin in (url, digest, "renode-portable-${{ runner.os }}-"):
+            self.assertEqual(sources.count(pin), 1, pin)
+        for key in ("renode-url", "renode-sha256"):
+            self.assertEqual(action["outputs"][key]["value"], "${{ inputs." + key + " }}")
+        steps = action["runs"]["steps"]
+        (cache,) = [
+            s for s in steps if s.get("with", {}).get("key", "").startswith("renode-portable-")
+        ]
+        self.assertTrue(cache["uses"].startswith("actions/cache@"))
+        self.assertIn("inputs.install-renode == 'cache-only'", cache["if"])
+        self.assertEqual(cache["with"], {
+            "path": "~/.cache/tardigrade-ci/renode-${{ inputs.renode-sha256 }}",
+            "key": "renode-portable-${{ runner.os }}-${{ inputs.renode-sha256 }}",
+        })
+        installer = (ROOT / target / "install-renode.sh").read_text()
+        self.assertIn("action_helpers.py download-renode", installer)
+        self.assertIn('--url "${RENODE_URL}" --sha256 "${RENODE_SHA256}"', installer)
+        self.assertIn("requirements-renode-constraints.txt", installer)
+        self.assertTrue(any("install-renode.sh" in s.get("run", "") for s in steps))
 
-        shared_setup = (
-            ROOT / ".github" / "actions" / "setup-oss-validation" / "action.yml"
-        ).read_text(encoding="utf-8")
-        self.assertIn("renode-1.17.1.linux-portable.tar.gz", shared_setup)
-        self.assertIn(
-            "ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c",
-            shared_setup,
-        )
-        self.assertNotIn("actions/setup-dotnet", shared_setup)
-        self.assertIn("renode-portable-${{ runner.os }}-", shared_setup)
-        self.assertIn("action_helpers.py download-renode", shared_setup)
-        self.assertIn("requirements-renode-constraints.txt", shared_setup)
+        workflows = ROOT / ".github" / "workflows"
+        for name, job_id in (
+            ("ci", "installed-cli"),
+            ("ci", "self-test"),
+            ("ci", "runtime-self-update-e2e"),
+            ("tracked-profiles-sweep", "sweep"),
+        ):
+            with self.subTest(workflow=name, job=job_id):
+                workflow = yaml.safe_load((workflows / f"{name}.yml").read_text())
+                steps = workflow["jobs"][job_id]["steps"]
+                (call,) = [s for s in steps if s.get("uses") == target]
+                self.assertEqual(call["with"], {
+                    "install-renode": "cache-only",
+                    "python-requirements": "",
+                })
+                (install,) = [s for s in steps if "install-renode.sh" in s.get("run", "")]
+                self.assertLess(steps.index(call), steps.index(install))
+                outputs = "steps." + call["id"] + ".outputs."
+                self.assertEqual(install["env"], {
+                    "RENODE_URL": "${{ " + outputs + "renode-url }}",
+                    "RENODE_SHA256": "${{ " + outputs + "renode-sha256 }}",
+                })
+                self.assertEqual("--archive-only" in install["run"], job_id == "installed-cli")
 
         for name in ("action-validation.yml", "oss-validation.yml"):
-            source = (workflows / name).read_text(encoding="utf-8")
-            with self.subTest(workflow=name):
-                self.assertIn(
-                    "uses: ./.github/actions/setup-oss-validation", source
-                )
+            self.assertIn(target, (workflows / name).read_text())
+
+    def test_workflows_delegate_pinned_installs_to_checked_out_actions(self):
+        for path in (ROOT / ".github" / "workflows").glob("*.yml"):
+            workflow = yaml.safe_load(path.read_text())
+            for job_id, job in workflow["jobs"].items():
+                with self.subTest(workflow=path.name, job=job_id):
+                    checkout = None
+                    for step in job["steps"]:
+                        target = step.get("uses", "")
+                        self.assertNotIn("download-renode", step.get("run", ""))
+                        self.assertFalse(target.startswith("actions/setup-dotnet@"))
+                        if target.startswith("actions/checkout@"):
+                            checkout = step["with"].get("path", ".")
+                        if target.startswith("./"):
+                            self.assertIsNotNone(checkout)
+                            relative = Path(target).relative_to(checkout)
+                            action = yaml.safe_load((ROOT / relative / "action.yml").read_text())
+                            self.assertLessEqual(step.get("with", {}).keys(), action["inputs"].keys())
 
     def test_external_workflow_actions_use_full_commit_ids(self):
         uses_pattern = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)", re.MULTILINE)
         commit_pattern = re.compile(r"^[^@]+@[0-9a-f]{40}$")
-        for path in (ROOT / ".github" / "workflows").glob("*.yml"):
+        for path in (ROOT / ".github").rglob("*.yml"):
             source = path.read_text(encoding="utf-8")
             for target in uses_pattern.findall(source):
                 if target.startswith("./"):
