@@ -181,7 +181,15 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         // --- Write tracking ---
 
         public ulong TotalWordWrites { get => tracker.TotalWordWrites; set => tracker.TotalWordWrites = value; }
-        public ulong FaultAtWordWrite { get => tracker.FaultAtWordWrite; set => tracker.FaultAtWordWrite = value; }
+        public ulong FaultAtWordWrite
+        {
+            get => tracker.FaultAtWordWrite;
+            set
+            {
+                tracker.FaultAtWordWrite = value;
+                UpdateMemoryAccessHook(!locked && NeedsCpuWriteHook);
+            }
+        }
         public bool FaultFired { get => tracker.FaultFired; set => tracker.FaultFired = value; }
         public bool DriverErrorFired { get => tracker.DriverErrorFired; set => tracker.DriverErrorFired = value; }
         public uint LastFaultAddress { get => tracker.LastFaultAddress; set => tracker.LastFaultAddress = value; }
@@ -411,7 +419,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private bool hadDirectWrite;
 
         // Pre-fault snapshot: captured on PG 0→1 when next write will be faulted.
-        // Used in SkipShadowScan mode to find the changed byte at fault time.
+        // Also supplies the fresh shadow for a traced fault target.
         private byte[] preFaultSnapshot;
 
         // CPU write range observed during the current PG=1 window.
@@ -651,6 +659,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void UpdateMemoryAccessHook(bool enabled)
         {
+            enabled |= !locked && NeedsCpuWriteHook;
             if(readObserver.Enabled && !readObserver.Observed && Flash != null && FlashSize > 0)
             {
                 enabled = true;
@@ -756,7 +765,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         // ---------------------------------------------------------------
 
         private bool NeedsCpuWriteHook =>
-            !PassthroughMode && (!SkipShadowScan || WriteTraceEnabled);
+            !PassthroughMode && (!SkipShadowScan || WriteTraceEnabled
+                || (!AnyFaultFired && FaultAtWordWrite != ulong.MaxValue
+                    && TotalWordWrites < FaultAtWordWrite));
 
         private void HandleKeyr(uint key)
         {
@@ -815,7 +826,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 pgWriteMaxOffset = -1;
                 pgLastWritePc = 0;
                 pgLastWriteContext = null;
-                bool faultTargetWrite = SkipShadowScan && !AnyFaultFired
+                bool faultTargetWrite = !AnyFaultFired
                     && Flash != null && FlashSize > 0
                     && TotalWordWrites + 1 == FaultAtWordWrite;
                 if(OperationTiming != FlashTiming.Off || Wear.FailureEnabled)
@@ -838,19 +849,18 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 // transition can be located.  Without this, the lazy shadow
                 // initialization in HandlePgDeactivation observes the
                 // already-modified flash and loses the first trace event.
-                if(WriteTraceEnabled && flashShadow == null
+                if(WriteTraceEnabled && flashShadow == null && !faultTargetWrite
                    && Flash != null && FlashSize > 0)
                 {
                     flashShadow = Flash.ReadBytes(0, checked((int)FlashSize));
                 }
 
-                // In SkipShadowScan mode, capture flash state before the
-                // faulted write so we can diff to find the changed byte.
-                if(SkipShadowScan && !AnyFaultFired
-                   && Flash != null && FlashSize > 0
-                   && TotalWordWrites + 1 == FaultAtWordWrite)
+                // Fault targets need a fresh pre-state with either trace setting.
+                // Ordinary traced programs retain their shared shadow.
+                if(faultTargetWrite)
                 {
                     preFaultSnapshot = Flash.ReadBytes(0, checked((int)FlashSize));
+                    flashShadow = preFaultSnapshot;
                 }
             }
 
@@ -955,6 +965,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             int changedOffset = FindChangedByte(flashLen);
             if(changedOffset < 0)
             {
+                // Monitor programs have no store address when the diff is empty.
+                // They still occupy one PG operation, including in trace mode.
+                if(tracker.IncrementWriteCount(writePc))
+                {
+                    FaultFired = true;
+                    HandleSkipScanFault();
+                }
                 return;
             }
 
@@ -991,6 +1008,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private void HandleSkipScanFault()
         {
             int len = checked((int)FlashSize);
+            if(WriteFaultMode == 6)
+            {
+                DriverErrorFired = true;
+            }
 
             if(preFaultSnapshot != null)
             {
@@ -1043,7 +1064,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                             return found;
                         }
                     }
-                    return -1;
+                    // A store identifies the program even if no bits changed.
+                    return pgWriteMinOffset;
                 }
             }
 
