@@ -198,6 +198,14 @@ This keeps measurements and paths from the same run regardless of slice order.
 Calibration counts each planned program or erase index once and retains
 any wider sampled range recorded by a slice.
 
+First-cut state identities describe the persistent image left by the cut.
+With `durability_model: writeback`, they include only durable programs after
+FIFO capacity eviction, bus-address barrier flushes and erase interaction.
+Buffered programs are discarded at power loss. Repeated programs can evict
+older buffered programs and therefore change the durable state. Selection and
+the “N of M distinct first-cut states tested” summary use these same identities.
+The final calibration identity describes the completed visible image.
+
 The merger keeps identical first-cut state tables. To combine differing
 tables, it needs complete, uncapped data with matching trace layouts and
 settings. Otherwise merged first-cut state counts are unavailable.

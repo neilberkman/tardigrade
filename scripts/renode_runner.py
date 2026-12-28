@@ -1865,6 +1865,7 @@ class CalibrationResult:
     barrier_audit: Optional[Dict[str, Any]] = None
     peak_rss_bytes: Optional[int] = None
     notices: Optional[Dict[str, Any]] = None
+    writeback_capacity: Optional[int] = None
 
 
 def validate_barrier_audit(value: Any) -> Optional[Dict[str, Any]]:
@@ -2021,6 +2022,11 @@ def build_calibration_result(
 ) -> CalibrationResult:
     """Validate raw calibration JSON output and construct a CalibrationResult."""
     total_writes = int(data.get("total_writes", 0))
+    writeback_capacity = data.get("writeback_capacity")
+    if writeback_capacity is not None and (
+        type(writeback_capacity) is not int or writeback_capacity < 0
+    ):
+        raise ValueError("writeback_capacity must be a non-negative integer or null")
     total_erases = int(data.get("total_erases", 0))
     stop_reason = data.get("calibration_stop_reason")
     if not calibration_completed(stop_reason, profile.expect.control_outcome, total_writes, total_erases):
@@ -2072,6 +2078,7 @@ def build_calibration_result(
         )
     return CalibrationResult(
         total_writes=total_writes,
+        writeback_capacity=writeback_capacity,
         total_erases=total_erases,
         trace_file=data.get("trace_file"),
         erase_trace_file=data.get("erase_trace_file"),

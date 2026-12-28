@@ -321,6 +321,15 @@ class TestSaveLoadCalibration(unittest.TestCase):
         self.assertEqual(loaded.executed_instructions, 123456)
         self.assertEqual(loaded.wall_time_breakdown, cal.wall_time_breakdown)
 
+    def test_writeback_capacity_survives_cache_round_trip(self):
+        cal = self._make_cal(total_writes=42)
+        cal.writeback_capacity = 2
+        save_calibration(self.cache_path, cal, "writeback-capacity")
+        loaded = load_calibration(
+            self.cache_path, "writeback-capacity", self.work_dir, allow_unsigned=True
+        )
+        self.assertEqual(getattr(loaded, "writeback_capacity", None), 2)
+
     def test_cache_written_before_runtime_telemetry_fields_still_loads(self):
         cal = self._make_cal(total_writes=42)
         save_calibration(self.cache_path, cal, "legacy-telemetry-key")
@@ -922,7 +931,7 @@ class TestSaveLoadCalibration(unittest.TestCase):
             payload = json.load(f)
 
         self.assertEqual(payload["cache_key"], "k")
-        self.assertEqual(payload["version"], 8)
+        self.assertEqual(payload["version"], 9)
         self.assertEqual(payload["total_writes"], 100)
 
     def test_rejects_malformed_barrier_audit(self):

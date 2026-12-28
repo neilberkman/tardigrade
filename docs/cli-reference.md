@@ -131,7 +131,7 @@ option against the caller's working directory):
 | `--renode-remote-server-dir` | path | — | `input_path` | Optional directory containing the renode remote-server binary (default from RENODE_REMOTE_SERVER_DIR if set). |
 | `--robot-suite` | path | — | `input_path` | Robot suite path. Defaults to the bundled OTA suite. |
 | `--robot-var` | string repeatable | `[]` | `value` | Extra Robot variable (repeatable). |
-| `--quick` | flag | `false` | `flag` | Run a smoke subset (first, middle, last fault points). |
+| `--quick` | flag | `false` | `flag` | Run a smoke subset (first, middle, last distinct first-cut states where modeled). |
 | `--fault-step` | int | `1` | `count` | Step between fault points (default: 1 = test every write). |
 | `--fault-start` | int | — | `count` | First fault point to test (default: 0). |
 | `--fault-end` | int | — | `count` | Stop before this fault point (exclusive; default: max_writes). |

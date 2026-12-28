@@ -1281,7 +1281,7 @@
             },
             "first_cut_states": {
               "type": "object",
-              "description": "First-cut state deduplication and sampling counts.",
+              "description": "First-cut state deduplication and sampling counts; writeback identities describe durable storage after FIFO eviction, barriers and erases.",
               "x-stability": "diagnostic",
               "additionalProperties": true
             }
@@ -3810,7 +3810,7 @@
         "object",
         "null"
       ],
-      "description": "First-cut state deduplication summary and representatives.",
+      "description": "First-cut state deduplication summary and representatives; writeback identities describe durable storage after FIFO eviction, barriers and erases.",
       "x-stability": "diagnostic",
       "additionalProperties": true
     },

@@ -183,15 +183,6 @@
       ],
       "observed": "state search stops at its configured max_new_states bound"
     },
-    "profiles/mcuboot_head_move_nrf52_writeback.yaml": {
-      "mode": "quick",
-      "exit_status": 1,
-      "verdict_status": "fail",
-      "verdict_causes": [
-        "expected_findings_missing"
-      ],
-      "observed": "no findings where the profile expects some"
-    },
     "profiles/mcuboot_head_move_stm32f4_revert_state_search.yaml": {
       "mode": "quick",
       "exit_status": 3,
@@ -400,6 +391,13 @@
         }
       ],
       "observed": "state search stops at its configured max_new_states bound; findings where the profile expects none or state search stops at its configured max_wall_time_s bound"
+    },
+    "profiles/mcuboot_head_scratch_stm32f4_writeback.yaml": {
+      "mode": "full",
+      "exit_status": 0,
+      "verdict_status": "pass",
+      "verdict_causes": [],
+      "observed": "passes only without --quick"
     },
     "profiles/mcuboot_scratch_broken.yaml": {
       "mode": "quick",
@@ -716,7 +714,7 @@
     "profiles/mcuboot_head_scratch_stm32f4_fast_upgrade.yaml": 250,
     "profiles/mcuboot_head_scratch_stm32f4_upgrade.yaml": 122,
     "profiles/mcuboot_head_scratch_stm32f4_upgrade_state_search.yaml": 243,
-    "profiles/mcuboot_head_scratch_stm32f4_writeback.yaml": 138,
+    "profiles/mcuboot_head_scratch_stm32f4_writeback.yaml": 797,
     "profiles/mcuboot_head_upgrade.yaml": 50,
     "profiles/mcuboot_offset_revert.yaml": 50,
     "profiles/mcuboot_offset_upgrade.yaml": 53,

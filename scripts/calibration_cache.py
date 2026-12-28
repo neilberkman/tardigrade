@@ -37,7 +37,7 @@ from writeback_reconstruction import (
 )
 
 
-CACHE_VERSION = 8
+CACHE_VERSION = 9
 MAX_CACHE_BYTES = 256 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
 MAX_COUNTER = 100_000_000
@@ -63,6 +63,7 @@ CACHE_FIELDS = {
     "total_i2c_transactions",
     "total_otp_blows",
     "barrier_audit",
+    "writeback_capacity",
     "notices",
     "trace_file_b64",
     "trace_file_sha256",
@@ -370,6 +371,9 @@ def _validate_cache_payload(payload: Any) -> Dict[str, Any]:
 
     total_writes = _counter(payload, "total_writes")
     total_erases = _counter(payload, "total_erases")
+    capacity = payload["writeback_capacity"]
+    if capacity is not None and (type(capacity) is not int or capacity < 0):
+        raise ValueError("writeback_capacity must be a non-negative integer or null")
     _counter(payload, "setup_writes")
     _counter(payload, "total_i2c_transactions")
     _counter(payload, "total_otp_blows")
@@ -827,6 +831,7 @@ def save_calibration(
         "cache_key": cache_key,
         "version": CACHE_VERSION,
         "total_writes": cal.total_writes,
+        "writeback_capacity": cal.writeback_capacity,
         "total_erases": cal.total_erases,
         "calibration_exec_hash": cal.calibration_exec_hash,
         "calibration_matched_image": cal.calibration_matched_image,
@@ -1047,6 +1052,7 @@ def load_calibration(
 
     return CalibrationResult(
         total_writes=payload["total_writes"],
+        writeback_capacity=payload["writeback_capacity"],
         total_erases=payload["total_erases"],
         trace_file=trace_file,
         erase_trace_file=erase_trace_file,

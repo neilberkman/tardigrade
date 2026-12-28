@@ -1665,7 +1665,7 @@ def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--quick", action="store_true",
-        help="Run a smoke subset (first, middle, last fault points).",
+        help="Run a smoke subset (first, middle, last distinct first-cut states where modeled).",
     )
     parser.add_argument(
         "--fault-step", type=int, default=1,
@@ -6240,6 +6240,7 @@ def _main_single(
             erase_trace_file=erase_trace_file,
             program_trace_file=program_trace_file,
             backend_name=profile.flash_backend,
+            writeback_capacity=cal.writeback_capacity if cal is not None else None,
         )
         plan = build_fault_plan(
             profile=profile,

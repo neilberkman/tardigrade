@@ -8,7 +8,9 @@ unit-testable.
 import csv
 from collections import deque
 
-from recovery_state import _partial_bit_value, completed_writes_before_cut
+from recovery_state import (
+    _partial_bit_value, completed_writes_before_cut, iter_merged_operation_traces,
+)
 from torn_word import VALID_TORN_WORD_MODES
 
 
@@ -690,6 +692,86 @@ def _overlaps(offset, width, erase_offset, erase_size):
     return offset < erase_offset + erase_size and erase_offset < offset + width
 
 
+class CommittedStateReplay(object):
+    """Advance a durable state through completed programs and erases.
+
+    Operations use the normalized recovery trace format. Barrier addresses
+    are bus addresses; operation offsets are relative to the flash base.
+    The callback returns the state after applying one durable operation.
+    """
+
+    def __init__(self, state, apply_operation, capacity, flash_base_addr,
+                 barriers=(), erase_flushes_domain=False, on_flush=None):
+        self.state = state
+        self.apply_operation = apply_operation
+        self.capacity = max(0, int(capacity))
+        self.flash_base_addr = int(flash_base_addr)
+        self.barriers = set(int(address) for address in barriers)
+        self.erase_flushes_domain = bool(erase_flushes_domain)
+        self.on_flush = on_flush
+        self.pending = deque()
+
+    def _commit(self, operation):
+        self.state = self.apply_operation(self.state, operation)
+
+    def _flush(self, trigger, write_index, address):
+        count = len(self.pending)
+        while self.pending:
+            self._commit(self.pending.popleft())
+        if count and self.on_flush is not None:
+            self.on_flush(trigger, write_index, address, count)
+
+    def complete(self, operation):
+        offset = int(operation['offset'])
+        address = self.flash_base_addr + offset
+        if operation['kind'] == 'write':
+            self.pending.append(operation)
+            if address in self.barriers:
+                self._flush('address', operation['write_index'], address)
+            else:
+                while len(self.pending) > self.capacity:
+                    oldest = self.pending.popleft()
+                    self._commit(oldest)
+                    if self.on_flush is not None:
+                        self.on_flush('capacity', oldest['write_index'],
+                                      self.flash_base_addr + int(oldest['offset']), 1)
+        elif operation['kind'] == 'erase':
+            if self.erase_flushes_domain:
+                self._flush('erase_flush', operation['writes_at_this_point'], address)
+            else:
+                retained = [write for write in self.pending if not _overlaps(
+                    int(write['offset']), int(write['width']),
+                    offset, int(operation['erase_size']))]
+                self.pending.clear()
+                self.pending.extend(retained)
+            self._commit(operation)
+        else:
+            raise ValueError('unsupported committed operation kind')
+
+
+def iter_committed_prefix(trace_data, erase_trace, fault_at, page_size):
+    """Yield completed operations, including erases at the cut's write count.
+
+    An erase at count N follows program N and precedes program N+1. Source
+    order resolves erases at the same count, as in first-cut state planning.
+    Inputs have already passed width, bounds and chronology validation.
+    """
+    if int(fault_at) < 0:
+        return
+    writes = (dict(write_index=index, offset=offset, value=value, width=width)
+              for index, offset, value, width in trace_data)
+    erases = (dict(erase_index=index, offset=offset,
+                   writes_at_this_point=writes_at, erase_size=size or page_size)
+              for index, (offset, writes_at, size) in enumerate(erase_trace, 1))
+    completed = completed_writes_before_cut('write', fault_at)
+    for operation in iter_merged_operation_traces(writes, erases):
+        boundary = (operation['write_index'] if operation['kind'] == 'write'
+                    else operation['writes_at_this_point'])
+        if boundary > completed:
+            break
+        yield operation
+
+
 def reconstruct_committed_snapshot(
     initial_snapshot,
     trace_data,
@@ -729,87 +811,22 @@ def reconstruct_committed_snapshot(
         require_monotonic=True,
     )
     image = bytearray(initial_snapshot)
-    capacity = max(0, int(capacity))
-    page_size = max(1, int(page_size))
-    barrier_addresses = {int(value) for value in barriers}
-    pending_erases = []
-    for entry in normalized_erases:
-        offset = int(entry[0])
-        writes_at = int(entry[1])
-        size = int(entry[2]) if int(entry[2]) > 0 else page_size
-        pending_erases.append((writes_at, offset, size))
-    pending_erases.sort()
+    def apply_operation(state, operation):
+        offset = int(operation['offset'])
+        if operation['kind'] == 'write':
+            _apply_write(state, offset, operation['completed_value'], operation['width'])
+        else:
+            # Integer indexing also works under IronPython 2.
+            for index in range(offset, offset + int(operation['erase_size'])):
+                state[index] = int(erase_fill) & 0xFF
+        return state
 
-    # Capacity eviction is the common path for long update traces.  A list's
-    # pop(0) shifts every retained event and turns a bounded FIFO into
-    # O(trace_length * capacity) work.  deque preserves the exact ordering
-    # while making each oldest-event eviction O(1).
-    pending = deque()
-    # A one-item list keeps the cursor mutable without a Python 3-only closure
-    # keyword (the Renode interpreter is IronPython 2).
-    erase_index = [0]
-
-    def flush_pending():
-        while pending:
-            event = pending.popleft()
-            write_index, offset, value, width = event
-            _apply_write(image, offset, value, width)
-
-    def discard_pending_overlapping(offset, size):
-        retained = [
-            event for event in pending
-            if not _overlaps(event[1], event[3], offset, size)
-        ]
-        pending.clear()
-        pending.extend(retained)
-
-    def apply_erase(offset, size):
-        start = max(0, offset)
-        end = min(len(image), offset + size)
-        if end > start:
-            # Avoid list-to-bytes construction: Renode's IronPython 2 maps
-            # bytes to str, which does not produce an integer fill buffer.
-            fill = int(erase_fill) & 0xFF
-            for index in range(start, end):
-                image[index] = fill
-
-    def process_erases_before(write_index):
-        while erase_index[0] < len(pending_erases):
-            writes_at, offset, size = pending_erases[erase_index[0]]
-            if writes_at >= write_index:
-                break
-            if erase_flushes_domain:
-                flush_pending()
-            else:
-                discard_pending_overlapping(offset, size)
-            apply_erase(offset, size)
-            erase_index[0] += 1
-
+    replay = CommittedStateReplay(image, apply_operation, capacity, flash_base_addr,
+        barriers=barriers, erase_flushes_domain=erase_flushes_domain)
+    for operation in iter_committed_prefix(
+            normalized_trace, normalized_erases, fault_at, page_size):
+        replay.complete(operation)
     completed_writes = completed_writes_before_cut("write", fault_at)
-    for write_index, offset, value, width in normalized_trace:
-        if write_index > completed_writes:
-            break
-        process_erases_before(write_index)
-        event = (write_index, offset, value, width)
-        pending.append(event)
-        bus_address = int(flash_base_addr) + offset
-        if bus_address in barrier_addresses:
-            flush_pending()
-        else:
-            while len(pending) > capacity:
-                event = pending.popleft()
-                _apply_write(image, event[1], event[2], event[3])
-
-    while erase_index[0] < len(pending_erases):
-        writes_at, offset, size = pending_erases[erase_index[0]]
-        if writes_at > completed_writes:
-            break
-        if erase_flushes_domain:
-            flush_pending()
-        else:
-            discard_pending_overlapping(offset, size)
-        apply_erase(offset, size)
-        erase_index[0] += 1
 
     if torn_word_mode is not None:
         target_write_index = completed_writes + 1
@@ -834,4 +851,4 @@ def reconstruct_committed_snapshot(
 
     # bytearray is usable from both CPython and IronPython and preserves
     # integer indexing for the CLR conversion performed by the runner.
-    return bytearray(image), len(pending)
+    return bytearray(image), len(replay.pending)

@@ -3451,6 +3451,7 @@ def run_multi_component_sweep(
         total_i2c_transactions = 0
         total_otp_blows = 0
         setup_writes = 0
+        writeback_capacity = None
 
         if comp_max_writes == "auto":
             if comp_eval_mode == "state" and "exec" in comp_profile.memory.slots:
@@ -3480,6 +3481,7 @@ def run_multi_component_sweep(
                 total_i2c_transactions = cal.total_i2c_transactions
                 total_otp_blows = cal.total_otp_blows
                 setup_writes = cal.setup_writes
+                writeback_capacity = cal.writeback_capacity
                 trace_file = cal.trace_file
                 program_trace_file = cal.program_trace_file
                 erase_trace_file = cal.erase_trace_file
@@ -3521,6 +3523,7 @@ def run_multi_component_sweep(
             erase_trace_file=erase_trace_file,
             program_trace_file=program_trace_file,
             backend_name=comp_profile.flash_backend,
+            writeback_capacity=writeback_capacity,
         )
         if getattr(comp_profile.fault_sweep, "cut_rotation", None):
             raise ProfileError(
