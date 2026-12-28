@@ -262,6 +262,7 @@ from profile_loader import (
     load_profile,
     load_profile_raw,
     validate_profile_runtime_inputs,
+    validate_runtime_observation_compat,
     validate_word_wear_campaign,
 )
 from process_cleanup import (
@@ -4025,6 +4026,7 @@ def _validate_pre_calibration_profile(
     previous: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Run every host-side refusal that the audit enforces before calibration."""
+    validate_runtime_observation_compat(profile, eval_mode)
     if strict:
         _validate_profile_asset_containment(profile, repo_root)
     try:
@@ -4107,7 +4109,7 @@ def _validate_pre_calibration_profile(
             )
     _preflight_nonempty_chain_corpus(args, profile, repo_root, previous)
     with _profile_input_errors():
-        validate_profile_runtime_inputs(profile, repo_root)
+        validate_profile_runtime_inputs(profile, repo_root, evaluation_mode=eval_mode)
 
 
 def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None, *, materialize=True):

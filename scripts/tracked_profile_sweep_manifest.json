@@ -79,9 +79,9 @@
       "exit_status": 3,
       "verdict_status": "fail",
       "verdict_causes": [
-        "coverage_incomplete:skipped_points"
+        "coverage_incomplete:not_injected"
       ],
-      "observed": "some fault points are skipped"
+      "observed": "some requested faults do not fire"
     },
     "profiles/esp_idf_ota_upgrade_hook_fault.yaml": {
       "mode": "quick",

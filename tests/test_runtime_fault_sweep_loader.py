@@ -1282,6 +1282,92 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
         text = ROBOT_PATH.read_text(encoding="utf-8")
         self.assertIn('Execute Command    $platform_repl="${PLATFORM_REPL}"', text)
 
+    def test_robot_suite_forwards_every_runtime_monitor_input(self) -> None:
+        tree = ast.parse(PY_PATH.read_text(encoding="utf-8"))
+        inputs = set()
+        readers = {
+            "GetVariable": 1,
+            "get_optional_var": 1,
+            "get_optional_int_var": 1,
+            "_decode_profile_json_variable": 1,
+            "_load_runtime_json_payload": 2,
+        }
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Name):
+                name = node.func.id
+            elif isinstance(node.func, ast.Attribute):
+                name = node.func.attr
+            else:
+                continue
+            for arg in node.args[:readers.get(name, 0)]:
+                values = arg.elts if isinstance(arg, (ast.List, ast.Tuple)) else [arg]
+                inputs.update(
+                    value.value for value in values
+                    if isinstance(value, ast.Constant) and isinstance(value.value, str)
+                )
+
+        # --robot-var can supply every runtime input, including inputs that
+        # profiles leave at the RESC default. Check numeric and string copies.
+        suite = ROBOT_PATH.read_text(encoding="utf-8")
+        forwarded = dict(re.findall(
+            r'Execute Command\s+\$(\w+)="?\$\{(\w+)\}', suite,
+        ))
+        encoded = dict(re.findall(
+            r'\$\{(\w+)\}=\s+Evaluate\s+json.dumps\(\$(\w+)\)\s+modules=json', suite,
+        ))
+        encoded.update(re.findall(
+            r'\$\{(\w+)\}=\s+Set Variable\s+\$\{(\w+)\}', suite,
+        ))
+        forwarded = {name: encoded.get(value, value) for name, value in forwarded.items()}
+        declarations = set(re.findall(r'^\$\{(\w+)\}\s+', suite, re.MULTILINE))
+        aliases = {"repo_root": "ROOT"}
+        missing = sorted(
+            name for name in inputs
+            if forwarded.get(name) != aliases.get(name, name.upper())
+            or forwarded.get(name) not in declarations
+        )
+        self.assertEqual(missing, [], "Runtime inputs not delivered by the suite: " + ", ".join(missing))
+
+    def test_direct_suite_refuses_unobservable_runtime_settings(self) -> None:
+        defaults = {
+            "evaluation_mode": "execute", "metadata_delta_enabled": False,
+            "_confirm_cycle_enabled": False, "_function_return_probe_cfgs": [],
+            "backend": {"kind": "fast"},
+            "fault_type_list": ["w"], "debug_mode": False, "marginal_operations_config": None,
+            "write_granularity": 8,
+        }
+        namespace = load_runtime_symbols({"validate_runtime_observation_path"}, defaults)
+        validate = namespace["validate_runtime_observation_path"]
+        namespace.update(defaults, evaluation_mode="state", write_granularity=16)
+        with self.assertRaisesRegex(RuntimeError, "write_granularity.*state"):
+            validate()
+        for setting in ("metadata_delta_enabled", "_confirm_cycle_enabled",
+                        "_function_return_probe_cfgs"):
+            with self.subTest(setting=setting):
+                namespace.update(defaults, evaluation_mode="state")
+                namespace[setting] = ["effect"] if setting == "_function_return_probe_cfgs" else 1
+                with self.assertRaisesRegex(RuntimeError, "{}.*state".format(setting.strip("_").removesuffix("_enabled").replace("_cfgs", ""))):
+                    validate()
+        for code in ("i", "f", "t", "tb", "nv", "p2", "pc", "h", "cc", "m", "mf", "c", "rs", "rs_worker"):
+            with self.subTest(code=code):
+                namespace.update(defaults, metadata_delta_enabled=True, fault_type_list=[code])
+                with self.assertRaisesRegex(RuntimeError, "metadata_delta.*" + code):
+                    validate()
+        namespace.update(defaults, _confirm_cycle_enabled=True, backend={"kind": "slow"})
+        with self.assertRaisesRegex(RuntimeError, "confirm_cycle.*nvm_ctrl"):
+            validate()
+        namespace.update(defaults, _confirm_cycle_enabled=True, debug_mode=True)
+        with self.assertRaisesRegex(RuntimeError, "confirm_cycle.*debug"):
+            validate()
+        namespace.update(defaults, metadata_delta_enabled=True, debug_mode=True)
+        with self.assertRaisesRegex(RuntimeError, "metadata_delta.*debug"):
+            validate()
+        namespace.update(defaults, metadata_delta_enabled=True, marginal_operations_config={"enabled": True})
+        with self.assertRaisesRegex(RuntimeError, "metadata_delta.*marginal_operations"):
+            validate()
+
     def test_restore_hw_init_reseeds_uicr_words(self) -> None:
         text = PY_PATH.read_text(encoding="utf-8")
         self.assertIn("platform_repl = get_optional_var('platform_repl', '').strip().lower()", text)

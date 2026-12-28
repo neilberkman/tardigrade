@@ -16,6 +16,8 @@ ${BOOTLOADER_ENTRY}            0x10000000
 ${SRAM_START}                  0x20000000
 ${SRAM_END}                    0x20020000
 ${WRITE_GRANULARITY}           8
+${BACKEND_BUS_BASE}            ${EMPTY}
+${BACKEND_BUS_SIZE}            ${EMPTY}
 ${RUN_DURATION}                0.005
 ${MAX_STEP_LIMIT}              0
 ${MAX_WRITES_CAP}              512
@@ -118,6 +120,10 @@ ${BOOTLOADER_REGION_SIZE}      ${EMPTY}
 ${VBAT_PRESENT}                ${EMPTY}
 ${ZERO_POINT_EXECUTE_CONTROL}  false
 ${BOOT_CYCLE_HOOK}            ${EMPTY}
+${CONFIRM_CYCLE_ENABLED}      false
+${CONFIRM_CYCLE_FUNCTION}     ${EMPTY}
+${CONFIRM_CYCLE_ASSERTIONS}   ${EMPTY}
+${CONFIRM_CYCLE_RATCHET_VERSION}    ${EMPTY}
 ${FIRMWARE_RESET_SYMBOL}      ${EMPTY}
 ${STIMULUS_TICK_COUNTER_SYMBOL}      ${EMPTY}
 ${STIMULUS_SCHEDULER_STATE_SYMBOL}   ${EMPTY}
@@ -138,11 +144,15 @@ ${MEMORY_ERASE_FILL}           ${EMPTY}
 ${SUCCESS_OTADATA_EXPECT}      ${EMPTY}
 ${SUCCESS_OTADATA_EXPECT_SCOPE}    always
 ${SUCCESS_CHECKS_B64}         ${EMPTY}
+${METADATA_DELTA_FIELDS}     ${EMPTY}
 ${SECURITY_ANTI_ROLLBACK}      false
 ${STATE_PROBE}                 ${EMPTY}
 ${HASH_BYPASS_SYMBOLS}         ${EMPTY}
 ${PROGRESS_STALL_TIMEOUT_S}    5
 ${PROGRESS_STALL_TIMEOUT_CONFIGURED}    false
+${NO_BOOT_ZERO_WRITE_SLICES}  10
+${NO_BOOT_MIN_EMULATED_S}     0.1
+${SWEEP_DIFF_LOOKAHEAD}       2147483647
 ${EXPECT_CONTROL_OUTCOME}      ${EMPTY}
 ${POSTMORTEM_DUMP_NO_BOOT}     true
 ${POSTMORTEM_DUMP_HEADER_BYTES}    4096
@@ -207,6 +217,7 @@ ${I2C_FAULT_PERIPHERAL}        ${EMPTY}
 ${INSTRUCTION_SKIP_REGIONS}    ${EMPTY}
 ${INSTRUCTION_SKIP_COUNT}      1
 ${VERIFICATION_PROBES}         ${EMPTY}
+${FUNCTION_RETURN_PROBES}      ${EMPTY}
 ${TERMINAL_ERROR_PATHS_B64}    ${EMPTY}
 ${TERMINAL_ERROR_SNAPSHOT_HASH}    ${EMPTY}
 ${TERMINAL_ERROR_ARTIFACT_HASH}    ${EMPTY}
@@ -338,6 +349,9 @@ Run Runtime Fault Point
     Execute Command    $bootloader_entry=${BOOTLOADER_ENTRY}
     Execute Command    $sram_start=${SRAM_START}
     Execute Command    $sram_end=${SRAM_END}
+    Execute Command    $write_granularity=${WRITE_GRANULARITY}
+    Execute Command    $backend_bus_base="${BACKEND_BUS_BASE}"
+    Execute Command    $backend_bus_size="${BACKEND_BUS_SIZE}"
     Execute Command    $heuristic_trace_required=${HEURISTIC_TRACE_REQUIRED}
     Execute Command    $calibration_trace_required=${CALIBRATION_TRACE_REQUIRED}
     Execute Command    $state_search_checkpoint="${STATE_SEARCH_CHECKPOINT}"
@@ -458,6 +472,11 @@ Run Runtime Fault Point
     Execute Command    $stimulus_early_stop_b64="${STIMULUS_EARLY_STOP_B64}"
     Execute Command    $zero_point_execute_control="${ZERO_POINT_EXECUTE_CONTROL}"
     Run Keyword If    '${BOOT_CYCLE_HOOK}' != ''    Execute Command    $boot_cycle_hook="${BOOT_CYCLE_HOOK}"
+    Execute Command    $confirm_cycle_enabled="${CONFIRM_CYCLE_ENABLED}"
+    Execute Command    $confirm_cycle_function="${CONFIRM_CYCLE_FUNCTION}"
+    ${confirm_cycle_assertions_json}=    Evaluate    json.dumps($CONFIRM_CYCLE_ASSERTIONS)    modules=json
+    Execute Command    $confirm_cycle_assertions=${confirm_cycle_assertions_json}
+    Execute Command    $confirm_cycle_ratchet_version="${CONFIRM_CYCLE_RATCHET_VERSION}"
     Execute Command    $firmware_reset_symbol="${FIRMWARE_RESET_SYMBOL}"
     Execute Command    $stimulus_tick_counter_symbol="${STIMULUS_TICK_COUNTER_SYMBOL}"
     Execute Command    $stimulus_scheduler_state_symbol="${STIMULUS_SCHEDULER_STATE_SYMBOL}"
@@ -478,6 +497,7 @@ Run Runtime Fault Point
     Execute Command    $success_otadata_expect="${SUCCESS_OTADATA_EXPECT}"
     Execute Command    $success_otadata_expect_scope="${SUCCESS_OTADATA_EXPECT_SCOPE}"
     Execute Command    $success_checks_b64="${SUCCESS_CHECKS_B64}"
+    Execute Command    $metadata_delta_fields="${METADATA_DELTA_FIELDS}"
     Execute Command    $security_anti_rollback="${SECURITY_ANTI_ROLLBACK}"
     Execute Command    $state_probe="${STATE_PROBE}"
     Execute Command    $state_probe_config_b64="${STATE_PROBE_CONFIG_B64}"
@@ -485,6 +505,9 @@ Run Runtime Fault Point
     Execute Command    $hash_bypass_symbols="${HASH_BYPASS_SYMBOLS}"
     Execute Command    $progress_stall_timeout_s="${PROGRESS_STALL_TIMEOUT_S}"
     Execute Command    $progress_stall_timeout_configured="${PROGRESS_STALL_TIMEOUT_CONFIGURED}"
+    Execute Command    $no_boot_zero_write_slices="${NO_BOOT_ZERO_WRITE_SLICES}"
+    Execute Command    $no_boot_min_emulated_s="${NO_BOOT_MIN_EMULATED_S}"
+    Execute Command    $sweep_diff_lookahead="${SWEEP_DIFF_LOOKAHEAD}"
     Execute Command    $expect_control_outcome="${EXPECT_CONTROL_OUTCOME}"
     Execute Command    $postmortem_dump_no_boot="${POSTMORTEM_DUMP_NO_BOOT}"
     Execute Command    $postmortem_dump_header_bytes="${POSTMORTEM_DUMP_HEADER_BYTES}"
@@ -510,6 +533,7 @@ Run Runtime Fault Point
     Run Keyword If    '${INSTRUCTION_SKIP_REGIONS}' != ''    Execute Command    $instruction_skip_regions="${INSTRUCTION_SKIP_REGIONS}"
     Run Keyword If    '${INSTRUCTION_SKIP_COUNT}' != '1'    Execute Command    $instruction_skip_count="${INSTRUCTION_SKIP_COUNT}"
     Run Keyword If    '${VERIFICATION_PROBES}' != ''    Execute Command    $verification_probes="${VERIFICATION_PROBES}"
+    Execute Command    $function_return_probes="${FUNCTION_RETURN_PROBES}"
     Run Keyword If    '${TERMINAL_ERROR_PATHS_B64}' != ''    Execute Command    $terminal_error_paths_b64="${TERMINAL_ERROR_PATHS_B64}"
     Run Keyword If    '${TERMINAL_ERROR_SNAPSHOT_HASH}' != ''    Execute Command    $terminal_error_snapshot_hash="${TERMINAL_ERROR_SNAPSHOT_HASH}"
     Run Keyword If    '${TERMINAL_ERROR_ARTIFACT_HASH}' != ''    Execute Command    $terminal_error_artifact_hash="${TERMINAL_ERROR_ARTIFACT_HASH}"

@@ -292,12 +292,15 @@ class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
         backend_kind: str = "mram",
     ):
         from script_notices import merge_notices
+        from profile_loader import FaultSweepConfig
         import json
         import struct
         import time as _time
 
+        defaults = FaultSweepConfig()
         tree = ast.parse(PY_PATH.read_text(encoding="utf-8"))
         wanted = {
+            "validate_runtime_observation_path",
             "_calibration_phase2_trace_allowed",
             "_enable_fine_trace",
             "_calibration_trace_target",
@@ -407,6 +410,8 @@ class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
                 "_time": _time,
                 "calibration_mode": True,
                 "evaluation_mode": "execute",
+                "metadata_delta_enabled": bool(defaults.metadata_delta.enabled and defaults.metadata_delta.fields),
+                "_confirm_cycle_enabled": defaults.confirm_cycle.enabled,
                 "update_sequence_enabled": True,
                 "calibration_stop_address": 0,
                 "calibration_stop_on_success": False,
