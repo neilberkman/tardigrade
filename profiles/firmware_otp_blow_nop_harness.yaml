@@ -11,8 +11,8 @@ description: >-
   bootloader code) using a minimal harness ELF that calls one
   function and writes a result marker.
 
-platform: platforms/cortex_m0_otp.repl
-flash_backend: nvm_ctrl
+platform: platforms/cortex_m0_otp_flash_fast.repl
+flash_backend: faultFlash
 otp_peripheral: otp
 bootloader:
   elf: examples/firmware_otp_harness/harness.elf
@@ -25,16 +25,25 @@ memory:
     exec: { base: 0x10000000, size: 0x38000 }
     staging: { base: 0x10038000, size: 0x38000 }
 
-# The state-mode clean control copies these vectors from staging into exec.
+# Both slots contain harness vectors; execute mode runs the harness itself.
 images:
-  staging: examples/vulnerable_ota/firmware.bin
+  staging: examples/firmware_otp_harness/harness.bin
 
 success_criteria:
-  marker_address: 0x20010000
-  marker_value: 0x00000001
+  pc_in_slot: exec
+
+state_probe:
+  script: examples/firmware_otp_harness/probe.py
+  required_paths: [semantic_state.result]
+semantic_assertions:
+  control:
+    semantic_state.result: 1
+  faulted:
+    semantic_state.result: 2
 
 fault_sweep:
   mode: runtime
+  evaluation_mode: execute
   max_writes: 100
   # The public harness advances an empty rollback floor to five bits.
   max_otp_blows: 5

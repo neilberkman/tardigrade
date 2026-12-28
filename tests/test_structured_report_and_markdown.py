@@ -6,7 +6,6 @@ import textwrap
 from pathlib import Path
 
 import pytest
-import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -367,15 +366,47 @@ def test_chain_corpus_summary_exposes_entries_approximate_and_enforces_complete_
 def test_evaluated_kind_gate_counts_command_and_otp_cuts(
     tmp_path: Path, copy_guard_boot, fault_name: str
 ) -> None:
-    raw = profile_loader.load_profile_raw(ROOT / "profiles/firmware_otp_blow_nop_harness.yaml")
-    sweep = raw["fault_sweep"]
-    if fault_name == "command_drop":
-        raw["platform"] = "platforms/cortex_m0_nvm_generic_ctrl.repl"
-        del raw["otp_peripheral"], sweep["max_otp_blows"]
-    sweep["fault_types"] = [fault_name]
-    sweep["require_evaluated_points_per_kind"] = True
+    command_fault = fault_name == "command_drop"
+    platform = (
+        "platforms/cortex_m0_nvm_generic_ctrl.repl"
+        if command_fault else "platforms/cortex_m0_otp.repl"
+    )
+    otp_peripheral = "" if command_fault else "otp_peripheral: otp"
+    otp_bound = "" if command_fault else "max_otp_blows: 1"
     profile = profile_loader.load_profile(
-        _write_profile(tmp_path, yaml.safe_dump(raw), "gate"), strict=True
+        _write_profile(
+            tmp_path,
+            f"""
+            schema_version: 1
+            name: evaluated_kind_gate
+            platform: {platform}
+            flash_backend: nvm_ctrl
+            {otp_peripheral}
+            bootloader:
+              elf: examples/vulnerable_ota/firmware.elf
+              entry: 0x10000000
+            memory:
+              sram: {{ start: 0x20000000, end: 0x20020000 }}
+              write_granularity: 8
+              slots:
+                exec: {{ base: 0x10000000, size: 0x1000 }}
+                staging: {{ base: 0x10001000, size: 0x1000 }}
+            images:
+              staging: examples/vulnerable_ota/firmware.bin
+            success_criteria:
+              vtor_in_slot: exec
+            fault_sweep:
+              evaluation_mode: state
+              max_writes: 1
+              {otp_bound}
+              fault_types: [{fault_name}]
+              require_evaluated_points_per_kind: true
+            expect:
+              should_find_issues: false
+            """,
+            "gate",
+        ),
+        strict=True,
     )
     plan = build_fault_plan(profile, CalibrationInputs(max_writes=1, total_otp_blows=1))
     code, = plan.fault_types_list

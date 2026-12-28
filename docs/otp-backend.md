@@ -87,6 +87,31 @@ Five fault types target OTP programming:
 
 These are execute-only fault types (require full CPU emulation, not state mode).
 
+### Executable blow-failure controls
+
+`profiles/firmware_otp_blow_nop_harness.yaml` and
+`profiles/security_otp_blow_nop.yaml` run the checked-in OTP advancement
+harness in execute mode. Each campaign targets the five fuse programming
+operations that advance an empty floor to five bits. A state probe reads the
+completion result at `0x20010000`; semantic assertions require `1` (floor
+advanced) on the clean control and `2` (bounded graceful abort) on faulted
+rows. Missing results or other values fail the campaign.
+Both require `pc_in_slot: exec` to
+observe execution without waiting for main-storage writes; the harness only
+programs OTP. The security profile also checks `vtor_in_slot: exec`, with
+`pre_boot_state` initializing VTOR to the harness's vector table at
+`0x10000000`; the harness starts directly there without relocating vectors.
+A failed blow is retried by the harness's bounded loop. The OTP model
+suppresses further programming after the fault fires, so the expected
+faulted result is an abort rather than floor advancement.
+
+Both profiles use `platforms/cortex_m0_otp_flash_fast.repl` with
+`flash_backend: faultFlash` and `otp_peripheral: otp`. Its executable mapped
+firmware storage avoids instruction fetches from `NVMemory`, which Renode
+1.17.1 cannot execute. The separate OTP region retains the fuse semantics
+described above. The generic OTA fixture does not program OTP fuses and cannot
+provide coverage for a blow-failure campaign.
+
 ### Example profile
 
 ```yaml

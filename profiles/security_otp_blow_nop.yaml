@@ -1,15 +1,16 @@
 schema_version: 1
 name: security_otp_blow_nop
 description: >-
-  Legacy configuration example for the otp_blow_nop fault model against the
-  generic OTA memory layout.  This fixture does not issue OTP writes; use
-  firmware_otp_blow_nop_harness for an executable end-to-end campaign.
+  OTP blow failure negative control using the anti-rollback advancement
+  harness. A failed fuse blow must be retried within a bounded loop and
+  abort gracefully without a reportable issue. The clean control must
+  advance the floor to five bits.
 
-platform: platforms/cortex_m0_otp.repl
-flash_backend: nvm_ctrl
+platform: platforms/cortex_m0_otp_flash_fast.repl
+flash_backend: faultFlash
 otp_peripheral: otp
 bootloader:
-  elf: examples/vulnerable_ota/firmware.elf
+  elf: examples/firmware_otp_harness/harness.elf
   entry: 0x10000000
 
 memory:
@@ -20,23 +21,38 @@ memory:
     staging: { base: 0x10038000, size: 0x38000 }
 
 images:
-  staging: examples/vulnerable_ota/firmware.bin
+  staging: examples/firmware_otp_harness/harness.bin
 
 security_policy:
   anti_rollback: true
   minimum_version: 2
 
+# The application harness starts directly at its own vector table.
+pre_boot_state:
+  - { address: 0xE000ED08, u32: 0x10000000 }
+
 success_criteria:
   vtor_in_slot: exec
+  pc_in_slot: exec
+
+state_probe:
+  script: examples/firmware_otp_harness/probe.py
+  required_paths: [semantic_state.result]
+semantic_assertions:
+  control:
+    semantic_state.result: 1
+  faulted:
+    semantic_state.result: 2
 
 fault_sweep:
   mode: runtime
+  evaluation_mode: execute
   max_writes: 28672
   # Explicit operation bound keeps this OTP-only campaign independent of
   # NVM write-trace calibration.
   max_otp_blows: 5
   max_writes_cap: 100000
-  run_duration: "0.01"
+  run_duration: "1.0"
   fault_types:
     - otp_blow_nop
 

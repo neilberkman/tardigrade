@@ -47,7 +47,7 @@ After `write_rejection` also left the bypass canary, `move-nrf52-revert` on the 
 | `otp_stuck_bit` | `os` | never run against real firmware | synthetic `examples/vulnerable_ota/firmware.elf` in `profiles/security_otp_rollback_counter.yaml`, `docs/otp-backend.md` |
 | `otp_read_disturb` | `od` | never run against real firmware | synthetic `examples/vulnerable_ota/firmware.elf` in `profiles/security_otp_security_fuses.yaml`, `docs/otp-backend.md` |
 | `otp_overblow` | `oo` | never run against real firmware | `docs/otp-backend.md`, `docs/writing-profiles.md` |
-| `otp_blow_nop` | `on` | never run against real firmware | synthetic `examples/firmware_otp_harness/harness.elf` and `examples/vulnerable_ota/firmware.elf` in `profiles/firmware_otp_blow_nop_harness.yaml`, `profiles/security_otp_blow_nop.yaml`, `docs/otp-backend.md` |
+| `otp_blow_nop` | `on` | never run against real firmware | synthetic `examples/firmware_otp_harness/harness.elf` in execute mode with executable mapped storage in `profiles/firmware_otp_blow_nop_harness.yaml`, `profiles/security_otp_blow_nop.yaml`, `docs/otp-backend.md` |
 | `timed_bit_corruption` | `tb` | never run against real firmware | `docs/writing-profiles.md` |
 | `nvs_corruption` | `nv` | never run against real firmware | `docs/writing-profiles.md` |
 | `i2c_nack` | `in` | never run against real firmware | `docs/i2c-fault-model.md`, `docs/writing-profiles.md` |
