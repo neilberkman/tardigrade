@@ -2253,8 +2253,8 @@ def secondary_stage_measurer(planned_fault_plan=None, *, cache=None, session_fac
                 raise ProfileError("{}: secondary-stage measurement is missing".format(request))
             counts = rows[0]["stage_measurement"]
             unsupported_hook = request == "h" and counts.get("unsupported_fast_path_required") is True
-            if any(type(counts.get(kind)) is not int or counts[kind] < 0
-                   for kind in ("program", "erase")):
+            if not unsupported_hook and any(type(counts.get(kind)) is not int or counts[kind] < 0
+                                            for kind in ("program", "erase")):
                 raise ProfileError("{}: invalid secondary-stage measurement".format(request))
             cache[request] = completed_stage_measurement(context, counts)
             if unsupported_hook:

@@ -682,7 +682,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
         fields=(
             _f("enabled", "bool", "`false`", "`boot_cycles >= 2` + `boot_cycle_hook`", "Enable fault injection during boot-cycle hooks."),
             _f("fault_types", "list<string>", "`[power_loss]`", "always", "Fault types injected during hook execution."),
-            _f("max_points", "int (>= 0)", "`0` (unlimited)", "always", "Cap on hook fault points."),
+            _f("max_points", "int (>= 0)", "`0` (default cap)", "always", "Cap the measured hook write range before sampling; zero uses the smaller of 50 and the first-stage write bound (at least one)."),
         ),
     ),
     SectionSpec(

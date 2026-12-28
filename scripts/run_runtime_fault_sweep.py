@@ -10323,7 +10323,7 @@ def run_followup_boot_cycles(initial_boot_outcome, initial_boot_slot, initial_si
     )
 
 
-def run_hook_fault(hook_fault_at, hook_fault_type='w'):
+def run_hook_fault(hook_fault_at, hook_fault_type='w', measure_only=False):
     eff_criteria = get_effective_criteria('h')
     cpu_ref = monitor.Machine['sysbus.cpu']
     fp_t0 = _time.time()
@@ -10413,8 +10413,17 @@ def run_hook_fault(hook_fault_at, hook_fault_type='w'):
     ]
 
     hook_t0 = _time.time()
-    hook_meta = run_boot_cycle_hook_fault(1, cycle_records, hook_fault_at, hook_fault_type)
+    hook_meta = run_boot_cycle_hook_fault(
+        1, cycle_records, -1 if measure_only else hook_fault_at, hook_fault_type
+    )
     hook_ms = int((_time.time() - hook_t0) * 1000)
+
+    if measure_only:
+        if boot_outcome0 != 'success' or hook_meta.get('skip_reason') not in (None, 'no_write_at_index'):
+            raise RuntimeError('hook-fault measurement could not complete its clean boot and hook')
+        return {'stage_measurement': {
+            'program': int(hook_meta['hook_total_ops']), 'erase': 0,
+        }}
 
     if hook_meta.get('skip_reason') is not None:
         result = skipped_result(
@@ -35624,6 +35633,10 @@ def _dispatch_fault_point(fp, ft, default_run_fn):
         elif parts[0] == 'pc':
             cuts = [(int(parts[i]), parts[i + 1]) for i in range(1, len(parts), 2)]
             result = run_phase2_fault_chain(cuts, measure_only=True)
+        elif parts[0] == 'h':
+            result = run_hook_fault(0, measure_only=True)
+            if result.get('skip_reason') == 'unsupported_fast_path_required':
+                result = {'stage_measurement': {'unsupported_fast_path_required': True}}
         else:
             raise RuntimeError('unsupported secondary-stage measurement {}'.format(ft))
         if 'stage_measurement' not in result:
