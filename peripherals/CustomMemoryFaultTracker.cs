@@ -2036,7 +2036,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                         break;
                     case "corrupted":
                         result = CloneBytes(intended);
-                        ApplyCorruptedTornWord(result, writeIndex, unitOffset, EffectiveMramTornWordSeed());
+                        MramFaults.ApplyCorruptedTornWord(result, writeIndex, unitOffset, EffectiveMramTornWordSeed());
                         break;
                     default:
                         var partial = ProgramUnitSize / 2;
@@ -2111,7 +2111,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                         var segLen = checked((int)(segEnd - segStart));
                         var unitBytes = new byte[segLen];
                         Array.Copy(result, checked((int)(segStart - offset)), unitBytes, 0, segLen);
-                        ApplyCorruptedTornWord(unitBytes, eraseIndex, unit, EffectiveMramTornWordSeed());
+                        MramFaults.ApplyCorruptedTornWord(unitBytes, eraseIndex, unit, EffectiveMramTornWordSeed());
                         Array.Copy(unitBytes, 0, result, checked((int)(segStart - offset)), segLen);
                     }
                     break;
@@ -2134,37 +2134,6 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     break;
             }
             return result;
-        }
-
-        public static void ApplyCorruptedTornWord(byte[] wordBytes, ulong writeIndex,
-                                                  long wordOffset, uint seedValue)
-        {
-            var totalBits = wordBytes.Length * 8;
-            if(totalBits <= 0)
-            {
-                return;
-            }
-            var seed = seedValue != 0 ? seedValue : 0x5A3C96A5u;
-            seed ^= unchecked((uint)writeIndex * 2654435761u);
-            seed ^= unchecked((uint)wordOffset * 2246822519u);
-            if(seed == 0)
-            {
-                seed = 0x9E3779B9u;
-            }
-            seed = unchecked(seed * 1103515245u + 12345u);
-            var flipCount = Math.Min(totalBits, 3 + (int)(seed % 3u));
-            var flipped = new bool[totalBits];
-            for(var i = 0; i < flipCount; i++)
-            {
-                seed = unchecked(seed * 1103515245u + 12345u);
-                var bitPos = (int)(seed % (uint)totalBits);
-                while(flipped[bitPos])
-                {
-                    bitPos = (bitPos + 1) % totalBits;
-                }
-                flipped[bitPos] = true;
-                wordBytes[bitPos / 8] ^= (byte)(1 << (bitPos % 8));
-            }
         }
 
         // -------------------------------------------------------------------

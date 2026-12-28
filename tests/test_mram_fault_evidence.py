@@ -511,7 +511,7 @@ def _run_mapped_mram_tracker_case(
         "TotalWordWrites": write_index,
         "MarkWordUncorrectableInternal": lambda off: marked.append(int(off)),
         "EffectiveMramTornWordSeed": lambda: seed,
-        "ApplyCorruptedTornWord": _apply_corrupted,
+        "MramFaults": SimpleNamespace(ApplyCorruptedTornWord=_apply_corrupted),
     }
     exec(code, ns, ns)
     return bytes(ns["result"]), marked
