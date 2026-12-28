@@ -12,6 +12,7 @@ import time as _time
 import threading
 _SCRIPT_IMPORT_STARTED_EPOCH_S = _time.time()
 from collections import deque
+from contextlib import contextmanager
 
 from Antmicro.Renode.Peripherals.CPU import RegisterValue
 
@@ -33189,25 +33190,49 @@ def _evaluate_snapshot_start_safety(sample_state):
     return True, None
 
 
+def _snapshot_capture_refusal(capture_t0, reason, earliest_read=None):
+    return {
+        'ok': False,
+        'refused_reason': reason,
+        'earliest_read': earliest_read,
+        'capture_wall_s': max(0.0, _time.time() - capture_t0),
+    }
+
+
+def _snapshot_capture_preflight(sample_state, capture_t0):
+    safety_ok, safety_err = _evaluate_snapshot_start_safety(sample_state)
+    if not safety_ok:
+        return _snapshot_capture_refusal(
+            capture_t0, str(safety_err or 'snapshot_safety_gate_refused')
+        )
+    target, obs, ok, err = _first_persistent_read_target()
+    if not ok or target is None or obs is None:
+        return _snapshot_capture_refusal(
+            capture_t0, str(err or 'backend_read_observation_unsupported')
+        )
+
+
+@contextmanager
+def _observe_snapshot_boot(cpu_ref):
+    if _recovery_zero_vector_guard:
+        yield cpu_ref, None, 'zero_vector_table'
+        return
+    target, obs, ok, err = _begin_first_persistent_read_observation(cpu_ref)
+    if not ok or target is None or obs is None:
+        yield cpu_ref, None, str(err or 'backend_read_observation_unsupported')
+        return
+    try:
+        yield cpu_ref, obs, None
+    finally:
+        _stop_first_persistent_read_observation(target)
+
+
 def _capture_pre_first_read_snapshot(variant_key, sample_state, chain, generation, snap_cfg):
     """Capture a machine snapshot immediately before the first persistent read."""
     capture_t0 = _time.time()
-    safety_ok, safety_err = _evaluate_snapshot_start_safety(sample_state)
-    if not safety_ok:
-        return {
-            'ok': False,
-            'refused_reason': str(safety_err or 'snapshot_safety_gate_refused'),
-            'earliest_read': None,
-            'capture_wall_s': max(0.0, _time.time() - capture_t0),
-        }
-    fpr_target, fpr_obs, fpr_ok, fpr_err = _first_persistent_read_target()
-    if not fpr_ok or fpr_target is None or fpr_obs is None:
-        return {
-            'ok': False,
-            'refused_reason': str(fpr_err or 'backend_read_observation_unsupported'),
-            'earliest_read': None,
-            'capture_wall_s': max(0.0, _time.time() - capture_t0),
-        }
+    failure = _snapshot_capture_preflight(sample_state, capture_t0)
+    if failure:
+        return failure
 
     state_bytes = sample_state.materialize()['nvm']
     state_marks = [
@@ -33216,10 +33241,10 @@ def _capture_pre_first_read_snapshot(variant_key, sample_state, chain, generatio
         if region_name == 'nvm'
     ]
     state_restore_bytes = to_clr_bytes(state_bytes)
-    configured_address = snap_cfg.get('address') if isinstance(snap_cfg, dict) else None
-    mode = 'address' if configured_address is not None else 'auto'
+    coverage = {}
 
-    def _prepare_cold_boot_for_capture():
+    @contextmanager
+    def _prepare_cold_boot_for_capture(probing):
         _begin_tree_fn = globals().get('_begin_boot_tree')
         if callable(_begin_tree_fn):
             _begin_tree_fn()
@@ -33265,240 +33290,151 @@ def _capture_pre_first_read_snapshot(variant_key, sample_state, chain, generatio
         _enable_th_fn = globals().get('_enable_released_cpu_time_handles')
         if callable(_enable_th_fn):
             _enable_th_fn()
-        return cpu_ref
+        with _observe_snapshot_boot(cpu_ref) as observation:
+            _, _, error = observation
+            if probing or error:
+                yield observation
+                return
+            start = globals().get('_start_recovery_coverage_boot')
+            stop = globals().get('_stop_recovery_coverage_boot')
+            session = start(cpu_ref, label='snapshot_capture') if callable(start) else None
+            try:
+                yield observation
+            finally:
+                if session is not None and callable(stop):
+                    stop(cpu_ref, session, stop_status=coverage)
 
+    result = _probe_and_capture_pre_first_read_snapshot(
+        variant_key, snap_cfg, capture_t0, _prepare_cold_boot_for_capture, 'snapshot'
+    )
+    if result['ok']:
+        result['pre_snapshot_coverage'] = coverage.get('recovery_coverage')
+    return result
+
+
+def _probe_and_capture_pre_first_read_snapshot(
+        variant_key, snap_cfg, capture_t0, prepare_boot, label,
+        cycle_index=None, stimulus_api=None, saved_event_count=0):
+    """Discover the first read PC if needed, then halt before executing it."""
+    def refuse(reason, earliest_read=None):
+        return _snapshot_capture_refusal(capture_t0, reason, earliest_read)
+
+    configured_address = snap_cfg.get('address') if isinstance(snap_cfg, dict) else None
+    mode = 'address' if configured_address is not None else 'auto'
     if mode == 'address':
         target_pc = _resolve_snapshot_start_address(configured_address)
         if target_pc is None:
-            return {
-                'ok': False,
-                'refused_reason': 'snapshot_address_unresolved',
-                'earliest_read': None,
-                'capture_wall_s': max(0.0, _time.time() - capture_t0),
-            }
-    else:
-        cpu_ref = _prepare_cold_boot_for_capture()
-        if _recovery_zero_vector_guard:
-            return {
-                'ok': False,
-                'refused_reason': 'zero_vector_table',
-                'earliest_read': None,
-                'capture_wall_s': max(0.0, _time.time() - capture_t0),
-            }
-        probe_target, probe_obs, probe_ok, probe_err = _begin_first_persistent_read_observation(cpu_ref)
-        if not probe_ok or probe_target is None or probe_obs is None:
-            return {
-                'ok': False,
-                'refused_reason': str(probe_err or 'backend_read_observation_unsupported'),
-                'earliest_read': None,
-                'capture_wall_s': max(0.0, _time.time() - capture_t0),
-            }
-        try:
+            return refuse('snapshot_address_unresolved')
+
+    def run_slices(cpu_ref, obs, stage):
+        slices = ('0.0001', '0.0005', '0.002', '0.01', phase2_time_slice or '0.01')
+        run_for = globals().get('_run_for_with_watchdog')
+        watchdog_s = globals().get('runfor_watchdog_timeout_s', 300.0)
+        deadline = _time.time() + min(30.0, float(phase2_wall_timeout_s or 60.0))
+        last_insns = as_int(getattr(cpu_ref, 'ExecutedInstructions', 0))
+        stall_slices = 0
+        for idx in range(200):
+            if hit_state['hit'] or bool(obs.Observed) or _time.time() >= deadline:
+                break
+            duration = slices[min(idx, len(slices) - 1)]
+            if run_for(cpu_ref, duration, watchdog_s, label=label + '_' + stage) is not None:
+                return refuse('snapshot_{}_runfor_error'.format(stage))
+            _maybe_record_xip_first_read(obs, cpu_ref)
+            if hit_state['hit'] or bool(obs.Observed):
+                break
+            cur_insns = as_int(getattr(cpu_ref, 'ExecutedInstructions', 0))
+            if cur_insns == last_insns:
+                stall_slices += 1
+                if stall_slices >= 3:
+                    break
+            else:
+                stall_slices = 0
+                last_insns = cur_insns
+            if bool(getattr(cpu_ref, 'IsHalted', False)):
+                break
+
+    hit_state = {'hit': False, 'observed_before_hit': False}
+    if mode == 'auto':
+        with prepare_boot(probing=True) as (cpu_ref, probe_obs, err):
+            if err:
+                return refuse(err)
             probe_init_pc = as_int(cpu_ref.GetRegisterUnsafe(15)) & ~1
             _maybe_record_xip_first_read(probe_obs, cpu_ref)
             if bool(probe_obs.Observed):
-                return {
-                    'ok': False,
-                    'refused_reason': 'persistent_read_before_snapshot_point',
-                    'earliest_read': format_earliest_read(probe_obs),
-                    'capture_wall_s': max(0.0, _time.time() - capture_t0),
-                }
-            _probe_slices = ('0.0001', '0.0005', '0.002', '0.01', phase2_time_slice or '0.01')
-            _rf_guard = globals().get('_run_for_with_watchdog')
-            _rf_wd_s = globals().get('runfor_watchdog_timeout_s', 300.0)
-            probe_deadline = _time.time() + min(30.0, float(phase2_wall_timeout_s or 60.0))
-            last_insns = as_int(getattr(cpu_ref, 'ExecutedInstructions', 0))
-            stall_slices = 0
-            for _slice_idx in range(200):
-                if bool(probe_obs.Observed) or _time.time() >= probe_deadline:
-                    break
-                _p_slice = _probe_slices[min(_slice_idx, len(_probe_slices) - 1)]
-                _p_err = _rf_guard(cpu_ref, _p_slice, _rf_wd_s, label='snapshot_probe')
-                if _p_err is not None:
-                    return {
-                        'ok': False,
-                        'refused_reason': 'snapshot_probe_runfor_error',
-                        'earliest_read': None,
-                        'capture_wall_s': max(0.0, _time.time() - capture_t0),
-                    }
-                _maybe_record_xip_first_read(probe_obs, cpu_ref)
-                if bool(probe_obs.Observed):
-                    break
-                cur_insns = as_int(getattr(cpu_ref, 'ExecutedInstructions', 0))
-                if cur_insns == last_insns:
-                    stall_slices += 1
-                    if stall_slices >= 3:
-                        break
-                else:
-                    stall_slices = 0
-                    last_insns = cur_insns
-                if bool(getattr(cpu_ref, 'IsHalted', False)):
-                    break
+                return refuse('persistent_read_before_snapshot_point', format_earliest_read(probe_obs))
+            failure = run_slices(cpu_ref, probe_obs, 'probe')
+            if failure:
+                return failure
             if not bool(probe_obs.Observed):
-                return {
-                    'ok': False,
-                    'refused_reason': 'no_persistent_read_observed',
-                    'earliest_read': None,
-                    'capture_wall_s': max(0.0, _time.time() - capture_t0),
-                }
-            obs_pc = int(probe_obs.PC) & ~1
+                return refuse('no_persistent_read_observed')
+            target_pc = int(probe_obs.PC) & ~1
             if str(probe_obs.Operation or '') == 'insn_fetch' or (
-                int(probe_obs.Instructions) <= 0 and obs_pc == probe_init_pc
+                int(probe_obs.Instructions) <= 0 and target_pc == probe_init_pc
             ):
-                return {
-                    'ok': False,
-                    'refused_reason': 'persistent_read_before_snapshot_point',
-                    'earliest_read': format_earliest_read(probe_obs),
-                    'capture_wall_s': max(0.0, _time.time() - capture_t0),
-                }
-            target_pc = obs_pc
+                return refuse('persistent_read_before_snapshot_point', format_earliest_read(probe_obs))
+
+    with prepare_boot(probing=False) as (cpu_ref, cap_obs, err):
+        if err:
+            return refuse(err)
+
+        def _on_snap_pc(c, addr):
+            # Pausing the machine inside a CPU hook deadlocks. Halt before target_pc.
+            if not hit_state['hit']:
+                hit_state['hit'] = True
+                hit_state['observed_before_hit'] = bool(cap_obs.Observed)
+                c.IsHalted = True
+
+        hook_installed = False
+        t_virt_start = float(monitor.Machine.ElapsedVirtualTime.TimeElapsed.TotalMicroseconds)
+        try:
+            _maybe_record_xip_first_read(cap_obs, cpu_ref)
+            if bool(cap_obs.Observed):
+                return refuse('persistent_read_before_snapshot_point', format_earliest_read(cap_obs))
+            init_pc = as_int(cpu_ref.GetRegisterUnsafe(15)) & ~1
+            if init_pc == target_pc:
+                hit_state['hit'] = True
+                hit_state['observed_before_hit'] = bool(cap_obs.Observed)
+            else:
+                cpu_ref.AddHook(target_pc, _on_snap_pc)
+                hook_installed = True
+                failure = run_slices(cpu_ref, cap_obs, 'capture')
+                if failure:
+                    return failure
+
+            observed_read = bool(hit_state['observed_before_hit'] or cap_obs.Observed)
+            earliest_read = format_earliest_read(cap_obs) if observed_read else None
+            writes_before = get_total_writes()
+            erases_before = get_total_erases()
+            insns_at_snap = as_int(getattr(cpu_ref, 'ExecutedInstructions', 0))
+            virtual_us = max(
+                0.0,
+                float(monitor.Machine.ElapsedVirtualTime.TimeElapsed.TotalMicroseconds) - t_virt_start,
+            )
+            pc_at_snap = as_int(cpu_ref.GetRegisterUnsafe(15)) & ~1
         finally:
-            _stop_first_persistent_read_observation(probe_target)
-
-    cpu_ref = _prepare_cold_boot_for_capture()
-    if _recovery_zero_vector_guard:
-        return {
-            'ok': False,
-            'refused_reason': 'zero_vector_table',
-            'earliest_read': None,
-            'capture_wall_s': max(0.0, _time.time() - capture_t0),
-        }
-    cap_target, cap_obs, cap_ok, cap_err = _begin_first_persistent_read_observation(cpu_ref)
-    if not cap_ok or cap_target is None or cap_obs is None:
-        return {
-            'ok': False,
-            'refused_reason': str(cap_err or 'backend_read_observation_unsupported'),
-            'earliest_read': None,
-            'capture_wall_s': max(0.0, _time.time() - capture_t0),
-        }
-
-    pre_cov_session = None
-    _start_cov_fn = globals().get('_start_recovery_coverage_boot')
-    _stop_cov_fn = globals().get('_stop_recovery_coverage_boot')
-    if callable(_start_cov_fn):
-        pre_cov_session = _start_cov_fn(cpu_ref, label='snapshot_capture')
-
-    hit_state = {'hit': False, 'observed_before_hit': False, 'pc': None}
-
-    def _on_snap_pc(c, addr):
-        # Never call monitor.Machine.Pause() inside a CPU hook (deadlocks).
-        # Setting c.IsHalted = True pauses strictly before executing target_pc.
-        if not hit_state['hit']:
-            hit_state['hit'] = True
-            hit_state['pc'] = int(addr) & ~1
-            hit_state['observed_before_hit'] = bool(cap_obs.Observed)
-            c.IsHalted = True
-
-    pre_cov_record = None
-    hook_installed = False
-    t_virt_start = float(monitor.Machine.ElapsedVirtualTime.TimeElapsed.TotalMicroseconds)
-    try:
-        _maybe_record_xip_first_read(cap_obs, cpu_ref)
-        if bool(cap_obs.Observed):
-            return {
-                'ok': False,
-                'refused_reason': 'persistent_read_before_snapshot_point',
-                'earliest_read': format_earliest_read(cap_obs),
-                'capture_wall_s': max(0.0, _time.time() - capture_t0),
-            }
-        init_pc = as_int(cpu_ref.GetRegisterUnsafe(15)) & ~1
-        if init_pc == target_pc:
-            hit_state['hit'] = True
-            hit_state['pc'] = init_pc
-            hit_state['observed_before_hit'] = bool(cap_obs.Observed)
-        else:
-            cpu_ref.AddHook(target_pc, _on_snap_pc)
-            hook_installed = True
-            _cap_slices = ('0.0001', '0.0005', '0.002', '0.01', phase2_time_slice or '0.01')
-            _rf_guard = globals().get('_run_for_with_watchdog')
-            _rf_wd_s = globals().get('runfor_watchdog_timeout_s', 300.0)
-            cap_deadline = _time.time() + min(30.0, float(phase2_wall_timeout_s or 60.0))
-            last_insns = as_int(getattr(cpu_ref, 'ExecutedInstructions', 0))
-            stall_slices = 0
-            for _slice_idx in range(200):
-                if hit_state['hit'] or bool(cap_obs.Observed) or _time.time() >= cap_deadline:
-                    break
-                _c_slice = _cap_slices[min(_slice_idx, len(_cap_slices) - 1)]
-                _c_err = _rf_guard(cpu_ref, _c_slice, _rf_wd_s, label='snapshot_capture')
-                if _c_err is not None:
-                    return {
-                        'ok': False,
-                        'refused_reason': 'snapshot_capture_runfor_error',
-                        'earliest_read': None,
-                        'capture_wall_s': max(0.0, _time.time() - capture_t0),
-                    }
-                _maybe_record_xip_first_read(cap_obs, cpu_ref)
-                if hit_state['hit'] or bool(cap_obs.Observed):
-                    break
-                cur_insns = as_int(getattr(cpu_ref, 'ExecutedInstructions', 0))
-                if cur_insns == last_insns:
-                    stall_slices += 1
-                    if stall_slices >= 3:
-                        break
-                else:
-                    stall_slices = 0
-                    last_insns = cur_insns
-                if bool(getattr(cpu_ref, 'IsHalted', False)):
-                    break
-
-        observed_read = bool(hit_state['observed_before_hit'] or cap_obs.Observed)
-        earliest_read = format_earliest_read(cap_obs) if observed_read else None
-        writes_before = get_total_writes()
-        erases_before = get_total_erases()
-        insns_at_snap = as_int(getattr(cpu_ref, 'ExecutedInstructions', 0))
-        virtual_us = max(
-            0.0,
-            float(monitor.Machine.ElapsedVirtualTime.TimeElapsed.TotalMicroseconds) - t_virt_start,
-        )
-        pc_at_snap = as_int(cpu_ref.GetRegisterUnsafe(15)) & ~1
-    finally:
-        if hook_installed:
-            try:
-                cpu_ref.RemoveHook(target_pc, _on_snap_pc)
-            except Exception:
+            if hook_installed:
                 try:
-                    cpu_ref.RemoveAllHooks()
+                    cpu_ref.RemoveHook(target_pc, _on_snap_pc)
                 except Exception:
-                    pass
-        if pre_cov_session is not None and callable(_stop_cov_fn):
-            _tmp_status = {}
-            _stop_cov_fn(cpu_ref, pre_cov_session, stop_status=_tmp_status)
-            pre_cov_record = _tmp_status.get('recovery_coverage')
-        _stop_first_persistent_read_observation(cap_target)
+                    try:
+                        cpu_ref.RemoveAllHooks()
+                    except Exception:
+                        pass
 
     if observed_read:
-        return {
-            'ok': False,
-            'refused_reason': 'persistent_read_before_snapshot_point',
-            'earliest_read': earliest_read,
-            'capture_wall_s': max(0.0, _time.time() - capture_t0),
-        }
+        return refuse('persistent_read_before_snapshot_point', earliest_read)
     if writes_before > 0 or erases_before > 0:
-        return {
-            'ok': False,
-            'refused_reason': 'persistent_write_before_snapshot_point',
-            'earliest_read': None,
-            'capture_wall_s': max(0.0, _time.time() - capture_t0),
-        }
+        return refuse('persistent_write_before_snapshot_point')
     if not hit_state['hit']:
-        return {
-            'ok': False,
-            'refused_reason': 'snapshot_point_not_reached',
-            'earliest_read': None,
-            'capture_wall_s': max(0.0, _time.time() - capture_t0),
-        }
-    _stim_api_cap = globals().get('stimulus')
+        return refuse('snapshot_point_not_reached')
+    if cycle_index is None:
+        stimulus_api = globals().get('stimulus')
     if (
-        _stim_api_cap is not None
-        and hasattr(_stim_api_cap, 'report')
-        and len(_stim_api_cap.report()) > 0
+        stimulus_api is not None
+        and hasattr(stimulus_api, 'report')
+        and len(stimulus_api.report()) > saved_event_count
     ):
-        return {
-            'ok': False,
-            'refused_reason': 'stimulus_delivered_before_snapshot_point',
-            'earliest_read': None,
-            'capture_wall_s': max(0.0, _time.time() - capture_t0),
-        }
+        return refuse('stimulus_delivered_before_snapshot_point')
 
     monitor.Machine.Pause()
     try:
@@ -33512,24 +33448,18 @@ def _capture_pre_first_read_snapshot(variant_key, sample_state, chain, generatio
     variant_digest = hashlib.sha256(
         json.dumps(variant_key, sort_keys=True, default=str).encode('utf-8')
     ).hexdigest()[:12]
-    snap_path = get_machine_snapshot_path('pre_first_read_{}'.format(variant_digest))
+    prefix = 'pre_first_read_' if cycle_index is None else 'pre_first_read_followup_'
+    snap_path = get_machine_snapshot_path(prefix + variant_digest)
     try:
         save_machine_snapshot(snap_path)
     except Exception as exc:
-        return {
-            'ok': False,
-            'refused_reason': 'snapshot_save_failed:{}'.format(exc),
-            'earliest_read': None,
-            'capture_wall_s': max(0.0, _time.time() - capture_t0),
-        }
+        return refuse('snapshot_save_failed:{}'.format(exc))
+    description = 'pre-first-read snapshot'
+    if cycle_index is not None:
+        description = 'warm follow-up pre-first-read snapshot cycle={}'.format(int(cycle_index))
     log(
-        'snapshot_start: captured pre-first-read snapshot pc={} virtual_us={:.3f} '
-        'instructions={} mode={} path={}'.format(
-            fmt_u32(pc_at_snap),
-            virtual_us,
-            int(insns_at_snap),
-            mode,
-            snap_path,
+        'snapshot_start: captured {} pc={} virtual_us={:.3f} instructions={} mode={} path={}'.format(
+            description, fmt_u32(pc_at_snap), virtual_us, int(insns_at_snap), mode, snap_path
         )
     )
     return {
@@ -33541,7 +33471,6 @@ def _capture_pre_first_read_snapshot(variant_key, sample_state, chain, generatio
         'virtual_us': round(virtual_us, 6),
         'instructions': int(insns_at_snap),
         'boot_entry_hits': 1 if (insns_at_snap > 0 or pc_at_snap != init_pc) else 0,
-        'pre_snapshot_coverage': pre_cov_record,
         'capture_wall_s': max(0.0, _time.time() - capture_t0),
     }
 
@@ -33558,25 +33487,9 @@ def _capture_followup_pre_first_read_snapshot(
 ):
     """Capture a warm-reset pre-first-read snapshot for follow-up boot cycles."""
     capture_t0 = _time.time()
-    safety_ok, safety_err = _evaluate_snapshot_start_safety(sample_state)
-    if not safety_ok:
-        return {
-            'ok': False,
-            'refused_reason': str(safety_err or 'snapshot_safety_gate_refused'),
-            'earliest_read': None,
-            'capture_wall_s': max(0.0, _time.time() - capture_t0),
-        }
-    fpr_target, fpr_obs, fpr_ok, fpr_err = _first_persistent_read_target()
-    if not fpr_ok or fpr_target is None or fpr_obs is None:
-        return {
-            'ok': False,
-            'refused_reason': str(fpr_err or 'backend_read_observation_unsupported'),
-            'earliest_read': None,
-            'capture_wall_s': max(0.0, _time.time() - capture_t0),
-        }
-
-    configured_address = snap_cfg.get('address') if isinstance(snap_cfg, dict) else None
-    mode = 'address' if configured_address is not None else 'auto'
+    failure = _snapshot_capture_preflight(sample_state, capture_t0)
+    if failure:
+        return failure
 
     _stim_api = globals().get('stimulus')
     _saved_stim_state = (
@@ -33623,7 +33536,7 @@ def _capture_followup_pre_first_read_snapshot(
                 cycle=int(cycle_index),
             )
 
-    def _prepare_warm_boot_for_capture():
+    def _prepare_warm_boot_for_capture(probing):
         _rewind_for_warm_capture()
         _set_kind_fn = globals().get('_set_next_reset_kind')
         if callable(_set_kind_fn):
@@ -33641,272 +33554,13 @@ def _capture_followup_pre_first_read_snapshot(
         _enable_th_fn = globals().get('_enable_released_cpu_time_handles')
         if callable(_enable_th_fn):
             _enable_th_fn()
-        return cpu_ref
+        return _observe_snapshot_boot(cpu_ref)
 
     try:
-        if mode == 'address':
-            target_pc = _resolve_snapshot_start_address(configured_address)
-            if target_pc is None:
-                return {
-                    'ok': False,
-                    'refused_reason': 'snapshot_address_unresolved',
-                    'earliest_read': None,
-                    'capture_wall_s': max(0.0, _time.time() - capture_t0),
-                }
-        else:
-            cpu_ref = _prepare_warm_boot_for_capture()
-            if _recovery_zero_vector_guard:
-                return {
-                    'ok': False,
-                    'refused_reason': 'zero_vector_table',
-                    'earliest_read': None,
-                    'capture_wall_s': max(0.0, _time.time() - capture_t0),
-                }
-            probe_target, probe_obs, probe_ok, probe_err = _begin_first_persistent_read_observation(cpu_ref)
-            if not probe_ok or probe_target is None or probe_obs is None:
-                return {
-                    'ok': False,
-                    'refused_reason': str(probe_err or 'backend_read_observation_unsupported'),
-                    'earliest_read': None,
-                    'capture_wall_s': max(0.0, _time.time() - capture_t0),
-                }
-            try:
-                probe_init_pc = as_int(cpu_ref.GetRegisterUnsafe(15)) & ~1
-                _maybe_record_xip_first_read(probe_obs, cpu_ref)
-                if bool(probe_obs.Observed):
-                    return {
-                        'ok': False,
-                        'refused_reason': 'persistent_read_before_snapshot_point',
-                        'earliest_read': format_earliest_read(probe_obs),
-                        'capture_wall_s': max(0.0, _time.time() - capture_t0),
-                    }
-                _probe_slices = ('0.0001', '0.0005', '0.002', '0.01', phase2_time_slice or '0.01')
-                _rf_guard = globals().get('_run_for_with_watchdog')
-                _rf_wd_s = globals().get('runfor_watchdog_timeout_s', 300.0)
-                probe_deadline = _time.time() + min(30.0, float(phase2_wall_timeout_s or 60.0))
-                last_insns = as_int(getattr(cpu_ref, 'ExecutedInstructions', 0))
-                stall_slices = 0
-                for _slice_idx in range(200):
-                    if bool(probe_obs.Observed) or _time.time() >= probe_deadline:
-                        break
-                    _p_slice = _probe_slices[min(_slice_idx, len(_probe_slices) - 1)]
-                    _p_err = _rf_guard(cpu_ref, _p_slice, _rf_wd_s, label='followup_snapshot_probe')
-                    if _p_err is not None:
-                        return {
-                            'ok': False,
-                            'refused_reason': 'snapshot_probe_runfor_error',
-                            'earliest_read': None,
-                            'capture_wall_s': max(0.0, _time.time() - capture_t0),
-                        }
-                    _maybe_record_xip_first_read(probe_obs, cpu_ref)
-                    if bool(probe_obs.Observed):
-                        break
-                    cur_insns = as_int(getattr(cpu_ref, 'ExecutedInstructions', 0))
-                    if cur_insns == last_insns:
-                        stall_slices += 1
-                        if stall_slices >= 3:
-                            break
-                    else:
-                        stall_slices = 0
-                        last_insns = cur_insns
-                    if bool(getattr(cpu_ref, 'IsHalted', False)):
-                        break
-                if not bool(probe_obs.Observed):
-                    return {
-                        'ok': False,
-                        'refused_reason': 'no_persistent_read_observed',
-                        'earliest_read': None,
-                        'capture_wall_s': max(0.0, _time.time() - capture_t0),
-                    }
-                obs_pc = int(probe_obs.PC) & ~1
-                if str(probe_obs.Operation or '') == 'insn_fetch' or (
-                    int(probe_obs.Instructions) <= 0 and obs_pc == probe_init_pc
-                ):
-                    return {
-                        'ok': False,
-                        'refused_reason': 'persistent_read_before_snapshot_point',
-                        'earliest_read': format_earliest_read(probe_obs),
-                        'capture_wall_s': max(0.0, _time.time() - capture_t0),
-                    }
-                target_pc = obs_pc
-            finally:
-                _stop_first_persistent_read_observation(probe_target)
-
-        cpu_ref = _prepare_warm_boot_for_capture()
-        if _recovery_zero_vector_guard:
-            return {
-                'ok': False,
-                'refused_reason': 'zero_vector_table',
-                'earliest_read': None,
-                'capture_wall_s': max(0.0, _time.time() - capture_t0),
-            }
-        cap_target, cap_obs, cap_ok, cap_err = _begin_first_persistent_read_observation(cpu_ref)
-        if not cap_ok or cap_target is None or cap_obs is None:
-            return {
-                'ok': False,
-                'refused_reason': str(cap_err or 'backend_read_observation_unsupported'),
-                'earliest_read': None,
-                'capture_wall_s': max(0.0, _time.time() - capture_t0),
-            }
-
-        hit_state = {'hit': False, 'observed_before_hit': False, 'pc': None}
-
-        def _on_fu_snap_pc(c, addr):
-            if not hit_state['hit']:
-                hit_state['hit'] = True
-                hit_state['pc'] = int(addr) & ~1
-                hit_state['observed_before_hit'] = bool(cap_obs.Observed)
-                c.IsHalted = True
-
-        hook_installed = False
-        t_virt_start = float(monitor.Machine.ElapsedVirtualTime.TimeElapsed.TotalMicroseconds)
-        try:
-            _maybe_record_xip_first_read(cap_obs, cpu_ref)
-            if bool(cap_obs.Observed):
-                return {
-                    'ok': False,
-                    'refused_reason': 'persistent_read_before_snapshot_point',
-                    'earliest_read': format_earliest_read(cap_obs),
-                    'capture_wall_s': max(0.0, _time.time() - capture_t0),
-                }
-            init_pc = as_int(cpu_ref.GetRegisterUnsafe(15)) & ~1
-            if init_pc == target_pc:
-                hit_state['hit'] = True
-                hit_state['pc'] = init_pc
-                hit_state['observed_before_hit'] = bool(cap_obs.Observed)
-            else:
-                cpu_ref.AddHook(target_pc, _on_fu_snap_pc)
-                hook_installed = True
-                _cap_slices = ('0.0001', '0.0005', '0.002', '0.01', phase2_time_slice or '0.01')
-                _rf_guard = globals().get('_run_for_with_watchdog')
-                _rf_wd_s = globals().get('runfor_watchdog_timeout_s', 300.0)
-                cap_deadline = _time.time() + min(30.0, float(phase2_wall_timeout_s or 60.0))
-                last_insns = as_int(getattr(cpu_ref, 'ExecutedInstructions', 0))
-                stall_slices = 0
-                for _slice_idx in range(200):
-                    if hit_state['hit'] or bool(cap_obs.Observed) or _time.time() >= cap_deadline:
-                        break
-                    _c_slice = _cap_slices[min(_slice_idx, len(_cap_slices) - 1)]
-                    _c_err = _rf_guard(cpu_ref, _c_slice, _rf_wd_s, label='followup_snapshot_capture')
-                    if _c_err is not None:
-                        return {
-                            'ok': False,
-                            'refused_reason': 'snapshot_capture_runfor_error',
-                            'earliest_read': None,
-                            'capture_wall_s': max(0.0, _time.time() - capture_t0),
-                        }
-                    _maybe_record_xip_first_read(cap_obs, cpu_ref)
-                    if hit_state['hit'] or bool(cap_obs.Observed):
-                        break
-                    cur_insns = as_int(getattr(cpu_ref, 'ExecutedInstructions', 0))
-                    if cur_insns == last_insns:
-                        stall_slices += 1
-                        if stall_slices >= 3:
-                            break
-                    else:
-                        stall_slices = 0
-                        last_insns = cur_insns
-                    if bool(getattr(cpu_ref, 'IsHalted', False)):
-                        break
-
-            observed_read = bool(hit_state['observed_before_hit'] or cap_obs.Observed)
-            earliest_read = format_earliest_read(cap_obs) if observed_read else None
-            writes_before = get_total_writes()
-            erases_before = get_total_erases()
-            insns_at_snap = as_int(getattr(cpu_ref, 'ExecutedInstructions', 0))
-            virtual_us = max(
-                0.0,
-                float(monitor.Machine.ElapsedVirtualTime.TimeElapsed.TotalMicroseconds) - t_virt_start,
-            )
-            pc_at_snap = as_int(cpu_ref.GetRegisterUnsafe(15)) & ~1
-        finally:
-            if hook_installed:
-                try:
-                    cpu_ref.RemoveHook(target_pc, _on_fu_snap_pc)
-                except Exception:
-                    try:
-                        cpu_ref.RemoveAllHooks()
-                    except Exception:
-                        pass
-            _stop_first_persistent_read_observation(cap_target)
-
-        if observed_read:
-            return {
-                'ok': False,
-                'refused_reason': 'persistent_read_before_snapshot_point',
-                'earliest_read': earliest_read,
-                'capture_wall_s': max(0.0, _time.time() - capture_t0),
-            }
-        if writes_before > 0 or erases_before > 0:
-            return {
-                'ok': False,
-                'refused_reason': 'persistent_write_before_snapshot_point',
-                'earliest_read': None,
-                'capture_wall_s': max(0.0, _time.time() - capture_t0),
-            }
-        if not hit_state['hit']:
-            return {
-                'ok': False,
-                'refused_reason': 'snapshot_point_not_reached',
-                'earliest_read': None,
-                'capture_wall_s': max(0.0, _time.time() - capture_t0),
-            }
-        if (
-            _stim_api is not None
-            and hasattr(_stim_api, 'report')
-            and len(_stim_api.report()) > _saved_event_count
-        ):
-            return {
-                'ok': False,
-                'refused_reason': 'stimulus_delivered_before_snapshot_point',
-                'earliest_read': None,
-                'capture_wall_s': max(0.0, _time.time() - capture_t0),
-            }
-
-        monitor.Machine.Pause()
-        try:
-            cpu_ref.RemoveAllHooks()
-        except Exception:
-            pass
-        try:
-            cpu_ref.ClearHookAtBlockBegin()
-        except Exception:
-            pass
-        variant_digest = hashlib.sha256(
-            json.dumps(variant_key, sort_keys=True, default=str).encode('utf-8')
-        ).hexdigest()[:12]
-        snap_path = get_machine_snapshot_path('pre_first_read_followup_{}'.format(variant_digest))
-        try:
-            save_machine_snapshot(snap_path)
-        except Exception as exc:
-            return {
-                'ok': False,
-                'refused_reason': 'snapshot_save_failed:{}'.format(exc),
-                'earliest_read': None,
-                'capture_wall_s': max(0.0, _time.time() - capture_t0),
-            }
-        log(
-            'snapshot_start: captured warm follow-up pre-first-read snapshot '
-            'cycle={} pc={} virtual_us={:.3f} instructions={} mode={} path={}'.format(
-                int(cycle_index),
-                fmt_u32(pc_at_snap),
-                virtual_us,
-                int(insns_at_snap),
-                mode,
-                snap_path,
-            )
+        return _probe_and_capture_pre_first_read_snapshot(
+            variant_key, snap_cfg, capture_t0, _prepare_warm_boot_for_capture,
+            'followup_snapshot', cycle_index, _stim_api, _saved_event_count
         )
-        return {
-            'ok': True,
-            'mode': mode,
-            'path': snap_path,
-            'pc': fmt_u32(pc_at_snap),
-            'target_pc': fmt_u32(target_pc),
-            'virtual_us': round(virtual_us, 6),
-            'instructions': int(insns_at_snap),
-            'boot_entry_hits': 1 if (insns_at_snap > 0 or pc_at_snap != init_pc) else 0,
-            'capture_wall_s': max(0.0, _time.time() - capture_t0),
-        }
     finally:
         _rewind_for_warm_capture()
 

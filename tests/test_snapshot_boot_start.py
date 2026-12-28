@@ -4,9 +4,15 @@
 """Unit tests for snapshot-before-first-persistent-read boot starts (Item 71)."""
 
 import copy
+import hashlib
+import json
 import os
 import sys
 import unittest
+from contextlib import contextmanager
+from types import SimpleNamespace
+
+import pytest
 
 SCRIPTS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "scripts"))
 if SCRIPTS_DIR not in sys.path:
@@ -65,6 +71,169 @@ def _sample_result(outcome="ok", slot="exec", writes=2, key2=0x2B2B2B):
         "semantic_state": {"records": {"key2": key2}, "live_records": 3},
         "boot_cycles": [],
     }
+
+
+@pytest.fixture(scope="module")
+def snapshot_runtime():
+    from test_runtime_fault_sweep_loader import load_runtime_symbols
+
+    return load_runtime_symbols({
+        "_capture_pre_first_read_snapshot", "_capture_followup_pre_first_read_snapshot",
+        "_snapshot_capture_preflight", "_snapshot_capture_refusal",
+        "_observe_snapshot_boot", "_probe_and_capture_pre_first_read_snapshot",
+        "_evaluate_snapshot_start_safety", "_resolve_snapshot_start_address",
+        "_first_persistent_read_target", "_begin_first_persistent_read_observation",
+        "_stop_first_persistent_read_observation", "_maybe_record_xip_first_read",
+        "_apply_observed_persistent_ranges", "_active_observed_persistent_ranges",
+        "fmt_u32", "as_int",
+    }, {
+        "hashlib": hashlib, "json": json, "contextmanager": contextmanager,
+        "format_earliest_read": format_earliest_read,
+        "_enumerate_machine_peripherals": lambda: [],
+        "_hash_bypass_active": False, "_recovery_zero_vector_guard": False,
+        "_recovery_tracking_start": lambda: 0,
+        "reset_nvmc_for_recovery": lambda **kwargs: None,
+        "_clear_mram_uncorrectable_words": lambda: None,
+        "_restore_mram_uncorrectable_offsets": lambda offsets: None,
+        "_clear_mram_uncorrectable_read_log": lambda: None,
+        "to_clr_bytes": bytes, "get_machine_snapshot_path": str, "log": lambda msg: None,
+        "phase2_time_slice": "0.05", "phase2_wall_timeout_s": 60,
+    })
+
+
+@pytest.mark.parametrize("followup", [False, True], ids=["cold", "followup"])
+@pytest.mark.parametrize("event,reason", [
+    ("immediate", None),
+    ("hook", None),
+    ("read", "persistent_read_before_snapshot_point"),
+    ("write", "persistent_write_before_snapshot_point"),
+    ("erase", "persistent_write_before_snapshot_point"),
+    ("stimulus", "stimulus_delivered_before_snapshot_point"),
+    ("stall", "snapshot_point_not_reached"),
+    ("watchdog", "snapshot_capture_runfor_error"),
+    ("probe_stall", "no_persistent_read_observed"),
+    ("probe_watchdog", "snapshot_probe_runfor_error"),
+])
+def test_pre_first_read_capture(snapshot_runtime, followup, event, reason):
+    observer = _FakeObserver(observed=False)
+    target_pc = observer.PC
+    cpu = SimpleNamespace(ExecutedInstructions=0)
+    hooks = {}
+    cpu.AddHook = hooks.__setitem__
+
+    def remove_hook(pc, callback):
+        assert hooks.pop(pc) is callback
+
+    cpu.RemoveHook = remove_hook
+    cpu.RemoveAllHooks = hooks.clear
+    cpu.ClearHookAtBlockBegin = lambda: None
+    cpu.GetRegisterUnsafe = lambda reg: cpu.pc
+    elapsed = SimpleNamespace(TotalMicroseconds=0)
+
+    class Machine(dict):
+        ElapsedVirtualTime = SimpleNamespace(TimeElapsed=elapsed)
+
+        def Pause(self):
+            assert events[-1] == "stop"
+
+    machine = Machine({"sysbus.cpu": cpu})
+    events = []
+    stimulus = ["previous boot"] if followup else []
+    saved = []
+    slices = []
+    label = "followup_snapshot" if followup else "snapshot"
+
+    def restore(flash):
+        cpu.pc = target_pc if event == "immediate" else target_pc - 4
+        cpu.ExecutedInstructions = 0
+
+    def begin(cpu_ref):
+        observer.Observed = False
+        events.append("observe")
+
+    def run_slice(cpu_ref, duration, timeout, label):
+        slices.append((label, duration))
+        elapsed.TotalMicroseconds += 1
+        if label.endswith("_probe"):
+            if event == "probe_watchdog":
+                return "watchdog"
+            if event != "probe_stall":
+                observer.Observed = True
+            return None
+        if event == "watchdog":
+            return "watchdog"
+        if event == "stall":
+            return None
+        cpu_ref.ExecutedInstructions += 1
+        cpu_ref.pc = target_pc
+        if event == "read":
+            observer.Observed = True
+        if event == "stimulus":
+            stimulus.append("current boot")
+        hooks[target_pc](cpu_ref, target_pc)
+
+    def start_coverage(cpu_ref, label):
+        events.append(label)
+        return object()
+
+    def stop_coverage(cpu_ref, session, stop_status):
+        events.append("coverage stopped")
+        stop_status["recovery_coverage"] = session
+
+    device = SimpleNamespace(
+        ReadObserver=observer, BeginFirstReadObservation=begin,
+        StopFirstReadObservation=lambda: events.append("stop"),
+    )
+    ns = snapshot_runtime
+    ns.update(
+        monitor=SimpleNamespace(Machine=machine), bus=SimpleNamespace(GetCPUs=lambda: [cpu]),
+        backend={"kind": "mram", "data": device}, stimulus=SimpleNamespace(report=lambda: stimulus),
+        _time=SimpleNamespace(time=lambda: len(slices)), restore_flash_and_boot=restore,
+        _run_for_with_watchdog=run_slice, save_machine_snapshot=saved.append,
+        get_total_writes=lambda: int(event == "write"), get_total_erases=lambda: int(event == "erase"),
+        _start_recovery_coverage_boot=start_coverage, _stop_recovery_coverage_boot=stop_coverage,
+    )
+    state = _make_state(0x11)
+    cfg = _parse_recovery_state_search({"enabled": True, "snapshot_start": True}).to_runtime_dict()
+    if followup:
+        result = ns["_capture_followup_pre_first_read_snapshot"](
+            (), state.materialize()["nvm"], [], 1, (), 1, cfg["snapshot_start"], state
+        )
+    else:
+        result = ns["_capture_pre_first_read_snapshot"]((), state, (), 1, cfg["snapshot_start"])
+
+    expected = ["observe", "stop"]
+    probe_count = 3 if event == "probe_stall" else 1
+    capture_count = 3 if event == "stall" else 1
+    if event == "immediate" or event.startswith("probe_"):
+        capture_count = 0
+    durations = ["0.0001", "0.0005", "0.002"]
+    assert slices == (
+        [(label + "_probe", s) for s in durations[:probe_count]]
+        + [(label + "_capture", s) for s in durations[:capture_count]]
+    )
+    if not event.startswith("probe_"):
+        expected += ["observe"]
+        if not followup:
+            expected += ["snapshot_capture", "coverage stopped"]
+        expected += ["stop"]
+    assert events == expected
+    assert not hooks
+    assert result["capture_wall_s"] == len(slices)
+    assert result["ok"] is (reason is None)
+    if reason:
+        assert result["refused_reason"] == reason
+        assert result["earliest_read"] == (format_earliest_read(observer) if event == "read" else None)
+        assert not saved
+    else:
+        assert saved == [result["path"]]
+        assert result["pc"] == result["target_pc"] == ns["fmt_u32"](target_pc)
+        assert result["boot_entry_hits"] == result["instructions"] == int(event == "hook")
+        assert result["virtual_us"] == capture_count
+        if followup:
+            assert "pre_snapshot_coverage" not in result
+        else:
+            assert result["pre_snapshot_coverage"] is not None
 
 
 class TestSnapshotBootStart(unittest.TestCase):
