@@ -12,12 +12,15 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from fault_inject import apply_clustered_distribution
 from fault_types import FAULT_TYPE_NAME_TO_CODE, operation_kind_for_fault_type
 from profile_loader import MAX_PROFILE_FAULT_POINTS, ProfileConfig, ProfileError
 from renode_runner import quick_subset
+from stage_measurements import (
+    completed_stage_measurement, reusable_stage_measurement, stage_measurement_context,
+)
 from trace_utils import (
     _trace_absolute_address,
     flash_base_for_profile,
@@ -83,6 +86,7 @@ class FaultPlan:
     pre_sample_write_points: Optional[Tuple[int, ...]] = None
     pre_sample_erase_points: Optional[Tuple[int, ...]] = None
     cut_rotation_summary: Optional[Dict[str, Any]] = None
+    secondary_stage_bounds: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -1171,12 +1175,54 @@ def build_fault_plan(
     *,
     point_ids_only: bool = False,
     reuse_plan: Optional[FaultPlan] = None,
+    measure_stage: Optional[Callable[[str], Mapping[str, int]]] = None,
 ) -> FaultPlan:
     """Build the full combinatorial fault plan from profile + calibration.
 
     Returns a FaultPlan with fault_points, fault_types_list, and
     optional heuristic_summary.
     """
+    secondary_stage_bounds: List[Dict[str, Any]] = []
+    stage_measurements: Dict[str, Any] = {}
+
+    def stage_limit(request: str, code: str, cap: Optional[int]) -> int:
+        if measure_stage is None or code == "t":
+            return cap if cap is not None else MAX_PROFILE_FAULT_POINTS
+        # The callback fixes the effective mode, baseline and torn-word draws
+        # for this plan; only its completed, uncapped probe counts are cached.
+        context = stage_measurement_context(
+            request, profile.fault_sweep.evaluation_mode, request.split(":", 1)[0],
+            id(profile), id(measure_stage),
+        )
+        if not reusable_stage_measurement(stage_measurements.get(request), context):
+            counts = measure_stage(request)
+            if request == "h" and counts.get("unsupported_fast_path_required"):
+                return cap if cap is not None else MAX_PROFILE_FAULT_POINTS
+            stage_measurements[request] = completed_stage_measurement(context, counts)
+        kind = operation_kind_for_fault_type(code) or "program"
+        measured = int(stage_measurements[request]["counts"][kind])
+        if measured < 0:
+            raise ProfileError("negative secondary-stage {} count".format(kind))
+        planned = measured if cap is None else min(measured, cap)
+        bound = {
+            "stage": request, "operation": kind, "measured": measured,
+            "cap": cap, "planned_range": planned,
+        }
+        if bound not in secondary_stage_bounds:
+            secondary_stage_bounds.append(bound)
+        return planned
+
+    def require_stage_index(request: str, code: str, index: int) -> None:
+        if measure_stage is None or code == "t":
+            return
+        limit = stage_limit(request, code, None)
+        if index >= limit:
+            raise ProfileError(
+                "{}: {} index {} is outside measured count {}".format(
+                    request, operation_kind_for_fault_type(code), index, limit
+                )
+            )
+
     max_writes = int(calibration.max_writes)
     total_erases = int(calibration.total_erases)
     total_i2c_transactions = int(calibration.total_i2c_transactions)
@@ -1269,7 +1315,11 @@ def build_fault_plan(
         candidates = list(points)
         if (
             points and not quick_states_attempted and not unmodelled_cut_state
-            and not profile.fault_sweep.phase2_fault.enabled
+            and (not profile.fault_sweep.phase2_fault.enabled or (
+                not profile.fault_sweep.phase2_fault.state_search.enabled
+                and not profile.fault_sweep.phase2_fault.pairs
+                and not profile.fault_sweep.phase2_fault.chains
+            ))
             and not profile.has_update_sequence
             and not profile.memory.retained_regions
             and profile.memory.vbat_present is None
@@ -2514,9 +2564,12 @@ def build_fault_plan(
                             continue
                         seen_chains.add(dedup_key)
                     fields = ["pc"]
-                    for cut_at, cut_type in effective_chain:
+                    for ordinal, (cut_at, cut_type) in enumerate(effective_chain):
+                        code = FAULT_TYPE_NAME_TO_CODE[cut_type]
+                        if ordinal:
+                            require_stage_index(":".join(fields), code, cut_at)
                         fields.extend(
-                            (str(cut_at), FAULT_TYPE_NAME_TO_CODE[cut_type])
+                            (str(cut_at), code)
                         )
                     combined.append((effective_chain[0][0], ":".join(fields)))
                     phase2_count += 1
@@ -2571,6 +2624,10 @@ def build_fault_plan(
                                 eff_p1_code = rep_c
                                 eff_p1_fp = int(rep_i)
                         for p2_code in entry_p2_codes:
+                            require_stage_index(
+                                "p2:{}:{}".format(eff_p1_fp, eff_p1_code),
+                                p2_code, p2_fp,
+                            )
                             if distinct_states_requested:
                                 dedup_key = (st_id, p2_fp, p2_code)
                                 if dedup_key in seen_pairs:
@@ -2582,9 +2639,6 @@ def build_fault_plan(
                             combined.append((eff_p1_fp, enc))
                             phase2_count += 1
             elif p2_write_codes:
-                p2_range = list(range(0, p2_max))
-                if quick and not effective_quick_use_heuristic:
-                    p2_range = quick_subset(p2_range)
                 p1_representatives = []
                 if "w" in p2_first_codes:
                     if distinct_states_requested:
@@ -2621,11 +2675,20 @@ def build_fault_plan(
                         )
                     else:
                         p1_representatives.extend(
-                            (fp, "e") for fp in quick_subset(erase_first_points)
+                            (fp, "e") for fp in (
+                                quick_subset_with_pins(erase_first_points, "erase")
+                                if quick else quick_subset(erase_first_points)
+                            )
                         )
                 for p1_fp, p1_code in p1_representatives:
-                    for p2_fp in p2_range:
-                        for p2_code in p2_write_codes:
+                    for p2_code in p2_write_codes:
+                        measured_max = stage_limit(
+                            "p2:{}:{}".format(p1_fp, p1_code), p2_code, p2_max
+                        )
+                        measured_range = list(range(measured_max))
+                        if quick and not effective_quick_use_heuristic:
+                            measured_range = quick_subset(measured_range)
+                        for p2_fp in measured_range:
                             enc = "p2:{}:{}:{}:{}".format(
                                 p1_fp, p2_fp, p1_code, p2_code
                             )
@@ -2940,6 +3003,19 @@ def build_fault_plan(
                 )
                 if planned_mode is not None:
                     torn_word_modes[index] = planned_mode
+        if measure_stage is not None and reuse_plan is not None and reuse_plan.torn_word_modes:
+            prefix_modes = {
+                (operation_kind_for_fault_type(code), int(point)): mode
+                for point, code, mode in zip(
+                    reuse_plan.fault_points,
+                    reuse_plan.fault_types_list or ["w"] * len(reuse_plan.fault_points),
+                    reuse_plan.torn_word_modes,
+                ) if mode is not None
+            }
+            torn_word_modes = [
+                prefix_modes.get((operation_kind_for_fault_type(code), int(point)), mode)
+                for point, code, mode in zip(fault_points, effective_ft_list, torn_word_modes)
+            ]
 
     # With such an option the computed states would claim an identity the
     # cuts do not have, so none is reported.
@@ -3133,4 +3209,5 @@ def build_fault_plan(
         pre_sample_write_points=pre_sample_write_points,
         pre_sample_erase_points=pre_sample_erase_points,
         cut_rotation_summary=cut_rotation_summary,
+        secondary_stage_bounds=secondary_stage_bounds,
     )

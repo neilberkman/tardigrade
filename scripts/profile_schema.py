@@ -573,7 +573,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
             _f("enabled", "bool", "`false`", "always", "Enable secondary power-loss faults during recovery."),
             _f("first_fault_types", "list<string>", "derived from `fault_sweep.fault_types`", "always", "First-cut fault types (`power_loss`, `interrupted_erase`)."),
             _f("fault_types", "list<string>", "`[power_loss]`", "always", "Follow-up fault types injected during recovery."),
-            _f("max_points", "int (>= 0)", "`0` (unlimited)", "always", "Maximum Phase 2 fault pairs/points to evaluate."),
+            _f("max_points", "int (>= 0)", "`0` (default cap)", "always", "Cap each measured recovery operation range before sampling; zero uses the smaller of 50 and the first-stage write bound (at least one). Explicit pairs and chains ignore this cap."),
             _f("pairs", "list", "`[]`", "always", "Explicit `[p1, p2]` pairs or typed cut-pair mappings (also accepts runner keys `fault_points_csv`/`FAULT_POINTS_CSV`, `fault_type_csv`/`FAULT_TYPE_CSV`)."),
             _f("chains", "list", "`[]`", "`evaluation_mode: execute`", "Explicit multi-cut chains of length `2..8` (`[operation_index, fault_type]`)."),
             _f("state_search", "mapping", "disabled", "`mode: runtime`, `evaluation_mode: execute`, `durability_model: direct`", "Stateful multi-cut recovery explorer settings."),

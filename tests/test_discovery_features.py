@@ -197,7 +197,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 self.assertEqual(calibration.max_writes, 1234)
                 self.assertEqual(kwargs["fault_start"], 0)
                 self.assertEqual(kwargs["fault_end"], 0)
-                return SimpleNamespace(
+                return audit_bootloader.FaultPlan(
                     fault_points=[],
                     fault_types_list=None,
                     heuristic_summary=None,
@@ -336,7 +336,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                         kwargs["calibration"].max_writes,
                         planned_writes,
                     )
-                    return SimpleNamespace(
+                    return audit_bootloader.FaultPlan(
                         fault_points=[],
                         fault_types_list=None,
                         heuristic_summary=None,
@@ -479,7 +479,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 self.assertEqual(calibration.max_writes, 0)
                 self.assertEqual(kwargs["fault_start"], 0)
                 self.assertEqual(kwargs["fault_end"], 0)
-                return SimpleNamespace(
+                return audit_bootloader.FaultPlan(
                     fault_points=[],
                     fault_types_list=None,
                     heuristic_summary=None,

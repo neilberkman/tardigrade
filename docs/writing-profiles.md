@@ -3814,7 +3814,23 @@ fault_sweep:
 Gotcha: `phase2_fault` does not sweep the full Cartesian product of every
 single-fault point against every recovery write. It uses representative phase-1
 points (first/middle/last from each enabled first-cut operation domain) and then
-sweeps recovery indices across `max_points`. When `phase2_fault.enabled: true`
+sweeps recovery indices within the programs or erases measured after each first
+cut. With `--quick`, first cuts use the main sweep's distinct persistent-state
+samples when its trace-based state sampler is available. Each selected first
+cut then has its own measured, capped recovery range sampled independently.
+Each distinct first cut costs one prefix run and one unfaulted recovery boot.
+Measurement batches reuse an available single-worker audit session and cache
+each prefix within the audit. Cached counts come only from completed,
+uncapped probes of the same cut indices, fault types, torn-word outcome,
+evaluation mode, phase and baseline.
+`max_points` caps each operation domain at `min(measured, max_points)`;
+`--quick` samples that bounded range. An omitted or zero `max_points` uses
+the default cap of the smaller of 50 and the first-stage write bound (at
+least one). `summary.secondary_stage_bounds` records the cut prefix in
+`stage`, the `operation`, its `measured` count, the `cap`, and the
+`planned_range` before sampling. A recovery whose measurement does not
+finish stops planning with an error. Measurement runs use the same pinned
+and sampled torn-word outcomes as their cut prefixes. When `phase2_fault.enabled: true`
 and `first_fault_types` is omitted, the loader derives it from
 `fault_sweep.fault_types` filtered to `power_loss` and `interrupted_erase`
 (falling back to `[power_loss]` when neither is present). Likewise, omitting
@@ -3857,6 +3873,8 @@ resolves to `false` is rejected by the profile loader.
 Explicit pairs replace the representative grid and are unchanged by
 `--quick`, `max_points`, and the main sweep's range options. The configured
 recovery fault types still apply to every listed pair.
+The recovery range is measured after each listed first cut. An explicit
+recovery index outside that range is refused after calibration.
 
 For an exact chain of two through eight cuts, use `chains`. Every cut is an
 `[operation_index, fault_type]` entry, so write and erase indices can be mixed
@@ -3879,6 +3897,11 @@ phase-two injection, cannot be combined with `pairs`, and cannot be combined
 with `state_search`. It also requires execute evaluation because each segment
 is a live boot. The profile loader rejects chains shorter than two or longer
 than eight and rejects negative indices or other fault types.
+Each distinct prefix costs a run of that prefix followed by one unfaulted
+boot to measure the next cut's range. An explicit later index outside its
+measured range is refused. Recovery-state searches select from their recorded
+recovery traces and need no separate range-measurement boots. Timed resets
+use elapsed-time positions rather than operation counts.
 
 Each cut boot starts from the preceding cut's persistent bytes and MRAM
 uncorrectable-word marks. A configured separate OTP peripheral is snapshotted
@@ -8182,7 +8205,7 @@ Renode emulation clock settings.
 | `enabled` | bool | `false` | always | Enable secondary power-loss faults during recovery. |
 | `first_fault_types` | list<string> | derived from `fault_sweep.fault_types` | always | First-cut fault types (`power_loss`, `interrupted_erase`). |
 | `fault_types` | list<string> | `[power_loss]` | always | Follow-up fault types injected during recovery. |
-| `max_points` | int (>= 0) | `0` (unlimited) | always | Maximum Phase 2 fault pairs/points to evaluate. |
+| `max_points` | int (>= 0) | `0` (default cap) | always | Cap each measured recovery operation range before sampling; zero uses the smaller of 50 and the first-stage write bound (at least one). Explicit pairs and chains ignore this cap. |
 | `pairs` | list | `[]` | always | Explicit `[p1, p2]` pairs or typed cut-pair mappings (also accepts runner keys `fault_points_csv`/`FAULT_POINTS_CSV`, `fault_type_csv`/`FAULT_TYPE_CSV`). |
 | `chains` | list | `[]` | `evaluation_mode: execute` | Explicit multi-cut chains of length `2..8` (`[operation_index, fault_type]`). |
 | `state_search` | mapping | disabled | `mode: runtime`, `evaluation_mode: execute`, `durability_model: direct` | Stateful multi-cut recovery explorer settings. |

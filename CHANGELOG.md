@@ -1755,6 +1755,14 @@ or a `Changelog: none` line in the PR description or commit message).
   remain authoritative. SPI NOR and I2C EEPROM inspection windows discard
   CPU writes while permitting monitor and runner provisioning.
 
+- Phase-two recovery grids sample within the programs and erases measured
+  after each first cut, bounded by `max_points`. Explicit pairs and chains
+  refuse indices outside their measured recovery range. Reports include
+  `summary.secondary_stage_bounds` with measured counts and caps.
+  Quick grids compose first-cut persistent-state sampling with bounded
+  recovery sampling. Measurement batches reuse the audit session and cache
+  each completed, uncapped prefix measurement within the same context.
+
 - The STM32H743 fast platform connects RCC to the NVIC so clearing reset
   flags through RCC_RSR completes without a null reference.
 

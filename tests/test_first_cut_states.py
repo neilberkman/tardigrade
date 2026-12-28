@@ -116,6 +116,49 @@ def test_quick_selection_does_not_move_when_programs_repeat_a_value(
     assert selected_states[1] == selected_states[0]
 
 
+def test_phase2_quick_grid_samples_states_then_each_measured_recovery(tmp_path):
+    import yaml
+    from test_phase2_fault_parity import _Phase2Runtime
+    from writeback_reconstruction import write_trace_csv_header
+
+    raw = yaml.safe_load((ROOT / "examples/recovery_vector_fault/profile.yaml").read_text())
+    raw["fault_sweep"].pop("points")
+    raw["fault_sweep"]["phase2_fault"] = {"enabled": True, "max_points": 5}
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    profile = load_profile(path, repo_root=ROOT)
+    selected = []
+    programs = [(0x800 + index * 4, index) for index in range(12)]
+    for label, events in (("original", programs),
+                          ("repeated", programs[:4] + [programs[3]] * 20 + programs[4:])):
+        trace = tmp_path / (label + ".csv")
+        trace.write_text("\n".join([
+            write_trace_csv_header(has_width=True),
+            *[f"{index},{offset},{value},4"
+              for index, (offset, value) in enumerate(events, 1)],
+        ]) + "\n")
+        calls = []
+        def measure(request):
+            calls.append(request)
+            runtime = _Phase2Runtime()
+            runtime.measurement_writes = 2
+            return runtime.ns["run_phase2_fault"](
+                int(request.split(":")[1]), 0, measure_only=True,
+            )["stage_measurement"]
+        plan = build_fault_plan(profile, CalibrationInputs(
+            max_writes=len(events), trace_file=str(trace), backend_name=profile.flash_backend,
+        ), quick=True, repo_root=ROOT, measure_stage=measure)
+        assert plan.first_cut_states_summary is not None
+        states = plan.first_cut_states_summary["cut_to_state"]
+        selected.append([states["w:" + request.split(":")[1]] for request in calls])
+        assert len(calls) == len(set(calls)) == 3
+        assert {int(wire.split(":")[2]) for wire in plan.fault_types_list
+                if wire.startswith("p2:")} == {0, 1}
+        assert all(bound["measured"] == 2 and bound["cap"] == 5
+                   for bound in plan.secondary_stage_bounds)
+    assert selected[0] == selected[1]
+
+
 def test_quick_writeback_cli_groups_committed_states(tmp_path, monkeypatch):
     import yaml
     from unittest import mock

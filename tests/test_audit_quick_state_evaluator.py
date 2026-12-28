@@ -161,7 +161,7 @@ class AuditQuickStateEvaluatorTests(unittest.TestCase):
                     with mock.patch("audit_bootloader.run_calibration", return_value=cal):
                         with mock.patch(
                             "audit_bootloader.build_fault_plan",
-                            return_value=SimpleNamespace(
+                            return_value=audit_bootloader.FaultPlan(
                                 fault_points=[0],
                                 fault_types_list=["w"],
                                 heuristic_summary={"selected_fault_points": 1},
