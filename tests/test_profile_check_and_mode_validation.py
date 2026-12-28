@@ -144,6 +144,7 @@ def test_shard_partition_refuses_present_empty_falsy_or_invalid(
             load_profile(p, repo_root=ROOT, **kwargs)
 
 
+
 def test_shard_partition_defaults_only_when_absent(tmp_path: Path) -> None:
     """Item 232: absent shard_partition defaults to state_identity; call_context works."""
     data_absent = _deep_merge(
@@ -622,6 +623,85 @@ def test_writeback_barriers_validation_and_symbol_resolution(tmp_path: Path) -> 
 # ---------------------------------------------------------------------------
 # Item 282: fault_sweep.evaluation_mode validation & single-parse consistency
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('source_kind', ['unreadable', 'stripped'])
+@pytest.mark.parametrize('feature', ['hash_bypass', 'instruction_skip'])
+def test_check_refuses_unusable_elf_for_configured_symbol(tmp_path, capsys, source_kind, feature):
+    from tests.test_resolve_symbol import _write_minimal_elf32
+    import struct
+
+    elf = tmp_path / 'symbols.elf'
+    if source_kind == 'unreadable':
+        elf.write_bytes(b'not an ELF')
+    else:
+        _write_minimal_elf32(elf, [])
+        data = bytearray(elf.read_bytes())
+        section_headers = struct.unpack_from('<I', data, 32)[0]
+        struct.pack_into('<I', data, section_headers + 3 * 40 + 4, 1)
+        elf.write_bytes(data)
+    raw = _base_profile()
+    if feature == 'hash_bypass':
+        raw['symbols_elf'] = str(elf)
+        raw['fault_sweep']['sweep_hash_bypass_symbols'] = ['requested_function']
+    else:
+        raw['bootloader']['elf'] = str(elf)
+        raw['fault_sweep']['fault_types'] = ['instruction_skip']
+        raw['fault_sweep']['instruction_skip_config'] = {
+            'target_addresses': [{'symbol': 'requested_function'}]}
+
+    profile = tmp_path / 'profile.yaml'
+    profile.write_text(yaml.safe_dump(raw))
+    assert cli.main(['check', '--profile', str(profile), '--repo-root', str(ROOT)]) == 2
+    error = capsys.readouterr().err
+    assert str(elf) in error
+    assert 'requested_function' in error
+
+@pytest.mark.parametrize('kind', ['unreadable', 'stripped'])
+def test_declared_symbols_elf_is_validated_without_a_configured_name(tmp_path, capsys, kind):
+    from tests.test_resolve_symbol import _write_minimal_elf32, _strip_symbol_table
+    elf = tmp_path / 'symbols.elf'
+    if kind == 'stripped':
+        _strip_symbol_table(_write_minimal_elf32(elf, []))
+    else:
+        elf.write_bytes(b'invalid ELF')
+    raw = _base_profile()
+    raw['symbols_elf'] = str(elf)
+    profile = _write_profile(tmp_path, raw)
+    assert cli.main(['check', '--profile', str(profile), '--repo-root', str(ROOT)]) == 2
+    assert str(elf) in capsys.readouterr().err
+
+
+def test_symbol_free_bootloader_loads_without_a_symbol_request(tmp_path):
+    from tests.test_resolve_symbol import _write_minimal_elf32, _strip_symbol_table
+    raw = _base_profile()
+    raw['bootloader']['elf'] = str(_strip_symbol_table(_write_minimal_elf32(tmp_path / 'boot.elf', [])))
+    assert load_profile(_write_profile(tmp_path, raw), repo_root=ROOT).symbols_elf is None
+
+
+@pytest.mark.parametrize('feature', ['sweep_hash_bypass_symbols', 'firmware_reset_symbol'])
+def test_symbol_free_bootloader_refuses_a_configured_name(tmp_path, capsys, feature):
+    from tests.test_resolve_symbol import _write_minimal_elf32, _strip_symbol_table
+    raw = _base_profile()
+    boot = _strip_symbol_table(_write_minimal_elf32(tmp_path / 'boot.elf', []))
+    raw['bootloader']['elf'] = str(boot)
+    raw['fault_sweep'][feature] = ['handler_alpha'] if feature.endswith('symbols') else 'handler_alpha'
+    assert cli.main(['check', '--profile', str(_write_profile(tmp_path, raw)), '--repo-root', str(ROOT)]) == 2
+    error = capsys.readouterr().err
+    assert str(boot) in error and 'handler_alpha' in error
+
+
+@pytest.mark.parametrize('names', [['handler_alpha', 'absent'], ['absent']])
+def test_hash_bypass_refuses_any_missing_name_before_a_run(tmp_path, capsys, names):
+    from tests.test_resolve_symbol import _write_minimal_elf32, _test_symbols
+    raw = _base_profile()
+    boot = _write_minimal_elf32(tmp_path / 'boot.elf', _test_symbols())
+    symbols = _write_minimal_elf32(tmp_path / 'symbols.elf', [])
+    raw['bootloader']['elf'], raw['symbols_elf'] = str(boot), str(symbols)
+    raw['fault_sweep']['sweep_hash_bypass_symbols'] = names
+    assert cli.main(['check', '--profile', str(_write_profile(tmp_path, raw)), '--repo-root', str(ROOT)]) == 2
+    error = capsys.readouterr().err
+    assert all(value in error for value in ('absent', str(boot), str(symbols)))
 
 
 @pytest.mark.parametrize("bad_mode", ["banana", "exec", "", "  ", None, 0, True, [1], {}])

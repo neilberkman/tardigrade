@@ -28,7 +28,6 @@ from renode_runner import (
     validate_barrier_audit,
 )
 from profile_loader import (
-    ELFFile,
     ProfileConfig,
     ProfileError,
     UpdateTrigger,
@@ -225,143 +224,27 @@ def _parse_flash_map_entries(raw: bytes) -> Tuple[Optional[List[Dict[str, int]]]
     return entries, None
 
 
-def _resolve_mcuboot_flash_map_pyelftools(elf_path: str) -> Tuple[Optional[bytes], Optional[str]]:
-    """Read default_flash_map raw bytes via pyelftools."""
-    if ELFFile is None:
-        return None, "pyelftools not available"
-    path = Path(elf_path)
-    try:
-        with path.open("rb") as handle:
-            elf = ELFFile(handle)
-            symtab = elf.get_section_by_name(".symtab")
-            if symtab is None:
-                return None, "ELF has no .symtab"
-            symbols = symtab.get_symbol_by_name("default_flash_map")
-            if not symbols:
-                return None, "ELF has no default_flash_map symbol"
-            symbol = symbols[0]
-            section = elf.get_section(symbol["st_shndx"])
-            if section is None:
-                return None, "default_flash_map symbol has no backing section"
-            offset = int(symbol["st_value"]) - int(section["sh_addr"])
-            size = int(symbol["st_size"])
-            return bytes(section.data()[offset:offset + size]), None
-    except Exception as exc:
-        return None, "failed to read default_flash_map: {}".format(exc)
-
-
-def _resolve_mcuboot_flash_map_toolchain(elf_path: str) -> Tuple[Optional[bytes], Optional[str]]:
-    """Read default_flash_map raw bytes by parsing the ELF binary directly.
-
-    Uses ``nm`` to locate the symbol address and size, then parses the ELF
-    section headers to find which loadable section contains that address and
-    reads the raw bytes directly from the file.  No pyelftools or objcopy
-    needed — just ``nm`` and Python's ``struct``.
-    """
-    import subprocess as _sp
-    import shutil
-
-    nm_bin = shutil.which("arm-none-eabi-nm") or shutil.which("nm")
-    if nm_bin is None:
-        return None, "nm not found"
-
-    # Step 1: get symbol address and size from nm --print-size
-    try:
-        result = _sp.run(
-            [nm_bin, "--print-size", elf_path],
-            capture_output=True, text=True, timeout=30,
-        )
-    except Exception as exc:
-        return None, "nm failed: {}".format(exc)
-    if result.returncode != 0:
-        return None, "nm returned exit code {}".format(result.returncode)
-
-    sym_addr = None
-    sym_size = None
-    for line in result.stdout.splitlines():
-        parts = line.split()
-        if len(parts) >= 4 and parts[3] == "default_flash_map":
-            sym_addr = int(parts[0], 16)
-            sym_size = int(parts[1], 16)
-            break
-    if sym_addr is None:
-        return None, "ELF has no default_flash_map symbol"
-    if sym_size is None or sym_size == 0:
-        sym_size = 16 * 6  # conservative estimate
-
-    # Step 2: parse ELF section headers to find the containing section
-    path = Path(elf_path)
-    try:
-        with path.open("rb") as f:
-            ident = f.read(16)
-            if ident[:4] != b"\x7fELF":
-                return None, "not a valid ELF file"
-            ei_class = ident[4]  # 1 = 32-bit, 2 = 64-bit
-            ei_data = ident[5]   # 1 = little-endian, 2 = big-endian
-            endian = "<" if ei_data == 1 else ">"
-
-            if ei_class == 1:
-                # 32-bit ELF header
-                f.seek(0)
-                ehdr = f.read(52)
-                e_shoff = struct.unpack(endian + "I", ehdr[32:36])[0]
-                e_shentsize = struct.unpack(endian + "H", ehdr[46:48])[0]
-                e_shnum = struct.unpack(endian + "H", ehdr[48:50])[0]
-                # Read section headers
-                f.seek(e_shoff)
-                for _ in range(e_shnum):
-                    shdr = f.read(e_shentsize)
-                    if len(shdr) < 40:
-                        break
-                    sh_addr = struct.unpack(endian + "I", shdr[12:16])[0]
-                    sh_offset = struct.unpack(endian + "I", shdr[16:20])[0]
-                    sh_size = struct.unpack(endian + "I", shdr[20:24])[0]
-                    sh_flags = struct.unpack(endian + "I", shdr[8:12])[0]
-                    # Check if this section contains our symbol (SHF_ALLOC = 0x2)
-                    if sh_flags & 0x2 and sh_addr <= sym_addr < sh_addr + sh_size:
-                        file_offset = sh_offset + (sym_addr - sh_addr)
-                        f.seek(file_offset)
-                        raw = f.read(sym_size)
-                        if len(raw) == sym_size:
-                            return raw, None
-                        return None, "short read: got {} expected {}".format(len(raw), sym_size)
-            else:
-                # 64-bit ELF header
-                f.seek(0)
-                ehdr = f.read(64)
-                e_shoff = struct.unpack(endian + "Q", ehdr[40:48])[0]
-                e_shentsize = struct.unpack(endian + "H", ehdr[58:60])[0]
-                e_shnum = struct.unpack(endian + "H", ehdr[60:62])[0]
-                f.seek(e_shoff)
-                for _ in range(e_shnum):
-                    shdr = f.read(e_shentsize)
-                    if len(shdr) < 64:
-                        break
-                    sh_addr = struct.unpack(endian + "Q", shdr[16:24])[0]
-                    sh_offset = struct.unpack(endian + "Q", shdr[24:32])[0]
-                    sh_size = struct.unpack(endian + "Q", shdr[32:40])[0]
-                    sh_flags = struct.unpack(endian + "Q", shdr[8:16])[0]
-                    if sh_flags & 0x2 and sh_addr <= sym_addr < sh_addr + sh_size:
-                        file_offset = sh_offset + (sym_addr - sh_addr)
-                        f.seek(file_offset)
-                        raw = f.read(sym_size)
-                        if len(raw) == sym_size:
-                            return raw, None
-                        return None, "short read: got {} expected {}".format(len(raw), sym_size)
-
-            return None, "no loadable section contains default_flash_map at 0x{:X}".format(sym_addr)
-    except Exception as exc:
-        return None, "ELF parsing failed: {}".format(exc)
-
-
 def _resolve_mcuboot_flash_map(elf_path: str) -> Tuple[Optional[List[Dict[str, int]]], Optional[str]]:
-    # Try pyelftools first, then fall back to nm + direct ELF parsing.
-    raw, error = _resolve_mcuboot_flash_map_pyelftools(elf_path)
-    if not raw:
-        raw, error = _resolve_mcuboot_flash_map_toolchain(elf_path)
-    if not raw:
-        return None, error
-    return _parse_flash_map_entries(raw)
+    """Read the compiled flash map using the shared ELF symbol reader."""
+    from elf_symbols import read_elf_symbols, SymbolError
+    from elftools.elf.elffile import ELFFile
+
+    try:
+        source = read_elf_symbols(elf_path)
+        symbols = [s for s in source['symbols'] if s['name'] == 'default_flash_map']
+        if not symbols:
+            return None, "ELF has no default_flash_map symbol"
+        symbol = symbols[0]
+        with Path(elf_path).open('rb') as stream:
+            elf = ELFFile(stream)
+            if not isinstance(symbol['section'], int):
+                return None, "default_flash_map symbol has no backing section"
+            section = elf.get_section(symbol['section'])
+            offset = symbol['raw_address'] - int(section['sh_addr'])
+            raw = section.data()[offset:offset + symbol['size']]
+        return _parse_flash_map_entries(bytes(raw))
+    except (SymbolError, OSError, ValueError) as exc:
+        return None, "failed to read default_flash_map: {}".format(exc)
 
 
 def _compiled_flash_map_candidates(
@@ -442,47 +325,12 @@ def _resolve_compiled_flash_slots(
 
 
 def _read_elf_symbol_names(elf_path: str) -> Tuple[Optional[Set[str]], Optional[str]]:
-    path = Path(elf_path)
-    if ELFFile is not None:
-        try:
-            with path.open("rb") as handle:
-                elf = ELFFile(handle)
-                symtab = elf.get_section_by_name(".symtab")
-                if symtab is None:
-                    return None, "ELF has no .symtab"
-                names = {
-                    str(symbol.name or "").strip()
-                    for symbol in symtab.iter_symbols()
-                    if str(symbol.name or "").strip()
-                }
-                return names, None
-        except Exception as exc:
-            return None, "failed to read ELF symbols: {}".format(exc)
-    # Fallback: use nm(1) which is available on virtually all toolchains.
-    import subprocess as _sp
-    import shutil
-    nm_bin = shutil.which("arm-none-eabi-nm") or shutil.which("nm")
-    if nm_bin is None:
-        return None, "pyelftools not available and nm not found"
+    from elf_symbols import read_elf_symbols, SymbolError
+
     try:
-        result = _sp.run(
-            [nm_bin, str(path)],
-            capture_output=True, text=True, timeout=30,
-        )
-        if result.returncode != 0:
-            return None, "nm returned exit code {}".format(result.returncode)
-        names: Set[str] = set()
-        for line in result.stdout.splitlines():
-            parts = line.split()
-            if len(parts) >= 3:
-                names.add(parts[2])
-            elif len(parts) == 2:
-                names.add(parts[1])
-        if not names:
-            return None, "nm produced no symbols"
-        return names, None
-    except Exception as exc:
-        return None, "nm fallback failed: {}".format(exc)
+        return {s['name'] for s in read_elf_symbols(elf_path)['symbols']}, None
+    except SymbolError as exc:
+        return None, str(exc)
 
 
 def _detect_mcuboot_swap_algorithm(

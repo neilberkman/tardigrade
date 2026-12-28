@@ -1292,6 +1292,7 @@ def test_persistent_session_batches_carries_shared_deadline_across_chunks(
     # Verify PersistentAuditSession.run_batch clamps timeout_s to the shared deadline
     # and raises RenodeTimeoutError when exhausted.
     session_stub = PersistentAuditSession.__new__(PersistentAuditSession)
+    session_stub.repo_root = ROOT
     session_stub.session_dir = tmp_path / "stub_session"
     session_stub.session_dir.mkdir(parents=True, exist_ok=True)
     session_stub._seq = 0

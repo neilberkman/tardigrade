@@ -1,5 +1,6 @@
 *** Settings ***
 Library    OperatingSystem
+Library    ../scripts/elf_symbols.py
 
 *** Variables ***
 ${ROOT}                        ${CURDIR}/..
@@ -140,7 +141,6 @@ ${SUCCESS_CHECKS_B64}         ${EMPTY}
 ${SECURITY_ANTI_ROLLBACK}      false
 ${STATE_PROBE}                 ${EMPTY}
 ${HASH_BYPASS_SYMBOLS}         ${EMPTY}
-${HASH_BYPASS_ADDRS}           ${EMPTY}
 ${PROGRESS_STALL_TIMEOUT_S}    5
 ${PROGRESS_STALL_TIMEOUT_CONFIGURED}    false
 ${EXPECT_CONTROL_OUTCOME}      ${EMPTY}
@@ -184,6 +184,9 @@ ${AUDIT_SESSION_DIR}           ${EMPTY}
 ${RECOVERY_COVERAGE_B64}       ${EMPTY}
 ${RECOVERY_COVERAGE_FILE}      ${EMPTY}
 ${SYMBOLS_ELF}                 ${EMPTY}
+${FIRMWARE_ELF}                ${EMPTY}
+${ELF_SYMBOLS_B64}             ${EMPTY}
+${ELF_SYMBOLS_FILE}            ${EMPTY}
 ${SETUP_ARGS_B64}              ${EMPTY}
 ${SETUP_ARGS_FILE}             ${EMPTY}
 ${STIMULUS_FRAMES_B64}         ${EMPTY}
@@ -323,7 +326,14 @@ Run Runtime Fault Point
     Execute Command    $max_step_limit=${MAX_STEP_LIMIT}
     Execute Command    $max_writes_cap=${MAX_WRITES_CAP}
     Execute Command    $bootloader_elf="${BOOTLOADER_ELF}"
+    ${symbol_data}=    Set Variable    ${ELF_SYMBOLS_B64}
+    IF    '${ELF_SYMBOLS_B64}' == '' and '${ELF_SYMBOLS_FILE}' == ''
+        ${symbol_data}=    Encode Runtime Symbol Sources    ${BOOTLOADER_ELF}    ${SYMBOLS_ELF}    ${FIRMWARE_ELF}
+    END
     Execute Command    $symbols_elf="${SYMBOLS_ELF}"
+    Execute Command    $firmware_elf="${FIRMWARE_ELF}"
+    Execute Command    $elf_symbols_b64="${symbol_data}"
+    Execute Command    $elf_symbols_file="${ELF_SYMBOLS_FILE}"
     Execute Command    $bootloader_entry=${BOOTLOADER_ENTRY}
     Execute Command    $sram_start=${SRAM_START}
     Execute Command    $sram_end=${SRAM_END}
@@ -471,7 +481,6 @@ Run Runtime Fault Point
     Execute Command    $state_probe_config_b64="${STATE_PROBE_CONFIG_B64}"
     Execute Command    $state_probe_config_file="${STATE_PROBE_CONFIG_FILE}"
     Execute Command    $hash_bypass_symbols="${HASH_BYPASS_SYMBOLS}"
-    Execute Command    $hash_bypass_addrs="${HASH_BYPASS_ADDRS}"
     Execute Command    $progress_stall_timeout_s="${PROGRESS_STALL_TIMEOUT_S}"
     Execute Command    $progress_stall_timeout_configured="${PROGRESS_STALL_TIMEOUT_CONFIGURED}"
     Execute Command    $expect_control_outcome="${EXPECT_CONTROL_OUTCOME}"

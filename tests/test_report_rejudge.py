@@ -1457,12 +1457,14 @@ def _observed_load_records(path):
     import os
     source = ROOT / "scripts/run_runtime_fault_sweep.py"
     tree = ast.parse(source.read_text())
-    node = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
-                and node.name == "image_load_provenance")
+    from elf_symbols import runtime_symbol_sources
+    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+             and node.name in {"image_load_provenance", "_load_elf_symbol_sources", "_input_report_path"}]
     scope = {"observed_image_loads": {("staging", str(path), 0x10038000)},
              "hashlib": hashlib, "os": os, "repo_root": str(ROOT),
+             "_elf_symbol_sources": runtime_symbol_sources({}),
              "fmt_u32": lambda value: "0x{:08X}".format(value)}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), scope)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), scope)
     return scope["image_load_provenance"]()
 
 

@@ -1156,21 +1156,34 @@ def _bus_load_binary(path, addr, slot):
     observed_image_loads.add((slot, str(path), _a))
 
 
+def _input_report_path(path):
+    try:
+        return os.path.relpath(path, repo_root)
+    except ValueError:
+        return path
+
+
 def image_load_provenance():
     """Describe distinct file loads observed during this Renode session."""
     entries = []
     for slot, path, address in sorted(observed_image_loads):
         with open(path, 'rb') as stream:
             digest = hashlib.sha256(stream.read()).hexdigest()
-        try:
-            report_path = os.path.relpath(path, repo_root)
-        except ValueError:
-            # A file on a different drive has no relative path.
-            report_path = path
+        report_path = _input_report_path(path)
         entry = {'slot': slot, 'path': report_path, 'sha256': digest}
         if address is not None:
             entry['address'] = fmt_u32(address)
         entries.append(entry)
+    for role, source in _load_elf_symbol_sources().items():
+        if not source.get('sha256'):
+            continue
+        path = source['path']
+        report_path = _input_report_path(path)
+        if any(entry['path'] == report_path and entry['sha256'] == source['sha256']
+               for entry in entries):
+            continue
+        entries.append({'slot': role + '_elf', 'path': report_path,
+                        'sha256': source['sha256']})
     return entries
 
 
@@ -5825,92 +5838,47 @@ def disarm_vtor_watchpoint():
 # ---------------------------------------------------------------------------
 _bootloader_elf_path = str(monitor.GetVariable('bootloader_elf')).strip()
 _symbols_elf_path = get_optional_var('symbols_elf', '').strip()
-_nm_lines = None
-_nm_source_lines = None
-_nm_symbol_ranges = None
-
-def _load_elf_nm_sources():
-    global _nm_source_lines, _nm_lines
-    if _nm_source_lines is not None:
-        return _nm_source_lines
-    _nm_source_lines = []
-    _nm_lines = []
-    source_paths = []
-    for source_path in (_symbols_elf_path, _bootloader_elf_path):
-        if source_path and source_path not in source_paths:
-            source_paths.append(source_path)
-    try:
-        import subprocess as _sp
-        import shutil as _shutil
-        _which = getattr(_shutil, 'which', None)
-        _nm_candidates = []
-        for _name in ('arm-none-eabi-nm', 'nm'):
-            if _which is not None:
-                try:
-                    _resolved = _which(_name)
-                except Exception:
-                    _resolved = None
-                if _resolved and _resolved not in _nm_candidates:
-                    _nm_candidates.append(_resolved)
-            if _name not in _nm_candidates:
-                _nm_candidates.append(_name)
-        for _source_path in source_paths:
-            _source_lines = []
-            for _nm_bin in _nm_candidates:
-                try:
-                    _nm_proc = _sp.Popen([_nm_bin, _source_path], stdout=_sp.PIPE, stderr=_sp.PIPE)
-                except Exception as _launch_err:
-                    log('elf_symbols: could not launch {} ({})'.format(_nm_bin, _launch_err))
-                    continue
-                _nm_stdout, _ = _nm_proc.communicate()
-                _nm_proc.wait()
-                if hasattr(_nm_stdout, 'decode'):
-                    _nm_stdout = _nm_stdout.decode('utf-8', errors='replace')
-                _nm_rc = _nm_proc.returncode
-                if _nm_rc is None:
-                    _nm_rc = 0 if _nm_stdout else 1
-                if _nm_rc == 0:
-                    _source_lines = _nm_stdout.splitlines()
-                    log('elf_symbols: parsed {} symbols from {} via {}'.format(len(_source_lines), _source_path, _nm_bin))
-                    break
-                log('elf_symbols: {} failed (rc={}), trying next symbol resolver'.format(_nm_bin, _nm_rc))
-                log('elf_symbols: failed source was {}'.format(_source_path))
-            _nm_source_lines.append((_source_path, _source_lines))
-            _nm_lines.extend(_source_lines)
-    except Exception as _e:
-        log('elf_symbols: nm not available ({}), falling back to single-match symbol lookup'.format(_e))
-    return _nm_source_lines
+_elf_symbol_sources = None
+_elf_symbol_ranges = None
 
 
-def _load_elf_nm_lines():
-    _load_elf_nm_sources()
-    return _nm_lines
+def _load_elf_symbol_sources():
+    global _elf_symbol_sources
+    if _elf_symbol_sources is None:
+        _elf_symbol_sources = _load_runtime_json_payload(
+            'elf_symbols_b64', 'elf_symbols_file', 'ELF symbols', expected_type=dict
+        ) or {}
+    return _elf_symbol_sources
+
+
+# Machine recreation clears monitor variables; retain the input data first.
+_load_elf_symbol_sources()
 
 
 def _elf_symbol_context(address):
-    global _nm_symbol_ranges
-    if _nm_symbol_ranges is None:
+    global _elf_symbol_ranges
+    if _elf_symbol_ranges is None:
         entries = []
-        for line in _load_elf_nm_lines():
-            parts = line.split()
-            if len(parts) < 3:
+        sources = _load_elf_symbol_sources()
+        for role in ('symbols', 'bootloader'):
+            source = sources.get(role)
+            if source is None:
                 continue
-            try:
-                symbol_address = int(parts[0], 16) & ~1
-            except Exception:
+            if source.get('error') and role == 'bootloader':
                 continue
-            symbol_type = str(parts[1])
-            if symbol_type not in ('t', 'T', 'w', 'W'):
-                continue
-            entries.append((symbol_address, str(parts[2])))
+            if source.get('error'):
+                raise ValueError('symbol context at 0x{:08X}: {}'.format(int(address), source['error']))
+            for symbol in source['symbols']:
+                if symbol['kind'] in ('t', 'T', 'w', 'W'):
+                    entries.append((int(symbol['address']) & ~1, symbol['name']))
         entries.sort(key=lambda item: (item[0], item[1]))
-        _nm_symbol_ranges = []
+        _elf_symbol_ranges = []
         for index, (start, name) in enumerate(entries):
             end = entries[index + 1][0] if index + 1 < len(entries) else None
-            _nm_symbol_ranges.append((start, end, name))
+            _elf_symbol_ranges.append((start, end, name))
     target = int(address) & ~1
     match = None
-    for start, end, name in _nm_symbol_ranges:
+    for start, end, name in _elf_symbol_ranges:
         if start > target:
             break
         if end is None or target < end:
@@ -6036,11 +6004,8 @@ def _provable_terminal_self_branch(cpu_ref, pc_value):
         ipsr = (as_int(raw_xpsr) & 0x1FF) if raw_xpsr is not None else 0
     except Exception:
         ipsr = 0
-    try:
-        sym_fn = globals().get('_elf_symbol_context')
-        symbol = sym_fn(pc_address) if callable(sym_fn) else None
-    except Exception:
-        symbol = None
+    sym_fn = globals().get('_elf_symbol_context')
+    symbol = sym_fn(pc_address) if callable(sym_fn) else None
     symbol_name = symbol.get('name') if isinstance(symbol, dict) else None
     if ipsr in globals().get('FAULT_EXCEPTION_NUMBERS', (2, 3, 4, 5, 6)):
         terminal_rule = 'fault_handler_self_branch'
@@ -6267,51 +6232,25 @@ def _is_unrecoverable_terminal_fault_for_followup_skip(
             return True
     return False
 
-def _is_glob_pattern(query):
-    for ch in ('*', '?', '['):
-        if ch in query:
-            return True
-    return False
-
-def _resolve_elf_symbol_addresses(sym_name):
-    nm_sources = _load_elf_nm_sources()
-    is_glob = _is_glob_pattern(sym_name)
-    for source_path, nm_lines in nm_sources:
-        found_addrs = set()
-        if is_glob:
-            import fnmatch as _fnmatch
-        for line in nm_lines:
-            parts = line.strip().split()
-            if len(parts) < 3:
-                continue
-            if (is_glob and _fnmatch.fnmatch(parts[2], sym_name)) or (
-                not is_glob and parts[2] == sym_name
-            ):
-                try:
-                    found_addrs.add(int(parts[0], 16) & ~1)
-                except ValueError:
-                    continue
+def _resolve_elf_symbol_addresses(sym_name, source_roles=None):
+    import fnmatch as _fnmatch
+    sources = _load_elf_symbol_sources()
+    if not sources:
+        raise ValueError("symbol {!r}: host symbol table is missing for '{}'".format(
+            sym_name, _symbols_elf_path or _bootloader_elf_path))
+    for role in source_roles or ('symbols', 'bootloader'):
+        source = sources.get(role)
+        if source is None:
+            continue
+        if source.get('error'):
+            raise ValueError('symbol {!r}: {}'.format(sym_name, source['error']))
+        found_addrs = sorted(set(int(symbol['address']) for symbol in source['symbols']
+                                if _fnmatch.fnmatchcase(symbol['name'], sym_name)))
         if found_addrs:
-            log('elf_symbols: {!r} matched {} address(es) in {}'.format(sym_name, len(found_addrs), source_path))
-            return sorted(found_addrs)
-    found_addrs = set()
-    if not is_glob:
-        try:
-            addr = int(bus.GetSymbolAddress(sym_name))
-            found_addrs.add(addr & ~1)
-        except Exception as _sym_err:
-            try:
-                _resp = monitor.Parse('sysbus FindSymbolAt "{}"'.format(sym_name))
-                if _resp and '0x' in str(_resp):
-                    import re as _re
-                    _m = _re.search(r'0x([0-9a-fA-F]+)', str(_resp))
-                    if _m:
-                        found_addrs.add(int(_m.group(1), 16) & ~1)
-            except Exception:
-                pass
-            if not found_addrs:
-                log('elf_symbols: GetSymbolAddress({}) failed: {}'.format(sym_name, _sym_err))
-    return sorted(found_addrs)
+            log('elf_symbols: {!r} matched {} address(es) in {}'.format(
+                sym_name, len(found_addrs), source['path']))
+            return found_addrs
+    return []
 
 
 def resolve_symbols(pattern):
@@ -6806,28 +6745,8 @@ _firmware_reset_symbol_may_be_deferred = bool(setup_script) or any(
 _install_firmware_reset_hook(required=not _firmware_reset_symbol_may_be_deferred)
 
 _hash_bypass_symbols_raw = str(monitor.GetVariable('hash_bypass_symbols')).strip()
-_hash_bypass_addrs_raw = str(monitor.GetVariable('hash_bypass_addrs')).strip()
 _hash_bypass_patches = []
-_hash_bypass_pre_resolved = False
-if _hash_bypass_addrs_raw and backend['kind'] in ('fast', 'mram'):
-    # Prefer pre-resolved addresses from the host side (avoids IronPython
-    # subprocess issues with nm and handles local symbols that
-    # bus.GetSymbolAddress cannot find).
-    for entry in _hash_bypass_addrs_raw.split(','):
-        entry = entry.strip()
-        if not entry:
-            continue
-        if '=' in entry:
-            sym_name, addr_str = entry.split('=', 1)
-        else:
-            sym_name, addr_str = 'pre-resolved', entry
-        addr = int(addr_str, 0) & ~1
-        _hash_bypass_patches.append((addr, sym_name.strip()))
-        log('hash_bypass: {}=0x{:08X} (host-resolved)'.format(sym_name.strip(), addr & 0xFFFFFFFF))
-    _hash_bypass_pre_resolved = True
-if not _hash_bypass_pre_resolved and _hash_bypass_symbols_raw and backend['kind'] in ('fast', 'mram'):
-    # Fallback: resolve inside Renode (works when nm is available in the
-    # Renode process environment and symbol is global).
+if _hash_bypass_symbols_raw and backend['kind'] in ('fast', 'mram'):
     for sym_name in _hash_bypass_symbols_raw.split(','):
         sym_name = sym_name.strip()
         if not sym_name:
@@ -6915,9 +6834,7 @@ _rc_injection_state = {
     'resolved_symbols': {},
 }
 
-# Pre-resolve rc_injection symbols at load time (like hash_bypass).
-# bus.GetSymbolAddress works here; it may fail inside ensure_rc_injection_preflight
-# after machine resets.
+# Resolve rc_injection symbols from the host data before installing hooks.
 _rc_injection_pre_resolved = {}
 for _rci_sym in _rc_injection_symbols:
     for _rci_addr in _resolve_elf_symbol_addresses(_rci_sym):
@@ -10659,35 +10576,15 @@ def _resolve_confirm_function_address():
         return int(func, 0) & 0xFFFFFFFF
     except ValueError:
         pass
-    # If firmware_elf is set, resolve from it via nm.
     if _firmware_elf:
-        try:
-            import subprocess as _sp
-            _nm_proc = _sp.Popen(['nm', _firmware_elf], stdout=_sp.PIPE, stderr=_sp.PIPE)
-            _nm_stdout, _ = _nm_proc.communicate()
-            if hasattr(_nm_stdout, 'decode'):
-                _nm_stdout = _nm_stdout.decode('utf-8', errors='replace')
-            if _nm_proc.returncode == 0:
-                for line in _nm_stdout.splitlines():
-                    parts = line.strip().split()
-                    if len(parts) >= 3 and parts[2] == func:
-                        try:
-                            addr = int(parts[0], 16)
-                            log('confirm_cycle: resolved {} from firmware ELF to 0x{:08X}'.format(func, addr))
-                            return addr & 0xFFFFFFFE
-                        except ValueError:
-                            continue
-        except Exception as e:
-            log('confirm_cycle: nm on firmware ELF failed: {}'.format(e))
-    # Fall back to bootloader ELF symbols.
+        addrs = _resolve_elf_symbol_addresses(func, ('firmware',))
+        if addrs:
+            log('confirm_cycle: resolved {} from firmware ELF to 0x{:08X}'.format(func, addrs[0]))
+            return addrs[0] & 0xFFFFFFFE
     addrs = _resolve_elf_symbol_addresses(func)
     if addrs:
         return addrs[0] & 0xFFFFFFFE
-    # Try bus.GetSymbolAddress as last resort.
-    try:
-        return int(bus.GetSymbolAddress(func)) & 0xFFFFFFFE
-    except Exception:
-        return None
+    raise ValueError('confirm_cycle: symbol {!r} was not found'.format(func))
 
 
 def _evaluate_confirm_assertions(assertions, ratchet_version):

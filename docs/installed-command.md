@@ -642,6 +642,15 @@ does not check.
 A bundle for a profile with none of these checks has no `checks/` directory
 and `run.sh` compares the boot outcome only, with no Python needed.
 
+The bundle carries exact and glob symbol lookups in
+`state/persistent_state.json`: `recovery_config.symbol_addresses` contains
+the symbols ELF table and `recovery_config.bootloader_symbol_addresses`
+contains the bootloader table. `recovery_config.symbol_source_errors`
+records unreadable ELF inputs and inputs without a symbol table by role
+(`symbols`, `bootloader`, `firmware`). A lookup that needs such an input
+refuses with the original file path and requested name. The destination
+machine needs neither `nm` nor an Arm toolchain to use these tables.
+
 ### Peripheral sources in a bundle
 
 Renode compiles each `include`d `.cs` file on its own, so a file can use a type

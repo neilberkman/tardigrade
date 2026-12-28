@@ -542,7 +542,6 @@ def _materialize_workspace(
     """Create a stub repo root containing real repo assets (symlinked) plus stubs for doc paths."""
     symbols: Set[str] = set()
     _collect_symbols(profile_data, symbols)
-    elf_bytes = _build_minimal_arm_elf(symbols)
 
     # Symlink only read-only platform/peripheral definition directories so
     # `.repl` `using` directives resolve in-tree files without ever writing
@@ -587,6 +586,8 @@ def _materialize_workspace(
         bp_raw = yaml.safe_load((profile_dir / bp_rel).read_text(encoding="utf-8"))
         if isinstance(bp_raw, dict):
             referenced.update(_collect_paths(bp_raw))
+            _collect_symbols(bp_raw, symbols)
+    elf_bytes = _build_minimal_arm_elf(symbols)
 
     resolved_root = ROOT.resolve()
     for rel in sorted(referenced):

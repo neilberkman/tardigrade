@@ -2569,37 +2569,6 @@ def _target_from_report_point(
     return target
 
 
-def _resolve_hash_bypass_addrs(elf_path: Path, symbols: list[str]) -> str:
-    nm_bin = shutil.which("arm-none-eabi-nm") or shutil.which("nm")
-    if not nm_bin or not symbols or not elf_path.is_file():
-        return ""
-    try:
-        res = subprocess.run(
-            [nm_bin, str(elf_path)],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        if res.returncode != 0:
-            return ""
-    except Exception:
-        return ""
-    nm_entries: dict[str, list[int]] = {}
-    for line in res.stdout.splitlines():
-        parts = line.split()
-        if len(parts) >= 3:
-            try:
-                addr = int(parts[0], 16) & ~1
-            except ValueError:
-                continue
-            nm_entries.setdefault(parts[2], []).append(addr)
-    pairs = []
-    for sym in symbols:
-        for addr in sorted(nm_entries.get(sym, ())):
-            pairs.append(f"{sym}=0x{addr:08x}")
-    return ",".join(pairs)
-
-
 def build_debug_robot_vars(
     target: DebugTarget,
     *,
@@ -2620,15 +2589,6 @@ def build_debug_robot_vars(
             target.profile,
             no_hash_bypass=no_hash_bypass,
         )
-        bypass_syms = (
-            []
-            if no_hash_bypass
-            else list(getattr(target.profile.fault_sweep, "sweep_hash_bypass_symbols", None) or [])
-        )
-        if bypass_syms:
-            addrs = _resolve_hash_bypass_addrs(target.elf_path, bypass_syms)
-            if addrs:
-                fault_vars = merge_robot_vars(fault_vars, [f"HASH_BYPASS_ADDRS:{addrs}"])
 
     has_erase = any(code in ("e", "a") for _at, code in target.cuts)
     has_write = any(code not in ("e", "a") for _at, code in target.cuts)
@@ -2778,7 +2738,7 @@ def run_debug(
         robot_vars = attach_peripheral_compile_vars(
             robot_vars, target.profile, repo_root, work_dir, env=env
         )
-        robot_vars = externalize_large_runtime_payloads(robot_vars, work_dir)
+        robot_vars = externalize_large_runtime_payloads(robot_vars, work_dir, input_root=repo_root)
 
         cmd = [
             runner,

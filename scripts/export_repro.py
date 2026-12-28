@@ -1199,7 +1199,7 @@ def _reconstruct_state_via_renode(
                 encoding="utf-8",
             )
 
-            robot_vars = externalize_large_runtime_payloads(robot_vars, work_dir)
+            robot_vars = externalize_large_runtime_payloads(robot_vars, work_dir, input_root=repo_root)
             env = prepare_run_environment(os.environ.copy(), bundle_dir, temp_root)
             cmd = [
                 runner,
@@ -2060,104 +2060,21 @@ def verify_exported_state_against_emulator(
     }
 
 
-def _resolve_elf_symbol_addrs(elf_path: Path, symbols: list[str]) -> dict[str, str]:
-    if not symbols or not elf_path.is_file():
-        return {}
-    resolved: dict[str, str] = {}
-    try:
-        from elftools.elf.elffile import ELFFile
-        from elftools.elf.sections import SymbolTableSection
+def _resolve_elf_symbol_addrs(elf_path: Path, symbols: list[str], *,
+                              symbols_elf: Path | None = None) -> dict[str, list[str]]:
+    from elf_symbols import symbol_source, resolve_symbol_names
 
-        with elf_path.open("rb") as stream:
-            elffile = ELFFile(stream)
-            for section in elffile.iter_sections():
-                if not isinstance(section, SymbolTableSection):
-                    continue
-                for sym in section.iter_symbols():
-                    if sym.name in symbols:
-                        val = int(sym["st_value"]) & ~1
-                        if val > 0:
-                            resolved[sym.name] = f"0x{val:08X}"
-    except Exception:
-        pass
-    if len(resolved) < len(symbols):
-        nm_bin = shutil.which("arm-none-eabi-nm") or shutil.which("nm")
-        if nm_bin:
-            try:
-                proc = subprocess.run(
-                    [nm_bin, str(elf_path)],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    check=False,
-                )
-                if proc.returncode == 0:
-                    for line in proc.stdout.splitlines():
-                        parts = line.split()
-                        if len(parts) >= 3 and parts[2] in symbols:
-                            addr = int(parts[0], 16) & ~1
-                            if addr > 0:
-                                resolved.setdefault(parts[2], f"0x{addr:08X}")
-            except Exception:
-                pass
-    return resolved
+    if not symbols:
+        return {}
+    sources = [symbol_source(path) for path in (symbols_elf, elf_path) if path]
+    return {name: ['0x{:08X}'.format(address) for address in addresses]
+            for name, addresses in resolve_symbol_names(sources, symbols).items()}
 
 
 def _elf_symbol_address_table(elf_path: Path) -> dict[str, list[int]]:
-    """Return every defined symbol name and its distinct Thumb-cleared addresses."""
-    if not elf_path.is_file():
-        return {}
-    addresses: dict[str, set[int]] = {}
-    parsed_symbol_table = False
-    try:
-        from elftools.elf.elffile import ELFFile
-        from elftools.elf.sections import SymbolTableSection
+    from elf_symbols import address_table
 
-        with elf_path.open("rb") as stream:
-            elffile = ELFFile(stream)
-            for section in elffile.iter_sections():
-                if not isinstance(section, SymbolTableSection):
-                    continue
-                parsed_symbol_table = True
-                for sym in section.iter_symbols():
-                    name = str(sym.name or "")
-                    if not name or sym["st_shndx"] == "SHN_UNDEF":
-                        continue
-                    symbol_type = str(sym["st_info"]["type"])
-                    if symbol_type in {"STT_FILE", "STT_SECTION"}:
-                        continue
-                    addresses.setdefault(name, set()).add(int(sym["st_value"]) & ~1)
-    except Exception:
-        parsed_symbol_table = False
-
-    if not parsed_symbol_table:
-        nm_bin = shutil.which("arm-none-eabi-nm") or shutil.which("nm")
-        if nm_bin:
-            try:
-                proc = subprocess.run(
-                    [nm_bin, str(elf_path)],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    check=False,
-                )
-                if proc.returncode == 0:
-                    for line in proc.stdout.splitlines():
-                        parts = line.split()
-                        if len(parts) < 3:
-                            continue
-                        try:
-                            address = int(parts[0], 16) & ~1
-                        except ValueError:
-                            continue
-                        addresses.setdefault(parts[2], set()).add(address)
-            except Exception:
-                pass
-    return {
-        name: sorted(values)
-        for name, values in addresses.items()
-        if values
-    }
+    return address_table(elf_path)
 
 
 def _reproducer_symbol_addresses(
@@ -2182,17 +2099,22 @@ def _reproducer_bootloader_symbol_addresses(
     repo_root: Path,
 ) -> dict[str, list[str]]:
     """Resolve bootloader-ELF symbols for standalone glob and exact lookups."""
+    from elf_symbols import symbol_source
+
     if elf_path is None or not elf_path.is_file():
         return {}
     resolved = elf_path.resolve()
-    if getattr(prof, "symbols_elf", None):
-        symbols_source = Path(prof.resolve_path(repo_root, prof.symbols_elf)).resolve()
-        if symbols_source == resolved:
+    if getattr(prof, 'symbols_elf', None):
+        if Path(prof.resolve_path(repo_root, prof.symbols_elf)).resolve() == resolved:
             return {}
-    return {
-        name: [f"0x{address:08X}" for address in addresses]
-        for name, addresses in _elf_symbol_address_table(resolved).items()
-    }
+    source = symbol_source(resolved)
+    if source.get('error'):
+        return {}
+    addresses = {}
+    for symbol in source['symbols']:
+        addresses.setdefault(symbol['name'], set()).add(symbol['address'])
+    return {name: [f"0x{address:08X}" for address in sorted(values)]
+            for name, values in addresses.items()}
 
 
 def _slot_scrub_extent(
@@ -2522,8 +2444,19 @@ def _build_recovery_config_dict(
         if no_hash_bypass
         else list(getattr(fs, "sweep_hash_bypass_symbols", None) or [])
     )
-    bypass_addrs = _resolve_elf_symbol_addrs(target.elf_path, bypass_syms)
-    symbol_addresses = _reproducer_symbol_addresses(prof, repo_root)
+    bypass_addrs = _resolve_elf_symbol_addrs(
+        target.elf_path, bypass_syms,
+        symbols_elf=Path(prof.resolve_path(repo_root, prof.symbols_elf)) if prof.symbols_elf else None)
+    from elf_symbols import runtime_symbol_sources
+
+    symbol_sources = runtime_symbol_sources({
+        role.upper() + '_ELF': prof.resolve_path(repo_root, value)
+        for role, value in (('symbols', prof.symbols_elf),
+                            ('bootloader', str(target.elf_path) if target.elf_path else None),
+                            ('firmware', prof.firmware_elf)) if value
+    })
+    symbol_addresses = (_reproducer_symbol_addresses(prof, repo_root)
+                        if not symbol_sources.get('symbols', {}).get('error') else {})
     bootloader_symbol_addresses = _reproducer_bootloader_symbol_addresses(
         target.elf_path, prof, repo_root
     )
@@ -2734,6 +2667,9 @@ def _build_recovery_config_dict(
             "bootloader_integrity": bool(success_checks.get("bootloader_integrity")),
             "bootloader_region": success_checks.get("bootloader_region"),
         },
+    }
+    recovery_cfg['symbol_source_errors'] = {
+        role: source['error'] for role, source in symbol_sources.items() if source.get('error')
     }
     if symbol_addresses:
         recovery_cfg["symbol_addresses"] = symbol_addresses
@@ -3562,38 +3498,18 @@ def _standalone_symbol_addresses(bus, recovery_config, symbol, allow_numeric=Tru
         except Exception:
             pass
     import fnmatch as _fnmatch
-    for table_key in ('symbol_addresses', 'bootloader_symbol_addresses'):
+    for role, table_key in (('symbols', 'symbol_addresses'), ('bootloader', 'bootloader_symbol_addresses')):
+        error = (recovery_config or {}).get('symbol_source_errors', {}).get(role)
+        if error:
+            raise ValueError('symbol {!r}: {}'.format(text, error))
         table = (recovery_config or {}).get(table_key) or {}
-        if not table:
-            continue
         found = set()
-        if is_glob:
-            for name, values in table.items():
-                if _fnmatch.fnmatch(str(name), text):
-                    if not isinstance(values, (list, tuple)):
-                        values = [values]
-                    for value in values:
-                        try:
-                            found.add(int(str(value), 0) & ~1)
-                        except Exception:
-                            pass
-        else:
-            values = table.get(text)
-            if values is not None:
-                if not isinstance(values, (list, tuple)):
-                    values = [values]
+        for name, values in table.items():
+            if _fnmatch.fnmatchcase(str(name), text):
                 for value in values:
-                    try:
-                        found.add(int(str(value), 0) & ~1)
-                    except Exception:
-                        pass
+                    found.add(int(str(value), 0))
         if found:
             return sorted(found)
-    if not is_glob and bus is not None:
-        try:
-            return [int(bus.GetSymbolAddress(text)) & ~1]
-        except Exception:
-            pass
     return []
 
 
@@ -4144,9 +4060,9 @@ def run_standalone_reproducer():
     for pw in rcfg.get('boot_register_pre_writes') or ():
         bus.WriteDoubleWord(int(str(pw['address']), 0), int(str(pw['value']), 0))
 
-    for _sym, addr_str in (rcfg.get('hash_bypass_addrs') or {}).items():
-        b_addr = int(str(addr_str), 0) & ~1
-        if b_addr > 0:
+    for _sym, addresses in (rcfg.get('hash_bypass_addrs') or {}).items():
+        for addr_str in addresses:
+            b_addr = int(str(addr_str), 0)
             bus.WriteWord(b_addr, 0x2000)
             bus.WriteWord(b_addr + 2, 0x4770)
 

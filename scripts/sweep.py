@@ -132,16 +132,9 @@ def _with_sweep_hash_bypass(
         rv
         for rv in robot_vars
         if not rv.startswith("HASH_BYPASS_SYMBOLS:")
-        and not rv.startswith("HASH_BYPASS_ADDRS:")
     ]
     if not enabled:
         return filtered_vars
-
-    # Pre-resolved addresses are an optimization for faulted runs only.  They
-    # activate the bypass independently of the symbol list in the runtime.
-    filtered_vars.extend(
-        rv for rv in robot_vars if rv.startswith("HASH_BYPASS_ADDRS:")
-    )
 
     symbols: List[str] = []
     seen: set[str] = set()
@@ -1631,7 +1624,6 @@ def _run_partial_staging_worker(
             if not rv.startswith(staging_key + ":")
             and not rv.startswith(staging_var + ":")
             and not rv.startswith("HASH_BYPASS_SYMBOLS:")
-            and not rv.startswith("HASH_BYPASS_ADDRS:")
         ]
         ps_robot_vars.append("{}:{}".format(staging_var, temp_path))
         ps_robot_vars.append("{}:{}".format(staging_key, temp_path))
@@ -1833,7 +1825,6 @@ def run_partial_staging_sweep(
             if not rv.startswith(staging_key + ":")
             and not rv.startswith(staging_var + ":")
             and not rv.startswith("HASH_BYPASS_SYMBOLS:")
-            and not rv.startswith("HASH_BYPASS_ADDRS:")
         ]
         ps_robot_vars.append("{}:{}".format(staging_var, temp_path))
         ps_robot_vars.append("{}:{}".format(staging_key, temp_path))
@@ -2269,6 +2260,9 @@ def run_runtime_sweep(
     allow_state_evaluator: explicit opt-in to the experimental MCUboot
     reconstructed-state evaluator; disabled by default.
     """
+    from renode_runner import prepare_elf_symbol_table
+    robot_vars = prepare_elf_symbol_table(robot_vars, work_dir / 'symbol_inputs', input_root=repo_root)
+
     control_robot_vars = build_control_robot_vars(
         robot_vars,
         profile,
@@ -3434,6 +3428,10 @@ def run_multi_component_sweep(
                 ),
             ],
         )
+
+        from renode_runner import prepare_elf_symbol_table
+        comp_robot_vars = prepare_elf_symbol_table(
+            comp_robot_vars, comp_dir / 'symbol_inputs', input_root=repo_root)
 
         comp_robot_vars, _ = calibrate_flash_timing(
             robot_vars=comp_robot_vars, profile=comp_profile, repo_root=repo_root,

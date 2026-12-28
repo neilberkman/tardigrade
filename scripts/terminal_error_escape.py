@@ -12,7 +12,6 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import re
-import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -179,39 +178,12 @@ class _Symbol:
 
 
 def _elf_symbols(elf_path: Path) -> List[_Symbol]:
-    try:
-        from elftools.elf.elffile import ELFFile  # type: ignore[import-untyped]
-    except ImportError:
-        tool = "arm-none-eabi-nm"
-        output = subprocess.run([tool, "-S", "--defined-only", str(elf_path)], capture_output=True, text=True, check=False)
-        if output.returncode != 0:
-            raise RuntimeError("pyelftools and arm-none-eabi-nm are unavailable")
-        result = []
-        for line in output.stdout.splitlines():
-            parts = line.split()
-            if len(parts) >= 4 and parts[2].upper() in {"T", "W"}:
-                try:
-                    result.append(_Symbol(parts[3], int(parts[0], 16) & ~1, int(parts[1], 16), 1))
-                except ValueError:
-                    continue
-        return result
-    with elf_path.open("rb") as stream:
-        elf = ELFFile(stream)
-        result: List[_Symbol] = []
-        for table_name in (".symtab", ".dynsym"):
-            table = elf.get_section_by_name(table_name)
-            if table is None:
-                continue
-            for symbol in table.iter_symbols():
-                entry = symbol.entry
-                typ = entry["st_info"]["type"]
-                if typ != "STT_FUNC":
-                    continue
-                start = int(entry["st_value"] or 0) & ~1
-                if not start:
-                    continue
-                result.append(_Symbol(symbol.name, start, int(entry["st_size"] or 0), int(entry["st_shndx"] or 0) if isinstance(entry["st_shndx"], int) else 0))
-        return result
+    from elf_symbols import read_elf_symbols
+
+    source = read_elf_symbols(elf_path)
+    return [_Symbol(s['name'], s['address'], s['size'],
+                    s['section'] if isinstance(s['section'], int) else 0)
+            for s in source['symbols'] if s['type'] == 'STT_FUNC' and s['address']]
 
 
 def _symbol_ranges(symbols: Sequence[_Symbol]) -> Dict[str, List[Tuple[int, int]]]:

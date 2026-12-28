@@ -376,14 +376,15 @@ contains upgrade and revert observations for repeat campaigns, and
 
 ## Digests of loaded firmware files
 
-`image_loads` lists distinct observed firmware file loads. Multi-component
-audits use `image_loads_by_component`, keyed by component name. Each entry
-holds `slot`, `path`, `sha256` and `address` when known. The runtime records
-paths and addresses at load time and hashes the files when it gathers load
-provenance for its results, after those loads. The digest describes the file as
-it is when provenance is gathered: a file rewritten between its load and that
-moment is recorded with its later contents. These file digests are separate
-from recovered slot-content hashes.
+`image_loads` lists distinct observed firmware file loads and ELF symbol
+inputs. Multi-component audits use `image_loads_by_component`, keyed by
+component name. Each entry holds `slot`, `path`, `sha256` and `address` when
+known. The runtime records paths and addresses at load time and hashes the
+files when it gathers load provenance for its results, after those loads.
+The digest describes the file as it is when provenance is gathered: a file
+rewritten between its load and that moment is recorded with its later
+contents. These file digests are separate from recovered slot-content
+hashes.
 
 See [Pinning image and ELF contents](writing-profiles.md#pinning-image-and-elf-contents)
 for the supported `input_sha256` keys. The audit checks each pin before
@@ -393,9 +394,12 @@ and exits with status 3 even with `--no-assert-verdict`. The infrastructure
 verdict cause names the key, path, expected digest and loaded digest.
 Changes to timestamps or other metadata do not affect the comparison.
 
-An ELF used only for symbols, an unused phase image or an input replaced by
-a generated staging file may have no matching load record. Plan-only and
-interrupted runs may have no load records at all.
+A symbol input that is not already represented by a firmware load uses
+`slot: symbols_elf`, `bootloader_elf` or `firmware_elf`. Its digest covers
+the bytes parsed on the host, even if the file is changed after symbol data
+is prepared. An unused phase image or an input replaced by a generated
+staging file may have no matching load record. Plan-only and interrupted
+runs may have no load records at all.
 
 `image_loads` appears in single-profile audit JSON, including update-sequence
 and state-search runs and individual shard reports. Multi-component audit JSON

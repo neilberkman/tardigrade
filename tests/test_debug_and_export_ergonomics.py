@@ -30,10 +30,9 @@ RUNTIME = SCRIPTS_DIR / "run_runtime_fault_sweep.py"
 def _write_two_elf_profile(tmp_path: Path) -> tuple[Path, Path, Path]:
     repl = tmp_path / "board.repl"
     repl.write_text("// minimal board\n", encoding="utf-8")
-    loader_elf = tmp_path / "loader.elf"
-    loader_elf.write_bytes(b"\x7fELF" + b"\x01" * 60)
-    app_elf = tmp_path / "app.elf"
-    app_elf.write_bytes(b"\x7fELF" + b"\x02" * 60)
+    from tests.test_resolve_symbol import _write_minimal_elf32
+    loader_elf = _write_minimal_elf32(tmp_path / 'loader.elf', [('loader_entry', 0x10000001, 0x12)])
+    app_elf = _write_minimal_elf32(tmp_path / 'app.elf', [('app_entry', 0x10000101, 0x12)])
     img_exec = tmp_path / "exec.bin"
     img_exec.write_bytes(b"\x00\x00\x02\x20\x01\x01\x00\x10" + b"\x11" * 248)
     img_staging = tmp_path / "staging.bin"
@@ -102,8 +101,8 @@ def test_symbols_elf_autoloaded_by_debug_point_and_report_formats(tmp_path: Path
     assert target.symbols_elf_path == app_elf.resolve()
 
     # Explicit --elf overrides symbols_elf_path too.
-    custom_elf = tmp_path / "custom.elf"
-    custom_elf.write_bytes(b"\x7fELF" + b"\x03" * 60)
+    from tests.test_resolve_symbol import _write_minimal_elf32
+    custom_elf = _write_minimal_elf32(tmp_path / 'custom.elf', [('app_entry', 0x10000201, 0x12)])
     target_override = debug_point.resolve_debug_target(
         report=report_path,
         point="w:1",

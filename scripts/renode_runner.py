@@ -62,6 +62,7 @@ CALIBRATION_INCOMPLETE_PREFIXES = (
 
 LARGE_RUNTIME_PAYLOAD_THRESHOLD = 64 * 1024
 _FILE_TRANSPORT_PAYLOADS = {
+    "ELF_SYMBOLS_B64": "ELF_SYMBOLS_FILE",
     "PHASE2_STATE_SEARCH_B64": "PHASE2_STATE_SEARCH_FILE",
     "RECOVERY_COVERAGE_B64": "RECOVERY_COVERAGE_FILE",
     "SETUP_ARGS_B64": "SETUP_ARGS_FILE",
@@ -228,16 +229,46 @@ def attach_peripheral_compile_vars(
     return merge_robot_vars(robot_vars, additions)
 
 
+def prepare_elf_symbol_table(
+    robot_vars: List[str], run_dir: Path, *, input_root: Optional[Path] = None
+) -> List[str]:
+    """Prepare one immutable symbol input shared by an audit's launches."""
+    from elf_symbols import _variable_key, runtime_symbol_sources
+
+    variables = {}
+    for raw in robot_vars:
+        key, separator, value = raw.partition(':')
+        if separator:
+            variables[_variable_key(key)] = value
+    if variables.get('elfsymbolsfile') or not variables.get('bootloaderelf'):
+        return list(robot_vars)
+    sources = runtime_symbol_sources(variables, base_dir=input_root)
+    decoded = json.dumps(sources, sort_keys=True).encode('utf-8')
+    envelope = {
+        "format": "tardigrade-runtime-payload-v1",
+        "payload_b64": base64.b64encode(decoded).decode('ascii'),
+        "payload_bytes": len(decoded),
+        "sha256": hashlib.sha256(decoded).hexdigest(),
+    }
+    run_dir.mkdir(parents=True, exist_ok=True)
+    payload_path = run_dir / 'elf_symbols_b64.json'
+    payload_path.write_text(json.dumps(envelope, sort_keys=True, separators=(',', ':')), encoding='utf-8')
+    return [raw for raw in robot_vars
+            if _variable_key(raw.split(':', 1)[0]) not in ('elfsymbolsb64', 'elfsymbolsfile')] + [
+                'ELF_SYMBOLS_FILE:' + str(payload_path)]
+
+
 def externalize_large_runtime_payloads(
-    robot_vars: List[str], run_dir: Path
+    robot_vars: List[str], run_dir: Path, *, input_root: Optional[Path] = None
 ) -> List[str]:
     """Move oversized JSON payloads out of argv and into verified files."""
+    robot_vars = prepare_elf_symbol_table(robot_vars, run_dir, input_root=input_root)
     output: List[str] = []
     run_dir.mkdir(parents=True, exist_ok=True)
     for raw in robot_vars:
         key, separator, value = str(raw).partition(":")
         file_key = _FILE_TRANSPORT_PAYLOADS.get(key)
-        if not separator or file_key is None or len(value) <= LARGE_RUNTIME_PAYLOAD_THRESHOLD:
+        if not separator or file_key is None or (key != "ELF_SYMBOLS_B64" and len(value) <= LARGE_RUNTIME_PAYLOAD_THRESHOLD):
             output.append(raw)
             continue
         try:
@@ -499,7 +530,7 @@ def calibrate_flash_timing(*, robot_vars, profile, repo_root, renode_test, robot
     probe_wall = flash_timing_budget({}, 0.0, variables)["phase_wall_s"]
     probe_vars = merge_robot_vars(robot_vars, [
         f"FLASH_TIMING_PHASE_WALL_S:{probe_wall}", f"PHASE2_WALL_TIMEOUT_S:{probe_wall}",
-        "FLASH_TIMING_PROBE:true", "HASH_BYPASS_SYMBOLS:", "HASH_BYPASS_ADDRS:",
+        "FLASH_TIMING_PROBE:true", "HASH_BYPASS_SYMBOLS:",
     ])
     data = run_single_point(
         repo_root=repo_root, renode_test=renode_test, robot_suite=robot_suite,
@@ -1646,7 +1677,7 @@ def run_single_point(
     robot_vars = attach_peripheral_compile_vars(
         robot_vars, profile, repo_root, work_dir, env=env
     )
-    robot_vars = externalize_large_runtime_payloads(robot_vars, point_dir)
+    robot_vars = externalize_large_runtime_payloads(robot_vars, point_dir, input_root=repo_root)
 
     cmd = [
         renode_test,
@@ -2258,7 +2289,7 @@ def run_batch(
     robot_vars = attach_peripheral_compile_vars(
         robot_vars, profile, repo_root, work_dir, env=env
     )
-    robot_vars = externalize_large_runtime_payloads(robot_vars, batch_dir)
+    robot_vars = externalize_large_runtime_payloads(robot_vars, batch_dir, input_root=repo_root)
     cmd = [
         renode_test,
         "--renode-config", str(renode_config),

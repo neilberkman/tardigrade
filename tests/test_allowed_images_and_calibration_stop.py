@@ -55,9 +55,7 @@ def test_runtime_symbol_lookup_prefers_symbols_elf() -> None:
         RUNTIME_PATH.read_text(encoding="utf-8"), filename=str(RUNTIME_PATH)
     )
     wanted = {
-        "_load_elf_nm_sources",
-        "_load_elf_nm_lines",
-        "_is_glob_pattern",
+        "_load_elf_symbol_sources",
         "_resolve_elf_symbol_addresses",
     }
     nodes = [
@@ -65,7 +63,12 @@ def test_runtime_symbol_lookup_prefers_symbols_elf() -> None:
         for node in tree.body
         if isinstance(node, ast.FunctionDef) and node.name in wanted
     ]
+    from elf_symbols import runtime_symbol_sources
+    sources = runtime_symbol_sources(dict(
+        SYMBOLS_ELF=str(ROOT / "examples/recovery_coverage_parity/firmware.elf"),
+        BOOTLOADER_ELF=str(ROOT / "examples/vulnerable_ota/firmware.elf")))
     namespace = {
+        "_elf_symbol_sources": sources,
         "_symbols_elf_path": str(
             ROOT / "examples/recovery_coverage_parity/firmware.elf"
         ),

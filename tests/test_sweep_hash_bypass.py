@@ -22,12 +22,15 @@ from sweep import run_partial_staging_sweep, run_runtime_sweep  # noqa: E402
 
 class SweepHashBypassProfileTest(unittest.TestCase):
     def _write_profile(self, tempdir: Path, field_line: str) -> Path:
+        from tests.test_resolve_symbol import _write_minimal_elf32
+        symbols = _write_minimal_elf32(tempdir / 'symbols.elf', [('bootutil_img_validate', 0x10000101, 0x12)])
         path = tempdir / "profile.yaml"
         path.write_text(
             textwrap.dedent(
                 f"""
                 schema_version: 1
                 name: sweep_hash_bypass_profile
+                symbols_elf: {symbols}
                 platform: platforms/cortex_m4_flash_fast.repl
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
@@ -108,7 +111,6 @@ class SweepHashBypassRuntimeScopeTest(unittest.TestCase):
                         robot_vars=[
                             "BASE:1",
                             "HASH_BYPASS_SYMBOLS:bootutil_img_validate",
-                            "HASH_BYPASS_ADDRS:bootutil_img_validate=0x1000",
                         ],
                         work_dir=work_dir,
                         renode_remote_server_dir="",
@@ -127,10 +129,6 @@ class SweepHashBypassRuntimeScopeTest(unittest.TestCase):
             ],
             ["HASH_BYPASS_SYMBOLS:bootutil_img_validate,bootutil_sha256"],
         )
-        self.assertIn(
-            "HASH_BYPASS_ADDRS:bootutil_img_validate=0x1000",
-            batch_robot_vars,
-        )
 
         control_robot_vars = mock_single.call_args.kwargs["robot_vars"]
         self.assertIn("BASE:1", control_robot_vars)
@@ -139,9 +137,6 @@ class SweepHashBypassRuntimeScopeTest(unittest.TestCase):
                 rv.startswith("HASH_BYPASS_SYMBOLS:")
                 for rv in control_robot_vars
             )
-        )
-        self.assertFalse(
-            any(rv.startswith("HASH_BYPASS_ADDRS:") for rv in control_robot_vars)
         )
 
     def test_no_hash_bypass_disables_fault_batch_and_control_injection(self) -> None:
@@ -167,7 +162,6 @@ class SweepHashBypassRuntimeScopeTest(unittest.TestCase):
                         robot_vars=[
                             "BASE:1",
                             "HASH_BYPASS_SYMBOLS:bootutil_img_validate",
-                            "HASH_BYPASS_ADDRS:bootutil_img_validate=0x1000",
                         ],
                         work_dir=work_dir,
                         renode_remote_server_dir="",
@@ -180,7 +174,7 @@ class SweepHashBypassRuntimeScopeTest(unittest.TestCase):
         control_robot_vars = mock_single.call_args.kwargs["robot_vars"]
         self.assertEqual(control_robot_vars, ["BASE:1"])
 
-    def test_partial_staging_strips_symbol_and_address_bypasses(self) -> None:
+    def test_partial_staging_disables_hash_bypass(self) -> None:
         profile = SimpleNamespace(
             name="partial_scope",
             profile_path=ROOT / "profiles" / "naive_partial_staging.yaml",
@@ -210,7 +204,6 @@ class SweepHashBypassRuntimeScopeTest(unittest.TestCase):
                     robot_vars=[
                         "BASE:1",
                         "HASH_BYPASS_SYMBOLS:verify",
-                        "HASH_BYPASS_ADDRS:verify=0x1000",
                     ],
                     work_dir=Path(td),
                     renode_remote_server_dir="",
@@ -221,9 +214,6 @@ class SweepHashBypassRuntimeScopeTest(unittest.TestCase):
             forwarded = call.kwargs["robot_vars"]
             self.assertFalse(
                 any(rv.startswith("HASH_BYPASS_SYMBOLS:") for rv in forwarded)
-            )
-            self.assertFalse(
-                any(rv.startswith("HASH_BYPASS_ADDRS:") for rv in forwarded)
             )
 
 

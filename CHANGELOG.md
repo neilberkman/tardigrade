@@ -842,6 +842,23 @@ or a `Changelog: none` line in the PR description or commit message).
   `INFRASTRUCTURE FAILURE` line naming the step and exit status
   ([Scenarios](docs/writing-profiles.md#scenarios)).
 
+- Declared `symbols_elf` inputs are checked at profile load even without a
+  configured name. A bootloader ELF without symbols is accepted when no
+  symbol lookup is requested; diagnostic context omits its function names.
+  Hash bypass refuses any missing configured name, searches the symbols ELF
+  before the bootloader ELF, and patches every matching address in audits,
+  debugger runs and exported reproducers (`docs/writing-profiles.md`).
+
+- Symbol lookups refuse unreadable ELFs and ELFs without a symbol table,
+  naming the file and requested symbol. Configured names are checked at profile
+  load; names chosen by setup scripts are checked at lookup. Lookups use the
+  supplied ELF tables instead of symbols registered only with Renode. Data
+  symbol addresses retain odd byte offsets. Symbol-only ELF inputs have digest
+  records in `image_loads`. Relative ELF overrides and Robot variable name
+  normalization select the same inputs for symbol data, sessions and cache keys
+  (`docs/writing-profiles.md`,
+  `docs/report-formats.md`).
+
 - `audit`, `audit --check-only` and `check` report profile, asset and audit
   option refusals as `PROFILE ERROR` (exit 2), including strict containment
   failures. Runner and host failures and refusals based on saved calibration
@@ -1678,6 +1695,15 @@ or a `Changelog: none` line in the PR description or commit message).
   pairs, and lists which fault types run against real upstream firmware.
 
 ### Fixed
+
+- Firmware and symbol-input load records use the same path form, retaining
+  an absolute path when files are on a different drive (`docs/report-formats.md`).
+
+- Runtime symbol lookup, confirm-cycle lookup and exported reproducers use ELF
+  symbol data prepared on the host with `pyelftools`. The runner image resolves
+  setup-script and stimulus symbols without `nm` or an Arm toolchain. Host
+  symbol lookups share the same reader. Each audit prepares its symbol input
+  once and shares the file across launches (`docs/writing-profiles.md`).
 
 - On macOS, audits sample memory by looking up the children of each process
   in the audit. This avoids querying every process on a busy host for each

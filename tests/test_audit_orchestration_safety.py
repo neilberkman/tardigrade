@@ -1267,6 +1267,34 @@ def test_calibration_key_follows_robot_file_overrides(tmp_path, cache_profile, v
     _check_file_digest(cache_profile, tmp_path, leaf, robot_vars=[f"{variable}:{override}"])
 
 
+def test_calibration_key_hashes_relative_symbol_override(tmp_path, cache_profile):
+    from tests.test_resolve_symbol import _write_minimal_elf32
+
+    selected = _write_minimal_elf32(tmp_path / 'analysis_override.elf', [('hook', 0x10000101, 0x12)])
+    variables = ['Bootloader Elf:analysis_override.elf']
+    before = _compute_calibration_cache_key(cache_profile, tmp_path, robot_vars=variables)
+    _write_minimal_elf32(selected, [('hook', 0x10000201, 0x12)])
+    assert _compute_calibration_cache_key(cache_profile, tmp_path, robot_vars=variables) != before
+
+
+def test_calibration_key_tracks_prepared_symbols_without_transport_paths(tmp_path, cache_profile):
+    from renode_runner import externalize_large_runtime_payloads
+    from tests.test_resolve_symbol import _write_minimal_elf32
+
+    selected = _write_minimal_elf32(tmp_path / 'analysis.elf', [('hook', 0x10000101, 0x12)])
+    variables = ['BOOTLOADER_ELF:' + str(selected)]
+    first = externalize_large_runtime_payloads(variables, tmp_path / 'first')
+    second = externalize_large_runtime_payloads(variables, tmp_path / 'second')
+    key = _compute_calibration_cache_key(cache_profile, tmp_path, robot_vars=first)
+    assert _compute_calibration_cache_key(cache_profile, tmp_path, robot_vars=second) == key
+    _write_minimal_elf32(selected, [('hook', 0x10000201, 0x12)])
+    changed = externalize_large_runtime_payloads(variables, tmp_path / 'changed')
+    # Isolate the prepared input from the declared ELF input, which also hashes.
+    first = [v for v in first if v.startswith('ELF_SYMBOLS_FILE:')]
+    changed = [v for v in changed if v.startswith('ELF_SYMBOLS_FILE:')]
+    assert _compute_calibration_cache_key(cache_profile, tmp_path, robot_vars=changed) != _compute_calibration_cache_key(cache_profile, tmp_path, robot_vars=first)
+
+
 def _update_profile(cache_profile, tmp_path, *, clean_cycles=2, phase=0, **fields):
     profile_path = Path(cache_profile.profile_path)
     raw = yaml.safe_load(profile_path.read_text())

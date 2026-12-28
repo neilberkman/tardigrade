@@ -299,6 +299,35 @@ def test_build_reconfigure_payload_resets_defaults_and_resolves_slot_images(
     assert mvars["watchdog_frequency"] == ""
 
 
+@pytest.mark.parametrize('role, variable', [
+    ('bootloader', 'Bootloader Elf'), ('symbols', 'Symbols Elf'), ('firmware', 'Firmware Elf')])
+def test_session_symbol_inputs_use_the_selected_relative_elf(tmp_path, role, variable):
+    from elf_symbols import read_elf_symbols
+    from tests.test_resolve_symbol import _write_minimal_elf32
+    from tests.test_large_runtime_payload_transport import _runtime_payload_loader
+
+    consumer = tmp_path / 'consumer'
+    consumer.mkdir()
+    selected = _write_minimal_elf32(consumer / 'selected.elf', [('hook', 0x10000101, 0x12)])
+    profile = profile_loader.load_profile(
+        REPO_ROOT / 'examples/mram_ecc_record_recovery/profile_handled.yaml', repo_root=REPO_ROOT)
+    variables = profile.robot_vars(REPO_ROOT, materialize=False) + [variable + ':selected.elf']
+    request, _ = audit_session._build_reconfigure_payload(
+        profile=profile, robot_vars=variables, repo_root=consumer,
+        robot_suite=REPO_ROOT / 'tests/ota_fault_point.robot', session_dir=tmp_path / 'session',
+        result_file=tmp_path / 'result.json', work_dir=tmp_path,
+        env={renode_runner.PERIPHERAL_CACHE_DISABLE_ENV: '1'})
+    monitor_vars = request['monitor_vars']
+    assert monitor_vars[role + '_elf'] == str(selected)
+    if role == 'bootloader':
+        assert request['bootloader_elf'] == str(selected)
+    namespace = _runtime_payload_loader()
+    namespace['get_optional_var'] = lambda key, default='': monitor_vars.get(key, default)
+    sources = namespace['_load_runtime_json_payload'](
+        'elf_symbols_b64', 'elf_symbols_file', 'ELF symbols')
+    assert sources[role] == read_elf_symbols(selected)
+
+
 def test_persistent_audit_session_reconfigure_tracks_platform_reloads(
     tmp_path: Path,
 ) -> None:

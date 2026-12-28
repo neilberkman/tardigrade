@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import ast
+import base64
+import hashlib
+import subprocess
 import json
 from pathlib import Path
 import struct
@@ -109,20 +112,36 @@ def _write_minimal_elf32(
 
 
 def _load_runtime_symbol_helpers(
-    symbols_elf: Path,
+    symbols_elf: Path | None,
     bootloader_elf: Path | None = None,
+    firmware_elf: Path | None = None,
 ) -> dict:
     source = (ROOT / "scripts/run_runtime_fault_sweep.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
+    function_names = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+    source_loader = ('_load_elf_symbol_sources' if '_load_elf_symbol_sources' in function_names
+                     else '_load_elf_nm_sources')
     wanted = {
-        "_load_elf_nm_sources",
-        "_is_glob_pattern",
+        source_loader,
+        "_load_runtime_json_payload",
+        "_elf_symbol_context",
+        "_resolve_confirm_function_address",
+        "_install_stimulus_symbol_hook",
+        "image_load_provenance",
+        "_provable_terminal_self_branch",
+        "_read_halfword_safe",
         "_resolve_elf_symbol_addresses",
         "resolve_symbols",
         "resolve_symbol",
         "_publish_setup_hook_context",
         "_include_phase_setup",
     }
+    if '_input_report_path' in function_names:
+        wanted.add('_input_report_path')
+    if '_is_glob_pattern' in function_names:
+        wanted.add('_is_glob_pattern')
+    if '_load_elf_nm_lines' in function_names:
+        wanted.add('_load_elf_nm_lines')
     nodes = [
         node
         for node in tree.body
@@ -131,6 +150,9 @@ def _load_runtime_symbol_helpers(
     assert {node.name for node in nodes} == wanted
 
     class _NoBus:
+        def ReadWord(self, address):
+            return 0xE7FE
+
         def GetSymbolAddress(self, name):
             raise KeyError(name)
 
@@ -140,9 +162,28 @@ def _load_runtime_symbol_helpers(
         def Parse(self, _cmd):
             return ""
 
+    from elf_symbols import encode_runtime_symbol_sources
+    encoded = encode_runtime_symbol_sources(str(bootloader_elf or ''), str(symbols_elf or ''),
+                                             str(firmware_elf or ''))
+    table_file = (symbols_elf or bootloader_elf).parent / 'elf_symbols.json'
+    decoded = base64.b64decode(encoded)
+    table_file.write_text(json.dumps(dict(format='tardigrade-runtime-payload-v1',
+        payload_b64=encoded, payload_bytes=len(decoded), sha256=hashlib.sha256(decoded).hexdigest())))
+    monitor_vars = {'elf_symbols_file': str(table_file)}
     namespace = {
+        "_monitor_vars": monitor_vars,
+        "_table_file": table_file,
+        "json": json, "base64": base64, "hashlib": hashlib,
+        "as_int": int, "fmt_u32": lambda value: '0x{:08X}'.format(value),
+        "get_optional_var": lambda key, default='': monitor_vars.get(key, default),
+        "_elf_symbol_sources": None,
+        "_elf_symbol_ranges": None,
+        "_nm_symbol_ranges": None,
+        "_TERMINAL_HALT_SYMBOLS": (),
+        "_firmware_elf": str(firmware_elf or ''),
+        "_confirm_cycle_function": 'handler_alpha',
         "string_types": (str,),
-        "_symbols_elf_path": str(symbols_elf),
+        "_symbols_elf_path": str(symbols_elf or ""),
         "_bootloader_elf_path": str(bootloader_elf or ""),
         "_nm_source_lines": None,
         "_nm_lines": None,
@@ -159,6 +200,11 @@ def _load_runtime_symbol_helpers(
         namespace,
         namespace,
     )
+    initializers = [node for node in tree.body if isinstance(node, ast.Expr)
+                    and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name)
+                    and node.value.func.id == '_load_elf_symbol_sources']
+    exec(compile(ast.Module(body=initializers, type_ignores=[]), str(ROOT / 'scripts/run_runtime_fault_sweep.py'), 'exec'), namespace)
     return namespace
 
 
@@ -189,6 +235,209 @@ def test_setup_script_resolves_symbol_from_symbols_elf(tmp_path: Path):
     assert ns["_include_phase_setup"](str(setup_script), "update") is False or True
     assert captured["verify_state"] == 0x20000400
     assert captured["handlers"] == [0x10000100, 0x10000140]
+
+
+def test_host_table_resolves_without_starting_a_program(tmp_path, monkeypatch):
+    symbols = _write_minimal_elf32(tmp_path / 'symbols.elf', _test_symbols() + [
+        ('odd_data', 0x20000401, 0x11), ('weak_handler', 0x10000501, 0x22)])
+    def forbidden(*args, **kwargs):
+        raise AssertionError('symbol lookup started an external program')
+
+    monkeypatch.setattr(subprocess, 'Popen', forbidden)
+    ns = _load_runtime_symbol_helpers(symbols)
+    assert ns['resolve_symbol']('handler_alpha') == 0x10000100
+    assert ns['resolve_symbols']('handler_*') == [0x10000100, 0x10000140]
+    assert ns['resolve_symbol']('odd_data') == 0x20000401
+    assert ns['_elf_symbol_context'](0x10000502)['name'] == 'weak_handler'
+    with pytest.raises(ValueError, match='no_such_symbol'):
+        ns['resolve_symbol']('no_such_symbol')
+    with pytest.raises(ValueError, match='ambiguous'):
+        ns['resolve_symbol']('dup_symbol')
+
+
+def test_symbol_table_survives_machine_variable_reset(tmp_path, monkeypatch):
+    symbols = _write_minimal_elf32(tmp_path / 'symbols.elf', _test_symbols())
+    ns = _load_runtime_symbol_helpers(symbols)
+    ns['_monitor_vars'].clear()
+    ns['_table_file'].unlink()
+    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **k: pytest.fail('external symbol reader'))
+    assert ns['resolve_symbol']('handler_alpha') == 0x10000100
+
+
+def test_host_table_preserves_source_preference_and_firmware_confirm(tmp_path, monkeypatch):
+    symbols = _write_minimal_elf32(tmp_path / 'symbols.elf', [('handler_alpha', 0x10000101, 0x12)])
+    boot = _write_minimal_elf32(tmp_path / 'boot.elf', [
+        ('handler_alpha', 0x10000201, 0x12), ('boot_only', 0x10000301, 0x12)])
+    firmware = _write_minimal_elf32(tmp_path / 'firmware.elf', [('handler_alpha', 0x10000401, 0x12)])
+    ns = _load_runtime_symbol_helpers(symbols, boot, firmware)
+    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **k: pytest.fail('external symbol reader'))
+    assert ns['resolve_symbol']('handler_alpha') == 0x10000100
+    assert ns['resolve_symbols']('*') == [0x10000100]
+    assert ns['resolve_symbol']('boot_only') == 0x10000300
+    assert ns['_resolve_confirm_function_address']() == 0x10000400
+
+
+@pytest.mark.parametrize('source_kind', ['unreadable', 'stripped'])
+def test_host_table_refuses_unusable_source_at_dynamic_lookup(tmp_path, source_kind):
+    symbols = tmp_path / 'symbols.elf'
+    if source_kind == 'stripped':
+        _write_minimal_elf32(symbols, [])
+        data = bytearray(symbols.read_bytes())
+        section_headers = struct.unpack_from('<I', data, 32)[0]
+        struct.pack_into('<I', data, section_headers + 3 * 40 + 4, 1)
+        symbols.write_bytes(data)
+    ns = _load_runtime_symbol_helpers(symbols)
+    with pytest.raises(ValueError) as error:
+        ns['resolve_symbol']('requested_function')
+    assert str(symbols) in str(error.value)
+    assert 'requested_function' in str(error.value)
+    if source_kind == 'stripped':
+        assert 'no symbol table' in str(error.value)
+
+
+def _strip_symbol_table(elf):
+    data = bytearray(elf.read_bytes())
+    section_headers = struct.unpack_from('<I', data, 32)[0]
+    struct.pack_into('<I', data, section_headers + 3 * 40 + 4, 1)
+    elf.write_bytes(data)
+    return elf
+
+
+@pytest.mark.parametrize('ipsr', [0, 3])
+def test_symbol_free_bootloader_keeps_terminal_diagnostics_optional(tmp_path, ipsr):
+    boot = _strip_symbol_table(_write_minimal_elf32(tmp_path / 'boot.elf', []))
+    ns = _load_runtime_symbol_helpers(None, boot)
+    result = ns['_provable_terminal_self_branch'](SimpleNamespace(XProgramStatusRegister=ipsr), 0x10000100)
+    if ipsr == 0:
+        assert result is None
+    else:
+        assert result['rule'] == 'fault_handler_self_branch'
+        assert result['symbol'] is None
+    tree = ast.parse((ROOT / 'scripts/run_runtime_fault_sweep.py').read_text())
+    hook = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+                and n.name == '_trigger_fault_early_stop')
+    ns.update(fault_early_stop_state={'detected': False}, lockup_state={'detected': False},
+              effective_criteria={}, _read_cpu_ipsr=lambda cpu: 3,
+              _current_instructions_now=lambda: 1)
+    exec(compile(ast.Module(body=[hook], type_ignores=[]), 'runtime', 'exec'), ns)
+    ns['_trigger_fault_early_stop'](SimpleNamespace(), 0x10000100, 'self_branch')
+    assert ns['fault_early_stop_state']['detected'] is True
+    assert ns['fault_early_stop_state']['symbol'] is None
+
+
+@pytest.mark.parametrize('lookup', ['resolve_symbol', 'resolve_symbols', '_resolve_confirm_function_address', '_install_stimulus_symbol_hook'])
+def test_symbol_free_bootloader_refuses_requested_lookup(tmp_path, lookup):
+    boot = _strip_symbol_table(_write_minimal_elf32(tmp_path / 'boot.elf', []))
+    ns = _load_runtime_symbol_helpers(None, boot)
+    with pytest.raises(ValueError, match='no symbol table') as error:
+        ns[lookup](*([] if lookup.startswith('_resolve_confirm') else
+                      ['handler_alpha', lambda *args: None] if lookup == '_install_stimulus_symbol_hook' else ['handler_alpha']))
+    assert str(boot) in str(error.value)
+    assert 'handler_alpha' in str(error.value)
+
+
+def test_runtime_hash_bypass_uses_every_address_from_the_preferred_source(tmp_path):
+    symbols = _write_minimal_elf32(tmp_path / 'symbols.elf', [('dup_symbol', 0x10000401, 0x12), ('dup_symbol', 0x10000501, 0x12)])
+    boot = _write_minimal_elf32(tmp_path / 'boot.elf', _test_symbols())
+    ns = _load_runtime_symbol_helpers(symbols, boot)
+    ns['monitor'].GetVariable = lambda key: 'dup_symbol' if key == 'hash_bypass_symbols' else ''
+    ns['backend'] = {'kind': 'fast'}
+    tree = ast.parse((ROOT / 'scripts/run_runtime_fault_sweep.py').read_text())
+    def assignment(node, name):
+        return isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets)
+    first = next(i for i, n in enumerate(tree.body) if assignment(n, '_hash_bypass_symbols_raw'))
+    last = next(i for i, n in enumerate(tree.body) if assignment(n, '_hash_bypass_original_words'))
+    exec(compile(ast.Module(body=tree.body[first:last], type_ignores=[]), 'runtime', 'exec'), ns)
+    assert ns['_hash_bypass_patches'] == [(0x10000400, 'dup_symbol'), (0x10000500, 'dup_symbol')]
+
+
+def test_export_hash_bypass_keeps_all_addresses_and_source_preference(tmp_path):
+    from export_repro import _resolve_elf_symbol_addrs
+    symbols = _write_minimal_elf32(tmp_path / 'symbols.elf', [('dup_symbol', 0x10000401, 0x12), ('dup_symbol', 0x10000501, 0x12)])
+    boot = _write_minimal_elf32(tmp_path / 'boot.elf', _test_symbols())
+    assert _resolve_elf_symbol_addrs(boot, ['dup_symbol']) == {'dup_symbol': ['0x10000200', '0x10000300']}
+    assert _resolve_elf_symbol_addrs(boot, ['dup_symbol'], symbols_elf=symbols) == {'dup_symbol': ['0x10000400', '0x10000500']}
+    from export_repro import _render_reproduce_recovery_py
+    tree = ast.parse(_render_reproduce_recovery_py())
+    loop = next(node for node in ast.walk(tree) if isinstance(node, ast.For)
+                and any(isinstance(child, ast.Constant) and child.value == 'hash_bypass_addrs'
+                        for child in ast.walk(node.iter)))
+    writes = []
+    scope = dict(rcfg={'hash_bypass_addrs': _resolve_elf_symbol_addrs(boot, ['dup_symbol'])},
+                 bus=SimpleNamespace(WriteWord=lambda address, value: writes.append((address, value))))
+    exec(compile(ast.Module(body=[loop], type_ignores=[]), 'reproducer', 'exec'), scope)
+    assert writes == [(0x10000200, 0x2000), (0x10000202, 0x4770),
+                      (0x10000300, 0x2000), (0x10000302, 0x4770)]
+
+
+
+def test_terminal_diagnostic_refuses_unreadable_symbol_source(tmp_path):
+    symbols = tmp_path / 'unreadable.elf'
+    ns = _load_runtime_symbol_helpers(symbols)
+    with pytest.raises(ValueError) as error:
+        ns['_provable_terminal_self_branch'](SimpleNamespace(XProgramStatusRegister=3), 0x10000100)
+    assert str(symbols) in str(error.value)
+    assert 'symbol context' in str(error.value)
+
+
+def test_symbol_only_input_records_the_digest_of_the_parsed_bytes(tmp_path):
+    symbols = _write_minimal_elf32(tmp_path / 'symbols.elf', _test_symbols())
+    ns = _load_runtime_symbol_helpers(symbols)
+    ns.update(observed_image_loads=set(), repo_root=str(tmp_path), os=__import__('os'))
+    digest = hashlib.sha256(symbols.read_bytes()).hexdigest()
+    assert ns['resolve_symbol']('handler_alpha') == 0x10000100
+    symbols.write_bytes(b'changed after the table was prepared')
+    assert ns['image_load_provenance']() == [dict(slot='symbols_elf', path='symbols.elf', sha256=digest)]
+
+
+def test_symbol_and_image_provenance_use_the_same_cross_drive_path_form(tmp_path):
+    import ntpath
+    symbols = _write_minimal_elf32(tmp_path / 'symbols.elf', _test_symbols())
+    boot = _write_minimal_elf32(tmp_path / 'boot.elf', _test_symbols())
+    ns = _load_runtime_symbol_helpers(symbols)
+    ns.update(observed_image_loads={('bootloader', str(boot), None)},
+              repo_root='Z:\\checkout', os=SimpleNamespace(path=ntpath))
+    entries = ns['image_load_provenance']()
+    assert {entry['path'] for entry in entries} == {str(boot), str(symbols)}
+
+
+def test_host_callers_resolve_symbols_with_no_nm_on_path(tmp_path, monkeypatch):
+    from export_repro import _resolve_elf_symbol_addrs, _elf_symbol_address_table
+    from profile_loader import _resolve_elf_symbol_address
+    from terminal_error_escape import _elf_symbols
+    from trigger_discovery import _read_elf_symbol_names, _resolve_mcuboot_flash_map
+
+    elf = _write_minimal_elf32(tmp_path / 'symbols.elf', _test_symbols())
+    monkeypatch.setenv('PATH', str(tmp_path))
+    assert _resolve_elf_symbol_addrs(elf, ['handler_alpha']) == {'handler_alpha': ['0x10000100']}
+    assert _resolve_elf_symbol_addrs(elf, ['handler_*']) == {'handler_*': ['0x10000100', '0x10000140']}
+    assert _elf_symbol_address_table(elf)['handler_alpha'] == [0x10000100]
+    assert _resolve_elf_symbol_address(elf, 'handler_alpha', ctx='check') == 0x10000100
+    assert any(s.name == 'handler_alpha' and s.start == 0x10000100 for s in _elf_symbols(elf))
+    names, error = _read_elf_symbol_names(str(elf))
+    assert error is None and 'handler_alpha' in names
+    entries, error = _resolve_mcuboot_flash_map(str(ROOT / 'results/oss_validation/assets/oss_mcuboot_head_move_nrf52.elf'))
+    assert error is None and len(entries) == 4
+
+
+@pytest.mark.parametrize('caller', ['export_selected', 'export_table', 'terminal'])
+def test_host_callers_refuse_missing_symbol_table_without_nm(tmp_path, monkeypatch, caller):
+    from export_repro import _resolve_elf_symbol_addrs, _elf_symbol_address_table
+    from terminal_error_escape import _elf_symbols
+
+    elf = _write_minimal_elf32(tmp_path / 'stripped.elf', [])
+    data = bytearray(elf.read_bytes())
+    section_headers = struct.unpack_from('<I', data, 32)[0]
+    struct.pack_into('<I', data, section_headers + 3 * 40 + 4, 1)
+    elf.write_bytes(data)
+    monkeypatch.setenv('PATH', str(tmp_path))
+    calls = dict(export_selected=lambda: _resolve_elf_symbol_addrs(elf, ['requested']),
+                 export_table=lambda: _elf_symbol_address_table(elf),
+                 terminal=lambda: _elf_symbols(elf))
+    with pytest.raises(ValueError) as error:
+        calls[caller]()
+    assert str(elf) in str(error.value)
+    assert 'no symbol table' in str(error.value)
 
 
 def test_missing_and_ambiguous_symbols_raise_clear_errors(tmp_path: Path):
