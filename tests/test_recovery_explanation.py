@@ -184,6 +184,26 @@ def test_cached_state_comparison_covers_regions_ecc_and_backend_values():
     }
 
 
+@pytest.mark.parametrize("damaged", ["failure", "sibling", "only"])
+def test_corrupt_saved_evidence_is_reported_separately_from_missing_evidence(tmp_path, damaged):
+    from debug_point import _encode_persistent_state_for_debug
+    from recovery_state import PersistentState
+
+    saved = _encode_persistent_state_for_debug(PersistentState.from_bytes(b"abcd"))
+    failed = row(1, "no_boot", _pre_recovery_state=saved)
+    passed = row(2, _pre_recovery_state=saved)
+    victim = passed if damaged == "sibling" else failed
+    victim["_pre_recovery_state"] = dict(saved, zlib_b64="AAAA")
+    missing = row(3, "no_boot")
+    audit([failed] if damaged == "only" else [failed, passed], tmp_path)
+    explanation = failed["failure_explanation"]
+    assert explanation["state_comparison"]["status"] == "corrupt_pre_recovery_state"
+    assert "corrupt" in explanation["message"]
+    assert explanation["recovery"]["outcome"] == "no_boot"
+    audit([missing, row(4)], tmp_path)
+    assert missing["failure_explanation"]["state_comparison"]["status"] == "snapshots_unavailable"
+
+
 def test_comparison_is_bound_to_the_final_passing_state(tmp_path):
     def state(index, outcome, identity, **fields):
         return row(index, outcome, fault_type="rs", recovery_state_search={

@@ -3,13 +3,11 @@
 
 """Explain recovery observations after classification, using recorded evidence."""
 
-import base64
 from bisect import bisect_left
 from collections import OrderedDict, defaultdict
 import importlib.util
 import os
 from pathlib import Path
-import zlib
 
 from boot_outcomes import FAULT_EXCEPTION_NAMES, PREVIOUS_IMAGE_EXPLANATION
 from fault_classification import (
@@ -27,7 +25,10 @@ from recovery_search import (
     compare_persistent_states,
     passing_siblings,
 )
-from recovery_state import PersistentState, merge_operation_traces
+from recovery_state import (
+    RecoveryStateError, decode_pre_recovery_state as _decode_pre_recovery_state,
+    merge_operation_traces,
+)
 from report_points import point_cuts, point_findings, point_status
 from recovery_trace_comparison import comparison_message
 from source_locations import SourceLocations
@@ -86,32 +87,6 @@ def _cut_paths(row):
             for i, t in path
         ):
             yield tuple((i, t) for i, t in path)
-
-
-def _decode_pre_recovery_state(encoded):
-    if not isinstance(encoded, dict) or not encoded.get("zlib_b64"):
-        return None
-    try:
-        raw = zlib.decompress(base64.b64decode(encoded["zlib_b64"]))
-        base = int(str(encoded.get("base_address", "0")), 0)
-        marks = []
-        for item in encoded.get("uncorrectable_words") or ():
-            addr = int(str(item), 0)
-            if addr >= base:
-                marks.append(("nvm", addr - base))
-        persistent_values = {}
-        for name, val_b64 in (encoded.get("persistent_values") or {}).items():
-            if isinstance(val_b64, str) and val_b64:
-                persistent_values[str(name)] = bytearray(base64.b64decode(val_b64))
-        return PersistentState.from_bytes(
-            bytearray(raw),
-            name="nvm",
-            base_address=base,
-            uncorrectable_words=tuple(marks),
-            persistent_values=persistent_values,
-        )
-    except Exception:
-        return None
 
 
 def _snapshot_bytes(snapshot):
@@ -1082,6 +1057,8 @@ def _message(endpoint, comparison, cuts=(), reference_passed=True):
             f"leaves persistent value {first['name']} holding "
             f"{first['failing_hex']} {versus}{ecc_suffix}"
         )
+    elif comparison["status"] == "corrupt_pre_recovery_state":
+        state_clause = "cannot be compared because the saved pre-recovery evidence is corrupt"
     elif comparison["status"] == "no_passing_sibling":
         state_clause = f"leaves persistent state with no passing sibling observed{ecc_suffix}"
     elif comparison["status"] in ("compared_persistent_state", "compared_identity_slot", "identical_snapshot_bytes"):
@@ -1188,12 +1165,18 @@ def _state_fingerprint(row, encoded_states):
     if identity:
         return "search", identity
     encoded = encoded_states.get(id(row))
-    if isinstance(encoded, dict) and encoded.get("zlib_b64"):
+    if isinstance(encoded, dict) and isinstance(encoded.get("zlib_b64"), str):
+        marks = encoded.get("uncorrectable_words", [])
+        values = encoded.get("persistent_values", {})
+        if not isinstance(marks, list) or not isinstance(values, dict):
+            return None
+        if not all(isinstance(value, str) for value in values.values()):
+            return None
         # The encoding is deterministic, so equal states encode equally.
         return "state", (
             str(encoded.get("base_address")), encoded["zlib_b64"],
-            tuple(str(item) for item in encoded.get("uncorrectable_words") or ()),
-            tuple(sorted((encoded.get("persistent_values") or {}).items())),
+            tuple(str(item) for item in marks),
+            tuple(sorted(values.items())),
         )
     snapshot = row.get("fault_snapshot") or {}
     if snapshot.get("sha256"):
@@ -1370,7 +1353,7 @@ def explain_recovery_failures(
             if candidate:
                 comparisons[id(row)] = candidate
             raw_pre = row.pop("_pre_recovery_state", None)
-            if raw_pre:
+            if raw_pre is not None:
                 encoded_states[id(row)] = raw_pre
         if row.get("is_control") or point_status(row)[0]:
             continue
@@ -1493,6 +1476,7 @@ def explain_recovery_failures(
             identity = (near.get("recovery_state_search") or {}).get("state_identity")
             if identity:
                 reference["state_identity"] = identity
+        candidate = None
         if other is not None:
             row_path = next(_cut_paths(row))
             kind = row_path[-1][1]
@@ -1507,21 +1491,21 @@ def explain_recovery_failures(
                             sibling["parent_operation_index"] = p[-2][0]
                             break
             candidate = comparisons.get(id(row)) if selected is None else row.get("_sibling_snapshot_comparison")
-            if candidate and candidate["sibling"] == sibling.get("state_identity"):
-                comparison = candidate["comparison"]
+        elif near is not None:
+            other = near
+        if candidate and candidate["sibling"] == sibling.get("state_identity"):
+            comparison = candidate["comparison"]
+        else:
+            try:
+                left = state_at_cut(row)
+                right = state_at_cut(other) if other is not None else None
+            except RecoveryStateError:
+                comparison = {"status": "corrupt_pre_recovery_state"}
             else:
-                left, right = state_at_cut(row), state_at_cut(other)
                 if left is not None and right is not None:
                     comparison = compare_persistent_states(left, right)
-                else:
+                elif other is not None:
                     comparison = compare_snapshots(row.get("fault_snapshot"), other.get("fault_snapshot"))
-        elif near is not None:
-            left, right = state_at_cut(row), state_at_cut(near)
-            if left is not None and right is not None:
-                comparison = compare_persistent_states(left, right)
-            else:
-                comparison = compare_snapshots(row.get("fault_snapshot"), near.get("fault_snapshot"))
-            other = near
         if other is not None and attribute:
             _attribute_comparison_ranges(
                 row,

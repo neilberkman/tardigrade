@@ -566,6 +566,19 @@ def test_identity_includes_all_regions_uncorrectable_words_and_persistent_values
     assert baseline.identity() != valued.identity()
 
 
+def test_state_identity_preserves_character_octets_from_ironpython():
+    raw_bytes = bytes(range(256))
+    expected = PersistentState.from_bytes(
+        raw_bytes, persistent_values={"otp": raw_bytes[::-1]}
+    )
+    # IronPython returns one character per octet from zlib and base64.
+    restored = PersistentState.from_bytes(
+        raw_bytes.decode("latin-1"),
+        persistent_values={"otp": raw_bytes[::-1].decode("latin-1")},
+    )
+    assert restored.identity() == expected.identity()
+
+
 def test_identity_changes_only_the_merkle_path_for_a_write():
     state = PersistentState.from_bytes(b"a" * 4096 + b"b" * 4096)
     changed = state.write("nvm", 4096, b"Z")

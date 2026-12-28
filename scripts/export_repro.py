@@ -24,7 +24,6 @@ import tarfile
 import tempfile
 import time
 from typing import Any
-import zlib
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
@@ -62,7 +61,7 @@ from profile_loader import (  # noqa: E402
 from profile_schema import raw_reader_paths  # noqa: E402
 from recovery_checkpoint import restore_snapshots, select_snapshot  # noqa: E402
 from recovery_search import first_persistent_difference  # noqa: E402
-from recovery_state import PersistentState  # noqa: E402
+from recovery_state import PersistentState, decode_pre_recovery_state  # noqa: E402
 from repro_bundle_checks import describe_failure  # noqa: E402
 from repro_bundle_export import (  # noqa: E402
     CHECKER_REL,
@@ -1149,27 +1148,7 @@ def _decode_preloaded_state_from_target(
             sid = target.state_identity if target.state_identity in snapshots else next(iter(snapshots))
             subset = ckpt_source if ckpt_source is target.checkpoint_snapshot else select_snapshot(ckpt_source, sid)
             return restore_snapshots(subset)[sid]
-    if isinstance(target.pre_recovery_state, dict) and target.pre_recovery_state.get("zlib_b64"):
-        encoded = target.pre_recovery_state
-        raw = zlib.decompress(base64.b64decode(encoded["zlib_b64"]))
-        base = int(str(encoded.get("base_address", "0")), 0)
-        marks = []
-        for item in encoded.get("uncorrectable_words") or ():
-            addr = int(str(item), 0)
-            if addr >= base:
-                marks.append(("nvm", addr - base))
-        persistent_values = {}
-        for name, val_b64 in (encoded.get("persistent_values") or {}).items():
-            if isinstance(val_b64, str) and val_b64:
-                persistent_values[str(name)] = bytearray(base64.b64decode(val_b64))
-        return PersistentState.from_bytes(
-            bytearray(raw),
-            name="nvm",
-            base_address=base,
-            uncorrectable_words=tuple(marks),
-            persistent_values=persistent_values,
-        )
-    return None
+    return decode_pre_recovery_state(target.pre_recovery_state)
 
 
 def _reconstruct_state_via_renode(
