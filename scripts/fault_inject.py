@@ -10,6 +10,7 @@ import random
 import struct as _struct
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from boot_outcomes import classify_combined_outcome
 from fault_types import FAULT_TYPE_NAME_TO_CODE, _fault_type_label
 
 _CODE_TO_FAULT_TYPE_NAME = {v: k for k, v in FAULT_TYPE_NAME_TO_CODE.items()}
@@ -392,40 +393,15 @@ def classify_multi_component_outcome(
 ) -> str:
     """Classify the combined outcome of a multi-component fault run.
 
-    Returns:
-        "success" if all components booted successfully.
-        "split_brain" if some components succeeded and others failed --
-            the most dangerous OTA failure mode where components end up
-            running incompatible firmware versions.
-        "all_failed" if every component failed to boot.
-        "degraded" if multiple components were tested and outcomes are
-            mixed but don't constitute a clean split-brain (e.g. one
-            component has wrong_image while another has no_boot).
+    An empty run is "unknown". All successes give "success". A success
+    alongside a failure gives "split_brain". Failures only, such as
+    "wrong_image" and "no_boot", give "all_failed". Other combinations,
+    such as "success" and "timeout", give "degraded".
     """
-    if not per_component:
-        return "unknown"
-
-    success_outcomes = {"success"}
-    brick_outcomes = {"no_boot", "hard_fault", "wrong_pc", "misaligned_vtor"}
-
-    outcomes = {}
-    for name, result in per_component.items():
-        outcome = str(result.get("boot_outcome", "unknown")).strip().lower()
-        outcomes[name] = outcome
-
-    all_success = all(o in success_outcomes for o in outcomes.values())
-    failed_outcomes = brick_outcomes | {"wrong_image", "previous_image", "memory_checks_unmet"}
-    all_failed = all(o in failed_outcomes for o in outcomes.values())
-    any_success = any(o in success_outcomes for o in outcomes.values())
-    any_failed = any(o in failed_outcomes for o in outcomes.values())
-
-    if all_success:
-        return "success"
-    if all_failed:
-        return "all_failed"
-    if any_success and any_failed:
-        return "split_brain"
-    return "degraded"
+    return classify_combined_outcome(
+        str(result.get("boot_outcome", "unknown")).strip().lower()
+        for result in per_component.values()
+    )
 
 
 @dataclasses.dataclass

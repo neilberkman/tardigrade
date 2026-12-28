@@ -18,7 +18,7 @@ import sys
 
 sys.path.insert(0, str(SCRIPTS))
 
-from renode_runner import merge_robot_vars
+from renode_runner import merge_robot_vars, normalize_classic_result
 from fault_inject import (
     MultiComponentFaultResult,
     classify_multi_component_outcome,
@@ -78,6 +78,13 @@ class TestClassifyMultiComponentOutcome(unittest.TestCase):
             "radio": {"boot_outcome": "no_boot"},
         })
         self.assertEqual(result, "all_failed")
+
+    def test_success_and_timeout_are_degraded(self) -> None:
+        result = classify_multi_component_outcome({
+            "app": normalize_classic_result({"boot_outcome": "success"}, 0),
+            "radio": normalize_classic_result({"boot_outcome": "timeout"}, 0),
+        })
+        self.assertEqual(result, "degraded")
 
     def test_empty_dict(self) -> None:
         result = classify_multi_component_outcome({})
