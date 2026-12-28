@@ -947,7 +947,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
         fields=(
             _f("peripheral_name", "string", "required", "I2C fault type in fault types", "Full Renode name of the `I2CFaultProxy` peripheral (e.g. `sysbus.i2c_proxy`)."),
             _f("target_address", "int (0..127)", "`0`", "I2C fault type in fault types", "7-bit I2C device address targeted for fault injection."),
-            _f("fault_types", "list<string>", "from `fault_sweep.fault_types`", "I2C fault type in fault types", "Subset of I2C bus fault modes (`nack`, `corrupt_byte`, `truncate`, `clock_stretch`)."),
+            _f("fault_types", "list<string>", "from `fault_sweep.fault_types`", "I2C fault type in fault types", "When supplied, must be nonempty and match the I2C fault types in `fault_sweep.fault_types` (`i2c_nack`, `i2c_timeout`, `i2c_bit_flip`, `i2c_truncated`, `i2c_wrong_address`)."),
             _f("fault_at_transaction", "int (>= 0)", "`0`", "I2C fault type in fault types", "Zero-based I2C transaction index to fault."),
             _f("fault_seed", "int (uint32)", "`0`", "I2C fault type in fault types", "PRNG seed for byte corruption."),
         ),

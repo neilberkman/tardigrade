@@ -42,6 +42,7 @@ def test_structured_verdict_and_always_present_unclassified_findings(tmp_path: P
             name: structured_verdict
             description: test
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -227,6 +228,7 @@ def test_chain_corpus_summary_exposes_entries_approximate_and_enforces_complete_
             name: corpus_approx
             description: test
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -371,7 +373,7 @@ def test_evaluated_kind_gate_counts_command_and_otp_cuts(
         "platforms/cortex_m0_nvm_generic_ctrl.repl"
         if command_fault else "platforms/cortex_m0_otp.repl"
     )
-    otp_peripheral = "" if command_fault else "otp_peripheral: otp"
+    otp_peripheral = "nvm_controller: nvm_ctrl" if command_fault else "otp_peripheral: otp"
     otp_bound = "" if command_fault else "max_otp_blows: 1"
     profile = profile_loader.load_profile(
         _write_profile(
@@ -439,6 +441,7 @@ def test_require_evaluated_points_per_kind_catches_zero_evaluated_erase_kind(tmp
             name: eval_kind_gate
             description: test
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000

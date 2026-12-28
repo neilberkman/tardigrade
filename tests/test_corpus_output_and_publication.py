@@ -166,6 +166,7 @@ def test_readonly_corpus_path_with_corpus_output_path_and_rejected_cleanup(tmp_p
                 name: ro_corpus
                 description: test
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -326,6 +327,7 @@ def test_replay_only_defaults_error_on_deferred_and_refuses_plan_requires_recove
             name: replay_only_default
             description: test
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -364,6 +366,7 @@ def test_replay_only_defaults_error_on_deferred_and_refuses_plan_requires_recove
             name: replay_only_explicit_false
             description: test
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -499,6 +502,7 @@ def test_discoveries_excludes_rekeyed_entries_and_publish_shard_supports_explora
         name: sharded_publish
         description: test
         platform: platforms/cortex_m4_flash_fast.repl
+        flash_backend: faultFlash
         bootloader:
           elf: examples/vulnerable_ota/firmware.elf
           entry: 0x10000000
@@ -597,6 +601,7 @@ def test_publish_shard_failed_output_write_leaves_refused_summary(tmp_path: Path
         name: publish_fail_dir
         description: test
         platform: platforms/cortex_m4_flash_fast.repl
+        flash_backend: faultFlash
         bootloader:
           elf: examples/vulnerable_ota/firmware.elf
           entry: 0x10000000
@@ -733,6 +738,7 @@ def test_publish_shard_concurrent_working_change_writes_refused_summary(
         name: publish_concurrent
         description: test
         platform: platforms/cortex_m4_flash_fast.repl
+        flash_backend: faultFlash
         bootloader:
           elf: examples/vulnerable_ota/firmware.elf
           entry: 0x10000000

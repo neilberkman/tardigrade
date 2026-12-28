@@ -351,6 +351,7 @@ class BoundaryCampaignTest(unittest.TestCase):
 schema_version: 1
 name: boundary_transport
 platform: platforms/cortex_m4_flash_fast.repl
+flash_backend: faultFlash
 bootloader:
   elf: examples/vulnerable_ota/firmware.elf
   entry: 0x10000000

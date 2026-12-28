@@ -7,6 +7,65 @@ single source of truth for fault-type constants used across the audit tool.
 # Shared with the Renode runner under IronPython 2.7.
 
 
+# Modes with an implemented transformation, rather than a default branch.
+# Controllers with Nvm and memory aliases are resolved before consulting this
+# table. The STM32F4 interceptor uses the controller's direct-write path.
+WRITE_FAULT_MODES_BY_MODEL = {
+    "NVMemory": frozenset({0, 1, 6}),
+    "MappedMRAMTracker": frozenset({0, 1, 3, 6}),
+    "CustomMemoryFaultTracker": frozenset({0, 1, 3, 6}),
+    "CFIFlash": frozenset({0}),
+    "STM32F4FlashController": frozenset({0, 1, 2, 3, 4, 6}),
+    "STM32F4FlashInterceptor": frozenset({0, 1, 3, 6}),
+}
+WRITE_FAULT_MODES_BY_MODEL.update({name: frozenset(range(7)) for name in (
+        "An521NvmInterceptor", "NRF52NVMC", "SPINORFlash", "I2CEEPROM",
+        "STM32F1FlashController", "STM32F4FastFlash", "STM32H7FastFlash",
+        "STM32H7FlashController", "STM32L4FlashController",
+    )})
+READ_FAULT_MODELS = frozenset({"NVMemory", "SPINORFlash", "I2CEEPROM"})
+
+ERASE_FAULT_MODES_BY_MODEL = {
+    name: frozenset({0, 1}) for name in WRITE_FAULT_MODES_BY_MODEL
+}
+ERASE_FAULT_MODES_BY_MODEL.update({
+    "NVMemory": frozenset({0}), "CFIFlash": frozenset({0}),
+    "I2CEEPROM": frozenset(), "OTPMemory": frozenset(),
+})
+
+
+BUNDLED_STORAGE_MODELS = frozenset(WRITE_FAULT_MODES_BY_MODEL) | frozenset({
+    "OTPMemory", "NVMemoryController", "GenericNvmController", "DualBankFlashView",
+})
+
+
+def unbundled_storage_effect_message(fault, peripheral, model):
+    return ("{} on peripheral {!r} of type '{}': the type is not a bundled "
+            "storage model, so the tool cannot establish that it implements "
+            "the effect".format(fault, peripheral, model))
+
+
+def runtime_storage_model_name(peripheral, require_write_arming=False):
+    """Resolve the actual runtime model through memory aliases and controllers."""
+    visited = []
+    while peripheral is not None:
+        if any(previous is peripheral or previous == peripheral for previous in visited):
+            raise RuntimeError("cannot resolve storage model: cyclic storage reference")
+        visited.append(peripheral)
+        get_type = getattr(peripheral, "GetType", None)
+        name = str(get_type().Name) if get_type is not None else type(peripheral).__name__
+        alias = getattr(peripheral, "AliasTarget", None) if name == "NVMemory" else None
+        if alias is not None:
+            if require_write_arming:
+                raise RuntimeError("write-fault arming is not implemented by NVMemory AliasTarget; arming properties are not forwarded")
+            peripheral = alias
+        elif name in ("NVMemoryController", "GenericNvmController"):
+            peripheral = getattr(peripheral, "Nvm", None)
+        else:
+            return name
+    raise RuntimeError("cannot resolve storage model: missing storage reference")
+
+
 # Fault types that require full execute-mode handling in the runtime runner
 # and cannot be evaluated with the fast state-simulation path.
 EXECUTE_ONLY_FAULT_TYPES = {

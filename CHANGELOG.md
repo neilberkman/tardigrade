@@ -831,6 +831,19 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- Refuse fault types whose requested effect is absent from the selected bundled
+  storage model, including mixed and nested lists, aliases, separate controllers
+  and effective inherited or command-line settings. Profile-supplied storage
+  retains mode-zero writes and interrupted erase; other native write, erase and
+  read effects are refused when their implementation cannot be established.
+  Accept unresolved emulator includes when selected peripherals are declared in
+  the resolved description. Refuse inactive conditional fault settings, missing
+  instruction targets, probes without skips, single-cycle hooks, state image
+  hashes, unsupported hook/metadata/sequence paths, mismatched I2C lists and raw
+  overrides that bypass validation. Remove `--allow-unknown-keys` and its report
+  field; unknown keys are refused with suggestions. Remove the inactive nxboot
+  hook profile. Refuse metadata deltas outside runtime execute collection.
+
 - Recovery-search profiles refuse an unreadable function ELF, missing function
   symbols for `order: write_site`, or missing DWARF function ranges for corpus
   keys, key-selected cuts, call-context shards and function-based known findings

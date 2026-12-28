@@ -86,13 +86,9 @@ class ControlGateEvaluationModeTest(unittest.TestCase):
                 ]) + "\n",
                 encoding="utf-8",
             )
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
+            from profile_loader import ProfileError
+            with self.assertRaisesRegex(ProfileError, "image_hash.*evaluation_mode.*execute"):
                 load_profile(state_prof)
-            messages = [str(w.message) for w in caught]
-            self.assertTrue(
-                any("image_hash is only evaluated" in m for m in messages), messages
-            )
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             load_profile(ROOT / "profiles" / "mcuboot_head_upgrade.yaml")

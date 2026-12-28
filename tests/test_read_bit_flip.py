@@ -24,7 +24,6 @@ from profile_loader import (  # noqa: E402
     FaultSweepConfig,
     ProfileError,
     ReadFaultConfig,
-    _warn_fault_backend_compat,
     load_profile,
 )
 
@@ -207,7 +206,8 @@ class ProfileReadFaultParsingTest(unittest.TestCase):
                 """
                 schema_version: 1
                 name: read_fault_test
-                platform: platforms/cortex_m4_flash_fast.repl
+                platform: platforms/cortex_m0_hybrid_nvm.repl
+                flash_backend: nvm_ctrl
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -253,7 +253,8 @@ class ProfileReadFaultParsingTest(unittest.TestCase):
                 """
                 schema_version: 1
                 name: no_read_fault
-                platform: platforms/cortex_m4_flash_fast.repl
+                platform: platforms/cortex_m0_hybrid_nvm.repl
+                flash_backend: nvm_ctrl
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -282,7 +283,8 @@ class ProfileReadFaultParsingTest(unittest.TestCase):
                 """
                 schema_version: 1
                 name: bad_region
-                platform: platforms/cortex_m4_flash_fast.repl
+                platform: platforms/cortex_m0_hybrid_nvm.repl
+                flash_backend: nvm_ctrl
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -317,7 +319,8 @@ class ProfileReadFaultParsingTest(unittest.TestCase):
                 """
                 schema_version: 1
                 name: bad_prob
-                platform: platforms/cortex_m4_flash_fast.repl
+                platform: platforms/cortex_m0_hybrid_nvm.repl
+                flash_backend: nvm_ctrl
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -364,7 +367,8 @@ class RobotVarEmissionTest(unittest.TestCase):
                 """
                 schema_version: 1
                 name: robot_var_test
-                platform: platforms/cortex_m4_flash_fast.repl
+                platform: platforms/cortex_m0_hybrid_nvm.repl
+                flash_backend: nvm_ctrl
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -408,7 +412,8 @@ class RobotVarEmissionTest(unittest.TestCase):
                 """
                 schema_version: 1
                 name: no_read_vars
-                platform: platforms/cortex_m4_flash_fast.repl
+                platform: platforms/cortex_m0_hybrid_nvm.repl
+                flash_backend: nvm_ctrl
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -431,10 +436,8 @@ class RobotVarEmissionTest(unittest.TestCase):
                   should_find_issues: false
                 """,
             )
-            profile = load_profile(profile_path)
-            robot_vars = profile.robot_vars(ROOT)
-            read_vars = [v for v in robot_vars if v.startswith("READ_FAULT_")]
-            self.assertEqual(read_vars, [])
+            with self.assertRaisesRegex(ProfileError, "read_fault_config.*read_bit_flip"):
+                load_profile(profile_path)
 
     def test_multiple_regions_comma_separated(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -444,7 +447,8 @@ class RobotVarEmissionTest(unittest.TestCase):
                 """
                 schema_version: 1
                 name: multi_region
-                platform: platforms/cortex_m4_flash_fast.repl
+                platform: platforms/cortex_m0_hybrid_nvm.repl
+                flash_backend: nvm_ctrl
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -486,7 +490,8 @@ class RobotVarEmissionTest(unittest.TestCase):
                 """
                 schema_version: 1
                 name: no_config
-                platform: platforms/cortex_m4_flash_fast.repl
+                platform: platforms/cortex_m0_hybrid_nvm.repl
+                flash_backend: nvm_ctrl
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -517,199 +522,6 @@ class RobotVarEmissionTest(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
-class BackendCompatWarningTest(unittest.TestCase):
-    """Tests that _warn_fault_backend_compat correctly identifies which
-    backends support read_bit_flip and which do not.
-
-    Supported: NVMemory (slow-path), MRAMMemory.
-    Unsupported: MappedMemory+NVMC (fast-path), STM32 controllers.
-    """
-
-    def _make_fs(self, fault_types: list) -> FaultSweepConfig:
-        return FaultSweepConfig(fault_types=fault_types)
-
-    # -- NVMemory (slow-path) should NOT warn --
-
-    def test_no_warning_nvm_ctrl_backend(self) -> None:
-        fs = self._make_fs(["read_bit_flip"])
-        import warnings
-
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _warn_fault_backend_compat(fs, "platforms/nvm_slow.repl", "nvm_ctrl")
-        read_warnings = [x for x in w if "read_bit_flip" in str(x.message)]
-        self.assertEqual(read_warnings, [])
-
-    def test_no_warning_nvm_platform_no_backend(self) -> None:
-        fs = self._make_fs(["read_bit_flip"])
-        import warnings
-
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _warn_fault_backend_compat(fs, "platforms/nvm_slow.repl", None)
-        read_warnings = [x for x in w if "read_bit_flip" in str(x.message)]
-        self.assertEqual(read_warnings, [])
-
-    # -- MRAMMemory should NOT warn --
-
-    def test_no_warning_mram_backend(self) -> None:
-        fs = self._make_fs(["read_bit_flip"])
-        import warnings
-
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _warn_fault_backend_compat(fs, "platforms/mram_full.repl", "mram")
-        read_warnings = [x for x in w if "read_bit_flip" in str(x.message)]
-        self.assertEqual(read_warnings, [])
-
-    def test_no_warning_mram_platform_no_backend(self) -> None:
-        fs = self._make_fs(["read_bit_flip"])
-        import warnings
-
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _warn_fault_backend_compat(
-                fs, "platforms/cortex_m0_mram_endpoint.repl", None
-            )
-        read_warnings = [x for x in w if "read_bit_flip" in str(x.message)]
-        self.assertEqual(read_warnings, [])
-
-    # -- Fast-path (NVMC) SHOULD warn --
-
-    def test_warning_nvmc_backend(self) -> None:
-        fs = self._make_fs(["read_bit_flip"])
-        import warnings
-
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _warn_fault_backend_compat(
-                fs, "platforms/cortex_m4_flash_fast.repl", "faultFlash"
-            )
-        read_warnings = [x for x in w if "read_bit_flip" in str(x.message)]
-        self.assertEqual(len(read_warnings), 1)
-        self.assertIn("NVMemory or MRAMMemory", str(read_warnings[0].message))
-
-    def test_warning_nvmc_platform_no_backend(self) -> None:
-        fs = self._make_fs(["read_bit_flip"])
-        import warnings
-
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _warn_fault_backend_compat(
-                fs, "platforms/cortex_m4_flash_fast.repl", None
-            )
-        read_warnings = [x for x in w if "read_bit_flip" in str(x.message)]
-        self.assertEqual(len(read_warnings), 1)
-
-    # -- No warning when read_bit_flip not in fault_types --
-
-    def test_no_warning_without_read_bit_flip(self) -> None:
-        fs = self._make_fs(["power_loss"])
-        import warnings
-
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _warn_fault_backend_compat(
-                fs, "platforms/cortex_m4_flash_fast.repl", "faultFlash"
-            )
-        read_warnings = [x for x in w if "read_bit_flip" in str(x.message)]
-        self.assertEqual(read_warnings, [])
-
-    # -- Platform-name matching ignores directory segments --
-
-    def test_mram_directory_in_platform_path_does_not_trigger_erase_warning(
-        self,
-    ) -> None:
-        import warnings
-
-        with tempfile.TemporaryDirectory() as td:
-            mram_dir = Path(td) / "mram-experiments" / "platforms"
-            mram_dir.mkdir(parents=True)
-            non_mram_platform = mram_dir / "cortex_m4_flash_fast.repl"
-            non_mram_platform.write_text("", encoding="utf-8")
-
-            other_dir = Path(td) / "plain-checkout" / "platforms"
-            other_dir.mkdir(parents=True)
-            mram_platform = other_dir / "cortex_m0_mram.repl"
-            mram_platform.write_text("", encoding="utf-8")
-
-            profile_template = textwrap.dedent(
-                """\
-                schema_version: 1
-                name: {name}
-                platform: {platform}
-                {backend_line}
-                bootloader:
-                  elf: examples/vulnerable_ota/firmware.elf
-                  entry: 0x10000000
-                memory:
-                  sram: {{ start: 0x20000000, end: 0x20020000 }}
-                  write_granularity: 4
-                  slots:
-                    exec: {{ base: 0x10000000, size: 0x1000 }}
-                    staging: {{ base: 0x10001000, size: 0x1000 }}
-                images:
-                  staging: examples/vulnerable_ota/firmware.bin
-                success_criteria:
-                  vtor_in_slot: exec
-                fault_sweep:
-                  fault_types: [interrupted_erase, multi_sector_atomicity]
-                """
-            )
-
-            for name, backend_line in (
-                ("non_mram_no_backend", ""),
-                ("non_mram_fast_backend", "flash_backend: faultFlash"),
-            ):
-                profile_path = Path(td) / f"{name}.yaml"
-                profile_path.write_text(
-                    profile_template.format(
-                        name=name,
-                        platform=non_mram_platform,
-                        backend_line=backend_line,
-                    ),
-                    encoding="utf-8",
-                )
-                with warnings.catch_warnings(record=True) as caught:
-                    warnings.simplefilter("always")
-                    load_profile(profile_path)
-                erase_warnings = [
-                    x for x in caught if "appears to be MRAM" in str(x.message)
-                ]
-                self.assertEqual(erase_warnings, [])
-
-            mram_profile_path = Path(td) / "mram_profile.yaml"
-            mram_profile_path.write_text(
-                profile_template.format(
-                    name="mram_profile",
-                    platform=mram_platform,
-                    backend_line="",
-                ),
-                encoding="utf-8",
-            )
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
-                load_profile(mram_profile_path)
-            erase_warnings = [
-                x for x in caught if "appears to be MRAM" in str(x.message)
-            ]
-            self.assertEqual(len(erase_warnings), 1)
-
-    def test_mram_directory_does_not_suppress_read_bit_flip_warning(self) -> None:
-        fs = self._make_fs(["read_bit_flip"])
-        import warnings
-
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            _warn_fault_backend_compat(
-                fs,
-                "/tmp/mram-experiments/platforms/cortex_m4_flash_fast.repl",
-                None,
-            )
-        read_warnings = [x for x in caught if "read_bit_flip" in str(x.message)]
-        self.assertEqual(len(read_warnings), 1)
-
-
 class ReadFaultPlanWithoutCalibrationTest(unittest.TestCase):
     """Execute-only read faults can derive points without write calibration."""
 
@@ -725,7 +537,8 @@ class ReadFaultPlanWithoutCalibrationTest(unittest.TestCase):
                 """
                 schema_version: 1
                 name: read_fault_plan_no_cal
-                platform: platforms/cortex_m4_flash_fast.repl
+                platform: platforms/cortex_m0_hybrid_nvm.repl
+                flash_backend: nvm_ctrl
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -768,7 +581,8 @@ class ReadFaultPlanWithoutCalibrationTest(unittest.TestCase):
                 """
                 schema_version: 1
                 name: mixed_execute_only_no_cal
-                platform: platforms/cortex_m4_flash_fast.repl
+                platform: platforms/cortex_m0_hybrid_nvm.repl
+                flash_backend: nvm_ctrl
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000

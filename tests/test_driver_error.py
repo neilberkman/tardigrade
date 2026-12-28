@@ -30,6 +30,7 @@ _BASE_PROFILE = textwrap.dedent("""\
     name: driver_error_test
     description: driver_error planner test
     platform: platforms/cortex_m4_flash_fast.repl
+    flash_backend: faultFlash
     bootloader:
       elf: examples/vulnerable_ota/firmware.elf
       entry: 0x00000000

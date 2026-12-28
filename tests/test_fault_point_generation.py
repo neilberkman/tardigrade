@@ -53,6 +53,7 @@ _BASE_PROFILE = textwrap.dedent("""\
     name: test_fp_gen
     description: fault point generation test
     platform: platforms/cortex_m4_flash_fast.repl
+    flash_backend: faultFlash
     bootloader:
       elf: examples/vulnerable_ota/firmware.elf
       entry: 0x00000000
@@ -156,7 +157,7 @@ class OTPFaultPointGenerationTest(unittest.TestCase):
                 path.read_text(encoding="utf-8").replace(
                     "platforms/cortex_m4_flash_fast.repl",
                     "platforms/cortex_m0_otp.repl",
-                ),
+                ).replace("flash_backend: faultFlash", "flash_backend: nvm_ctrl"),
                 encoding="utf-8",
             )
             with warnings.catch_warnings():

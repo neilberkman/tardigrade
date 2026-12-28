@@ -495,8 +495,7 @@ def _write_test_profile(
 ) -> Path:
     repl = tmp_path / "platform.repl"
     repl.write_text(
-        'cpu: CPU.CortexM @ sysbus\n    cpuType: "cortex-m4"\n'
-        "flash: Memory.MappedMemory @ sysbus 0x00000000\n    size: 0x20000\n",
+        'using "platforms/cortex_m4_flash_fast.repl"\n',
         encoding="utf-8",
     )
     boot_elf = tmp_path / "boot.elf"
@@ -510,6 +509,7 @@ def _write_test_profile(
         "schema_version": 1,
         "name": "test_approved_image_running",
         "platform": str(repl),
+        "flash_backend": "faultFlash",
         "bootloader": {"elf": str(boot_elf), "entry": 0x00000000},
         "images": {"exec": str(exec_path), "staging": str(staging_path)},
         "memory": {

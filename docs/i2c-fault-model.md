@@ -75,6 +75,10 @@ fault_sweep:
     fault_seed: 42 # deterministic PRNG seed
 ```
 
+An explicit `i2c_fault_config.fault_types` list must be nonempty and match the
+I2C types in `fault_sweep.fault_types`. A mismatch is refused at profile load;
+`fault_sweep.fault_types` schedules the transactions.
+
 The five I2C fault types (`i2c_nack`, `i2c_timeout`, `i2c_bit_flip`,
 `i2c_truncated`, `i2c_wrong_address`) are registered as first-class fault
 types in `KNOWN_FAULT_TYPES` and `IMPLEMENTED_FAULT_TYPES`. They are

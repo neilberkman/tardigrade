@@ -163,6 +163,7 @@ def test_memory_erase_fill_sets_pad_byte_in_loader_sweep_and_discovery(
     platform_ref = (
         "platforms/cortex_m4_flash_fast.repl"
         if backend_name == "faultFlash"
+        else "platforms/cortex_m0_mram.repl" if backend_name == "mram"
         else "platforms/cortex_m0_self_update.repl"
     )
     profile_path = _write_profile(
@@ -266,8 +267,8 @@ def test_non_mram_backends_default_pad_byte_is_ff(tmp_path: Path) -> None:
 
     cases = (
         ("platforms/cortex_m4_flash_fast.repl", "faultFlash", "execute"),
-        ("platforms/cortex_m0_nvm.repl", "nvm_ctrl", "state"),
-        (str(plain_repl), "customFlash", "execute"),
+        ("platforms/cortex_m0_hybrid_nvm.repl", "nvm_ctrl", "execute"),
+        (str(plain_repl), "faultFlash", "execute"),
     )
 
     for idx, (platform_ref, backend_name, eval_mode) in enumerate(cases):

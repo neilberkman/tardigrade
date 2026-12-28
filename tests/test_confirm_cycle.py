@@ -197,6 +197,7 @@ class ConfirmCycleBootCycleHookValidationTest(unittest.TestCase):
                 "name": "test_no_hook",
                 "description": "test",
                 "platform": "platforms/cortex_m0_nvm.repl",
+                          "flash_backend": "nvm_ctrl",
                 "bootloader": {"elf": "test.elf", "entry": 0},
                 "memory": {
                     "sram": {"start": 0x20000000, "end": 0x20020000},

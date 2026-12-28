@@ -807,6 +807,9 @@ class RecoveryWriteTrackingGateTests(unittest.TestCase):
         gate_addr = 0x20000400
 
         class SimulatedMram:
+            def GetType(self):
+                return SimpleNamespace(Name="MappedMRAMTracker")
+
             def __init__(self) -> None:
                 self.Size = 64
                 self._tracking_start_address = 0

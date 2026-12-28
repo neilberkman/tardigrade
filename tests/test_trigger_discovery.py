@@ -601,6 +601,7 @@ class TriggerDiscoveryTests(unittest.TestCase):
                 schema_version: 1
                 name: algo_valid
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -629,6 +630,7 @@ class TriggerDiscoveryTests(unittest.TestCase):
                     schema_version: 1
                     name: algo_bad
                     platform: platforms/cortex_m4_flash_fast.repl
+                    flash_backend: faultFlash
                     bootloader:
                       elf: examples/vulnerable_ota/firmware.elf
                       entry: 0x10000000
@@ -683,6 +685,7 @@ class TriggerDiscoveryTests(unittest.TestCase):
                 schema_version: 1
                 name: auto_trigger
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000

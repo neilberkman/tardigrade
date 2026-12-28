@@ -78,13 +78,14 @@ def test_profile_loader_emits_fault_handler_early_stop_and_skip_followup_vars(tm
     from tests.test_resolve_symbol import _write_minimal_elf32
 
     _write_minimal_elf32(tmp_path / "boot.elf", [("Error_Handler", 0x201, 0x12)])
-    (tmp_path / "plat.repl").write_text("cpu: CPU.CortexM @ sysbus\n", encoding="utf-8")
+    (tmp_path / "plat.repl").write_text('using "platforms/cortex_m4_flash_fast.repl"\n', encoding="utf-8")
     profile_path = tmp_path / "profile.yaml"
     profile_path.write_text(
         """
 schema_version: 1
 name: early_stop_test
 platform: plat.repl
+flash_backend: faultFlash
 bootloader:
   elf: boot.elf
   entry: 0x00000000

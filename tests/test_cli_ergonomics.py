@@ -25,7 +25,8 @@ def _write_state_search_profile(tmp_path: Path, *, mram: bool = True, ss_workers
     tmp_path.mkdir(parents=True, exist_ok=True)
     repl = tmp_path / ("board_mram.repl" if mram else "board_flash.repl")
     repl.write_text(
-        "// MappedMRAMTracker\n" if mram else "// NRF52NVMC\n",
+        'using "platforms/cortex_m0_mram_tracked.repl"\n' if mram
+        else 'using "platforms/cortex_m4_flash_fast.repl"\nfaultFlash: Miscellaneous.NRF52NVMC @ sysbus 0x4001E000\n',
         encoding="utf-8",
     )
     elf = tmp_path / "boot.elf"
@@ -56,6 +57,7 @@ def _write_state_search_profile(tmp_path: Path, *, mram: bool = True, ss_workers
         "schema_version": 1,
         "name": "cli_ergonomics_test",
         "platform": repl.name,
+        "flash_backend": "mramTracker" if mram else "faultFlash",
         "bootloader": {"elf": "boot.elf", "entry": "0x10000000"},
         "memory": {
             "sram": {"start": "0x20000000", "end": "0x20020000"},

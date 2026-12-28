@@ -1,0 +1,8 @@
+[
+  {
+    "field": "fault_sweep.fault_types",
+    "fault_type": "i2c_nack",
+    "missing_peripheral": "I2CFaultProxy peripheral",
+    "reason": "fault_type 'i2c_nack' requires I2CFaultProxy peripheral (not declared in 'platforms/cortex_m0_mram_tracked_16.repl')"
+  }
+]

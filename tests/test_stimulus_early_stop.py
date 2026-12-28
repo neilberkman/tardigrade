@@ -199,7 +199,7 @@ def test_profile_loader_parses_stimulus_early_stop(tmp_path: Path):
 
     (tmp_path / "app.bin").write_bytes(b"\x00" * 64)
     (tmp_path / "boot.elf").write_bytes(b"\x7fELF")
-    (tmp_path / "chip.repl").write_text("cpu: CPU.CortexM @ sysbus\n", encoding="utf-8")
+    (tmp_path / "chip.repl").write_text('using "platforms/cortex_m4_flash_fast.repl"\n', encoding="utf-8")
     prof_path = tmp_path / "profile.yaml"
     prof_path.write_text(
         textwrap.dedent(
@@ -207,6 +207,7 @@ def test_profile_loader_parses_stimulus_early_stop(tmp_path: Path):
             schema_version: 1
             name: stim_early_stop_test
             platform: chip.repl
+            flash_backend: faultFlash
             bootloader:
               elf: boot.elf
               entry: 0x00000000

@@ -60,6 +60,7 @@ class InitialStatesSchemaTest(unittest.TestCase):
                 schema_version: 1
                 name: test_empty
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -90,6 +91,7 @@ class InitialStatesSchemaTest(unittest.TestCase):
                 schema_version: 1
                 name: test_default
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -119,6 +121,7 @@ class InitialStatesSchemaTest(unittest.TestCase):
                 schema_version: 1
                 name: test_seeded
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -173,6 +176,7 @@ class InitialStatesSchemaTest(unittest.TestCase):
                 schema_version: 1
                 name: test_expect_override
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -211,6 +215,7 @@ class InitialStatesSchemaTest(unittest.TestCase):
                 schema_version: 1
                 name: test_trigger_state
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -253,6 +258,7 @@ class InitialStatesSchemaTest(unittest.TestCase):
                 schema_version: 1
                 name: test_setup_script
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -288,6 +294,7 @@ class InitialStatesSchemaTest(unittest.TestCase):
                 schema_version: 1
                 name: test_dup
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -321,6 +328,7 @@ class InitialStatesSchemaTest(unittest.TestCase):
                 schema_version: 1
                 name: test_no_name
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -353,6 +361,7 @@ class InitialStatesSchemaTest(unittest.TestCase):
                 schema_version: 1
                 name: test_bad_expect
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -393,6 +402,7 @@ class ResolveInitialStateTest(unittest.TestCase):
             schema_version: 1
             name: base_profile
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -634,6 +644,7 @@ class ScenarioExpansionTest(unittest.TestCase):
                 schema_version: 1
                 name: matrix_test
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -702,6 +713,7 @@ class ScenarioExpansionTest(unittest.TestCase):
                 schema_version: 1
                 name: matrix_test
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -741,6 +753,7 @@ class ScenarioExpansionTest(unittest.TestCase):
                 schema_version: 1
                 name: robot_var_test
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -801,6 +814,7 @@ class ExpandInitialStatesHelperTest(unittest.TestCase):
                 schema_version: 1
                 name: no_states
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000
@@ -835,6 +849,7 @@ class ExpandInitialStatesHelperTest(unittest.TestCase):
                 schema_version: 1
                 name: multi_state
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000

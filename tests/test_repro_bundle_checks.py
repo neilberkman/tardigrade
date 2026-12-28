@@ -1655,7 +1655,12 @@ def test_bundle_lists_cut_word_finding_as_unchecked_when_read_logging_unavailabl
     import repro_bundle_checks as bundle_checks
 
     # Export with a platform whose peripherals lack UncorrectableReadsToString.
-    no_ecc_platform = ROOT / "platforms/cortex_m0_mapped.repl"
+    no_ecc_platform = tmp_path / "no_ecc.repl"
+    no_ecc_platform.write_text(
+        'using "platforms/cortex_m0_mapped.repl"\n'
+        'faultFlash: Tardigrade.CFIFlash @ sysbus 0x10200000\n',
+        encoding="utf-8",
+    )
     cut_address = "0x08040200"
     bundle = _export_cut_word_bundle(
         tmp_path,

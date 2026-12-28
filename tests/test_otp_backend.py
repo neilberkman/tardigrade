@@ -677,13 +677,8 @@ class OTPBackendCompatWarningTest(unittest.TestCase):
                         - otp_partial_program
                 """),
             )
-            with warnings.catch_warnings(record=True) as w:
-                warnings.simplefilter("always")
-                prof = load_profile(mixed)
-                otp_warnings = [x for x in w if "OTPMemory" in str(x.message)]
-                self.assertGreater(len(otp_warnings), 0,
-                                   "Expected warning about OTP fault type without OTP peripheral")
-            self.assertEqual([d["fault_type"] for d in prof.dropped_fault_types], ["otp_partial_program"])
+            with self.assertRaisesRegex(ProfileError, "otp_partial_program.*OTPMemory"):
+                load_profile(mixed)
 
     def test_otp_fault_with_otp_peripheral_no_warn(self):
         with tempfile.TemporaryDirectory() as td:

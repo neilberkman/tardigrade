@@ -23,7 +23,8 @@ def _write_profile(path: Path, target_source: str) -> Path:
     path.write_text(
         """schema_version: 1
 name: provenance-test
-platform: platforms/test.repl
+platform: platforms/cortex_m4_flash_fast.repl
+flash_backend: faultFlash
 bootloader:
   elf: target/test.elf
   entry: 0x08000000

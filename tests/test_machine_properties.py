@@ -41,7 +41,7 @@ def _load_runtime_functions(*names: str, extra_globals: dict | None = None) -> d
 
 def _write_minimal_profile(tmp_path: Path, overrides: dict | None = None) -> Path:
     repl = tmp_path / "board.repl"
-    repl.write_text("// minimal test platform\n", encoding="utf-8")
+    repl.write_text('using "platforms/cortex_m4_flash_fast.repl"\n', encoding="utf-8")
     elf = tmp_path / "boot.elf"
     elf.write_bytes(b"\x7fELF" + b"\x00" * 60)
     img_exec = tmp_path / "exec.bin"
@@ -53,6 +53,7 @@ def _write_minimal_profile(tmp_path: Path, overrides: dict | None = None) -> Pat
         "schema_version": 1,
         "name": "machine_props_test",
         "platform": "board.repl",
+        "flash_backend": "faultFlash",
         "bootloader": {"elf": "boot.elf", "entry": "0x10000000"},
         "memory": {
             "sram": {"start": "0x20000000", "end": "0x20020000"},

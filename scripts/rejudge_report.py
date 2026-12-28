@@ -1103,8 +1103,7 @@ def rejudge_report(
     new_summary["runtime_sweep"] = sweep_summary
     if rejudged_mf_summary is not None:
         new_summary["multi_fault_runtime_sweep"] = rejudged_mf_summary
-    if getattr(profile, "unknown_profile_keys", None):
-        new_summary["unknown_profile_keys"] = list(profile.unknown_profile_keys)
+    new_summary.pop("unknown_profile_keys", None)
     from report_enums import REPORT_SCHEMA_VERSION
 
     rejudged["report_schema_version"] = REPORT_SCHEMA_VERSION

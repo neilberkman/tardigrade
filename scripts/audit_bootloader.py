@@ -264,6 +264,7 @@ from profile_loader import (
     validate_profile_runtime_inputs,
     validate_runtime_observation_compat,
     validate_word_wear_campaign,
+    validate_effective_fault_settings,
 )
 from process_cleanup import (
     PGID_REGISTRY_ENV,
@@ -1937,11 +1938,6 @@ def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
         "--strict-profile",
         action="store_true",
         help="Reject unknown profile fields, unsafe paths, and missing observable success criteria.",
-    )
-    parser.add_argument(
-        "--allow-unknown-keys",
-        action="store_true",
-        help="Allow unknown profile fields instead of rejecting them by default (ignored with --strict-profile).",
     )
     _mark_path_action(
         parser.add_argument(
@@ -4107,6 +4103,21 @@ def _validate_pre_calibration_profile(
                 "live cut cannot be checked against the calibrated operations "
                 "the rotation is credited for".format(live_cuts)
             )
+    storage_variables = {
+        "platformrepl", "flashbackend", "nvmcontroller", "otpperipheral",
+        "faulttypecsv", "i2cfaultperipheral", "evaluationmode", "flashtiming",
+        "machinepropertiesb64", "bootcycles", "bootcyclehook",
+    }
+    for item in user_robot_vars:
+        key = item.split(":", 1)[0]
+        normalized = "".join(ch for ch in key.lower() if ch != "_" and not ch.isspace())
+        if normalized in storage_variables:
+            raise ProfileError(
+                "--robot-var {} bypasses the profile's fault_sweep.fault_types "
+                "and flash_backend model checks, including success_criteria, "
+                "memory.flash_timing and fault_sweep.boot_cycles/boot_cycle_hook; "
+                "select these settings in the profile".format(key)
+            )
     _preflight_nonempty_chain_corpus(args, profile, repo_root, previous)
     with _profile_input_errors():
         validate_profile_runtime_inputs(profile, repo_root, evaluation_mode=eval_mode)
@@ -5094,8 +5105,8 @@ def _prepare_audit_profile(args, repo_root, *, preloaded_profile=None):
             "strict_root": strict_root,
             "repo_root": repo_root,
         }
-        if args.allow_unknown_keys:
-            load_kwargs["allow_unknown_keys"] = True
+        if args.evaluation_mode is not None:
+            load_kwargs["evaluation_mode"] = args.evaluation_mode
         with _profile_input_errors(), format_profile_warnings_as_lines():
             profile = load_profile(args.profile, **load_kwargs)
     from input_digests import validate_pinned_inputs
@@ -5150,6 +5161,7 @@ def _prepare_audit_profile(args, repo_root, *, preloaded_profile=None):
 
     # Resolve evaluation mode: CLI override, else profile default.
     eval_mode = args.evaluation_mode or profile.fault_sweep.evaluation_mode or "state"
+    validate_effective_fault_settings(profile, repo_root, evaluation_mode=eval_mode)
     for key in getattr(profile, "input_sha256", {}):
         if key.startswith("offset_image.") and (
             not should_auto_discover_trigger(profile, eval_mode)
@@ -5482,7 +5494,6 @@ def _main_single(
                 allow_state_evaluator=args.allow_mcuboot_state_evaluator,
                 profile_strict=args.strict_profile,
                 profile_strict_root=strict_root,
-                profile_allow_unknown_keys=bool(args.allow_unknown_keys),
                 not_requested_expected_points=not_requested_expected_points,
                 require_expected_points=bool(args.require_expected_points),
             )
@@ -5531,11 +5542,6 @@ def _main_single(
                         name: data["summary"]
                         for name, data in mc_result["per_component"].items()
                     },
-                    **(
-                        {"unknown_profile_keys": list(profile.unknown_profile_keys)}
-                        if getattr(profile, "unknown_profile_keys", None)
-                        else {}
-                    ),
                 },
                 "combined_results": mc_result["combined_results"],
                 "control_combined_result": mc_result.get(
@@ -6516,7 +6522,6 @@ def _main_single(
                 profile_initial_state_name=args.initial_state or None,
                 profile_strict=args.strict_profile,
                 profile_strict_root=strict_root,
-                profile_allow_unknown_keys=bool(args.allow_unknown_keys),
                 audit_session=_active_audit_session,
                 calibration_elapsed_s=(
                     float(cal.elapsed_s)
@@ -6670,7 +6675,6 @@ def _main_single(
                     profile_initial_state_name=args.initial_state or None,
                     profile_strict=args.strict_profile,
                     profile_strict_root=strict_root,
-                    profile_allow_unknown_keys=bool(args.allow_unknown_keys),
                 )
                 terminal_control = next(
                     (item for item in terminal_error_results if item.get("is_control")),
@@ -7014,7 +7018,6 @@ def _main_single(
                 trace_file=trace_file,
                 profile_strict=args.strict_profile,
                 profile_strict_root=strict_root,
-                profile_allow_unknown_keys=bool(args.allow_unknown_keys),
             )
             multi_fault_plan: Optional[MultiFaultPlan] = mf_phase.plan
             multi_fault_plan_data = mf_phase.plan_data
@@ -7114,7 +7117,6 @@ def _main_single(
                             profile_initial_state_name=args.initial_state or None,
                             profile_strict=args.strict_profile,
                             profile_strict_root=strict_root,
-                            profile_allow_unknown_keys=bool(args.allow_unknown_keys),
                         )
                     )
 
@@ -7330,11 +7332,6 @@ def _main_single(
                 "verdict_causes": verdict_causes,
                 "runtime_sweep": sweep_summary,
                 **({"chain_corpus": chain_corpus_report} if chain_corpus_report else {}),
-                **(
-                    {"unknown_profile_keys": list(profile.unknown_profile_keys)}
-                    if getattr(profile, "unknown_profile_keys", None)
-                    else {}
-                ),
             },
             "expect": {
                 "should_find_issues": profile.expect.should_find_issues,
@@ -7879,11 +7876,6 @@ def _main_single(
                     "summary": {
                         "verdict_status": "error",
                         "has_warnings": False,
-                        **(
-                            {"unknown_profile_keys": list(loaded_profile.unknown_profile_keys)}
-                            if getattr(loaded_profile, "unknown_profile_keys", None)
-                            else {}
-                        ),
                     },
                     "emulation": _report_emulation_provenance(loaded_profile),
                     **_report_provenance(loaded_profile, repo_root),
@@ -8444,7 +8436,6 @@ def check_profile(
     repo_root: Optional[Union[str, Path]] = None,
     strict: bool = False,
     strict_root: Optional[Union[str, Path]] = None,
-    allow_unknown_keys: bool = False,
     require_complete_state_search: bool = False,
     allow_empty_corpus: bool = False,
 ) -> ProfileConfig:
@@ -8464,14 +8455,11 @@ def check_profile(
         "strict_root": resolved_strict_root,
         "repo_root": resolved_repo_root,
     }
-    if allow_unknown_keys:
-        load_kwargs["allow_unknown_keys"] = True
     with _profile_input_errors():
         profile = load_profile(profile_path, **load_kwargs)
     args = parse_args(["--profile", str(profile_path), "--check-only"])
     args.repo_root = str(resolved_repo_root) if resolved_strict_root is not None else None
     args.strict_profile = bool(strict)
-    args.allow_unknown_keys = bool(allow_unknown_keys)
     args.require_complete_state_search = bool(require_complete_state_search)
     args.allow_empty_corpus = bool(allow_empty_corpus)
     _prepare_audit_campaign(args, profile, resolved_repo_root)
@@ -8548,8 +8536,8 @@ def _run_multi_profile_audit(
         "strict_root": strict_root,
         "repo_root": repo_root,
     }
-    if args.allow_unknown_keys:
-        load_kwargs["allow_unknown_keys"] = True
+    if args.evaluation_mode is not None:
+        load_kwargs["evaluation_mode"] = args.evaluation_mode
 
     loaded_profiles: List[Tuple[str, ProfileConfig]] = []
     for raw_profile in args.profiles:
@@ -8701,8 +8689,8 @@ def main() -> int:
                 "strict_root": strict_root,
                 "repo_root": repo_root,
             }
-            if args.allow_unknown_keys:
-                load_kwargs_tmp["allow_unknown_keys"] = True
+            if args.evaluation_mode is not None:
+                load_kwargs_tmp["evaluation_mode"] = args.evaluation_mode
             try:
                 with _profile_input_errors(), format_profile_warnings_as_lines():
                     prof_tmp = load_profile(args.profile, **load_kwargs_tmp)
@@ -8721,8 +8709,8 @@ def main() -> int:
             "strict_root": strict_root,
             "repo_root": repo_root,
         }
-        if args.allow_unknown_keys:
-            load_kwargs["allow_unknown_keys"] = True
+        if args.evaluation_mode is not None:
+            load_kwargs["evaluation_mode"] = args.evaluation_mode
         with _profile_input_errors(), format_profile_warnings_as_lines():
             profile = load_profile(args.profile, **load_kwargs)
     except AUDIT_REFUSALS as exc:

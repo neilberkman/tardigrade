@@ -306,6 +306,7 @@ def test_rejudge_preserves_known_findings_match_with_unmet_memory_check(
         "schema_version": 1,
         "name": "rejudge_memcheck_kf",
         "platform": "platforms/cortex_m4_flash_fast.repl",
+                       "flash_backend": "faultFlash",
         "bootloader": {
             "elf": "examples/vulnerable_ota/firmware.elf",
             "entry": 0x10000000,

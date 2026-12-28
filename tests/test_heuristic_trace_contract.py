@@ -106,6 +106,7 @@ def test_strict_profile_rejects_inert_max_heuristic_points(tmp_path: Path) -> No
 schema_version: 1
 name: inert_heuristic_limit
 platform: platform.repl
+flash_backend: mram
 bootloader: { elf: firmware.elf, entry: 0x10000000 }
 memory:
   sram: { start: 0x20000000, end: 0x20001000 }
@@ -121,6 +122,9 @@ fault_sweep:
         encoding="utf-8",
     )
 
+    (tmp_path / "platform.repl").write_text(
+        "mram: Memory.MappedMRAMTracker @ sysbus 0x10000000\n    size: 0x2000\n"
+    )
     with pytest.raises(ProfileError, match="max_heuristic_points.*heuristic"):
         load_profile(profile, strict=True)
 
@@ -155,12 +159,16 @@ def test_calibration_coverage_selectors_request_address_trace() -> None:
 
 
 def test_unrelated_selector_keeps_address_trace_optional(tmp_path: Path) -> None:
+    (tmp_path / "platform.repl").write_text(
+        "mram: Memory.MappedMRAMTracker @ sysbus 0x10000000\n    size: 0x2000\n"
+    )
     profile_path = tmp_path / "profile.yaml"
     profile_path.write_text(
         """
 schema_version: 1
 name: unrelated_trace_contract
 platform: platform.repl
+flash_backend: mram
 bootloader: { elf: firmware.elf, entry: 0x10000000 }
 memory:
   sram: { start: 0x20000000, end: 0x20001000 }
@@ -317,6 +325,7 @@ def test_mram_torn_word_loader_accepts_valid_modes_on_mram_backend(
 schema_version: 1
 name: mram_torn_word_{mode}
 platform: platform.repl
+flash_backend: mram
 bootloader: {{ elf: firmware.elf, entry: 0x10000000 }}
 memory:
   sram: {{ start: 0x20000000, end: 0x20001000 }}
@@ -410,6 +419,7 @@ def test_mram_torn_word_loader_rejects_unknown_mode(tmp_path: Path) -> None:
 schema_version: 1
 name: mram_torn_word_invalid
 platform: platform.repl
+flash_backend: mram
 bootloader: { elf: firmware.elf, entry: 0x10000000 }
 memory:
   sram: { start: 0x20000000, end: 0x20001000 }

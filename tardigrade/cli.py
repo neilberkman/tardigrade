@@ -759,11 +759,6 @@ def build_arg_parser(runner: str | None = None) -> argparse.ArgumentParser:
         help="Enable strict profile validation (asset containment and observable criteria).",
     )
     check_cmd.add_argument(
-        "--allow-unknown-keys",
-        action="store_true",
-        help="Allow unknown profile keys during local migration (ignored with --strict-profile).",
-    )
-    check_cmd.add_argument(
         "--repo-root",
         type=Path,
         help="Target checkout used to resolve relative paths inside the profile.",
@@ -1379,7 +1374,6 @@ def main(argv=None):
                         repo_root=workdir,
                         strict=bool(args.strict_profile),
                         strict_root=workdir,
-                        allow_unknown_keys=bool(args.allow_unknown_keys),
                         require_complete_state_search=bool(args.require_complete_state_search),
                         allow_empty_corpus=bool(args.allow_empty_corpus),
                     )

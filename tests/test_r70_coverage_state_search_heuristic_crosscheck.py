@@ -56,7 +56,7 @@ def _minimal_profile_yaml(tmp_path: Path, extra_fault_sweep: str = "") -> Path:
             schema_version: 1
             name: r70-test-profile
             platform: platforms/cortex_m4_flash_fast.repl
-            flash_backend: sysbus.flash_ctrl
+            flash_backend: sysbus.faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x08000000

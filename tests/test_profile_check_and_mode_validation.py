@@ -138,7 +138,6 @@ def test_shard_partition_refuses_present_empty_falsy_or_invalid(
     for kwargs in (
         {"strict": False},
         {"strict": True},
-        {"allow_unknown_keys": True},
     ):
         with pytest.raises(ProfileError, match="state_search.shard_partition"):
             load_profile(p, repo_root=ROOT, **kwargs)
@@ -710,7 +709,7 @@ def test_evaluation_mode_refuses_unknown_or_invalid_values(
 ) -> None:
     """Item 282: invalid evaluation_mode raises ProfileError in all load modes."""
     p = _write_profile(tmp_path, _base_profile(evaluation_mode=bad_mode))
-    for kwargs in ({"strict": False}, {"strict": True}, {"allow_unknown_keys": True}):
+    for kwargs in ({"strict": False}, {"strict": True}):
         with pytest.raises(ProfileError, match="fault_sweep.evaluation_mode"):
             load_profile(p, repo_root=ROOT, **kwargs)
 
@@ -935,7 +934,7 @@ def test_audit_check_only_uses_effective_inputs_and_writes_nothing(tmp_path, ref
         data["invariants"] = ["boot_registers_match"]
         data["success_criteria"]["boot_register_values"] = {"MPU_CTRL": 0}
         options = ["--evaluation-mode", "state"]
-        expected = "boot_register_values requires evaluation_mode"
+        expected = "boot_register_values requires fault_sweep.evaluation_mode"
     elif refusal == "preflight":
         data["images"]["staging"] = "missing-input.bin"
         expected = "missing-input.bin"
@@ -1595,7 +1594,7 @@ def test_input_sha256_refuses_entries_that_do_not_name_supported_files(tmp_path,
     data = _base_profile()
     data["input_sha256"] = {key: "0" * 64}
     with pytest.raises(ProfileError, match="declared image or ELF file"):
-        load_profile(_write_profile(tmp_path, data), repo_root=ROOT, allow_unknown_keys=True)
+        load_profile(_write_profile(tmp_path, data), repo_root=ROOT)
 
 
 def test_input_sha256_follows_inherited_input_and_refuses_path_override(tmp_path):

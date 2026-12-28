@@ -38,7 +38,7 @@ def _build_custom_invariant_bundle(
     work = tmp_path / name
     work.mkdir()
     platform_path = work / "plat.repl"
-    platform_path.write_text("// stub platform\n", encoding="utf-8")
+    platform_path.write_text('using "platforms/stm32f4_fast.repl"\n', encoding="utf-8")
     elf_path = work / "fw.elf"
     elf_path.write_bytes(b"\x7fELF" + b"\x00" * 60)
     app_bin = work / "app.bin"

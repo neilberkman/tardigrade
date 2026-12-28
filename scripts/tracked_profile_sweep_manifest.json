@@ -417,15 +417,6 @@
       ],
       "observed": "no findings where the profile expects some"
     },
-    "profiles/nxboot_style_hook_fault.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "fail",
-      "verdict_causes": [
-        "coverage_incomplete:skipped_points"
-      ],
-      "observed": "some fault points are skipped"
-    },
     "profiles/nxboot_style_instruction_skip_severity.yaml": {
       "mode": "quick",
       "exit_status": 3,
@@ -758,7 +749,6 @@
     "profiles/naive_copy_small_image.yaml": 16,
     "profiles/naive_copy_with_marker.yaml": 22,
     "profiles/naive_partial_staging.yaml": 44,
-    "profiles/nxboot_style_hook_fault.yaml": 23,
     "profiles/nxboot_style_instruction_skip.yaml": 59,
     "profiles/nxboot_style_instruction_skip_bad_image.yaml": 54,
     "profiles/nxboot_style_instruction_skip_boot_logic.yaml": 38,

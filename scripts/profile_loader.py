@@ -36,10 +36,12 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from fault_inject import BootloaderRegionConfig, FaultDistributionConfig, MetadataFaultRegion
 from fault_types import (
+    BUNDLED_STORAGE_MODELS, unbundled_storage_effect_message,
     CLASSIFICATION_ONLY_FAULT_TYPES,
     I2C_FAULT_TYPE_CODES,
     IMPLEMENTED_FAULT_TYPES,
     KNOWN_FAULT_TYPES,
+    MULTI_FAULT_STAGE_FAULT_TYPES,
     OTP_FAULT_TYPE_CODES,
     PHASE2_FAULT_TYPES,
     TRACE_COVERAGE_FAULT_TYPES,
@@ -55,6 +57,10 @@ from boot_outcomes import DEVICE_BOOT_OUTCOMES
 from layout_validation import LayoutValidationError, validate_ownership_plan
 from platform_repl import (
     ParsedPlatformRepl,
+    READ_FAULT_MODELS,
+    ERASE_FAULT_MODES_BY_MODEL,
+    WRITE_FAULT_MODES_BY_MODEL,
+    resolve_storage_model,
     SUPPORTED_FLASH_BACKEND_TYPES,
     backend_erase_fill,
     backend_supports_erase,
@@ -1003,7 +1009,6 @@ class ProfileWarning(UserWarning):
     """Warning emitted while loading a profile (formatted as PROFILE WARNING: on CLI)."""
 
 
-_UNKNOWN_KEYS_COLLECTOR: Optional[List[str]] = None
 
 
 @contextmanager
@@ -1040,11 +1045,11 @@ def format_profile_warnings_as_lines(
                     )
 
 
-def _warn_known_findings_memory_check_migration(
+def _refuse_known_findings_memory_check_mismatch(
     known_findings: Sequence[Mapping[str, Any]],
     success_criteria: Optional["SuccessCriteriaConfig"],
 ) -> None:
-    """Warn when known_findings lists a configured memory_check under failed_checks matchers."""
+    """Refuse memory checks in finding matchers that do not inspect memory checks."""
     if not known_findings or success_criteria is None:
         return
     memory_checks = getattr(success_criteria, "memory_checks", ()) or ()
@@ -1063,8 +1068,6 @@ def _warn_known_findings_memory_check_migration(
                 configured_names.add("memory_check[{}] @ {}".format(idx, fmt.format(addr_i)))
     if not configured_names:
         return
-    import warnings
-
     field_replacements = (
         ("exactly_failed_checks", "exactly_failed_memory_checks"),
         ("none_failed_checks", "none_failed_memory_checks"),
@@ -1078,9 +1081,9 @@ def _warn_known_findings_memory_check_migration(
                 continue
             for check_name in listed:
                 if str(check_name) in configured_names:
-                    warnings.warn(
+                    raise ProfileError(
                         "known_findings class '{}' lists memory check '{}' in '{}'; "
-                        "memory checks are no longer matched by '{}' — move '{}' to '{}'".format(
+                        "memory checks are not matched by '{}' — move '{}' to '{}'".format(
                             class_name,
                             check_name,
                             old_field,
@@ -1088,8 +1091,6 @@ def _warn_known_findings_memory_check_migration(
                             check_name,
                             new_field,
                         ),
-                        ProfileWarning,
-                        stacklevel=3,
                     )
 
 
@@ -2618,6 +2619,7 @@ class I2CFaultConfig:
         "peripheral_name",
         "target_address",
         "fault_types",
+        "fault_types_explicit",
         "fault_at_transaction",
         "fault_seed",
     )
@@ -2639,6 +2641,7 @@ class I2CFaultConfig:
             )
         self.target_address = target_address
         valid_i2c = {"i2c_nack", "i2c_timeout", "i2c_bit_flip", "i2c_truncated", "i2c_wrong_address"}
+        self.fault_types_explicit = fault_types is not None
         supplied = fault_types or ["i2c_nack"]
         for ft in supplied:
             if ft not in valid_i2c:
@@ -5585,7 +5588,6 @@ class ProfileConfig:
             )
         self.ownership_manifest_complete = ownership_manifest_complete
         self.dropped_fault_types: List[Dict[str, str]] = []
-        self.unknown_profile_keys: List[str] = []
         if self.multi_component is None:
             _validate_mram_torn_word_backend(
                 self.fault_sweep,
@@ -5770,9 +5772,6 @@ class ProfileConfig:
         resolved.dropped_fault_types = [
             dict(item) for item in (getattr(self, "dropped_fault_types", None) or ())
         ]
-        resolved.unknown_profile_keys = list(
-            getattr(self, "unknown_profile_keys", None) or ()
-        )
         resolved.requires_build = getattr(self, "requires_build", None)
         resolved._input_field_sources = dict(
             getattr(self, "_input_field_sources", None) or {}
@@ -8956,19 +8955,14 @@ def _check_conditional_fault_sweep_blocks(
     *,
     strict: bool,
 ) -> None:
-    """Warn (or raise under strict mode) when a conditional fault_sweep block lacks its enabler."""
-    import warnings
-
-    all_types: set = set(fs.fault_types)
-    if fs.phase2_fault and fs.phase2_fault.enabled:
-        all_types.update(fs.phase2_fault.first_fault_types)
-        all_types.update(fs.phase2_fault.fault_types)
-    if fs.hook_fault and fs.hook_fault.enabled:
-        all_types.update(fs.hook_fault.fault_types)
-    if fs.metadata_fault and fs.metadata_fault.enabled:
-        all_types.update(fs.metadata_fault.fault_types)
-    if fs.confirm_cycle and fs.confirm_cycle.enabled:
-        all_types.update(fs.confirm_cycle.fault_types)
+    """Refuse a conditional fault_sweep block without its enabler."""
+    campaign_lists = {
+        "fault_sweep.fault_types", "fault_sweep.phase2_fault.first_fault_types",
+        "fault_sweep.phase2_fault.fault_types", "fault_sweep.hook_fault.fault_types",
+        "fault_sweep.metadata_fault.fault_types", "fault_sweep.confirm_cycle.fault_types",
+    }
+    all_types = {ft for key, types, _hook in _configured_fault_type_lists(fs)
+                 if key in campaign_lists for ft in types}
 
     messages: List[str] = []
     if fs.read_fault_config is not None and "read_bit_flip" not in all_types:
@@ -8987,6 +8981,13 @@ def _check_conditional_fault_sweep_blocks(
             "fault_types. The I2C fault configuration will have no effect.".format(
                 ", ".join(sorted(I2C_FAULT_TYPE_CODES))
             )
+        )
+    if (fs.i2c_fault_config is not None
+            and fs.i2c_fault_config.fault_types_explicit
+            and set(fs.i2c_fault_config.fault_types) != set(fs.fault_types) & set(I2C_FAULT_TYPE_CODES)):
+        messages.append(
+            "fault_sweep.i2c_fault_config.fault_types must match the I2C types in "
+            "fault_sweep.fault_types; only fault_sweep.fault_types schedules transactions"
         )
     if getattr(fs, "rc_injection_config_explicit", False) and not (
         all_types & {"rc_injection", "driver_error"}
@@ -9030,192 +9031,59 @@ def _check_conditional_fault_sweep_blocks(
             "fault_sweep.sweep_strategy is 'heuristic'"
         )
 
-    for message in messages:
-        if strict:
-            raise ProfileError(message)
-        warnings.warn(message, ProfileWarning, stacklevel=2)
+    if messages:
+        raise ProfileError("; ".join(messages))
 
 
-def _warn_fault_backend_compat(
-    fs: FaultSweepConfig,
-    platform: str,
-    flash_backend: Optional[str],
-    nvm_controller: Optional[str] = None,
-    otp_peripheral: Optional[str] = None,
-    *,
-    repl_checked: bool = False,
-    strict: bool = False,
-) -> None:
-    """Emit warnings when fault_types are likely incompatible with the backend.
+def _check_fault_options(fs: FaultSweepConfig, *, strict: bool = False) -> None:
+    """Refuse configured options whose enabling fault is absent."""
 
-    ``read_bit_flip`` requires a backend that intercepts CPU reads --
-    NVMemory (slow-path) or MRAMMemory.  Fast-path backends
-    (MappedMemory + NVMC/STM32) expose flash via a backing
-    MappedMemory that the CPU reads directly, so read faults cannot be
-    injected.  ``command_drop`` requires a GenericNvmController
-    (command-based flash controller).
-
-    The profile loader cannot definitively determine the Renode peripheral
-    class — that is resolved at runtime from the .repl file.  This check
-    uses heuristics on ``platform`` and ``flash_backend`` to catch obvious
-    mismatches early.  A runtime preflight in the audit harness could
-    query ``sysbus.WhatIsAt`` for a definitive check, but that is outside
-    the profile loader's scope.
-    """
-    import warnings
-
-    # Collect every fault_type referenced across all sub-configs.
-    all_types: set = set(fs.fault_types)
-    if fs.phase2_fault:
-        all_types.update(fs.phase2_fault.first_fault_types)
-        all_types.update(fs.phase2_fault.fault_types)
-    if fs.hook_fault:
-        all_types.update(fs.hook_fault.fault_types)
-    if fs.metadata_fault:
-        all_types.update(fs.metadata_fault.fault_types)
-
-    platform_lower = Path(platform).name.lower()
-    backend_lower = flash_backend.lower() if flash_backend else ""
-
-    # read_bit_flip: supported on NVMemory (slow-path) and MRAMMemory --
-    # both intercept CPU reads.  Fast-path backends (MappedMemory + NVMC,
-    # STM32 controllers) expose flash via a backing MappedMemory that the
-    # CPU reads directly, so read faults cannot be injected.
-    if "read_bit_flip" in all_types:
-        is_read_capable = "mram" in platform_lower
-        if not is_read_capable:
-            is_read_capable = (
-                "nvm" in platform_lower and "nvmc" not in platform_lower
-            )
-        if backend_lower:
-            # If flash_backend is explicitly set, check it directly.
-            is_read_capable = "mram" in backend_lower or (
-                "nvm" in backend_lower and "nvmc" not in backend_lower
-            )
-        if not is_read_capable:
-            warnings.warn(
-                "fault_type 'read_bit_flip' requires a backend that "
-                "intercepts CPU reads (NVMemory or MRAMMemory), but "
-                "platform '{}' / flash_backend '{}' does not appear to "
-                "use one. Read-fault injection may silently do "
-                "nothing.".format(platform, flash_backend or "(not set)"),
-                ProfileWarning,
-                stacklevel=2,
-            )
-
-    # interrupted_erase / multi_sector_atomicity: warn on MRAM platforms unless
-    # include_erase_fault_points explicitly opts into cutting NVM erase operations
-    # (or the .repl compatibility checker already handled it).
-    erase_types = {"interrupted_erase", "multi_sector_atomicity"}
-    if not repl_checked and (all_types & erase_types) and not (
-        getattr(fs, "include_erase_fault_points", False)
-        and getattr(fs, "include_erase_fault_points_explicit", True)
-    ):
-        is_mram = "mram" in platform_lower or "mram" in backend_lower
-        if is_mram:
-            warnings.warn(
-                "Erase fault types {} are configured but platform '{}' / "
-                "flash_backend '{}' appears to be MRAM, which has no page "
-                "erases. Erase fault points will be skipped.".format(
-                    sorted(all_types & erase_types),
-                    platform,
-                    flash_backend or "(not set)",
-                ),
-                ProfileWarning,
-                stacklevel=2,
-            )
-
-    # command_drop: only supported on GenericNvmController (command-based)
-    # for main/phase2/metadata faults.  hook_fault command_drop operates on
-    # the hook bus, not the flash backend, so it works on any platform.
-    # Also satisfied by an explicit nvm_controller field (separate controller
-    # peripheral on MRAM platforms).
-    non_hook_types = set(fs.fault_types)
-    if fs.phase2_fault:
-        non_hook_types.update(fs.phase2_fault.first_fault_types)
-        non_hook_types.update(fs.phase2_fault.fault_types)
-    if fs.metadata_fault:
-        non_hook_types.update(fs.metadata_fault.fault_types)
-    if not repl_checked and "command_drop" in non_hook_types:
-        looks_gfc = (
-            nvm_controller is not None
-            or "gfc" in platform_lower or "gfc" in backend_lower
-            or "nvm_ctrl" in backend_lower or "generic_nvm" in backend_lower
-            or "nvm_ctrl" in platform_lower or "generic_nvm" in platform_lower
+    if fs.boot_cycle_hook is not None and fs.boot_cycles <= 1:
+        raise ProfileError(
+            "fault_sweep.boot_cycle_hook requires fault_sweep.boot_cycles >= 2; "
+            "the hook will never run with boot_cycles=1"
         )
-        if not looks_gfc:
-            warnings.warn(
-                "fault_type 'command_drop' requires a GenericNvmController "
-                "(command-based) backend, but platform '{}' / flash_backend "
-                "'{}' does not appear to use one. Command-drop fault "
-                "injection may silently do nothing.".format(
-                    platform, flash_backend or "(not set)"
-                ),
-                ProfileWarning,
-                stacklevel=2,
+    for name in ("hook_fault", "confirm_cycle"):
+        config = getattr(fs, name)
+        if config.enabled and Path(str(fs.boot_cycle_hook or "")).suffix.lower() != ".py":
+            raise ProfileError(
+                "fault_sweep.{} requires a Python fault_sweep.boot_cycle_hook (.py); "
+                "hook {!r} cannot intercept faulted writes".format(name, fs.boot_cycle_hook)
             )
-
-    # instruction_skip without instruction_skip_config is a user error --
-    # target addresses are required.
+    all_types = {ft for _key, types, _hook in _configured_fault_type_lists(fs) for ft in types}
     if "instruction_skip" in all_types and fs.instruction_skip_config is None:
-        warnings.warn(
-            "fault_type 'instruction_skip' is enabled but no "
-            "instruction_skip_config is set. No instruction-skip fault "
-            "points will be generated.",
-            ProfileWarning,
-            stacklevel=2,
+        raise ProfileError(
+            "fault_sweep.fault_types: 'instruction_skip' requires "
+            "fault_sweep.instruction_skip_config; no target instructions are configured"
         )
     if fs.verification_probes and "instruction_skip" not in all_types:
-        warnings.warn(
-            "verification_probes is set but 'instruction_skip' is not in "
-            "fault_types. The verification probes will have no effect.",
-            ProfileWarning,
-            stacklevel=2,
+        raise ProfileError(
+            "fault_sweep.verification_probes requires 'instruction_skip' in fault_types"
         )
-    if fs.metadata_delta and fs.metadata_delta.enabled and fs.metadata_delta.fields:
-        metadata_delta_unsupported = []
-        if getattr(fs, "mode", "runtime") != "runtime":
-            metadata_delta_unsupported.append("fault_sweep.mode={!r}".format(fs.mode))
-        if getattr(fs, "evaluation_mode", None) == "state":
-            metadata_delta_unsupported.append("evaluation_mode='state'")
-        if "instruction_skip" in all_types:
-            metadata_delta_unsupported.append("instruction_skip fault type")
-        if fs.hook_fault and fs.hook_fault.enabled:
-            metadata_delta_unsupported.append("hook_fault")
-        if metadata_delta_unsupported:
-            warnings.warn(
-                "metadata_delta only records execute/trace-replay boot cycles and "
-                "will not run for {}. Remove metadata_delta or switch to a "
-                "supported runtime execute/trace-replay configuration.".format(
-                    ", ".join(metadata_delta_unsupported)
-                ),
-                ProfileWarning,
-                stacklevel=2,
-            )
-
-    # OTP fault types require an OTPMemory peripheral on the platform.
-    otp_types = {"otp_partial_program", "otp_stuck_bit", "otp_read_disturb", "otp_overblow", "otp_blow_nop"}
-    if not repl_checked and (all_types & otp_types):
-        has_otp = (
-            otp_peripheral is not None
-            or "otp" in platform_lower
-            or "otp" in backend_lower
-        )
-        if not has_otp:
-            warnings.warn(
-                "OTP fault types {} are configured but platform '{}' / "
-                "flash_backend '{}' does not appear to include an OTP "
-                "peripheral. OTP fault injection may silently do "
-                "nothing.".format(
-                    sorted(all_types & otp_types),
-                    platform,
-                    flash_backend or "(not set)",
-                ),
-                ProfileWarning,
-                stacklevel=2,
-            )
-
     _check_conditional_fault_sweep_blocks(fs, strict=strict)
+
+
+def _configured_fault_type_lists(fs: FaultSweepConfig):
+    """Yield effective fault selections with their profile key and hook context."""
+    yield "fault_sweep.fault_types", list(fs.fault_types), False
+    for name in ("phase2_fault", "hook_fault", "metadata_fault", "confirm_cycle"):
+        config = getattr(fs, name, None)
+        if config is None or not config.enabled:
+            continue
+        prefix = "fault_sweep." + name
+        yield prefix + ".fault_types", list(config.fault_types), name in {"hook_fault", "confirm_cycle"}
+        if name == "phase2_fault":
+            yield prefix + ".first_fault_types", list(config.first_fault_types), False
+            for i, (_first, first_type, _second, second_type) in enumerate(config.typed_pairs):
+                yield "{}.pairs[{}]".format(prefix, i), [ft for ft in (first_type, second_type) if ft], False
+            for i, chain in enumerate(config.chains):
+                yield "{}.chains[{}]".format(prefix, i), [ft for _index, ft in chain], False
+    for i, (_index, ft) in enumerate(fs.points or ()):
+        yield "fault_sweep.points[{}]".format(i), [ft], False
+    if fs.multi_fault and fs.multi_fault.enabled:
+        for i, types in enumerate(fs.multi_fault.sequence_stage_types):
+            if types:
+                yield "fault_sweep.multi_fault.sequences[{}]".format(i), list(types), False
 
 
 def _describe_non_erase_backend(
@@ -9248,9 +9116,82 @@ def _fault_type_missing_peripheral(
     nvm_controller: Optional[str],
     otp_peripheral: Optional[str],
     fs: FaultSweepConfig,
-    allow_hook_command_drop: bool = False,
+    hook_bus: bool = False,
+    metadata: bool = False,
+    operation_timing: Any = None,
 ) -> Optional[str]:
     """Return the missing peripheral/capability description if ``fault_type`` cannot run on ``parsed``."""
+    selected = flash_backend or ""
+    try:
+        model = resolve_storage_model(parsed, selected)
+    except ValueError as exc:
+        return "resolvable flash_backend {!r}: {}".format(selected, exc)
+    kind = model.short_type
+    if kind == "STM32F4FlashInterceptor":
+        return "flash_backend selecting the STM32F4FlashController; STM32F4FlashInterceptor has no fault-arming interface"
+    modes = WRITE_FAULT_MODES_BY_MODEL.get(kind)
+    if kind == "STM32F4FlashController" and any(
+        p.short_type == "STM32F4FlashInterceptor"
+        and p.properties.get("controller", "").removeprefix("sysbus.") == model.name
+        for p in parsed.peripherals.values()
+    ):
+        timing = operation_timing if operation_timing is not None else model.properties.get("operationtiming", "off")
+        timing_name = str(timing).strip('"').lower().rsplit(".", 1)[-1]
+        if timing_name not in {"typical", "maximum", "1", "2"}:
+            modes = WRITE_FAULT_MODES_BY_MODEL["STM32F4FlashInterceptor"]
+    if kind not in BUNDLED_STORAGE_MODELS:
+        if fault_type in {"power_loss", "swap_progress", "security_state_erase"}:
+            return None
+        if fault_type in {
+            "bit_corruption", "silent_write_failure", "write_rejection", "rc_injection",
+            "write_disturb", "wear_leveling_corruption", "driver_error",
+            "multi_sector_atomicity", "read_bit_flip", "timed_bit_corruption",
+        }:
+            return unbundled_storage_effect_message(fault_type, selected, model.type_name)
+    elif modes is None:
+        return "known storage model capabilities for {}".format(kind)
+    if metadata:
+        if fault_type == "command_drop":
+            return "metadata_fault command_drop effect; metadata preload stops as power_loss instead of dropping one command"
+        return None
+    if hook_bus:
+        selected_peripheral = parsed.peripherals[selected.removeprefix("sysbus.")]
+        if selected_peripheral.short_type in {"NVMemoryController", "GenericNvmController"}:
+            return "hook_fault/confirm_cycle support; the separate-controller run path skips these bus faults"
+        return None
+    write_modes = {
+        "power_loss": 0, "swap_progress": 0, "security_state_erase": 0,
+        "bit_corruption": 1, "silent_write_failure": 2, "write_rejection": 3,
+        "rc_injection": 3, "write_disturb": 4, "wear_leveling_corruption": 5,
+        "driver_error": 6,
+    }
+    if fault_type in write_modes:
+        original = parsed.peripherals.get(selected.removeprefix("sysbus."))
+        while original:
+            if original.properties.get("aliastarget"):
+                return "write-fault arming on NVMemory AliasTarget (FaultAtWordWrite and WriteFaultMode are not forwarded)"
+            if original.short_type not in {"NVMemoryController", "GenericNvmController"}:
+                break
+            original = parsed.peripherals.get(original.properties.get("nvm", "").removeprefix("sysbus."))
+        if modes is None or write_modes[fault_type] not in modes:
+            return "{} write effect (WriteFaultMode {})".format(kind, write_modes[fault_type])
+    if fault_type in {"read_bit_flip", "timed_bit_corruption"}:
+        if kind not in READ_FAULT_MODELS:
+            return "CPU/bus read interception; {} does not implement {}".format(kind, fault_type)
+        if fault_type == "read_bit_flip" and kind in {"SPINORFlash", "I2CEEPROM"}:
+            return "read-fault runner support for {} (fast backend does not arm read faults)".format(kind)
+        original = parsed.peripherals.get(selected.removeprefix("sysbus."))
+        while original:
+            if original.properties.get("aliastarget"):
+                return "read-fault arming on NVMemory AliasTarget (read-fault properties are not forwarded)"
+            if original.short_type not in {"NVMemoryController", "GenericNvmController"}:
+                break
+            original = parsed.peripherals.get(original.properties.get("nvm", "").removeprefix("sysbus."))
+    if fault_type in {"interrupted_erase", "multi_sector_atomicity"}:
+        erase_mode = 0 if fault_type == "interrupted_erase" else 1
+        if erase_mode not in ERASE_FAULT_MODES_BY_MODEL.get(kind, (0,)):
+            return "{} erase effect (EraseFaultMode {} is not implemented)".format(kind, erase_mode)
+
     if fault_type in OTP_FAULT_TYPE_CODES:
         if otp_peripheral:
             otp_name = otp_peripheral.strip()
@@ -9259,18 +9200,17 @@ def _fault_type_missing_peripheral(
             p = parsed.peripherals.get(otp_name)
             if p is not None and p.short_type == "OTPMemory":
                 return None
-        if parsed.has_peripheral_type({"OTPMemory"}):
-            return None
-        return "OTPMemory peripheral"
+        return "otp_peripheral selecting an OTPMemory peripheral"
 
     if fault_type in I2C_FAULT_TYPE_CODES:
-        if parsed.has_peripheral_type({"I2CFaultProxy"}):
+        config = fs.i2c_fault_config
+        proxy_name = config.peripheral_name.removeprefix("sysbus.") if config else ""
+        proxy = parsed.peripherals.get(proxy_name)
+        if proxy is not None and proxy.short_type == "I2CFaultProxy":
             return None
-        return "I2CFaultProxy peripheral"
+        return "fault_sweep.i2c_fault_config.peripheral_name selecting an I2CFaultProxy peripheral"
 
     if fault_type == "command_drop":
-        if allow_hook_command_drop:
-            return None
         if nvm_controller:
             ctrl_name = nvm_controller.strip()
             if ctrl_name.startswith("sysbus."):
@@ -9278,9 +9218,7 @@ def _fault_type_missing_peripheral(
             p = parsed.peripherals.get(ctrl_name)
             if p is not None and p.short_type == "GenericNvmController":
                 return None
-        if parsed.has_peripheral_type({"GenericNvmController"}):
-            return None
-        return "GenericNvmController peripheral"
+        return "nvm_controller selecting a GenericNvmController peripheral"
 
     if fault_type in {"interrupted_erase", "multi_sector_atomicity"}:
         if (
@@ -9307,133 +9245,69 @@ def check_fault_platform_compatibility(
     otp_peripheral: Optional[str] = None,
     has_other_campaigns: bool = False,
     emit_warning: bool = True,
+    profile_path: Optional[Path] = None,
+    field_sources: Optional[Mapping[str, Path]] = None,
+    operation_timing: Any = None,
 ) -> List[Dict[str, str]]:
-    """Validate all configured fault-type lists against the peripherals in ``parsed``.
-
-    Refuses with ``ProfileError`` when every configured fault type in a list lacks
-    its required peripheral on the platform (for ``fault_sweep.fault_types``, when
-    no other campaign is active). When some fault types still run, emits a warning
-    (if ``emit_warning``) and returns records describing the dropped fault types.
-    """
-    if parsed.has_unresolved_using or not parsed.peripherals:
-        return []
-
-    other_active = has_other_campaigns or any(
-        (
-            bool(fs.hook_fault and fs.hook_fault.enabled),
-            bool(fs.confirm_cycle and fs.confirm_cycle.enabled),
-            bool(
-                fs.partial_staging
-                and (
-                    fs.partial_staging.get("enabled", True)
-                    if isinstance(fs.partial_staging, dict)
-                    else getattr(fs.partial_staging, "enabled", False)
-                )
-            ),
-            bool(fs.nvs_corruption and fs.nvs_corruption.enabled),
-            bool(fs.multi_fault and fs.multi_fault.enabled),
-            bool(fs.metadata_fault and fs.metadata_fault.enabled),
-        )
-    )
-
-    lists_to_check: List[Tuple[str, List[str], bool, bool]] = [
-        ("fault_sweep.fault_types", list(fs.fault_types), False, other_active),
-    ]
-    if fs.phase2_fault and fs.phase2_fault.enabled:
-        lists_to_check.append(
-            (
-                "fault_sweep.phase2_fault.first_fault_types",
-                list(fs.phase2_fault.first_fault_types),
-                False,
-                False,
+    """Refuse every fault whose effect is absent from the selected model."""
+    if not parsed.peripherals:
+        raise ProfileError(
+            "platform {!r}: cannot resolve storage model for flash_backend {!r}; "
+            "unresolved platform descriptions: {}".format(
+                platform, flash_backend, ", ".join(parsed.unresolved_usings) or "no peripheral declarations"
             )
         )
-        lists_to_check.append(
-            (
-                "fault_sweep.phase2_fault.fault_types",
-                list(fs.phase2_fault.fault_types),
-                False,
-                False,
-            )
-        )
-    if fs.hook_fault and fs.hook_fault.enabled:
-        lists_to_check.append(
-            (
-                "fault_sweep.hook_fault.fault_types",
-                list(fs.hook_fault.fault_types),
-                True,
-                False,
-            )
-        )
-    if fs.metadata_fault and fs.metadata_fault.enabled:
-        lists_to_check.append(
-            (
-                "fault_sweep.metadata_fault.fault_types",
-                list(fs.metadata_fault.fault_types),
-                False,
-                False,
-            )
-        )
-
-    all_unsupported: List[Dict[str, str]] = []
-    for field_path, configured, allow_hook_cmd_drop, allow_empty_supported in lists_to_check:
-        if not configured:
-            continue
-        unsupported: List[Dict[str, str]] = []
-        supported: List[str] = []
+    backend_name = (flash_backend or "").removeprefix("sysbus.")
+    if backend_name not in parsed.peripherals:
+        candidates = sorted(parsed.peripherals)
+        matches = difflib.get_close_matches(backend_name, candidates, n=1, cutoff=0.6)
+        hint = "; did you mean {!r}?".format(matches[0]) if matches else ""
+        raise ProfileError("flash_backend: {} on platform {!r}{}; declared peripherals: {}".format(
+            "required" if not backend_name else "peripheral {!r} was not found".format(flash_backend),
+            platform, hint, ", ".join(candidates)))
+    for field_path, configured, hook in _configured_fault_type_lists(fs):
         for ft in configured:
-            missing = _fault_type_missing_peripheral(
-                ft,
-                parsed,
-                platform=platform,
-                flash_backend=flash_backend,
-                nvm_controller=nvm_controller,
-                otp_peripheral=otp_peripheral,
-                fs=fs,
-                allow_hook_command_drop=allow_hook_cmd_drop,
-            )
-            if missing is not None:
-                unsupported.append(
-                    {
-                        "field": field_path,
-                        "fault_type": ft,
-                        "missing_peripheral": missing,
-                        "reason": "fault_type '{}' requires {} (not declared in '{}')".format(
-                            ft, missing, platform
-                        ),
-                    }
-                )
+            if field_path.startswith("fault_sweep.multi_fault.sequences") and ft not in MULTI_FAULT_STAGE_FAULT_TYPES:
+                missing = "multi_fault.sequences stage support; this fault type cannot be armed as a sequence stage"
+            elif field_path.startswith("fault_sweep.points[") and ft in {
+                "instruction_skip", "timed_bit_corruption", "nvs_corruption",
+            }:
+                missing = "an encoded address or variant payload; fault_sweep.points supplies only operation indices"
             else:
-                supported.append(ft)
-
-        if not unsupported:
-            continue
-
-        if not supported and not allow_empty_supported:
-            details = "; ".join(
-                "'{}' requires {}".format(item["fault_type"], item["missing_peripheral"])
-                for item in unsupported
-            )
-            raise ProfileError(
-                "{}: none of the configured fault type(s) can be "
-                "injected on platform '{}': {}".format(field_path, platform, details)
-            )
-
-        if emit_warning:
-            import warnings
-
-            details = "; ".join(
-                "'{}' requires {}".format(item["fault_type"], item["missing_peripheral"])
-                for item in unsupported
-            )
-            warnings.warn(
-                "{}: unsupported fault type(s) on platform '{}' "
-                "will be skipped ({})".format(field_path, platform, details),
-                ProfileWarning,
-                stacklevel=2,
-            )
-        all_unsupported.extend(unsupported)
-    return all_unsupported
+                missing = _fault_type_missing_peripheral(
+                    ft, parsed, platform=platform, flash_backend=flash_backend,
+                    nvm_controller=nvm_controller, otp_peripheral=otp_peripheral,
+                    fs=fs, hook_bus=hook,
+                    metadata=(field_path == "fault_sweep.metadata_fault.fault_types"),
+                    operation_timing=operation_timing,
+                )
+            if missing is not None:
+                try:
+                    model_name = resolve_storage_model(parsed, flash_backend or "").type_name
+                except ValueError as exc:
+                    model_name = "unresolved ({})".format(exc)
+                locations = []
+                if profile_path is not None:
+                    for key in (field_path, "flash_backend", "platform"):
+                        source_key = re.sub(r"\[\d+\]", "", key)
+                        source = (field_sources or {}).get(source_key, profile_path)
+                        locations.append("{} in '{}'".format(key, source))
+                raise ProfileError(
+                    "{}: fault_type {!r} cannot be injected: requires {}; "
+                    "flash_backend {!r} selects model '{}' on platform '{}'{}".format(
+                        field_path, ft, missing, flash_backend, model_name, platform,
+                        "; selected by " + ", ".join(locations) if locations else "",
+                    )
+                )
+    selections = [("nvm_controller", nvm_controller), ("otp_peripheral", otp_peripheral)]
+    if fs.i2c_fault_config is not None:
+        selections.append(("fault_sweep.i2c_fault_config.peripheral_name", fs.i2c_fault_config.peripheral_name))
+    for key, selected in selections:
+        if selected and selected.removeprefix("sysbus.") not in parsed.peripherals:
+            raise ProfileError("{}: selected peripheral {!r} is not declared in the resolved part "
+                               "of platform {!r}; unresolved includes: {}".format(
+                                   key, selected, platform, ", ".join(parsed.unresolved_usings) or "none"))
+    return []
 
 
 def validate_runtime_observation_compat(
@@ -9468,6 +9342,9 @@ def validate_runtime_observation_compat(
         )
     if not (fs.metadata_delta.enabled and fs.metadata_delta.fields):
         return
+    if fs.mode != "runtime":
+        raise ProfileError("fault_sweep.metadata_delta is not supported with fault_sweep.mode {!r}; "
+                           "metadata deltas require runtime execute boots".format(fs.mode))
     unsupported = sorted(set(fs.fault_types) & {
         "instruction_skip", "read_bit_flip", "reset_at_time",
         "timed_bit_corruption", "nvs_corruption",
@@ -9785,7 +9662,83 @@ def _validate_component_runtime_inputs_inner(
         otp_peripheral=profile.otp_peripheral,
         has_other_campaigns=has_other_campaigns,
         emit_warning=False,
+        operation_timing=_effective_operation_timing(profile, parsed),
     )
+
+
+def _effective_operation_timing(profile: ProfileConfig, parsed: ParsedPlatformRepl) -> Any:
+    name = str(profile.flash_backend or "").removeprefix("sysbus.")
+    selected = parsed.peripherals.get(name)
+    timing = selected.properties.get("operationtiming", "off") if selected else "off"
+    for peripheral_name, properties in profile.machine_properties.items():
+        if peripheral_name.removeprefix("sysbus.") == name:
+            for key, value in properties.items():
+                if key == "OperationTiming":
+                    timing = value
+    return profile.memory.flash_timing or timing
+
+
+def validate_effective_fault_settings(profile: ProfileConfig, repo_root: Path | str,
+                                      *, evaluation_mode: Optional[str] = None) -> None:
+    """Validate effective selections after inheritance, phase and CLI overrides."""
+    root = Path(repo_root)
+    if profile.is_multi_component:
+        for component in profile.multi_component.components:
+            validate_effective_fault_settings(component.to_profile_config(profile), root,
+                                              evaluation_mode=evaluation_mode)
+        return
+    if profile.fault_sweep.metadata_delta.enabled and profile.fault_sweep.metadata_delta.fields:
+        validate_runtime_observation_compat(profile, evaluation_mode)
+    repl = _resolve_profile_input_path(profile.platform, repo_root=root,
+                                       profile_path=profile.profile_path)
+    if not repl.is_file():
+        raise ProfileError(
+            "platform {!r}: cannot resolve platform description (file not found) for flash_backend {!r}".format(
+                profile.platform, profile.flash_backend
+            )
+        )
+    parsed = parse_platform_repl(repl, root)
+    for i, phase in enumerate(profile.update_sequence):
+        for ft in phase.fault_types if phase.fault_injection else ():
+            missing = _fault_type_missing_peripheral(
+                ft, parsed, platform=profile.platform, flash_backend=profile.flash_backend,
+                nvm_controller=profile.nvm_controller, otp_peripheral=profile.otp_peripheral,
+                fs=profile.fault_sweep,
+                operation_timing=_effective_operation_timing(profile, parsed),
+            )
+            if missing:
+                try:
+                    model_name = resolve_storage_model(parsed, profile.flash_backend or "").type_name
+                except ValueError as exc:
+                    model_name = "unresolved ({})".format(exc)
+                sources = getattr(profile, "_input_field_sources", None) or {}
+                key = "update_sequence[{}].fault_types".format(i)
+                raise ProfileError(
+                    "{}: fault_type {!r} requires {}; flash_backend {!r} selects model '{}' "
+                    "on platform {!r}; selected by {} in '{}', flash_backend in '{}', "
+                    "platform in '{}'".format(
+                        key, ft, missing, profile.flash_backend, model_name, profile.platform,
+                        key, sources.get(key, sources.get("update_sequence", profile.profile_path)),
+                        sources.get("flash_backend", profile.profile_path),
+                        sources.get("platform", profile.profile_path),
+                    )
+                )
+
+    check_fault_platform_compatibility(
+        profile.fault_sweep, parsed, platform=profile.platform,
+        flash_backend=profile.flash_backend, nvm_controller=profile.nvm_controller,
+        otp_peripheral=profile.otp_peripheral,
+        profile_path=profile.profile_path,
+        field_sources=getattr(profile, "_input_field_sources", None),
+        operation_timing=_effective_operation_timing(profile, parsed),
+    )
+    _check_fault_options(profile.fault_sweep)
+    mode = evaluation_mode or profile.fault_sweep.evaluation_mode
+    if profile.success_criteria.image_hash and mode != "execute":
+        raise ProfileError(
+            "success_criteria.image_hash requires fault_sweep.evaluation_mode 'execute'; "
+            "evaluation_mode {!r} does not evaluate image digests".format(mode)
+        )
 
 
 def validate_profile_runtime_inputs(
@@ -9796,6 +9749,7 @@ def validate_profile_runtime_inputs(
 ) -> List[Dict[str, str]]:
     """Validate all runtime input paths, platform .repl backend/memory, and fault compatibility."""
     root = Path(repo_root)
+    validate_effective_fault_settings(profile, root)
     if profile.is_multi_component:
         dropped: List[Dict[str, str]] = []
         for component in profile.multi_component.components:
@@ -10274,15 +10228,6 @@ def _parse_fault_sweep(
         raise ProfileError(
             "fault_sweep.expected_rollback_at_cycle requires boot_cycles >= 2 "
             "(currently boot_cycles={})".format(boot_cycles)
-        )
-    if boot_cycle_hook is not None and boot_cycles <= 1:
-        import warnings
-
-        warnings.warn(
-            "fault_sweep.boot_cycle_hook is set but boot_cycles=1; "
-            "the hook will never run. Set boot_cycles >= 2.",
-            ProfileWarning,
-            stacklevel=2,
         )
     if hook_fault.enabled and not boot_cycle_hook:
         raise ProfileError(
@@ -12741,11 +12686,15 @@ def _parse_i2c_fault_config(raw):
         if "target_address" in raw
         else 0
     )
-    fault_types_raw = raw.get("fault_types", ["i2c_nack"])
-    if not isinstance(fault_types_raw, list):
-        fault_types_raw = [str(fault_types_raw)]
-    else:
-        fault_types_raw = [str(ft) for ft in fault_types_raw]
+    fault_types_raw = None
+    if "fault_types" in raw:
+        supplied = raw["fault_types"]
+        fault_types_raw = [str(ft) for ft in supplied] if isinstance(supplied, list) else [str(supplied)]
+        if not fault_types_raw:
+            raise ProfileError(
+                "fault_sweep.i2c_fault_config.fault_types cannot be empty; "
+                "select the I2C types scheduled by fault_sweep.fault_types"
+            )
     fault_at = (
         _parse_int(
             raw["fault_at_transaction"],
@@ -17557,7 +17506,9 @@ def _validate_success_effect_runtime_compatibility(
         )
     if str(fault_sweep.evaluation_mode).strip().lower() != "execute":
         raise ProfileError(
-            "{} requires fault_sweep.evaluation_mode 'execute'".format(feature_text)
+            "{} requires fault_sweep.evaluation_mode 'execute'; selected mode is {!r}".format(
+                feature_text, fault_sweep.evaluation_mode
+            )
         )
 
 
@@ -17880,22 +17831,6 @@ def _reject_unknown_keys(
     if not unknown:
         return
     allowed_sorted = sorted(allowed)
-    if _UNKNOWN_KEYS_COLLECTOR is not None:
-        import warnings
-
-        for key in unknown:
-            suggestion = _unknown_key_suggestion(key, allowed_sorted, key_hints)
-            if suggestion is not None:
-                msg = "{}: unknown field '{}'; did you mean '{}'?".format(
-                    context, key, suggestion
-                )
-            else:
-                msg = "{}: unknown field '{}'".format(context, key)
-            warnings.warn(msg, ProfileWarning, stacklevel=3)
-            full_key = key if context == "profile" else "{}.{}".format(context, key)
-            if full_key not in _UNKNOWN_KEYS_COLLECTOR:
-                _UNKNOWN_KEYS_COLLECTOR.append(full_key)
-        return
     suggestions: List[Tuple[str, str]] = []
     for key in unknown:
         suggestion = _unknown_key_suggestion(key, allowed_sorted, key_hints)
@@ -18146,23 +18081,8 @@ def _validate_strict_profile_data(
     data: Dict[str, Any],
     *,
     enforce_strict_rules: bool = True,
-    collect_unknown_keys: bool = False,
 ) -> List[str]:
-    """Reject unknown fields (or warn and collect them when collect_unknown_keys=True) and enforce strict rules."""
-    global _UNKNOWN_KEYS_COLLECTOR
-    if collect_unknown_keys and not enforce_strict_rules:
-        prev_collector = _UNKNOWN_KEYS_COLLECTOR
-        collected: List[str] = []
-        _UNKNOWN_KEYS_COLLECTOR = collected
-        try:
-            _validate_strict_profile_data(
-                data,
-                enforce_strict_rules=False,
-                collect_unknown_keys=False,
-            )
-            return list(collected)
-        finally:
-            _UNKNOWN_KEYS_COLLECTOR = prev_collector
+    """Reject unknown fields with suggestions and enforce strict rules."""
     if "state_probe_script" in data:
         raise ProfileError(
             "state_probe_script is no longer supported; use state_probe.script"
@@ -18831,8 +18751,8 @@ def load_profile(
     strict: bool = False,
     strict_root: Optional[str | Path] = None,
     repo_root: Optional[str | Path] = None,
-    allow_unknown_keys: bool = False,
     validate_runtime: bool = False,
+    evaluation_mode: Optional[str] = None,
 ) -> ProfileConfig:
     """Load and validate a YAML profile; see _load_profile for arguments.
 
@@ -18848,8 +18768,8 @@ def load_profile(
             path,
             strict=strict,
             strict_root=strict_root,
-            allow_unknown_keys=allow_unknown_keys,
             validate_runtime=validate_runtime,
+            evaluation_mode=evaluation_mode,
         )
     finally:
         _LOAD_REPO_ROOT = previous
@@ -18860,8 +18780,8 @@ def _load_profile(
     *,
     strict: bool = False,
     strict_root: Optional[str | Path] = None,
-    allow_unknown_keys: bool = False,
     validate_runtime: bool = False,
+    evaluation_mode: Optional[str] = None,
 ) -> ProfileConfig:
     """Load and validate a YAML profile.
 
@@ -18920,6 +18840,12 @@ def _load_profile(
         _field_sources=field_sources,
         _value_sources=value_sources,
     )
+    if evaluation_mode is not None:
+        raw_sweep = data.get("fault_sweep")
+        if raw_sweep is None or isinstance(raw_sweep, dict):
+            data = dict(data)
+            data["fault_sweep"] = dict(raw_sweep or {}, evaluation_mode=evaluation_mode)
+
     global _LOAD_FIELD_SOURCES, _LOAD_VALUE_SOURCES, _LOAD_PINS
     prev_pins = _LOAD_PINS
     prev_field_sources = _LOAD_FIELD_SOURCES
@@ -18938,7 +18864,6 @@ def _load_profile(
             resolved_bases=resolved_bases,
             field_sources=field_sources,
             value_sources=value_sources,
-            allow_unknown_keys=allow_unknown_keys,
             validate_runtime=validate_runtime,
         )
         pins.finish(profile, _LOAD_REPO_ROOT or Path(__file__).resolve().parents[1])
@@ -18959,14 +18884,12 @@ def _load_profile_body(
     resolved_bases: List[Dict[str, str]],
     field_sources: Dict[str, Path],
     value_sources: Dict[str, Path],
-    allow_unknown_keys: bool,
     validate_runtime: bool,
 ) -> ProfileConfig:
 
     strict_value = data.get("strict_validation", False)
     if not isinstance(strict_value, bool):
         raise ProfileError("strict_validation: expected boolean")
-    unknown_profile_keys: List[str] = []
     if strict or strict_value:
         # A profile can inherit strict_validation from a base.  Recheck the
         # complete resolved chain here so inherited strict mode cannot use a
@@ -18987,14 +18910,8 @@ def _load_profile_body(
                     )
                 ) from exc
         _validate_strict_profile_data(data, enforce_strict_rules=True)
-    elif not allow_unknown_keys:
-        _validate_strict_profile_data(data, enforce_strict_rules=False)
     else:
-        unknown_profile_keys = _validate_strict_profile_data(
-            data,
-            enforce_strict_rules=False,
-            collect_unknown_keys=True,
-        )
+        _validate_strict_profile_data(data, enforce_strict_rules=False)
 
     # Schema version validation.
     schema_version = _parse_int(
@@ -19033,7 +18950,6 @@ def _load_profile_body(
             description=description,
             requires_build=requires_build,
             validate_runtime=validate_runtime,
-            unknown_profile_keys=unknown_profile_keys,
             field_sources=field_sources,
             value_sources=value_sources,
         )
@@ -19053,7 +18969,6 @@ def _load_profile_after_header(
     description: str,
     requires_build: Optional[str],
     validate_runtime: bool,
-    unknown_profile_keys: Sequence[Dict[str, Any]] = (),
     field_sources: Optional[Mapping[str, Path]] = None,
     value_sources: Optional[Mapping[str, Path]] = None,
 ) -> ProfileConfig:
@@ -19766,70 +19681,12 @@ def _load_profile_after_header(
             )
         )
 
-    # Check configured fault types against the actual .repl platform peripherals
-    # whenever the platform file exists on disk; fall back to heuristic name
-    # warnings otherwise.
-    dropped_fault_types: List[Dict[str, str]] = []
-    repl_checked = False
     effective_load_root = (
-        _LOAD_REPO_ROOT
-        if _LOAD_REPO_ROOT is not None
+        _LOAD_REPO_ROOT if _LOAD_REPO_ROOT is not None
         else Path(__file__).resolve().parent.parent
     )
-    resolved_repl_candidate = _resolve_profile_input_path(
-        platform,
-        repo_root=effective_load_root,
-        profile_path=path,
-    )
-    if resolved_repl_candidate.is_file():
-        parsed_repl = parse_platform_repl(resolved_repl_candidate, effective_load_root)
-        if not parsed_repl.has_unresolved_using and parsed_repl.peripherals:
-            repl_checked = True
-            has_other_campaigns = bool(
-                (state_fuzzer and state_fuzzer.enabled)
-                or boundary_campaigns
-                or multi_component is not None
-            )
-            dropped_fault_types = check_fault_platform_compatibility(
-                fault_sweep,
-                parsed_repl,
-                platform=platform,
-                flash_backend=flash_backend,
-                nvm_controller=nvm_controller,
-                otp_peripheral=otp_peripheral,
-                has_other_campaigns=has_other_campaigns,
-                emit_warning=True,
-            )
+    dropped_fault_types: List[Dict[str, str]] = []
 
-    _warn_fault_backend_compat(
-        fault_sweep,
-        platform,
-        flash_backend,
-        nvm_controller,
-        otp_peripheral,
-        repl_checked=repl_checked,
-        strict=bool(strict or strict_value),
-    )
-
-    # image_hash is only evaluated when the bootloader executes.  State mode
-    # copies the staging slot itself and judges the vector table alone, so a
-    # digest contract declared there never produces evidence.
-    if (
-        success_criteria is not None
-        and bool(getattr(success_criteria, "image_hash", False))
-        and getattr(fault_sweep, "evaluation_mode", None) != "execute"
-    ):
-        import warnings
-
-        warnings.warn(
-            "success_criteria.image_hash is only evaluated with "
-            "fault_sweep.evaluation_mode 'execute'. State mode checks the "
-            "vector table alone, so the digest contract has no effect.",
-            ProfileWarning,
-            stacklevel=2,
-        )
-
-    _warn_known_findings_memory_check_migration(known_findings, success_criteria)
 
     if stimulus_config.get("require_completion") or (
         "stimulus_completion" in invariants and stimulus_config
@@ -20035,8 +19892,9 @@ def _load_profile_after_header(
     recovery_symbol_table(profile, effective_load_root)
     _validate_runtime_symbol_sources(profile, effective_load_root)
 
+    _refuse_known_findings_memory_check_mismatch(profile.known_findings, profile.success_criteria)
+    validate_effective_fault_settings(profile, effective_load_root)
     profile.dropped_fault_types = dropped_fault_types
-    profile.unknown_profile_keys = list(unknown_profile_keys)
     if validate_runtime:
         validate_profile_runtime_inputs(profile, effective_load_root)
 

@@ -76,7 +76,6 @@ def _profile(*, name: str = "authorization-integration", authorization: bool = T
         "images": {"staging": "examples/vulnerable_ota/firmware.bin"},
         "success_criteria": {
             "vtor_in_slot": "exec",
-            "image_hash": True,
             "expected_image": "staging",
         },
         "fault_sweep": {

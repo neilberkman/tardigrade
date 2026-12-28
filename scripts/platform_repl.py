@@ -13,6 +13,10 @@ from pathlib import Path
 from typing import AbstractSet, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from peripheral_sources import strip_repl_comments
+from fault_types import (
+    WRITE_FAULT_MODES_BY_MODEL, ERASE_FAULT_MODES_BY_MODEL, READ_FAULT_MODELS,
+    BUNDLED_STORAGE_MODELS,
+)
 
 _REPL_USING_RE = re.compile(r'^\s*using\s+"([^"]+)"\s*$')
 _DECL_RE = re.compile(
@@ -90,6 +94,28 @@ ERASE_CAPABLE_BACKEND_TYPES: frozenset[str] = frozenset(
         "STM32L4FlashController",
     }
 )
+
+
+
+def resolve_storage_model(parsed: "ParsedPlatformRepl", name: str) -> "ReplPeripheral":
+    """Resolve a selected backend through aliases and separate NVM controllers."""
+    visited: Set[str] = set()
+    while True:
+        name = name.removeprefix("sysbus.")
+        if name in visited:
+            raise ValueError("cyclic storage reference at {!r}".format(name))
+        visited.add(name)
+        peripheral = parsed.peripherals.get(name)
+        if peripheral is None:
+            raise ValueError("peripheral {!r} is not declared".format(name))
+        reference = peripheral.properties.get("aliastarget") if peripheral.short_type == "NVMemory" else None
+        if peripheral.short_type in {"GenericNvmController", "NVMemoryController"}:
+            reference = peripheral.properties.get("nvm")
+            if not reference:
+                raise ValueError("{} {!r} has no Nvm reference".format(peripheral.short_type, name))
+        if not reference:
+            return peripheral
+        name = reference.strip()
 
 
 @dataclass(frozen=True)
@@ -503,12 +529,13 @@ def backend_supports_erase(
     platform_path: str,
 ) -> bool:
     """Return True if the platform's flash backend supports erase fault points."""
-    if parsed.has_unresolved_using:
-        return True
     name = (flash_backend or "").strip()
     if name.startswith("sysbus."):
         name = name[len("sysbus."):]
-    periph = parsed.peripherals.get(name) if name else None
+    try:
+        periph = resolve_storage_model(parsed, name) if name else None
+    except ValueError:
+        return False
     if periph is None:
         # Check if any erase-capable controller is declared on the platform.
         for p in parsed.peripherals.values():
@@ -518,12 +545,19 @@ def backend_supports_erase(
     if periph.short_type in ERASE_CAPABLE_BACKEND_TYPES:
         return True
     if periph.short_type == "NVMemory":
-        # Pure MRAM NVMemory has no page erase; flash-style NVMemory does unless named mram.
-        if "mram" in periph.name.lower() or "mram" in Path(platform_path).name.lower():
-            return False
-        return True
-    # Unknown custom backend (e.g. from extra_peripherals): conservatively allow.
-    return periph.short_type not in SUPPORTED_FLASH_BACKEND_TYPES
+        # CPU page erases reach NVMemory through an explicitly wired controller.
+        for controller in parsed.peripherals.values():
+            if controller.short_type not in {"NVMemoryController", "GenericNvmController"}:
+                continue
+            try:
+                target = resolve_storage_model(parsed, controller.name)
+            except ValueError:
+                continue
+            if target.name == periph.name:
+                return True
+        return False
+    # Preserve interrupted erase for profile-supplied storage models.
+    return periph.short_type not in BUNDLED_STORAGE_MODELS
 
 
 _DEFAULT_ERASE_FILL_BY_TYPE: Dict[str, int] = {

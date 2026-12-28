@@ -127,6 +127,7 @@ def test_profile_robot_vars_forwards_driver_functions_and_respects_opt_out(
             name: driver_chain_keys
             description: test
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -168,6 +169,7 @@ def test_profile_robot_vars_forwards_driver_functions_and_respects_opt_out(
             name: driver_chain_keys_opt_out
             description: test
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -213,6 +215,7 @@ def test_declarative_known_findings_matches_exact_replay_observed_key_without_st
             name: replay_positions_declarative
             description: test
             platform: platforms/cortex_m4_flash_fast.repl
+            flash_backend: faultFlash
             bootloader:
               elf: examples/vulnerable_ota/firmware.elf
               entry: 0x10000000
@@ -339,6 +342,7 @@ def test_declarative_known_findings_matches_exact_replay_observed_key_without_st
                 name: bad_replay_pos
                 description: test
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000

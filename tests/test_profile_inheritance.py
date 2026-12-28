@@ -73,8 +73,8 @@ _BASE_YAML = textwrap.dedent("""\
     schema_version: 1
     name: base_test
     description: "base profile"
-    platform: platforms/cortex_m0_nvm.repl
-    flash_backend: nvm_ctrl
+    platform: platforms/cortex_m4_flash_fast.repl
+    flash_backend: faultFlash
     bootloader:
       elf: examples/vulnerable_ota/firmware.elf
       entry: 0x10000000
@@ -119,7 +119,7 @@ class SimpleInheritanceTests(unittest.TestCase):
             self.assertEqual(profile.name, "child_test")
             self.assertEqual(profile.description, "child profile")
             # Inherited from base
-            self.assertEqual(profile.platform, "platforms/cortex_m0_nvm.repl")
+            self.assertEqual(profile.platform, "platforms/cortex_m4_flash_fast.repl")
             self.assertEqual(profile.bootloader_entry, 0x10000000)
 
     def test_child_overrides_fault_sweep_field(self):
@@ -163,6 +163,7 @@ class DeepMergeInheritanceTests(unittest.TestCase):
                 base_profile: base.yaml
                 name: child_extra_slot
                 platform: platforms/cortex_m4_flash_fast.repl
+                flash_backend: faultFlash
                 memory:
                   slots:
                     scratch: { base: 0x10070000, size: 0x10000 }
@@ -268,7 +269,7 @@ class ChainInheritanceTests(unittest.TestCase):
             # From parent
             self.assertEqual(profile.fault_sweep.max_writes, 40000)
             # From grandparent
-            self.assertEqual(profile.platform, "platforms/cortex_m0_nvm.repl")
+            self.assertEqual(profile.platform, "platforms/cortex_m4_flash_fast.repl")
             self.assertEqual(profile.bootloader_entry, 0x10000000)
 
 
@@ -337,7 +338,7 @@ class NoBaseProfileTests(unittest.TestCase):
 
             profile = load_profile(path)
             self.assertEqual(profile.name, "base_test")
-            self.assertEqual(profile.platform, "platforms/cortex_m0_nvm.repl")
+            self.assertEqual(profile.platform, "platforms/cortex_m4_flash_fast.repl")
 
 
 class LoadProfileRawInheritanceTests(unittest.TestCase):
@@ -356,7 +357,7 @@ class LoadProfileRawInheritanceTests(unittest.TestCase):
 
             raw = load_profile_raw(child_path)
             self.assertEqual(raw["name"], "raw_child")
-            self.assertEqual(raw["platform"], "platforms/cortex_m0_nvm.repl")
+            self.assertEqual(raw["platform"], "platforms/cortex_m4_flash_fast.repl")
             # base_profile key should be consumed (popped)
             self.assertNotIn("base_profile", raw)
 
@@ -379,7 +380,7 @@ class SubdirectoryBaseProfileTests(unittest.TestCase):
 
             profile = load_profile(child_path)
             self.assertEqual(profile.name, "subdir_child")
-            self.assertEqual(profile.platform, "platforms/cortex_m0_nvm.repl")
+            self.assertEqual(profile.platform, "platforms/cortex_m4_flash_fast.repl")
 
 
 if __name__ == "__main__":

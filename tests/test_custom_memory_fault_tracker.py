@@ -93,6 +93,79 @@ def test_resolve_backend_classifies_custom_memory_fault_tracker_as_mram() -> Non
     assert _run("flash0") == "fast"
 
 
+@pytest.mark.parametrize("model,name,expected", [
+    ("NVMemory", "flash0", "mram"),
+    ("NVMemoryController", "storage", "slow"),
+    ("GenericNvmController", "storage", "slow"),
+    ("NRF52NVMC", "mram", "fast"),
+    ("STM32F4FastFlash", "otp", "fast"),
+])
+def test_runtime_backend_path_uses_the_instantiated_model(model, name, expected):
+    ns = _load_runtime_functions("resolve_backend")
+    device = SimpleNamespace(GetType=lambda: SimpleNamespace(Name=model))
+    if model == "NRF52NVMC":
+        device.EnforceWordWriteSemantics, device.WordSize = True, 8
+    ns["monitor"] = SimpleNamespace(
+        Machine=_FakeMachine({"sysbus." + name: device}, []),
+        GetVariable=lambda key: name if key == "flash_backend" else "",
+    )
+    assert ns["resolve_backend"]()["kind"] == expected
+
+
+@pytest.mark.parametrize("members,expected", [
+    ({"EnforceWordWriteSemantics": True, "WordSize": 8}, "mram"),
+    ({"EnforceWordWriteSemantics": True, "WordSize": 8, "Flash": object()}, "fast"),
+    ({"Nvm": object()}, "slow"),
+    ({"BlowFaultMode": 0, "FaultAtBlow": 0}, "otp"),
+])
+def test_profile_supplied_runtime_path_uses_members(members, expected):
+    ns = _load_runtime_functions("resolve_backend")
+    device = SimpleNamespace(GetType=lambda: SimpleNamespace(Name="ProfileStorage"), **members)
+    ns["monitor"] = SimpleNamespace(Machine=_FakeMachine({"sysbus.storage": device}, []),
+                                    GetVariable=lambda key: "storage" if key == "flash_backend" else "")
+    assert ns["resolve_backend"]()["kind"] == expected
+
+
+@pytest.mark.parametrize("function,property_name", [("arm_fault", "WriteFaultMode"), ("arm_erase_fault", "EraseFaultMode")])
+def test_profile_supplied_runtime_arming_keeps_only_mode_zero(function, property_name):
+    ns = _load_runtime_functions(function)
+    device = SimpleNamespace(GetType=lambda: SimpleNamespace(Name="ProfileStorage"), AliasTarget=object())
+    ns.update(backend={"kind": "mram", "data": device, "name": "storage"}, mram_torn_word="half",
+              _require_mram_torn_word_support=lambda: None, _apply_mram_torn_word_mode=lambda: None,
+              _require_torn_word_support=lambda: None)
+    ns[function](1, 0)
+    assert getattr(device, property_name) == 0
+    with pytest.raises(RuntimeError, match="storage.*ProfileStorage.*not a bundled storage model.*cannot establish"):
+        ns[function](1, 1)
+
+
+def test_bus_geometry_overrides_do_not_replace_the_selected_storage():
+    ns = _load_runtime_functions("_discover_backend_bus_base")
+    device = SimpleNamespace(Flash=object(), FlashBaseAddress=0x1000, FlashSize=0x4000)
+    variables = {"backend_bus_base": 0x2000, "backend_bus_size": 0x1000}
+    ns["get_optional_int_var"] = lambda name, default: variables.get(name, default)
+    assert ns["_discover_backend_bus_base"](device) == (0x2000, 0x1000)
+    assert device.FlashBaseAddress == 0x1000 and device.FlashSize == 0x4000
+
+
+@pytest.mark.parametrize("controller", [False, True])
+@pytest.mark.parametrize("mode", [0, 1, 6])
+def test_runtime_write_arming_refuses_an_unforwarded_alias(controller, mode):
+    ns = _load_runtime_functions("arm_fault")
+    target = SimpleNamespace(GetType=lambda: SimpleNamespace(Name="NVMemory"))
+    alias = SimpleNamespace(GetType=lambda: SimpleNamespace(Name="NVMemory"), AliasTarget=target)
+    selected = (SimpleNamespace(GetType=lambda: SimpleNamespace(Name="NVMemoryController"), Nvm=alias)
+                if controller else alias)
+    ns.update(backend={"kind": "mram", "data": selected},
+              _require_mram_torn_word_support=lambda: None,
+              _apply_mram_torn_word_mode=lambda: None)
+    with pytest.raises(RuntimeError, match="write-fault arming.*AliasTarget"):
+        ns["arm_fault"](1, mode)
+    ns["backend"]["data"] = target
+    ns["arm_fault"](1, mode)
+    assert target.WriteFaultMode == mode
+
+
 def test_arm_backend_cut_and_trace_properties_wires_cpu_halt_and_tracing() -> None:
     ns = _load_runtime_functions(
         "_resolve_backend_cut_cpu",
@@ -103,6 +176,9 @@ def test_arm_backend_cut_and_trace_properties_wires_cpu_halt_and_tracing() -> No
     )
 
     class _CustomCutBackend:
+        def GetType(self):
+            return SimpleNamespace(Name="CustomMemoryFaultTracker")
+
         def __init__(self) -> None:
             self.CutCpu = None
             self.HaltOnCut = False
@@ -173,6 +249,38 @@ def test_arm_backend_cut_and_trace_properties_wires_cpu_halt_and_tracing() -> No
     ns["backend"] = {"kind": "fast", "data": minimal, "controller": None}
     ns["_arm_backend_cut_and_trace_properties"]()
     assert not hasattr(minimal, "CutCpu")
+
+
+@pytest.mark.parametrize("model,bad,good", [
+    ("NVMemory", 2, 1), ("MappedMRAMTracker", 4, 3),
+    ("CustomMemoryFaultTracker", 5, 6), ("CFIFlash", 1, 0),
+    ("STM32F4FlashController", 5, 1), ("NRF52NVMC", 7, 1),
+])
+def test_runtime_arming_refuses_a_write_mode_without_its_own_effect(model, bad, good):
+    ns = _load_runtime_functions("arm_fault")
+    device = SimpleNamespace(GetType=lambda: SimpleNamespace(Name=model))
+    ns.update(backend={"kind": "mram", "data": device},
+              _require_mram_torn_word_support=lambda: None,
+              _apply_mram_torn_word_mode=lambda: None)
+    with pytest.raises(RuntimeError, match="WriteFaultMode.*" + model):
+        ns["arm_fault"](1, bad)
+    assert not hasattr(device, "WriteFaultMode")
+    ns["arm_fault"](1, good)
+    assert device.WriteFaultMode == good
+
+
+@pytest.mark.parametrize("model", ["NVMemory", "CFIFlash"])
+def test_runtime_arming_refuses_an_unsupported_erase_mode(model):
+    ns = _load_runtime_functions("arm_erase_fault")
+    device = SimpleNamespace(GetType=lambda: SimpleNamespace(Name=model))
+    ns.update(backend={"kind": "mram", "data": device}, mram_torn_word="half",
+              _apply_mram_torn_word_mode=lambda: None,
+              _require_torn_word_support=lambda: None)
+    with pytest.raises(RuntimeError, match="EraseFaultMode.*" + model):
+        ns["arm_erase_fault"](1, 1)
+    assert not hasattr(device, "EraseFaultMode")
+    ns["arm_erase_fault"](1, 0)
+    assert device.EraseFaultMode == 0
 
 
 def test_profile_loader_and_trace_utils_recognize_custom_memory_fault_tracker(
