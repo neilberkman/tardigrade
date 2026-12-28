@@ -1,0 +1,94 @@
+name: Check the NVMemory fetch-path probe
+description: Require the mapped-memory control to pass and the upstream regression to fail
+inputs:
+  suite:
+    description: Selected NVMemory fetch-path Robot suite
+    required: true
+  artifact-dir:
+    description: Directory for the Robot report and console output
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Require the recorded control and regression outcomes
+      shell: bash
+      env:
+        ROBOT_SUITE: ${{ inputs.suite }}
+        ARTIFACT_DIR: ${{ inputs.artifact-dir }}
+      run: |
+        set -euo pipefail
+        report_dir="${RUNNER_TEMP}/nativeaot_runfor_report"
+        rm -rf "${report_dir}"
+        mkdir -p "${report_dir}"
+        mkdir -p "${ARTIFACT_DIR}"
+        # The 1.17.1 Linux portable launcher drops caller arguments. The
+        # adapter calls its bundled Robot driver with the requested suite.
+        set +e
+        (
+          cd "${report_dir}" &&
+          python3 "${GITHUB_WORKSPACE}/scripts/renode_test.py" renode-test \
+            -r "${report_dir}" \
+            --save-logs always \
+            --keep-renode-output \
+            "${GITHUB_WORKSPACE}/${ROBOT_SUITE}" \
+            >"${report_dir}/console.log" 2>&1
+        )
+        renode_status=$?
+        set -e
+        cp -R "${report_dir}/." "${ARTIFACT_DIR}/"
+        report=""
+        for candidate in "${report_dir}/robot_output.xml" "${report_dir}/output.xml"; do
+          if [ -s "${candidate}" ]; then
+            report="${candidate}"
+            break
+          fi
+        done
+        if [ -z "${report}" ]; then
+          echo "::error::NVMemory fetch-path test produced no trustworthy Robot report"
+          tail -200 "${report_dir}/console.log" || true
+          exit 1
+        fi
+        python3 - "${report}" "${renode_status}" <<'PY'
+        import sys
+        import xml.etree.ElementTree as ET
+
+        report_path, raw_status = sys.argv[1:]
+        process_status = int(raw_status)
+        try:
+            root = ET.parse(report_path).getroot()
+        except (OSError, ET.ParseError) as exc:
+            raise SystemExit("NVMemory fetch-path Robot report is unreadable: {}".format(exc))
+
+        tests = {
+            test.get("name"): test
+            for test in root.findall(".//test")
+            if test.get("name")
+        }
+        control_name = "RunFor Completes With Built-In MappedMemory"
+        regression_name = "RunFor Completes With Dynamically Compiled Peripheral On Fetch Path"
+        missing = [name for name in (control_name, regression_name) if name not in tests]
+        if missing:
+            raise SystemExit(
+                "NVMemory fetch-path Robot report is missing expected test(s): {}".format(
+                    ", ".join(missing)
+                )
+            )
+
+        def status(test):
+            node = test.find("status")
+            return node.get("status") if node is not None else None
+
+        control_status = status(tests[control_name])
+        regression_status = status(tests[regression_name])
+        print(
+            "NVMemory fetch-path expected failure: process_status={}, control={}, regression={}".format(
+                process_status, control_status, regression_status
+            )
+        )
+        if process_status == 0:
+            raise SystemExit("NVMemory fetch-path test unexpectedly succeeded")
+        if control_status != "PASS" or regression_status != "FAIL":
+            raise SystemExit(
+                "NVMemory fetch-path report did not show the expected control PASS / regression FAIL"
+            )
+        PY

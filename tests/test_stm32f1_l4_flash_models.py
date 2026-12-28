@@ -105,7 +105,7 @@ def test_robot_suites_and_ci_include_stm32f1_and_l4_models() -> None:
         assert "STM32L4FlashController.cs" in text, rel_path
 
     ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "tests/stm32f1_l4_flash.robot" in ci_text
+    assert "for suite in tests/*.robot; do" in ci_text
 
 
 @pytest.mark.parametrize(

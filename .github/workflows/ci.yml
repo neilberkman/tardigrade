@@ -203,21 +203,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - shard: peripherals
+          - shard: peripherals-0
             build_examples: true
             install_repro_venv: false
-            suites: >-
-              tests/nvm_peripheral.robot
-              tests/generic_nvm_controller.robot
-              tests/flash_timing.robot
-              tests/cmsdk_apb_watchdog.robot
-              tests/write_trace_widths.robot
-              tests/stm32f1_l4_flash.robot
-              tests/external_nvm_peripherals.robot
+          - shard: peripherals-1
+            build_examples: true
+            install_repro_venv: false
           - shard: repro-bundle
             build_examples: false
             install_repro_venv: true
-            suites: tests/export_repro_bundle.robot
+          - shard: nativeaot
+            build_examples: false
+            install_repro_venv: false
     env:
       TOOLCHAIN_VERSION: 13.2.1-1.1
       TOOLCHAIN_URL: https://github.com/xpack-dev-tools/arm-none-eabi-gcc-xpack/releases/download/v13.2.1-1.1/xpack-arm-none-eabi-gcc-13.2.1-1.1-linux-x64.tar.gz
@@ -262,6 +259,7 @@ jobs:
           make -C examples/nxboot_style
           make -C examples/esp_idf_ota
           make -C examples/runtime_self_update
+          make -C examples/reset_cause
           python3 examples/nxboot_style/gen_nxboot_images.py --output-dir examples/nxboot_style
 
       - name: Set up pinned Renode and Robot dependencies
@@ -280,11 +278,38 @@ jobs:
           "$audit_python" -m pip install -r requirements.txt
           echo "REPRO_BUNDLE_PYTHON=$audit_python" >> "$GITHUB_ENV"
 
+      - name: Select Robot suites
+        id: suites
+        env:
+          ROBOT_SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          # Audit entry points require the audit's variables and inputs.
+          # Isolate the bundle checks and the upstream fetch-path probe; split
+          # every other suite in glob order between two peripheral shards.
+          suites=()
+          index=0
+          for suite in tests/*.robot; do
+            case "${suite##*/}" in
+              ota_fault_point.robot|generic_fault_point.robot|audit.robot) continue ;;
+              export_repro_bundle.robot) shard=repro-bundle ;;
+              nativeaot_runfor_bug.robot) shard=nativeaot ;;
+              *) shard="peripherals-$((index % 2))"; index=$((index + 1)) ;;
+            esac
+            if [ "$shard" = "$ROBOT_SHARD" ]; then
+              suites+=("$suite")
+            fi
+          done
+          test "${#suites[@]}" -gt 0
+          printf '%s\n' "${suites[@]}"
+          echo "suites=${suites[*]}" >> "$GITHUB_OUTPUT"
+
       - name: Run Robot suites in pinned Renode
+        if: matrix.shard != 'nativeaot'
         timeout-minutes: 30
         env:
           RENODE_TEST: renode-test
-          ROBOT_SUITES: ${{ matrix.suites }}
+          ROBOT_SUITES: ${{ steps.suites.outputs.suites }}
         run: |
           set -euo pipefail
           read -r -a suites <<< "${ROBOT_SUITES}"
@@ -293,6 +318,14 @@ jobs:
             --save-logs always --keep-renode-output \
             --results-dir results/ci_artifacts \
             "${suites[@]}"
+
+      - name: Check the upstream NVMemory fetch-path defect
+        if: matrix.shard == 'nativeaot'
+        timeout-minutes: 5
+        uses: ./.github/actions/check-nativeaot-probe
+        with:
+          suite: ${{ steps.suites.outputs.suites }}
+          artifact-dir: results/ci_artifacts/nativeaot
 
       - name: Upload Renode artifacts
         if: always()
@@ -533,10 +566,6 @@ jobs:
           bash .github/actions/setup-oss-validation/install-renode.sh
           python3 -m pip install --user -r requirements-test.txt
           echo "${RUNNER_TEMP}/renode" >> "${GITHUB_PATH}"
-
-      - name: Load STM32H7 platforms and check RNG and DMA on Renode 1.17.1
-        if: matrix.shard == 'campaigns'
-        run: python3 scripts/renode_test.py renode-test tests/stm32h7_platforms.robot
 
       - name: Build runtime self-update fixture
         if: matrix.shard == 'campaigns'

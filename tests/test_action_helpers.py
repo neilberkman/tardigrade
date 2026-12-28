@@ -1026,19 +1026,28 @@ class TestActionSourceBoundaries(unittest.TestCase):
         self.assertNotIn("bricks <= 0", source)
 
     def test_latest_renode_canary_uses_cross_version_results_option(self):
+        for name, job in (("ci", "renode-tests"), ("renode-latest-canary", "canary")):
+            workflow = yaml.safe_load(
+                (ROOT / ".github/workflows" / (name + ".yml")).read_text()
+            )
+            calls = [
+                step for step in workflow["jobs"][job]["steps"]
+                if step.get("uses") == "./.github/actions/check-nativeaot-probe"
+            ]
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["with"]["suite"], "${{ steps.suites.outputs.suites }}")
         source = (
-            ROOT / ".github" / "workflows" / "renode-latest-canary.yml"
+            ROOT / ".github" / "actions" / "check-nativeaot-probe" / "action.yml"
         ).read_text(encoding="utf-8")
         # Running from the report directory also supports older launchers
         # that override the requested results location with the working directory.
         self.assertIn('cd "${report_dir}" &&', source)
         self.assertIn('scripts/renode_test.py" renode-test', source)
         self.assertIn('-r "${report_dir}"', source)
-        self.assertIn('"${GITHUB_WORKSPACE}/tests/nativeaot_runfor_bug.robot"', source)
+        self.assertIn('"${GITHUB_WORKSPACE}/${ROBOT_SUITE}"', source)
         self.assertIn('"${report_dir}/robot_output.xml"', source)
         self.assertIn('"${report_dir}/output.xml"', source)
-        self.assertIn('artifact_dir="results/renode_latest_canary/nativeaot"', source)
-        self.assertIn('cp -R "${report_dir}/." "${artifact_dir}/"', source)
+        self.assertIn('cp -R "${report_dir}/." "${ARTIFACT_DIR}/"', source)
         self.assertNotIn("--outputdir", source)
 
     def test_linux_renode_jobs_share_the_verified_install(self):
