@@ -36136,6 +36136,10 @@ def _calibration_phase2_trace_allowed(
         # need a fine trace of that successful boot, so enable phase 2 when
         # either kind of campaign explicitly requested trace capture.
         return bool(semantic_trace_required)
+    if reason == 'no_boot_settled_writes':
+        # An expected no-boot control can finish after writing metadata.
+        # Replay and its live cross-checks need those program addresses too.
+        return bool(semantic_trace_required)
     return reason in _CALIBRATION_TRACE_COMPLETION_REASONS
 
 
