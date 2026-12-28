@@ -3841,12 +3841,14 @@ and `first_fault_types` is omitted, the loader derives it from
 erases as first cuts. This keeps the execute-mode search bounded while still
 exercising the second-stage recovery machinery.
 
-Hook faults measure the writes made through the hook's bus during a clean
-boot and the between-boot hook. This costs one clean boot and one complete
-hook invocation before planning. The `max_points` value caps the measured
-write range before `--quick` sampling. The report records the count and cap
-in `summary.secondary_stage_bounds` with `stage: h`. A later run that misses
-a planned operation remains incomplete with its existing skip reason.
+Hook faults and confirmation cycles measure the writes made through the
+hook's bus during a clean boot and the between-boot hook. Each enabled family
+costs one clean boot and one complete hook invocation before planning.
+Their `max_points` values cap the measured write range before `--quick`
+sampling. The report records these counts and caps in
+`summary.secondary_stage_bounds` with `stage: h` for hook faults and
+`stage: cc` for confirmation cycles. A later run that misses a planned
+operation remains incomplete with its existing skip reason.
 
 For a calibrated boundary that needs exact phase-1 and recovery operation
 indices, provide `pairs`. Each entry is `[first_operation_index,
@@ -8318,7 +8320,7 @@ Renode emulation clock settings.
 | `post_confirm_assertions` | list<mapping> | `[]` | always | Memory assertions verified after confirmation completes. |
 | `expected_ratchet_version` | int | none | always | Expected anti-rollback ratchet counter after confirmation. |
 | `fault_types` | list<string> | `[power_loss]` | always | Fault types injected during the confirm cycle. |
-| `max_points` | int (>= 0) | `0` (unlimited) | always | Cap on confirm-cycle fault points. |
+| `max_points` | int (>= 0) | `0` (default cap) | always | Cap the measured confirmation write range before sampling; zero uses the smaller of 50 and the first-stage write bound (at least one). |
 
 ### `fault_sweep.confirm_cycle.post_confirm_assertions[]`
 

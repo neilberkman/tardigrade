@@ -224,6 +224,25 @@ class ConfirmCycleBootCycleHookValidationTest(unittest.TestCase):
 class ConfirmCycleFaultPlanTest(unittest.TestCase):
     """Test fault plan generation for confirm_cycle."""
 
+    def test_confirmation_plan_samples_within_measured_writes(self):
+        from test_hook_fault_e2e import measure_hook_stage
+        for measured in (0, 2, 9):
+            for quick in (False, True):
+                with self.subTest(measured=measured, quick=quick), tempfile.TemporaryDirectory() as directory:
+                    profile = load_profile(CONFIRM_PROFILE)
+                    profile.fault_sweep.confirm_cycle.max_points = 5
+                    counts = measure_hook_stage(Path(directory), measured, "cc")
+                    plan = build_fault_plan(
+                        profile, CalibrationInputs(max_writes=10), quick=quick,
+                        measure_stage=lambda request: counts,
+                    )
+                    points = [fp for fp, wire in zip(plan.fault_points, plan.fault_types_list)
+                              if wire.startswith("cc:")]
+                    self.assertTrue(all(0 <= fp < min(measured, 5) for fp in points))
+                    self.assertEqual(max(points, default=-1), min(measured, 5) - 1)
+                    self.assertEqual(plan.secondary_stage_bounds[0]["measured"], measured)
+                    self.assertEqual(plan.secondary_stage_bounds[0]["cap"], 5)
+
     def test_confirm_cycle_generates_points(self):
         if not CONFIRM_PROFILE.exists():
             self.skipTest("confirm_cycle profile not found")
