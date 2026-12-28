@@ -1521,6 +1521,8 @@ def test_python_trace_replay_emits_mram_fault_evidence_from_reset_matching_live(
         "_deferred_mram_replay_fault_evidence",
         "_trace_replay_mram_torn_value",
         "collect_mram_fault_evidence",
+        "_trace_replay_recovery_decision",
+        "_evaluate_trace_replay_recovery",
         "run_trace_replay_fault",
         globals_dict={
             "os": os,
@@ -1959,6 +1961,8 @@ def test_live_and_replay_mram_fault_evidence_parity_for_erase_and_program_cuts(
             "run_followup_boot_cycles",
             "_build_fault_result",
             "run_execute_fault",
+            "_trace_replay_recovery_decision",
+            "_evaluate_trace_replay_recovery",
             "run_trace_replay_fault",
             globals_dict={
                 "os": os,

@@ -1146,7 +1146,6 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
         self.assertIn("'image_reload_s': round(_image_reload_s, 6)", text)
         self.assertIn("_state_breakdown['trace_export_s']", text)
         self.assertIn("_state_breakdown['snapshot_copy_s']", text)
-        self.assertIn("_native_breakdown['boot_setup_s']", text)
         self.assertIn("_replay_breakdown['boot_setup_s']", text)
         self.assertIn("'post_decision_s': round(post_decision_wall_s, 6)", text)
 

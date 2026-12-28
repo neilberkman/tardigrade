@@ -1147,15 +1147,18 @@ class RecoveryWriteTrackingGateTests(unittest.TestCase):
     def test_trace_replay_paths_record_recovery_writes(self) -> None:
         source = RUNTIME_PATH.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(RUNTIME_PATH))
+        segments = {
+            node.name: ast.get_source_segment(source, node)
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name in {
+                "_evaluate_trace_replay_recovery", "run_trace_replay_fault_native", "run_trace_replay_fault",
+            }
+        }
+        recovery = segments["_evaluate_trace_replay_recovery"]
+        self.assertIn("recovery_writes = get_total_writes()", recovery)
+        self.assertIn("recovery_writes=recovery_writes", recovery)
         for fn_name in ("run_trace_replay_fault_native", "run_trace_replay_fault"):
-            fn = next(
-                node
-                for node in tree.body
-                if isinstance(node, ast.FunctionDef) and node.name == fn_name
-            )
-            segment = ast.get_source_segment(source, fn) or ""
-            self.assertIn("recovery_writes = get_total_writes()", segment)
-            self.assertIn("'recovery_writes': recovery_writes", segment)
+            self.assertIn("'recovery_writes': recovery['recovery_writes']", segments[fn_name])
 
 
 class TwoCycleRecoveryFixtureTests(unittest.TestCase):

@@ -1433,6 +1433,8 @@ def test_live_and_replay_recovery_boot_role_cut_parity(
                 "run_followup_boot_cycles",
                 "_build_fault_result",
                 "run_execute_fault",
+                "_trace_replay_recovery_decision",
+                "_evaluate_trace_replay_recovery",
                 "run_trace_replay_fault",
             },
             ns,

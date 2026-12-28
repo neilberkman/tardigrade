@@ -674,6 +674,8 @@ def test_recovery_skipped_for_point_budget_reports_skip_reason_and_distinct_cate
             "_point_budget_elapsed_s",
             "_point_budget_is_exceeded",
             "_point_budget_timeout_reason",
+            "_trace_replay_recovery_decision",
+            "_evaluate_trace_replay_recovery",
             "run_trace_replay_fault",
         },
         extra={
