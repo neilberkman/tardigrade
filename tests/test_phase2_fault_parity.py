@@ -223,6 +223,7 @@ class _Phase2Runtime:
         )
         self.modes_at_cut: list[str] = []
         self.marks_seen_by_boot: dict[str, set[int]] = {}
+        self.boot_labels = []
         self.semantic_contexts: list[dict] = []
         self.followup_calls: list[dict] = []
         self.hook_calls: list[int] = []
@@ -333,10 +334,12 @@ class _Phase2Runtime:
             self.last_injected = True
             self._apply_cut(self.current_cut * 8)
             return {"reason": "fault_fired", "emulated_s": 0.01}
+        self.boot_labels.append(label)
         if label.startswith("secondary_"):
             self.nvm.TotalWordWrites = self.measurement_writes
             self.nvm.TotalPageErases = self.measurement_erases
-            return {"reason": "vtor_captured", "emulated_s": 0.03}
+            return {"reason": "vtor_captured", "emulated_s": 0.03,
+                    "writes": self.measurement_writes, "erases": self.measurement_erases}
         if label.startswith("pchain_cut_"):
             ordinal = int(label.split("_")[2])
             if ordinal == self.missed_chain_cut:

@@ -1755,6 +1755,21 @@ or a `Changelog: none` line in the PR description or commit message).
   remain authoritative. SPI NOR and I2C EEPROM inspection windows discard
   CPU writes while permitting monitor and runner provisioning.
 
+- Multi-fault plans measure each stage after its cut prefix, bound generated
+  indices by the measured range, and refuse unreachable explicit indices.
+  Plan diagnostics record measured counts and caps. Controller-backed state
+  evaluation uses modeled copy stages consistently with the main sweep.
+  Measurements and sequences honor `--evaluation-mode`.
+  A cut missed during execution remains incomplete without retargeting.
+  Only completed, uncapped stage probes with the same prefix, fault types,
+  torn-word outcome, evaluation mode, phase and baseline supply cached counts.
+  Calibration and single-cut recovery counts are measured separately;
+  absent measurements are refused with their prefix. Phase operation counts
+  are retained in the result signals. The nxboot-style
+  multi-fault profile uses the live three-partition tracked platform.
+  Measurements use the sequence's first index for its torn-word draw, and
+  counts from a different draw are measured separately.
+
 - Hook-fault plans measure the hook's writes before applying `max_points`
   and `--quick` sampling. Reports record the measured count and cap in
   `summary.secondary_stage_bounds`.

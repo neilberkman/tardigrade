@@ -682,7 +682,8 @@ def run_stubbed_audit(monkeypatch, tmp_path):
     the saved report is the one a live audit writes.
     """
 
-    def _run(profile_dict: dict, rows: list, *extra_argv: str, geometry=None, during_sweep=None):
+    def _run(profile_dict: dict, rows: list, *extra_argv: str, geometry=None,
+             during_sweep=None, execute_multi_fault=False, runtime_sweep=None):
         profile_path = tmp_path / "profile.yaml"
         profile_path.write_text(
             yaml.safe_dump(profile_dict, sort_keys=False), encoding="utf-8"
@@ -714,7 +715,7 @@ def run_stubbed_audit(monkeypatch, tmp_path):
             if during_sweep is not None:
                 during_sweep(rows, kwargs["robot_vars"])
             return copy.deepcopy(rows)
-        monkeypatch.setattr(audit_bootloader, "run_runtime_sweep", sweep)
+        monkeypatch.setattr(audit_bootloader, "run_runtime_sweep", runtime_sweep or sweep)
         monkeypatch.setattr(audit_bootloader, "annotate_clean_trace", lambda *a, **k: None)
         monkeypatch.setattr(
             audit_bootloader, "summarize_calibration_coverage", lambda *a, **k: {}
@@ -722,11 +723,12 @@ def run_stubbed_audit(monkeypatch, tmp_path):
         monkeypatch.setattr(
             audit_bootloader, "validate_runtime_findings", lambda *a, **k: None
         )
-        monkeypatch.setattr(
-            audit_bootloader,
-            "run_multi_fault_phase",
-            lambda **k: audit_bootloader.MultiFaultPhaseResult(),
-        )
+        if not execute_multi_fault:
+            monkeypatch.setattr(
+                audit_bootloader,
+                "run_multi_fault_phase",
+                lambda **k: audit_bootloader.MultiFaultPhaseResult(),
+            )
         monkeypatch.setattr(audit_bootloader, "git_metadata", lambda *a, **k: {})
         # Each state-fuzz scenario boots once; every such boot fails here.
         monkeypatch.setattr(

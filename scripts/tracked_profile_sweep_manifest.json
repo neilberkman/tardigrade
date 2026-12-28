@@ -74,15 +74,6 @@
       ],
       "observed": "some fault points time out"
     },
-    "profiles/esp_idf_ota_upgrade_multifault.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "fail",
-      "verdict_causes": [
-        "coverage_incomplete:skipped_points"
-      ],
-      "observed": "multi_fault campaign: some fault points are skipped"
-    },
     "profiles/fault_residual_image_naive.yaml": {
       "mode": "quick",
       "exit_status": 1,
@@ -298,15 +289,6 @@
         "infrastructure:timeouts"
       ],
       "observed": "some fault points time out"
-    },
-    "profiles/nxboot_style_update_multifault.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "fail",
-      "verdict_causes": [
-        "coverage_incomplete:skipped_points"
-      ],
-      "observed": "multi_fault campaign: some fault points are skipped"
     },
     "profiles/zephyr_fcb_raw_internal_head_rotation_sweep.yaml": {
       "mode": "full",

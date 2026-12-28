@@ -240,6 +240,23 @@ def test_absent_secondary_measurement_is_refused_with_its_prefix(tmp_path, monke
         measure("mf:0@w")
 
 
+def test_multi_fault_measurement_uses_its_first_cut_for_the_point_mode(tmp_path, monkeypatch):
+    from sweep import secondary_stage_measurer
+    from test_multi_fault_stage_types import _FakeRuntime
+    calls = []
+    def emulator(**kwargs):
+        calls.append(kwargs["fault_points"])
+        return [_FakeRuntime().ns["_dispatch_fault_point"](
+            kwargs["fault_points"][0], kwargs["fault_types_list"][0], None,
+        )]
+    monkeypatch.setattr("sweep.run_runtime_sweep", emulator)
+    measure = secondary_stage_measurer(
+        profile=load_profile(_write_profile(tmp_path)), robot_vars=[], work_dir=tmp_path,
+    )
+    measure("mf:7@w")
+    assert calls == [[7]]
+
+
 def test_measured_recovery_ranges_preserve_the_prefix_mode_assignment(tmp_path):
     from test_phase2_fault_parity import _Phase2Runtime
     profile = load_profile(_write_profile(tmp_path))

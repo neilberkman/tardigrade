@@ -1021,21 +1021,9 @@ def test_multicut_refusal_precedes_runner_discovery(tmp_path, command, wire_code
 @pytest.mark.parametrize("command", ["debug_point.py", "export_repro.py"])
 def test_retargeted_multifault_refusal_precedes_runner_discovery(tmp_path, command):
     import subprocess
-    from test_multi_fault_stage_types import _FakeRuntime
-
-    runtime = _FakeRuntime(kind="fast")
-
-    def arm(arm_at, write_fault_mode=0):
-        runtime.fired["write"] = arm_at <= 80
-
-    runtime.ns["arm_fault"] = arm
-    def run_stage(*args, **kwargs):
-        status = runtime._run_until_done(*args, **kwargs)
-        status["reason"] = "fault_fired" if runtime.fired["write"] else "vtor_captured"
-        return status
-
-    runtime.ns["run_until_done"] = run_stage
-    row = runtime.run("mf:3:100")
+    row = json.loads(
+        (ROOT / "tests/fixtures/multi_fault_retargeted_result.json").read_text()
+    )
     assert row["fault_injected"] is True
     assert row["per_fault_states"][1]["retargeted"] is True
     report = tmp_path / "batch.json"

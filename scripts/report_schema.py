@@ -1079,7 +1079,7 @@ def _result_row_schema() -> Dict[str, Any]:
             "failure_explanation": {"$ref": "#/definitions/failure_explanation"},
             "corpus_replay": _prop("object", "Chain-corpus replay resolution record for this row.", stability="stable", nullable=True, additionalProperties=True),
             "corpus_replay_step": _prop("boolean", "True when the row is a recovery boot of a chain-corpus replay (a prefix step or the final cut of an entry).", stability="diagnostic", nullable=True),
-            "signals": _prop("object", "Raw evaluator/emulator signals dictionary.", stability="diagnostic", additionalProperties=True),
+            "signals": _prop("object", "Raw evaluator/emulator signals dictionary; <phase>_operation_counts records observed program and erase counts with the phase stop reason.", stability="diagnostic", additionalProperties=True),
             "boot_cycles": _prop("array", "Per-boot-cycle observation list for multi-boot rows.", stability="diagnostic", items={"type": "object", "additionalProperties": True}),
         },
     }
@@ -1205,6 +1205,7 @@ def build_audit_report_schema() -> Dict[str, Any]:
                     "unclassified_findings": _nonneg_int("Total findings not matched by configured known_findings.", stability="stable"),
                     "runtime_sweep": {"$ref": "#/definitions/runtime_sweep_summary"},
                     "secondary_stage_bounds": _prop("array", "Measured secondary-stage ranges: stage prefix, operation, measured count, configured cap, and planned_range before sampling.", stability="diagnostic", items={"type": "object", "additionalProperties": True}),
+                    "multi_fault_plan": _prop("object", "Multi-fault sequence plan; diagnostics.secondary_stage_bounds records each stage and prefix, operation, measured count, cap (null for explicit sequences), and planned_range.", stability="diagnostic", additionalProperties=True),
                     "multi_fault_runtime_sweep": {"$ref": "#/definitions/runtime_sweep_summary"},
                     "terminal_error_campaign": _prop("object", "Summary for terminal-error-path campaign.", stability="diagnostic", additionalProperties=True),
                     "combined": _prop("object", "Combined summary for multi-component profiles.", stability="stable", additionalProperties=True),

@@ -511,6 +511,149 @@ while True:
     assert seen == ["rs_worker", "shutdown"]
 
 
+@pytest.mark.parametrize("ended", [False, True])
+@pytest.mark.parametrize("exit_path", [
+    "complete", "empty", "explain", "phase_error", "main_error",
+    "phase_interrupt", "main_interrupt",
+])
+def test_multi_fault_audit_closes_owned_session_once(tmp_path, monkeypatch, ended, exit_path):
+    import copy
+    import yaml
+    from renode_runner import CalibrationResult
+    from test_report_rejudge import _live_profile_dict, _live_rows
+    from test_multi_fault_stage_types import _FakeRuntime, multi_measurement_response
+    from trace_utils import flash_base_for_profile
+    from writeback_reconstruction import write_trace_csv_header
+
+    profile = _live_profile_dict()
+    profile["platform"] = "platforms/cortex_m0_hybrid_nvm.repl"
+    profile["memory"]["sram"]["end"] = 0x20002000
+    profile["memory"]["slots"] = {
+        "exec": {"base": 0x10100000, "size": 0x2000},
+        "staging": {"base": 0x10102000, "size": 0x2000},
+    }
+    profile["fault_sweep"].update(
+        evaluation_mode="execute", max_writes="auto",
+        multi_fault={"enabled": True, "strategy": "pairwise_interesting",
+                     "fallback_strategy": "none" if exit_path == "empty" else "boundary_pairs"},
+    )
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump(profile))
+    loaded = audit_bootloader.load_profile(path)
+    offset = loaded.memory.slots["exec"].base - flash_base_for_profile(loaded)
+    trace = tmp_path / "write_trace.csv"
+    trace.write_text(write_trace_csv_header(has_width=True) + "\n" + "\n".join(
+        "{},{},{},8".format(index + 1, offset + index * 8, index)
+        for index in range(2)
+    ) + "\n")
+    output = tmp_path / "report.json"
+    sessions = []
+    events = []
+
+    def batch(points, types):
+        rows = []
+        for point, wire in zip(points, types):
+            if wire.startswith("measure:") or wire.startswith("mf:"):
+                events.append("phase")
+                assert sessions[0].close_calls == (1 if ended else 0)
+                if exit_path == "phase_error":
+                    raise RuntimeError("stage execution failed")
+                if exit_path == "phase_interrupt":
+                    raise KeyboardInterrupt
+                row = (multi_measurement_response(wire[8:]) if wire.startswith("measure:")
+                       else _FakeRuntime().run(wire))
+            else:
+                row = copy.deepcopy(_live_rows()[point + 1])
+            rows.append(row)
+        if types == ["w"] * len(types):
+            events.append("main_return")
+            sessions[0].is_alive = not ended
+        return rows
+
+    class RecordingSession:
+        def __init__(self, **kwargs):
+            self.is_alive = False
+            self.close_calls = 0
+            sessions.append(self)
+
+        def start(self):
+            self.is_alive = True
+
+        def run_calibration(self, **kwargs):
+            runtime = _FakeRuntime()
+            runtime.measurement_writes = 2
+            runtime.measurement_erases = 0
+            counts = runtime.ns["_dispatch_fault_point"](0, "measure:mf", None)["stage_measurement"]
+            return CalibrationResult(
+                total_writes=counts["program"], total_erases=counts["erase"],
+                trace_file=str(trace), erase_trace_file=None, trace_file_bin=None,
+                erase_trace_file_bin=None, stop_reason="vtor_captured",
+            )
+
+        def run_control(self, **kwargs):
+            events.append("main")
+            if exit_path.startswith("main_"):
+                self.is_alive = not ended
+                if exit_path == "main_interrupt":
+                    raise KeyboardInterrupt
+                raise RuntimeError("main execution failed")
+            row = copy.deepcopy(_live_rows()[0])
+            row["fault_at"] = row["fault_requested"] = kwargs["fault_at"]
+            return row
+
+        def run_batch(self, **kwargs):
+            assert self.is_alive
+            return batch(kwargs["fault_points"], kwargs["fault_types"])
+
+        def close(self, **kwargs):
+            self.close_calls += 1
+            self.is_alive = False
+            events.append("close")
+            return True
+
+    monkeypatch.delenv("TARDIGRADE_DISABLE_SESSION_REUSE", raising=False)
+    monkeypatch.setattr(audit_bootloader, "PersistentAuditSession", RecordingSession)
+    monkeypatch.setattr(audit_bootloader, "ensure_tool", lambda value: value)
+    monkeypatch.setattr(audit_bootloader, "_common_robot_vars", lambda *a, **k: [])
+    monkeypatch.setattr(audit_bootloader, "validate_compiled_flash_map", lambda *a, **k: {"status": "ok"})
+    fallback = lambda **k: batch(
+        k["fault_points"], k["fault_types_list"],
+    )
+    monkeypatch.setattr(sweep_mod, "_run_batch_with_fallback", fallback)
+    monkeypatch.setattr(audit_bootloader._renode_runner_mod, "_run_batch_with_fallback", fallback)
+    argv = ["--profile", str(path), "--output", str(output), "--workers", "1", "--quick"]
+    if exit_path == "explain":
+        argv.append("--explain-multi-fault-plan")
+        # Explanation normally disables session allocation. Exercise cleanup
+        # with an owned session independently of that optimization policy.
+        monkeypatch.setattr(audit_bootloader, "_should_reuse_single_worker_audit_session", lambda *a: True)
+    monkeypatch.setattr(sys, "argv", ["audit_bootloader.py", *argv])
+    status = audit_bootloader.main()
+
+    assert len(sessions) == 1
+    assert sessions[0].close_calls == 1
+    assert sessions[0].is_alive is False
+    if exit_path in ("complete", "phase_error", "phase_interrupt"):
+        assert "phase" in events
+        if ended:
+            assert events.index("close") < events.index("phase")
+        else:
+            assert events.index("phase") < events.index("close")
+    if exit_path.endswith("interrupt"):
+        assert status == 130
+    elif exit_path.endswith("error"):
+        assert status == 3
+    else:
+        assert status == (3 if exit_path == "empty" else 0)
+        plan = json.loads(output.read_text())["summary"]["multi_fault_plan"]
+        if exit_path == "empty":
+            assert plan["sequences"] == 0
+        elif exit_path == "explain":
+            assert plan["execution_skipped"] is True
+        else:
+            assert plan["sequences"] > 0
+
+
 def test_run_runtime_sweep_uses_audit_session_for_ordinary_chunked_sweep(tmp_path, monkeypatch):
     monkeypatch.setattr(
         sweep_mod,

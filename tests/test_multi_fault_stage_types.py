@@ -35,6 +35,7 @@ from profile_loader import load_profile  # noqa: E402
 from recovery_state import completed_writes_before_cut  # noqa: E402
 from renode_runner import _fault_type_semantically_matches  # noqa: E402
 from sweep import run_multi_fault_phase  # noqa: E402
+from test_report_rejudge import run_stubbed_audit  # noqa: E402,F401
 
 MOVE_MF_SELFTEST = (
     ROOT / "profiles" / "mcuboot_head_move_nrf52_upgrade_multifault_selftest.yaml"
@@ -61,8 +62,11 @@ _RUNTIME_NAMES = {
     "_arm_multi_fault_stage",
     "_multi_fault_stage_fired",
     "run_multi_fault_sequence",
-        "_capture_fault_flash",
-        "_snapshot_current_flash",
+    "_capture_fault_flash",
+    "_snapshot_current_flash",
+    "run_multi_fault_state_sequence",
+    "_secondary_stage_measurement",
+    "_dispatch_fault_point",
     "decode_multi_fault_stages_local",
     "_mram_torn_word_for_point",
     "_select_point_mram_torn_word",
@@ -113,6 +117,10 @@ class _FakeRuntime:
         self.restored_flash = []
         self.frozen_flash = []
         self.calls = []
+        self.measurement_writes = 40
+        self.measurement_erases = 4
+        self.measuring = False
+        self.miss_stage = None
         self.fired = {"write": False, "erase": False}
         data = _Bytes(64)
         data.FaultFlashSnapshot = None
@@ -123,6 +131,7 @@ class _FakeRuntime:
         self.data = data
         self.ns = {
             "backend": {"kind": kind, "data": data},
+            "evaluation_mode": "execute",
             "monitor": mock.Mock(
                 Machine={"sysbus.cpu": mock.Mock(GetRegisterUnsafe=lambda reg: 0)}
             ),
@@ -141,8 +150,8 @@ class _FakeRuntime:
             "apply_hash_bypass": lambda: None,
             "reset_nvmc_for_sweep": self._reset,
             "reset_nvmc_for_recovery": lambda: None,
-            "get_total_writes": lambda: 40,
-            "get_total_erases": lambda: 4,
+            "get_total_writes": lambda: self.measurement_writes if self.measuring else 40,
+            "get_total_erases": lambda: self.measurement_erases if self.measuring else 4,
             "arm_fault": self._arm_fault,
             "arm_erase_fault": self._arm_erase_fault,
             "_arm_read_bit_flip": self._arm_read,
@@ -196,6 +205,7 @@ class _FakeRuntime:
 
     def _reset(self, tracking_start=None) -> None:
         self.marks.clear()
+        self.measuring = False
         self.fired = {"write": False, "erase": False}
 
     def _arm_fault(self, arm_at, write_fault_mode=0) -> None:
@@ -221,6 +231,12 @@ class _FakeRuntime:
 
     def _run_until_done(self, cpu, **kwargs):
         self.marks_seen_by_boot.append(set(self.marks))
+        if kwargs.get("label") == "secondary_multi_fault_measurement":
+            self.measuring = True
+            return {"reason": "vtor_captured"}
+        if kwargs.get("label") == "mf{}_50".format(self.miss_stage):
+            self.fired = {"write": False, "erase": False}
+            return {"reason": "vtor_captured"}
         if self.rc["enabled"]:
             self.rc["applied"] = True
         if not kwargs.get("label", "").startswith("mf_final"):
@@ -252,6 +268,280 @@ class _FakeRuntime:
 def test_runtime_stage_codes_match_public_registry() -> None:
     runtime = _FakeRuntime()
     assert runtime.ns["_MF_STAGE_CODES"] == frozenset(SUPPORTED_CODES)
+
+
+def multi_measurement_response(request, programs=2, erases=2, first_programs=20):
+    runtime = _FakeRuntime()
+    if request == "mf":
+        points, codes = [], []
+        runtime.measurement_writes = first_programs
+        runtime.measurement_erases = first_programs
+    else:
+        points, codes = runtime.ns["decode_multi_fault_stages_local"](request, minimum_stages=1)
+        runtime.measurement_writes = programs
+        runtime.measurement_erases = erases
+    return runtime.ns["_dispatch_fault_point"](0, "measure:" + request, None)
+
+
+def measure_multi_stage(request, programs=2, erases=2):
+    return multi_measurement_response(request, programs, erases)["stage_measurement"]
+
+
+@pytest.mark.parametrize("profile_name", [
+    "mcuboot_head_move_nrf52_upgrade_multifault",
+    "mcuboot_head_scratch_nrf52_upgrade_multifault",
+    "mcuboot_head_offset_nrf52_upgrade_multifault",
+    "esp_idf_ota_upgrade_multifault",
+])
+def test_multi_fault_measures_its_stage_instead_of_borrowing_single_cut_counts(tmp_path, profile_name):
+    from test_runtime_fault_sweep_loader import load_runtime_symbols
+    from test_report_rejudge import _live_rows
+    from test_phase2_fault_parity import _Phase2Runtime
+    runtime = _Phase2Runtime()
+    runtime.measurement_writes = 12
+    status = runtime._run_until_done(None, label="secondary_measurement")
+    signals = {}
+    ns = load_runtime_symbols({"merge_stop_status_signals"}, {})
+    ns["merge_stop_status_signals"](signals, "phase2", status)
+    rows = _live_rows()
+    for row in rows:
+        if row.get("fault_injected"):
+            row["fault_at"] *= 9
+            row["fault_requested"] = row["fault_at"]
+            row["signals"].update(signals)
+    profile = load_profile(ROOT / "profiles" / (profile_name + ".yaml"))
+    calls = []
+    def emulator(**kwargs):
+        wire = kwargs["fault_types_list"][0]
+        calls.append(wire)
+        if wire.startswith("measure:"):
+            return [multi_measurement_response(wire[8:], programs=2)]
+        return [_FakeRuntime().run(wire)]
+    with mock.patch("sweep.run_runtime_sweep", side_effect=emulator):
+        out = run_multi_fault_phase(
+            profile=profile, sweep_results=rows, repo_root=ROOT,
+            renode_test="renode-test", robot_suite="tests/ota_fault_point.robot",
+            robot_vars=[], work_dir=tmp_path, renode_remote_server_dir="",
+            num_workers=1, max_batch_points=0, max_writes=20,
+        )
+    assert calls.count("measure:mf") == 1
+    first_points = {sequence[0] for sequence in out.plan.sequences}
+    assert all(calls.count("measure:mf:{}@w".format(point)) == 1 for point in first_points)
+    assert all(sequence[1] < 2 for sequence in out.plan.sequences)
+    assert all(bound["measured"] == 2 for bound in out.plan.diagnostics["secondary_stage_bounds"]
+               if bound["stage"] == 2)
+    assert len([wire for wire in calls if not wire.startswith("measure:")]) == len(out.plan.sequences)
+    assert all(row["fault_injected"] for row in out.results)
+
+
+@pytest.mark.parametrize("initial_count", [12366, 12367])
+def test_cli_multi_fault_does_not_use_a_capped_calibration_as_the_initial_stage_count(
+    monkeypatch, run_stubbed_audit, capsys, initial_count,
+):
+    from test_report_rejudge import _live_profile_dict, _live_rows
+    from renode_runner import CalibrationResult
+    import json
+    calibration_counts = multi_measurement_response("mf", first_programs=256)["stage_measurement"]
+    calibration = CalibrationResult(
+        total_writes=calibration_counts["program"], total_erases=0,
+        trace_file=None, erase_trace_file=None, trace_file_bin=None, erase_trace_file_bin=None,
+    )
+    monkeypatch.setattr("audit_bootloader.run_calibration", lambda **kwargs: calibration)
+    profile = _live_profile_dict()
+    profile["platform"] = "platforms/cortex_m0_hybrid_nvm.repl"
+    profile["memory"]["sram"]["end"] = 0x20002000
+    profile["memory"]["slots"] = {
+        "exec": {"base": 0x10100000, "size": 0x2000},
+        "staging": {"base": 0x10102000, "size": 0x2000},
+    }
+    profile["fault_sweep"].update(
+        max_writes=256, max_writes_cap=256, evaluation_mode="execute",
+        multi_fault={"enabled": True, "strategy": "explicit",
+                     "sequences": [["w[12366]", "w[0]"]]},
+    )
+    rows = _live_rows()
+    rows[-1]["fault_at"] = rows[-1]["fault_requested"] = 12366
+    calls = []
+    def emulator(**kwargs):
+        wire = (kwargs.get("fault_types_list") or ["w"])[0]
+        if wire.startswith("measure:"):
+            calls.append(wire)
+            return [multi_measurement_response(wire[8:], first_programs=initial_count)]
+        if wire.startswith("mf:"):
+            return [_FakeRuntime().run(wire)]
+        return rows
+    monkeypatch.setattr("sweep.run_runtime_sweep", emulator)
+    status, _, report_path = run_stubbed_audit(
+        profile, rows, "--quick", execute_multi_fault=True, runtime_sweep=emulator,
+    )
+    assert calls.count("measure:mf") == 1
+    if initial_count == 12366:
+        assert status == 2
+        assert "stage 1: program index 12366 is outside measured count 12366" in capsys.readouterr().err
+    else:
+        assert status == 0
+        report = json.loads(report_path.read_text())
+        assert report["summary"]["multi_fault_plan"]["diagnostics"]["secondary_stage_bounds"][0]["measured"] == initial_count
+
+
+@pytest.mark.parametrize("absent", [None, "missing_counts"])
+def test_multi_fault_remeasures_an_absent_cached_value(tmp_path, absent):
+    from sweep import secondary_stage_measurer
+    result = multi_measurement_response("mf:0@w")
+    if absent == "missing_counts":
+        result["stage_measurement"] = None
+    else:
+        result = None
+    cache = {"mf:0@w": result}
+    calls = []
+    def emulator(**kwargs):
+        calls.append(kwargs["fault_types_list"])
+        return [multi_measurement_response("mf:0@w")]
+    with mock.patch("sweep.run_runtime_sweep", side_effect=emulator):
+        measure = secondary_stage_measurer(
+            cache=cache, profile=load_profile(ROOT / "profiles/esp_idf_ota_upgrade_multifault.yaml"),
+            robot_vars=[], work_dir=tmp_path,
+        )
+        assert measure("mf:0@w") == {"program": 2, "erase": 2}
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("count", [0, 2, 9])
+@pytest.mark.parametrize("code", ["w", "e"])
+def test_multi_fault_plan_bounds_each_stage_by_its_measured_operations(count, code):
+    from fault_inject import generate_multi_fault_sequences
+    from sweep import bound_multi_fault_plan
+    plan = generate_multi_fault_sequences(
+        strategy="pairwise_interesting", interesting_points=[0, 9],
+        max_faults_per_run=2, max_pairs=10,
+    )
+    plan = assign_multi_fault_stage_types(plan, {0: ["w"], 9: [code]}, 10)
+    bounded = bound_multi_fault_plan(
+        plan, lambda request: measure_multi_stage(request, count, count),
+        explicit=False, cap=5,
+    )
+    assert all(sequence[1] < min(count, 5) for sequence in bounded.sequences)
+    assert bool(bounded.sequences) is (count > 0)
+    bounds = [bound for bound in bounded.diagnostics["secondary_stage_bounds"] if bound["stage"] == 2]
+    assert bounds
+    assert all(bound["measured"] == count and bound["cap"] == 5
+               and bound["planned_range"] == min(count, 5) for bound in bounds)
+
+
+def test_multi_fault_explicit_index_is_refused_when_measurement_is_known(tmp_path):
+    import yaml
+    from fault_inject import generate_multi_fault_sequences
+    from profile_loader import ProfileError, load_profile_raw
+    from sweep import bound_multi_fault_plan
+    raw = load_profile_raw(MOVE_MF_SELFTEST)
+    raw["fault_sweep"]["multi_fault"].update(strategy="explicit", sequences=[[0, 2]])
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    profile = load_profile(path)
+    plan = generate_multi_fault_sequences(
+        strategy="explicit", interesting_points=[], max_faults_per_run=2,
+        max_pairs=10, explicit_sequences=profile.fault_sweep.multi_fault.sequences,
+    )
+    with pytest.raises(ProfileError, match="stage 2: program index 2 is outside measured count 2"):
+        bound_multi_fault_plan(plan, measure_multi_stage, explicit=True, cap=1)
+    raw["fault_sweep"]["multi_fault"]["sequences"] = [[0, 1]]
+    path.write_text(yaml.safe_dump(raw))
+    profile = load_profile(path)
+    plan = generate_multi_fault_sequences(
+        strategy="explicit", interesting_points=[], max_faults_per_run=2,
+        max_pairs=10, explicit_sequences=profile.fault_sweep.multi_fault.sequences,
+    )
+    assert list(bound_multi_fault_plan(plan, measure_multi_stage, explicit=True, cap=1).sequences[0]) == [0, 1]
+
+
+def test_generated_multi_fault_keeps_its_first_cut_beyond_the_later_stage_cap():
+    from fault_inject import generate_multi_fault_sequences
+    from sweep import bound_multi_fault_plan
+    plan = generate_multi_fault_sequences(
+        strategy="pairwise_interesting", interesting_points=[9, 10],
+        max_faults_per_run=2, max_pairs=10,
+    )
+    bounded = bound_multi_fault_plan(
+        plan, lambda request: measure_multi_stage(request, 9, 9), explicit=False, cap=5,
+    )
+    assert list(bounded.sequences[0]) == [9, 4]
+
+
+def test_multi_fault_erase_range_uses_its_own_cap_when_the_write_cap_is_zero():
+    from fault_inject import generate_multi_fault_sequences
+    from sweep import bound_multi_fault_plan
+    plan = generate_multi_fault_sequences(
+        strategy="pairwise_interesting", interesting_points=[0, 9],
+        max_faults_per_run=2, max_pairs=10,
+    )
+    plan = assign_multi_fault_stage_types(plan, {0: ["e"], 9: ["e"]}, 10)
+    bounded = bound_multi_fault_plan(
+        plan, lambda request: measure_multi_stage(request, 0, 9),
+        explicit=False, cap={"program": 0, "erase": 5},
+    )
+    assert list(bounded.sequences[0]) == [0, 4]
+    assert bounded.diagnostics["secondary_stage_bounds"][-1]["cap"] == 5
+
+
+def test_multi_fault_measures_a_different_range_for_each_prefix():
+    from fault_inject import generate_multi_fault_sequences
+    from sweep import bound_multi_fault_plan
+    plan = generate_multi_fault_sequences(
+        strategy="pairwise_interesting", interesting_points=[0, 4, 9],
+        max_faults_per_run=2, max_pairs=10,
+    )
+
+    def measure(request):
+        first = int(request.split(":")[1].split("@")[0]) if ":" in request else 0
+        return measure_multi_stage(request, first + 1, 0)
+
+    bounded = bound_multi_fault_plan(plan, measure, explicit=False, cap=10)
+    assert [list(sequence) for sequence in bounded.sequences] == [[0, 0], [4, 4]]
+    bounds = [bound for bound in bounded.diagnostics["secondary_stage_bounds"] if bound["stage"] == 2]
+    assert [bound["measured"] for bound in bounds] == [1, 5]
+
+
+def test_deeper_multi_fault_index_is_refused_after_its_own_prefix_measurement():
+    from fault_inject import generate_multi_fault_sequences
+    from profile_loader import ProfileError
+    from sweep import bound_multi_fault_plan
+    plan = generate_multi_fault_sequences(
+        strategy="explicit", interesting_points=[], max_faults_per_run=3,
+        max_pairs=10, explicit_sequences=[[0, 1, 2]],
+    )
+    with pytest.raises(ProfileError, match="stage 3: program index 2 is outside measured count 2"):
+        bound_multi_fault_plan(plan, measure_multi_stage, explicit=True, cap=10)
+
+
+def test_multi_fault_runtime_preserves_a_mismatch_without_retargeting():
+    runtime = _FakeRuntime()
+    runtime.miss_stage = 2
+    row = runtime.run("mf:3:50")
+    assert row["fault_injected"] is False
+    assert row["skip_reason"] == "stage2_fault_index_beyond_writes"
+    assert row["per_fault_states"][1]["fault_at"] == 50
+    assert len(runtime.arms()) == 2
+
+
+def test_state_multi_fault_stages_measure_and_run_the_modeled_copy():
+    from test_state_completion_marker import _state_runner
+    state_function, bus = _state_runner()
+    namespace = state_function.__globals__
+    namespace.update({
+        "reload_images": lambda: None, "apply_pre_boot_state": lambda: None,
+    })
+    tree = ast.parse((SCRIPTS / "run_runtime_fault_sweep.py").read_text())
+    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+             and node.name in {"run_multi_fault_state_sequence", "_multi_fault_stage_state"}]
+    namespace["_FAULT_CODE_TO_NAME"] = _FakeRuntime().ns["_FAULT_CODE_TO_NAME"]
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "runtime", "exec"), namespace)
+    measured = namespace["run_multi_fault_state_sequence"]([0], ["w"], measure_only=True)
+    assert measured["stage_measurement"]["program"] == 2
+    assert measured["stage_measurement"]["erase"] == 0
+    row = namespace["run_multi_fault_state_sequence"]([0, 1], ["w", "w"])
+    assert row["fault_injected"] is True
+    assert row["boot_outcome"] == "success"
+    assert [state["fault_at"] for state in row["per_fault_states"]] == [0, 1]
 
 
 @pytest.mark.parametrize("code", SUPPORTED_CODES)
@@ -455,6 +745,8 @@ def test_multi_fault_phase_dispatches_each_stage_as_its_source_type() -> None:
     captured = {}
 
     def fake_run_runtime_sweep(**kwargs):
+        if kwargs["fault_types_list"][0].startswith("measure:"):
+            return [multi_measurement_response(kwargs["fault_types_list"][0][8:], 256, 256, 256)]
         captured["fault_types_list"] = list(kwargs["fault_types_list"])
         return [
             {
@@ -489,6 +781,67 @@ def test_multi_fault_phase_dispatches_each_stage_as_its_source_type() -> None:
     assert out.plan_data["sample_sequences"][0]["fault_types"] == [
         "bit_corruption", "interrupted_erase",
     ]
+
+
+def test_cli_multi_fault_measurements_and_sequences_use_the_effective_mode(
+    monkeypatch, run_stubbed_audit,
+):
+    from test_report_rejudge import _live_profile_dict, _live_rows
+    from renode_runner import CalibrationResult, _validate_result_identity
+
+    def calibrate(**kwargs):
+        runtime = _FakeRuntime(kind="slow")
+        runtime.measurement_writes = 2
+        runtime.measurement_erases = 0
+        counts = runtime.ns["run_multi_fault_sequence"]([], [], measure_only=True)["stage_measurement"]
+        return CalibrationResult(
+            total_writes=counts["program"], total_erases=counts["erase"],
+            trace_file=None, erase_trace_file=None, trace_file_bin=None, erase_trace_file_bin=None,
+        )
+
+    monkeypatch.setattr("audit_bootloader.run_calibration", calibrate)
+
+    for requested, declared in (("state", "execute"), ("execute", "state")):
+        profile = _live_profile_dict()
+        profile["platform"] = "platforms/cortex_m0_hybrid_nvm.repl"
+        profile["memory"]["sram"]["end"] = 0x20002000
+        profile["memory"]["slots"] = {
+            "exec": {"base": 0x10100000, "size": 0x2000},
+            "staging": {"base": 0x10102000, "size": 0x2000},
+        }
+        profile["fault_sweep"].update(
+            evaluation_mode=declared,
+            multi_fault={"enabled": True, "strategy": "explicit", "sequences": [[0, 1]]},
+        )
+        calls = []
+        rows = _live_rows()
+        for row in rows:
+            row["signals"]["vtor"] = "0x10100000"
+
+        def emulator(**kwargs):
+            assert kwargs["evaluation_mode"] == requested
+            wire = kwargs["fault_types_list"][0]
+            calls.append(wire)
+            if wire.startswith("measure:"):
+                return [multi_measurement_response(wire[8:], 2, 0, 2)]
+            if wire.startswith("mf:"):
+                row = _FakeRuntime(kind="slow").run(wire)
+                return [_validate_result_identity(
+                    row, expected_point=kwargs["fault_points"][0],
+                    expected_type=wire, result_label="multi-fault",
+                )]
+            return rows
+
+        monkeypatch.setattr("sweep.run_runtime_sweep", emulator)
+        status, _, _ = run_stubbed_audit(
+            profile, rows, "--evaluation-mode", requested, "--no-trace-replay",
+            execute_multi_fault=True, runtime_sweep=emulator,
+        )
+        assert status == 0
+        assert calls.count("measure:mf") <= 1
+        assert len(calls) == len(set(calls))
+        assert "measure:mf:0@w" in calls
+        assert "mf:0:1" in calls
 
 
 def test_runner_rejects_result_whose_stage_types_differ_from_request() -> None:
