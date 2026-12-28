@@ -99,6 +99,7 @@ system_flash_ro: Memory.MappedMemory @ sysbus 0x1FF00000
         WriteWord 0x1E880 0x800
 
 rcc: Miscellaneous.STM32H7_RCC @ sysbus 0x58024400
+    nvic: nvic
 
 crc: CRC.STM32_CRC @ sysbus 0x58024C00
     series: STM32Series.F0

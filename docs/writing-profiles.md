@@ -2019,6 +2019,9 @@ fault_sweep:
 
 Both modes run `machine Reset` and clear the declared `volatile_regions` before the recovery boot. `cold` also saves and restores the NVM contents around the reset. Neither tears down or recreates peripherals. Use `retained_regions` for RAM preserved across warm resets (and `power_domain` with `vbat_present: true` for backup-domain retention across power loss).
 
+The STM32H743 fast platform connects RCC to the NVIC. Firmware can clear reset
+flags by writing `RMVF` in `RCC_RSR` at `0x580244d0`.
+
 ### Flash interrupted-operation outcomes
 
 ```yaml

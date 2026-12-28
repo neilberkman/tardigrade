@@ -1704,6 +1704,9 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- The STM32H743 fast platform connects RCC to the NVIC so clearing reset
+  flags through RCC_RSR completes without a null reference.
+
 - Recovery-search chain keys and write sites resolve from function and unwind
   data prepared on the host, including in the Renode runner image. The emulator
   starts no symbol helper. Checkpoint resume includes the prepared input;

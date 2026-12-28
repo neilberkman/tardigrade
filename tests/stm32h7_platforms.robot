@@ -45,6 +45,13 @@ H743 Fast Provides RNG Status Data And Interrupt
     ${irq}=    Execute Command    python "print monitor.Machine['sysbus.rng'].IRQ.IsSet"
     Should Be Equal    ${irq.strip()}    False
 
+H743 Fast Clears RCC Reset Flags
+    Load H7 Platform    stm32h743_fast
+    Register Should Equal    0x580244d0    0x00fe0000
+    Execute Command    sysbus WriteDoubleWord 0x580244d0 0x00010000
+    Register Should Equal    0x580244d0    0
+    Register Should Equal    0x58024530    0
+
 H743 Loads
     Load H7 Platform    stm32h743_tardigrade
 
