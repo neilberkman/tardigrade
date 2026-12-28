@@ -48,6 +48,8 @@ from flash_wear import FAILURE_MODELS, RATED_ENDURANCE, wear_counts, wear_failur
 from boot_outcomes import FAULT_EXCEPTION_NUMBERS, PREVIOUS_IMAGE_EXPLANATION
 from writeback_reconstruction import (
     AmbiguousWriteEvent,
+    CommittedStateReplay,
+    iter_committed_prefix,
     ERASE_TRACE_CSV_HEADERS,
     WRITE_TRACE_CSV_HEADERS,
     erase_trace_csv_header,
@@ -8020,86 +8022,35 @@ def writeback_simulate_buffer(trace_data, erase_trace, fault_at, flash_base_addr
     # committed_indices: set of write_index values that were flushed.
     # uncommitted_buffer: list of (write_index, flash_offset, value, width).
     # events: list of barrier event dicts (only populated when record_events=True).
-    cap = writeback_capacity()
-    has_barriers = len(_writeback_barriers) > 0
-
     trace_events = _validated_writeback_trace(trace_data)
     validated_erases = _validated_erase_trace(
         erase_trace, require_replay_metadata=True)
-    pending_erases = [(wap, foff, esz if esz > 0 else page_size) for foff, wap, esz in validated_erases]
-    pending_erases.sort()
-    erase_idx = 0
-
-    buffer = deque()  # (write_index, flash_offset, value, width)
     committed = set()
     events = []
 
-    def _flush(trigger, wi, addr):
-        flushed_count = len(buffer)
-        while buffer:
-            bi, boff, bval, _bwidth = buffer.popleft()
-            committed.add(bi)
-        if record_events and flushed_count:
+    def apply_operation(state, operation):
+        if operation['kind'] == 'write':
+            committed.add(operation['write_index'])
+
+    def record_flush(trigger, wi, address, count):
+        if record_events:
             events.append({
                 'write_index': wi,
                 'trigger': trigger,
-                'domain': writeback_domain_for_address(addr) if addr else None,
-                'address': addr,
-                'flushed_count': flushed_count,
+                'domain': writeback_domain_for_address(address) if address else None,
+                'address': address,
+                'flushed_count': count,
             })
 
-    def _discard_overlapping(offset, size):
-        retained = [
-            event for event in buffer
-            if not (event[1] < offset + size and offset < event[1] + event[3])
-        ]
-        buffer.clear()
-        buffer.extend(retained)
-
-    for write_idx, flash_off, value, width in trace_events:
-        if write_idx > fault_at:
-            break
-
-        # Process erases up to this write.
-        while erase_idx < len(pending_erases) and pending_erases[erase_idx][0] < write_idx:
-            e_wap, e_off, e_sz = pending_erases[erase_idx]
-            if writeback_erase_flushes:
-                _flush('erase_flush', e_wap, flash_base_addr + e_off)
-            else:
-                _discard_overlapping(e_off, e_sz)
-            erase_idx += 1
-
-        if write_idx <= fault_at:
-            buffer.append((write_idx, flash_off, value, width))
-            bus_addr = flash_off + flash_base_addr
-            if has_barriers and bus_addr in _writeback_barriers:
-                _flush('address', write_idx, bus_addr)
-            else:
-                while len(buffer) > cap:
-                    bi, boff, bval, _bwidth = buffer.popleft()
-                    committed.add(bi)
-                    if record_events:
-                        events.append({
-                            'write_index': bi,
-                            'trigger': 'capacity',
-                            'domain': writeback_domain_for_address(flash_base_addr + boff),
-                            'address': flash_base_addr + boff,
-                            'flushed_count': 1,
-                        })
-
-    # An erase is recorded with the write count immediately before it starts.
-    # Drain erases at the fault boundary even when no later write exists.
-    while erase_idx < len(pending_erases):
-        e_wap, e_off, e_sz = pending_erases[erase_idx]
-        if e_wap > fault_at:
-            break
-        if writeback_erase_flushes:
-            _flush('erase_flush', e_wap, flash_base_addr + e_off)
-        else:
-            _discard_overlapping(e_off, e_sz)
-        erase_idx += 1
-
-    return committed, list(buffer), events
+    replay = CommittedStateReplay(None, apply_operation,
+        writeback_capacity(), flash_base_addr, barriers=_writeback_barriers,
+        erase_flushes_domain=writeback_erase_flushes, on_flush=record_flush)
+    for operation in iter_committed_prefix(
+            trace_events, validated_erases, fault_at, page_size):
+        replay.complete(operation)
+    pending = [(op['write_index'], op['offset'], op['completed_value'], op['width'])
+               for op in replay.pending]
+    return committed, pending, events
 
 
 def writeback_dirty_state_at(trace_data, erase_trace, fault_at, flash_base_addr, page_size):
@@ -8153,21 +8104,15 @@ def writeback_apply_to_trace_snapshot(flash_ref, trace_data, erase_trace, fault_
             'reason': 'malformed_write_trace:{}'.format(exc),
         }
         return 0, False, 0, 0
-    cap = writeback_capacity()
-    has_barriers = len(_writeback_barriers) > 0
-
-    # Pre-sort erases by their write-at-point for interleaving.
     try:
         validated_erases = _validated_erase_trace(
             erase_trace, require_replay_metadata=True)
-        pending_erases = [(wap, foff, esz if esz > 0 else page_size) for foff, wap, esz in validated_erases]
     except Exception as exc:
         _writeback_snapshot_reconstruction_status = {
             'status': 'disabled',
             'reason': 'malformed_erase_trace:{}'.format(exc),
         }
         return 0, False, 0, 0
-    pending_erases.sort()
 
     native_result = _native_writeback_replay(fault_at, page_size)
     if native_result is not None:
@@ -8179,101 +8124,40 @@ def writeback_apply_to_trace_snapshot(flash_ref, trace_data, erase_trace, fault_
         )
 
     import System
-    completed_writes = completed_writes_before_cut('write', fault_at)
-    erase_idx = [0]  # mutable container to allow mutation from helper scope
+    writes_applied = [0]
 
-    # Buffer of (write_index, flash_offset, value, width) for uncommitted
-    # writes.  Capacity eviction is FIFO and must remain O(1) for large
-    # controller buffers.
-    buffer = deque()
-    writes_applied = [0]  # mutable container for same reason
-    fault_injected = False
-    fault_address = 0
-
-    def _wb_write_event(flash_off, value, width):
-        # Replay one program event to flash.
-        b = System.Array.CreateInstance(System.Byte, width)
-        for byte_index in range(width):
-            b[byte_index] = (value >> (8 * byte_index)) & 0xFF
-        _replay_storage_write_bytes(flash_off, b)
-
-    def _wb_flush_buffer(trigger='address', write_index=0, bus_addr=0):
-        # Flush all buffered writes to physical flash.
-        cnt = len(buffer)
-        while buffer:
-            _bi, _boff, _bval, _bwidth = buffer.popleft()
-            _wb_write_event(_boff, _bval, _bwidth)
+    def apply_operation(state, operation):
+        offset = int(operation['offset'])
+        if operation['kind'] == 'write':
+            width = int(operation['width'])
+            value = int(operation['completed_value'])
+            data = System.Array.CreateInstance(System.Byte, width)
+            for index in range(width):
+                data[index] = (value >> (8 * index)) & 0xFF
             writes_applied[0] += 1
-        if cnt > 0:
-            writeback_record_barrier_event(write_index, trigger, cnt, bus_addr)
-
-    def _wb_discard_overlapping(offset, size):
-        retained = [
-            event for event in buffer
-            if not (event[1] < offset + size and offset < event[1] + event[3])
-        ]
-        buffer.clear()
-        buffer.extend(retained)
-
-    def _wb_erase_region(e_off, e_sz, e_wap=0):
-        # Apply a single erase to flash, handling buffer interactions.
-        if writeback_erase_flushes and buffer:
-            _wb_flush_buffer(trigger='erase_flush', write_index=e_wap,
-                             bus_addr=flash_base_addr + e_off)
         else:
-            # Clear buffered writes that fall in the erased range.
-            _wb_discard_overlapping(e_off, e_sz)
-        erase_buf = System.Array.CreateInstance(System.Byte, e_sz)
-        fill = _runtime_erase_fill_byte()
-        if fill != 0:
-            for bi in range(e_sz):
-                erase_buf[bi] = fill
-        _replay_storage_write_bytes(int(e_off), erase_buf)
+            size = int(operation['erase_size'])
+            data = System.Array.CreateInstance(System.Byte, size)
+            fill = _runtime_erase_fill_byte()
+            if fill != 0:
+                for index in range(size):
+                    data[index] = fill
+        _replay_storage_write_bytes(offset, data)
 
-    for write_idx, flash_off, value, width in trace_events:
-        if write_idx > completed_writes + 1:
-            break
+    def record_flush(trigger, wi, address, count):
+        writeback_record_barrier_event(wi, trigger, count, address)
 
-        # Apply pending erases whose write-at-point < this write.
-        while erase_idx[0] < len(pending_erases) and pending_erases[erase_idx[0]][0] < write_idx:
-            e_wap, e_off, e_sz = pending_erases[erase_idx[0]]
-            _wb_erase_region(e_off, e_sz, e_wap)
-            erase_idx[0] += 1
-
-        if write_idx <= completed_writes:
-            # Add to buffer.
-            buffer.append((write_idx, flash_off, value, width))
-
-            # Check barrier: if the bus address hits a barrier, flush everything.
-            bus_addr = flash_off + flash_base_addr
-            if has_barriers and bus_addr in _writeback_barriers:
-                _wb_flush_buffer(trigger='address', write_index=write_idx,
-                                 bus_addr=bus_addr)
-            else:
-                # Evict oldest if buffer exceeds capacity.
-                while len(buffer) > cap:
-                    _bi, _boff, _bval, _bwidth = buffer.popleft()
-                    _wb_write_event(_boff, _bval, _bwidth)
-                    writes_applied[0] += 1
-                    writeback_record_barrier_event(
-                        _bi, 'capacity', 1, flash_base_addr + _boff)
-        elif write_idx == completed_writes + 1:
-            fault_injected = True
-            fault_address = flash_off + flash_base_addr
-            break
-
-    # Apply any remaining erases that began before the interrupted write.
-    while erase_idx[0] < len(pending_erases) and pending_erases[erase_idx[0]][0] <= completed_writes:
-        e_wap, e_off, e_sz = pending_erases[erase_idx[0]]
-        _wb_erase_region(e_off, e_sz, e_wap)
-        erase_idx[0] += 1
-
-    # Discard remaining buffer contents -- they represent uncommitted writes
-    # lost on power failure.
-    discarded = len(buffer)
-    buffer.clear()
-
-    return writes_applied[0], fault_injected, fault_address, discarded
+    replay = CommittedStateReplay(None, apply_operation,
+        writeback_capacity(), flash_base_addr, barriers=_writeback_barriers,
+        erase_flushes_domain=writeback_erase_flushes, on_flush=record_flush)
+    for operation in iter_committed_prefix(
+            trace_events, validated_erases, fault_at, page_size):
+        replay.complete(operation)
+    target_index = completed_writes_before_cut('write', fault_at) + 1
+    target = next((event for event in trace_events if event[0] == target_index), None)
+    return (writes_applied[0], target is not None,
+            flash_base_addr + target[1] if target is not None else 0,
+            len(replay.pending))
 
 
 def _writeback_strip_uncommitted_from_snapshot_legacy(snapshot_bytes, trace_data, erase_trace, fault_at, flash_base_addr, page_size):

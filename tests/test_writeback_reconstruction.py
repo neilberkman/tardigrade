@@ -39,6 +39,55 @@ def test_committed_write_then_erase_then_pending_write_is_erased():
     assert committed[8:12] == b"\xdd\xcc\xbb\xaa"
 
 
+@pytest.mark.parametrize("erase_flushes", [False, True])
+def test_runtime_python_replay_matches_committed_snapshots(monkeypatch, erase_flushes):
+    import ast
+    import functools
+    import sys
+    from types import SimpleNamespace
+    from writeback_reconstruction import CommittedStateReplay, iter_committed_prefix
+    from recovery_state import completed_writes_before_cut
+
+    runtime = ROOT / "scripts/run_runtime_fault_sweep.py"
+    names = {"writeback_apply_to_trace_snapshot", "_native_writeback_replay",
+             "_native_writeback_replay_capability"}
+    functions = [node for node in ast.parse(runtime.read_text()).body
+                 if isinstance(node, ast.FunctionDef) and node.name in names]
+    monkeypatch.setitem(sys.modules, "System", SimpleNamespace(
+        Byte=int, Array=SimpleNamespace(CreateInstance=lambda _type, size: bytearray(size))))
+    baseline = b"\xff" * 64
+    image = bytearray(baseline)
+    namespace = dict(CommittedStateReplay=CommittedStateReplay,
+        iter_committed_prefix=iter_committed_prefix,
+        completed_writes_before_cut=completed_writes_before_cut,
+        _validated_writeback_trace=validate_write_trace_width,
+        _validated_erase_trace=functools.partial(validate_erase_trace_data, flash_size=64),
+        writeback_capacity=lambda: 2, _writeback_barriers={0x08000014},
+        writeback_erase_flushes=erase_flushes,
+        backend={"kind": "fast"}, trace_file_bin_path=None,
+        _native_writeback_replay_eligibility=None,
+        _runtime_erase_fill_byte=lambda: 0xFF, log=lambda _message: None,
+        writeback_record_barrier_event=lambda *_args: None)
+    def store(offset, data):
+        image[offset:offset + len(data)] = data
+    namespace["_replay_storage_write_bytes"] = store
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(runtime), "exec"), namespace)
+    trace = [parse_write_trace_record(line) for line in (
+        "1,0,1,4", "2,8,2,4", "3,16,3,4", "4,0,4,4", "5,20,5,4", "6,24,6,4")]
+    erases = validate_erase_trace_data([(0, 3, 8)], flash_size=64)
+    for point in range(len(trace) + 1):
+        image[:] = baseline
+        _, injected, address, discarded = namespace["writeback_apply_to_trace_snapshot"](
+            None, trace, erases, point, 0x08000000, 16)
+        expected, pending = reconstruct_committed_snapshot(baseline, trace, erases,
+            point, 0x08000000, 16, 2, barriers=(0x08000014,),
+            erase_flushes_domain=erase_flushes)
+        assert image == expected
+        assert discarded == pending
+        assert injected == (point < len(trace))
+        assert address == (0x08000000 + trace[point][1] if injected else 0)
+
+
 def test_large_pending_window_preserves_only_committed_trailer_write():
     baseline = bytes([0xFF] * 64)
     trace = []

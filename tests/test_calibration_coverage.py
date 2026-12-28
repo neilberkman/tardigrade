@@ -132,6 +132,7 @@ def test_run_calibration_preserves_exact_program_trace_path(
         lambda **_kwargs: {
             "total_writes": 1,
             "total_erases": 0,
+            "writeback_capacity": 2,
             "calibration_stop_reason": "vtor_captured",
             "program_trace_file": str(program_trace),
             "barrier_audit": {
@@ -167,6 +168,7 @@ def test_run_calibration_preserves_exact_program_trace_path(
     )
 
     assert calibration.program_trace_file == str(program_trace)
+    assert calibration.writeback_capacity == 2
     assert calibration.barrier_audit is not None
     assert calibration.barrier_audit["verdict"] == "ok"
 

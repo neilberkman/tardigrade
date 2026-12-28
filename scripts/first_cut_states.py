@@ -14,6 +14,7 @@ import json
 import os
 import re
 import struct
+from writeback_reconstruction import CommittedStateReplay
 
 from boundary_snapshot import (
     MAGIC as _BOUNDARY_SNAPSHOT_MAGIC,
@@ -435,6 +436,10 @@ def compute_first_cut_states(
     nvs_region=None,
     allowed_write_indices=None,
     allowed_erase_indices=None,
+    writeback_capacity=None,
+    writeback_barriers=(),
+    writeback_erase_flushes=False,
+    include_transitions=False,
 ):
     """Compute the persistent state left by each candidate first cut in trace order.
 
@@ -460,6 +465,15 @@ def compute_first_cut_states(
 
     completed_erases = 0
     prefix = initial_state
+    visible_prefix = initial_state
+    replay = None
+    if writeback_capacity is not None:
+        replay = CommittedStateReplay(initial_state,
+            lambda state, operation: apply_completed_operation(
+                state, operation, erase_fill=erase_fill),
+            writeback_capacity, flash_base, barriers=writeback_barriers,
+            erase_flushes_domain=writeback_erase_flushes)
+    state_changing_cuts = []
     candidates = []
     allowed_writes = (
         None if allowed_write_indices is None else set(int(i) for i in allowed_write_indices)
@@ -470,6 +484,7 @@ def compute_first_cut_states(
     base_addr = int(flash_base or 0)
 
     for position, operation in enumerate(ops):
+        prefix_before = prefix
         kind = str(operation.get("kind") or "")
         if kind not in ("write", "erase"):
             raise ValueError("unsupported operation kind {!r}".format(kind))
@@ -535,15 +550,26 @@ def compute_first_cut_states(
                 cut_record, candidate_state.identity_hex(), len(candidate_state.uncorrectable_words)
             ))
 
-        prefix = apply_completed_operation(
-            prefix, operation, erase_fill=erase_fill
-        )
+        if writeback_capacity is None:
+            prefix = apply_completed_operation(prefix, operation, erase_fill=erase_fill)
+            visible_prefix = prefix
+        else:
+            visible_prefix = apply_completed_operation(
+                visible_prefix, operation, erase_fill=erase_fill
+            )
+            replay.complete(operation)
+            prefix = replay.state
         if kind == "erase":
             completed_erases += 1
+        if include_transitions and is_candidate and (
+            prefix.identity() != prefix_before.identity()
+            or candidate_state.identity() != prefix_before.identity()
+        ):
+            state_changing_cuts.append(("e" if kind == "erase" else "w", op_index))
 
-    return summarize_first_cut_states(candidates, phases, {
+    summary = summarize_first_cut_states(candidates, phases, {
         "initial_state_identity": initial_state.identity_hex(),
-        "final_state_identity": prefix.identity_hex(),
+        "final_state_identity": visible_prefix.identity_hex(),
         "backend_kind": backend_kind,
         "torn_word_mode": torn_word_mode,
         "torn_word_choices": [
@@ -552,6 +578,9 @@ def compute_first_cut_states(
         "torn_word_seed": int(torn_word_seed),
         "cap": None if cap is None else int(cap),
     })
+    if include_transitions:
+        summary["_state_changing_cuts"] = state_changing_cuts
+    return summary
 
 
 def summarize_first_cut_states(candidates, phases, context):
@@ -1489,6 +1518,8 @@ def analyze_profile_first_cut_states(
     torn_word_modes=None,
     torn_word_overrides=None,
     repo_root=None,
+    writeback_capacity=None,
+    include_transitions=False,
 ):
     """Run first-cut state computation and optional phase-spread capping for a profile."""
     operations = load_calibration_operations_for_profile(
@@ -1569,6 +1600,13 @@ def analyze_profile_first_cut_states(
         torn_word_seed=torn_seed,
         torn_word_modes=torn_word_modes,
         torn_word_overrides=configured_overrides,
+        writeback_capacity=writeback_capacity,
+        include_transitions=include_transitions,
+        writeback_barriers=tuple(
+            barrier["address"]
+            for barrier in (getattr(getattr(fs, "writeback", None), "barriers", ()) or ())
+        ),
+        writeback_erase_flushes=bool(getattr(getattr(fs, "writeback", None), "erase_flushes_domain", False)),
         erase_fill=erase_fill,
         corruption_seed=torn_seed,
         page_size=page_size,

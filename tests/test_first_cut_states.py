@@ -57,6 +57,150 @@ def _make_base_state(size: int = 0x4000, fill: int = 0xFF, base_address: int = 0
     )
 
 
+@pytest.mark.parametrize("repeat_position", ["middle", "end", "only"])
+def test_quick_selection_does_not_move_when_programs_repeat_a_value(
+    tmp_path: Path, repeat_position: str, monkeypatch,
+) -> None:
+    import yaml
+    from unittest import mock
+    import audit_bootloader
+    from renode_runner import CalibrationResult, _synthetic_failed_batch_results
+    from writeback_reconstruction import write_trace_csv_header
+
+    raw = yaml.safe_load((ROOT / "examples/recovery_vector_fault/profile.yaml").read_text())
+    raw["fault_sweep"].pop("points")
+    raw["fault_sweep"]["max_writes_cap"] = 64
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    profile = load_profile(profile_path, repo_root=ROOT)
+
+    programs = [(0x800 + index * 4, index) for index in range(12)]
+    if repeat_position == "only":
+        programs = [(0x800, 0xFFFFFFFF)] * 12
+    repeated = list(programs)
+    position = 4 if repeat_position == "middle" else len(programs)
+    repeated[position:position] = [programs[position - 1]] * 20
+    selected_states = []
+    for label, events in (("original", programs), ("repeated", repeated)):
+        trace = tmp_path / (label + "_trace.csv")
+        trace.write_text("\n".join([
+            write_trace_csv_header(has_width=True),
+            *[f"{index},{offset},{value},4"
+              for index, (offset, value) in enumerate(events, 1)],
+        ]) + "\n", encoding="utf-8")
+        calibration = CalibrationInputs(max_writes=len(events), trace_file=str(trace),
+                                        backend_name=profile.flash_backend)
+        full = build_fault_plan(profile, calibration, repo_root=ROOT)
+        assert full.fault_points == list(range(len(events)))
+        cal = CalibrationResult(total_writes=len(events), total_erases=0,
+            trace_file=str(trace), erase_trace_file=None, trace_file_bin=None,
+            erase_trace_file_bin=None)
+        output = tmp_path / (label + ".json")
+        def failed_sweep(**kwargs):
+            return _synthetic_failed_batch_results(fault_points=kwargs["fault_points"],
+                fault_types_list=kwargs.get("fault_types_list"), error="test runner unavailable",
+                timeout=False, error_kind="runner_error")
+        with (
+            mock.patch.object(audit_bootloader, "ensure_tool", return_value="fake-renode-test"),
+            mock.patch.object(audit_bootloader, "run_calibration", return_value=cal),
+            mock.patch.object(audit_bootloader, "run_runtime_sweep", side_effect=failed_sweep),
+        ):
+            monkeypatch.setattr(sys, "argv", ["audit_bootloader.py", "--profile", str(profile_path),
+                "--quick", "--no-control", "--no-assert-verdict", "--output", str(output)])
+            assert audit_bootloader.main() == 0
+        report = json.loads(output.read_text())
+        states = full.first_cut_states_summary["cut_to_state"]
+        selected_states.append([states[f"w:{point['fault_at']}"]
+                                for point in report["runtime_sweep_plan"]])
+    assert len(selected_states[0]) == (1 if repeat_position == "only" else 3)
+    assert selected_states[1] == selected_states[0]
+
+
+def test_quick_writeback_cli_groups_committed_states(tmp_path, monkeypatch):
+    import yaml
+    from unittest import mock
+    import audit_bootloader
+    from renode_runner import CalibrationResult, _synthetic_failed_batch_results
+    from writeback_reconstruction import write_trace_csv_header
+
+    raw = yaml.safe_load((ROOT / "examples/recovery_vector_fault/profile.yaml").read_text())
+    raw["fault_sweep"].pop("points")
+    raw["fault_sweep"].update(max_writes="auto", durability_model="writeback")
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    trace = tmp_path / "trace.csv"
+    trace.write_text(write_trace_csv_header(has_width=True) + "\n" +
+        "1,2048,1,4\n2,2052,2,4\n3,2056,3,4\n4,2060,4,4\n")
+    cal = CalibrationResult(total_writes=4, total_erases=0, trace_file=str(trace),
+        erase_trace_file=None, trace_file_bin=None, erase_trace_file_bin=None,
+        writeback_capacity=2)
+    def failed_sweep(**kwargs):
+        return _synthetic_failed_batch_results(fault_points=kwargs["fault_points"],
+            fault_types_list=kwargs.get("fault_types_list"), error="runner unavailable",
+            timeout=False, error_kind="runner_error")
+    output = tmp_path / "audit.json"
+    with (mock.patch.object(audit_bootloader, "ensure_tool", return_value="unused"),
+          mock.patch.object(audit_bootloader, "run_calibration", return_value=cal),
+          mock.patch.object(audit_bootloader, "run_runtime_sweep", side_effect=failed_sweep)):
+        monkeypatch.setattr(sys, "argv", ["audit_bootloader.py", "--profile", str(path),
+            "--quick", "--no-control", "--no-assert-verdict", "--output", str(output)])
+        assert audit_bootloader.main() == 0
+    report = json.loads(output.read_text())
+    assert [point["fault_at"] for point in report["runtime_sweep_plan"]] == [0, 3]
+    assert report["first_cut_states"]["distinct_states"] == 2
+
+
+@pytest.mark.parametrize("capacity", [0, 2, 32])
+@pytest.mark.parametrize("erase_flushes", [False, True])
+@pytest.mark.parametrize("barrier", [0x10000014, 20], ids=["bus-address", "offset"])
+def test_writeback_first_cut_states_match_durable_snapshot_reconstruction(
+    capacity: int, erase_flushes: bool, barrier: int, tmp_path: Path,
+) -> None:
+    import io
+    import yaml
+    from first_cut_states import build_initial_state_for_profile
+    from writeback_reconstruction import (
+        decode_erase_trace_rows, decode_write_trace_rows,
+        erase_trace_csv_header, reconstruct_committed_snapshot, write_trace_csv_header,
+    )
+
+    offsets = (0, 0x1000, 0x1004, 0x1008, 4, 20, 24, 28)
+    trace = [(index, offset, index, 4) for index, offset in enumerate(offsets, 1)]
+    write_csv = "\n".join([
+        write_trace_csv_header(has_width=True),
+        *[f"{index},{offset},{value},{width}" for index, offset, value, width in trace],
+    ]) + "\n"
+    erase_csv = "\n".join([
+        erase_trace_csv_header(), "1,0,3,4096",
+    ]) + "\n"
+    write_path = tmp_path / "writes.csv"
+    erase_path = tmp_path / "erases.csv"
+    write_path.write_text(write_csv, encoding="utf-8")
+    erase_path.write_text(erase_csv, encoding="utf-8")
+    writes = list(decode_write_trace_rows(io.StringIO(write_csv), require_width=True))
+    erases = list(decode_erase_trace_rows(io.StringIO(erase_csv)))
+    operations = merge_operation_traces(writes, erases)
+    raw = yaml.safe_load((ROOT / "examples/recovery_vector_fault/profile.yaml").read_text())
+    raw["fault_sweep"].pop("points")
+    raw["fault_sweep"]["max_writes_cap"] = 16
+    raw["fault_sweep"]["durability_model"] = "writeback"
+    raw["fault_sweep"]["writeback"] = {"buffer_capacity": capacity,
+        "barriers": [{"address": barrier}], "erase_flushes_domain": erase_flushes}
+    profile_path = tmp_path / "writeback.yaml"
+    profile_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    profile = load_profile(profile_path, repo_root=ROOT)
+    initial = build_initial_state_for_profile(profile, operations=operations, repo_root=ROOT)
+    analysis = analyze_profile_first_cut_states(profile, trace_file=str(write_path),
+        erase_trace_file=str(erase_path), total_writes=len(trace), total_erases=1,
+        repo_root=ROOT, writeback_capacity=capacity)
+    for point in range(len(trace)):
+        image, _ = reconstruct_committed_snapshot(initial.region().materialize(),
+            trace, [(0, 3, 4096)], point, 0x10000000, 4096, capacity, barriers=(barrier,),
+            erase_flushes_domain=erase_flushes)
+        expected = PersistentState.from_bytes(image, name="nvm", base_address=0x10000000)
+        assert analysis["cut_to_state"][f"w:{point}"] == expected.identity_hex()
+
+
 def test_state_computation_reuses_recovery_state_across_backends() -> None:
     # 1. Fast flash backend: write of 0xFFFFFFFF to already-erased flash leaves
     # prefix unchanged, so cut before write 0 and cut before write 1 share one

@@ -734,7 +734,70 @@ class TestComponentConfigParsing(unittest.TestCase):
             )
 
 
+def test_component_quick_plan_retains_calibrated_writeback_capacity(tmp_path):
+    import pytest
+    import sweep
+    from renode_runner import CalibrationResult
+    from writeback_reconstruction import write_trace_csv_header
+
+    raw = yaml.safe_load((ROOT / "examples/recovery_vector_fault/profile.yaml").read_text())
+    raw["fault_sweep"].pop("points")
+    raw["fault_sweep"].update(max_writes="auto", durability_model="writeback")
+    component = {key: raw[key] for key in ("platform", "flash_backend", "bootloader",
+        "memory", "images", "success_criteria", "fault_sweep")}
+    raw["multi_component"] = {"fault_matrix": "cross_product", "components": [
+        dict(component, name="primary"), dict(component, name="secondary")
+    ]}
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    profile = load_profile(path, repo_root=ROOT)
+    trace = tmp_path / "trace.csv"
+    trace.write_text(write_trace_csv_header(has_width=True) + "\n" +
+                     "1,2048,1,4\n2,2052,2,4\n3,2056,3,4\n4,2060,4,4\n")
+    cal = CalibrationResult(total_writes=4, total_erases=0, trace_file=str(trace),
+        erase_trace_file=None, trace_file_bin=None, erase_trace_file_bin=None,
+        writeback_capacity=2)
+
+    class ReachedSweep(Exception):
+        pass
+
+    with (mock.patch.object(sweep, "run_calibration", return_value=cal),
+          mock.patch.object(sweep, "run_runtime_sweep", side_effect=ReachedSweep) as run):
+        with pytest.raises(ReachedSweep):
+            sweep.run_multi_component_sweep(repo_root=ROOT, renode_test="unused",
+                robot_suite="tests/ota_fault_point.robot", profile=profile,
+                robot_vars_base=[], work_dir=tmp_path / "run", renode_remote_server_dir="",
+                evaluation_mode="execute", quick=True)
+    assert run.call_args.kwargs["fault_points"] == [0, 3]
+
+
 class TestParallelComponentWorker(unittest.TestCase):
+    def test_worker_preserves_the_calibrated_writeback_plan(self):
+        from fault_plan import CalibrationInputs, build_fault_plan
+        from writeback_reconstruction import write_trace_csv_header
+
+        raw = yaml.safe_load((ROOT / "examples/recovery_vector_fault/profile.yaml").read_text())
+        raw["fault_sweep"].pop("points")
+        raw["fault_sweep"].update(durability_model="writeback")
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "profile.yaml"
+            path.write_text(yaml.safe_dump(raw))
+            profile = load_profile(path, repo_root=ROOT)
+            trace = Path(td) / "trace.csv"
+            trace.write_text(write_trace_csv_header(has_width=True) + "\n" +
+                "1,2048,1,4\n2,2052,2,4\n3,2056,3,4\n4,2060,4,4\n")
+            plan = build_fault_plan(profile, CalibrationInputs(max_writes=4,
+                trace_file=str(trace), writeback_capacity=2), quick=True, repo_root=ROOT)
+            with mock.patch("sweep._run_batches_chunked", return_value=[]) as run:
+                _run_batch_worker(repo_root_str=str(ROOT), renode_test="unused",
+                    robot_suite="tests/ota_fault_point.robot", profile_path=str(path),
+                    fault_points=plan.fault_points, robot_vars=profile.robot_vars(ROOT),
+                    work_dir_str=td, renode_remote_server_dir="", worker_id=0,
+                    trace_file=str(trace))
+        self.assertEqual(run.call_args.kwargs["fault_points"], plan.fault_points)
+        variables = dict(item.split(":", 1) for item in run.call_args.kwargs["robot_vars"])
+        self.assertEqual(variables["WRITEBACK_BUFFER_CAPACITY"], "auto")
+
     def test_worker_reloads_selected_component_not_parent(self) -> None:
         profile_path = ROOT / "profiles" / "examples" / "multi_component_dual_mcu.yaml"
         with tempfile.TemporaryDirectory() as td:

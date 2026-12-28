@@ -266,7 +266,7 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
     def test_writeback_fifo_preserves_barrier_and_erase_semantics(self) -> None:
-        from collections import deque
+        from writeback_reconstruction import CommittedStateReplay, iter_committed_prefix
 
         tree = ast.parse(PY_PATH.read_text(encoding="utf-8"))
         function = next(
@@ -277,7 +277,8 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
         )
         flash_base = 0x08000000
         namespace: dict[str, object] = {
-            "deque": deque,
+            "CommittedStateReplay": CommittedStateReplay,
+            "iter_committed_prefix": iter_committed_prefix,
             "writeback_capacity": lambda: 2,
             "_writeback_barriers": {flash_base + 16},
             "_validated_writeback_trace": lambda trace: trace,

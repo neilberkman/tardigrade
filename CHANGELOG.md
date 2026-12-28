@@ -1704,6 +1704,21 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Default quick power-loss selection samples distinct first-cut states, keeping
+  repeated programs from diluting the smoke subset. It ranks states at
+  operations whose completion or interruption changes persistent state.
+  Writeback grouping accounts for pending
+  writes, capacity eviction and erases; calibration caches retain the observed
+  buffer capacity in schema version 9.
+  Calibration capacity is retained through trigger discovery and component
+  planning. Writeback selection, snapshot reconstruction and Python replay use
+  one FIFO stepper, including bus-address barriers and erase boundaries.
+  Writeback first-cut state identities describe durable storage. The tracked
+  move writeback profile on NRF52 passes with `--quick`. The tracked scratch
+  writeback profile on STM32F4 finds its defect only without `--quick`: the
+  three state samples fall outside the window in which the status write is
+  still buffered.
+
 - The STM32H743 fast platform connects RCC to the NVIC so clearing reset
   flags through RCC_RSR completes without a null reference.
 

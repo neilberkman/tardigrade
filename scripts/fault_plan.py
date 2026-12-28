@@ -99,6 +99,7 @@ class CalibrationInputs:
     program_trace_file: Optional[str] = None
     tracking_base_file: Optional[str] = None
     backend_name: Optional[str] = None
+    writeback_capacity: Optional[int] = None
 
 
 def _build_swap_progress_erase_map(
@@ -1256,12 +1257,91 @@ def build_fault_plan(
     mode_choices, mode_overrides, mode_seed = _configured_torn_word_plan(profile)
     pinned_operation_cuts = set(mode_overrides)
     planned_distinct_modes: Optional[Dict[Tuple[str, int], str]] = None
+    quick_states_attempted = False
+    quick_states = None
+    quick_changing_cuts = set()
+    quick_state_options = None
 
     def quick_subset_with_pins(points: List[int], operation_kind: str) -> List[int]:
         """Apply quick sampling without discarding in-range torn-mode pins."""
-        if len(points) <= 3:
-            return list(points)
-        selected = set(quick_subset(points))
+        nonlocal quick_states_attempted, quick_states, quick_changing_cuts
+        nonlocal quick_state_options, first_cut_states_summary
+        candidates = list(points)
+        if (
+            points and not quick_states_attempted and not unmodelled_cut_state
+            and not profile.fault_sweep.phase2_fault.enabled
+            and not profile.has_update_sequence
+            and not profile.memory.retained_regions
+            and profile.memory.vbat_present is None
+            and not profile.memory.flash_wear
+            and not profile.fault_sweep.marginal_operations.enabled
+            and not getattr(profile.fault_sweep, "points", None)
+            and set(fault_types) <= {"power_loss", "interrupted_erase", "swap_progress"}
+            and (trace_file or program_trace_file or erase_trace_file)
+        ):
+            from first_cut_states import analyze_profile_first_cut_states
+
+            quick_states_attempted = True
+            # Legacy traces without widths cannot identify a persistent state.
+            writes = load_clean_write_trace(trace_file) if trace_file else []
+            has_widths = bool(writes) and all(row.get("width") for row in writes)
+            del writes
+            if program_trace_file or has_widths or max_writes == 0:
+                capacity = calibration.writeback_capacity
+                if profile.fault_sweep.durability_model == "writeback" and capacity is None:
+                    raise ProfileError("--quick with durability_model: writeback requires the calibrated writeback capacity")
+                allowed_writes = set(_slice_explicit_points(list(range(max_writes)),
+                    fault_step=fault_step, fault_start=fault_start, fault_end=fault_end))
+                allowed_erases = set(_slice_explicit_points(list(range(total_erases)),
+                    fault_step=fault_step, fault_start=fault_start, fault_end=fault_end))
+                quick_state_options = dict(
+                    profile=profile, trace_file=trace_file, erase_trace_file=erase_trace_file,
+                    program_trace_file=program_trace_file, tracking_base_file=tracking_base_file,
+                    total_writes=max_writes, total_erases=total_erases,
+                    include_writes=bool(include_power_loss or include_swap_progress),
+                    include_erases=include_erases,
+                    backend_name=calibration.backend_name or profile.flash_backend,
+                    allowed_write_indices=allowed_writes, allowed_erase_indices=allowed_erases,
+                    torn_word_modes=planned_modes_for_candidates(allowed_writes, allowed_erases,
+                        include_candidate_writes=True, include_candidate_erases=include_erases),
+                    torn_word_overrides=mode_overrides, repo_root=repo_root,
+                    writeback_capacity=capacity,
+                    include_transitions=True,
+                )
+                quick_states = analyze_profile_first_cut_states(**quick_state_options)
+                quick_changing_cuts = set(quick_states.pop("_state_changing_cuts"))
+                first_cut_states_summary = quick_states
+        if quick_states is not None:
+            prefix = "e" if operation_kind == "erase" else "w"
+            if any("{}:{}".format(prefix, point) not in quick_states["cut_to_state"]
+                   for point in points):
+                from first_cut_states import analyze_profile_first_cut_states
+
+                # Semantic selectors can reach beyond the capped write domain.
+                key = "allowed_erase_indices" if prefix == "e" else "allowed_write_indices"
+                quick_state_options[key] = quick_state_options[key] | set(points)
+                quick_state_options["torn_word_modes"] = planned_modes_for_candidates(
+                    quick_state_options["allowed_write_indices"],
+                    quick_state_options["allowed_erase_indices"],
+                    include_candidate_writes=True, include_candidate_erases=include_erases,
+                )
+                quick_states = analyze_profile_first_cut_states(**quick_state_options)
+                quick_changing_cuts = set(quick_states.pop("_state_changing_cuts"))
+                first_cut_states_summary = quick_states
+            seen = set()
+            candidates = []
+            eligible_states = {
+                quick_states["cut_to_state"]["{}:{}".format(kind, point)]
+                for kind, point in quick_changing_cuts if kind == prefix
+            }
+            for point in points:
+                identity = quick_states["cut_to_state"]["{}:{}".format(prefix, point)]
+                if identity not in seen and identity in eligible_states:
+                    candidates.append(point)
+                    seen.add(identity)
+            if not candidates:
+                candidates = list(points[:1])
+        selected = set(quick_subset(candidates))
         point_set = set(points)
         selected.update(
             int(point)
@@ -1862,7 +1942,7 @@ def build_fault_plan(
                     source=summary_source,
                 )
                 if quick and not effective_quick_use_heuristic:
-                    swap_fps = quick_subset(swap_fps)
+                    swap_fps = quick_subset_with_pins(swap_fps, "program")
                 if distinct_states_requested:
                     if not include_power_loss:
                         combined.extend(
@@ -1906,7 +1986,7 @@ def build_fault_plan(
                     source="erase_trace",
                 )
                 if quick and not effective_quick_use_heuristic:
-                    swap_fps = quick_subset(swap_fps)
+                    swap_fps = quick_subset_with_pins(swap_fps, "program")
                 if distinct_states_requested and not include_power_loss:
                     combined.extend(
                         (fp, FAULT_TYPE_NAME_TO_CODE["swap_progress"])
@@ -2984,6 +3064,7 @@ def build_fault_plan(
                     torn_word_modes=summary_planned_modes,
                     torn_word_overrides=mode_overrides,
                     repo_root=repo_root,
+                    writeback_capacity=calibration.writeback_capacity,
                 )
         except Exception:
             first_cut_states_summary = None

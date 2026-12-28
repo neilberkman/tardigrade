@@ -231,7 +231,7 @@ def _point_counts_schema() -> Dict[str, Any]:
             ),
             "first_cut_states": _prop(
                 "object",
-                "First-cut state deduplication and sampling counts.",
+                "First-cut state deduplication and sampling counts; writeback identities describe durable storage after FIFO eviction, barriers and erases.",
                 stability="diagnostic",
                 additionalProperties=True,
             ),
@@ -1274,7 +1274,7 @@ def build_audit_report_schema() -> Dict[str, Any]:
             "git": _prop("object", "Tardigrade checkout git commit/dirty metadata.", stability="diagnostic", nullable=True, additionalProperties=True),
             "resolved_base_profiles": _prop("array", "Resolved base_profile inheritance chain.", stability="diagnostic", items={"type": "object", "additionalProperties": True}),
             "resolved_profile": _prop("object", "Resolved runtime profile parameters consumed by scripts/probes.", stability="diagnostic", nullable=True, additionalProperties=True),
-            "first_cut_states": _prop("object", "First-cut state deduplication summary and representatives.", stability="diagnostic", nullable=True, additionalProperties=True),
+            "first_cut_states": _prop("object", "First-cut state deduplication summary and representatives; writeback identities describe durable storage after FIFO eviction, barriers and erases.", stability="diagnostic", nullable=True, additionalProperties=True),
             "recovery_coverage": _prop("object", "Run-level recovery code coverage breakdown.", stability="diagnostic", nullable=True, additionalProperties=True),
             "state_search_shard": _prop("object", "Shard metadata for sharded recovery state searches.", stability="diagnostic", nullable=True, additionalProperties=True),
             "state_search_merge": _prop("object", "Offline merge metadata produced by tardigrade merge-state-search.", stability="diagnostic", nullable=True, additionalProperties=True),

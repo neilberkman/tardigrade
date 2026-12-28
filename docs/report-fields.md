@@ -79,7 +79,7 @@ Root keys emitted by `tardigrade audit`, `tardigrade report --rejudge`, `tardigr
 | `git` | object \\| null | `diagnostic` | no | — | Tardigrade checkout git commit/dirty metadata. |
 | `resolved_base_profiles` | array | `diagnostic` | no | — | Resolved base_profile inheritance chain. |
 | `resolved_profile` | object \\| null | `diagnostic` | no | — | Resolved runtime profile parameters consumed by scripts/probes. |
-| `first_cut_states` | object \\| null | `diagnostic` | no | — | First-cut state deduplication summary and representatives. |
+| `first_cut_states` | object \\| null | `diagnostic` | no | — | First-cut state deduplication summary and representatives; writeback identities describe durable storage after FIFO eviction, barriers and erases. |
 | `recovery_coverage` | object \\| null | `diagnostic` | no | — | Run-level recovery code coverage breakdown. |
 | `state_search_shard` | object \\| null | `diagnostic` | no | — | Shard metadata for sharded recovery state searches. |
 | `state_search_merge` | object \\| null | `diagnostic` | no | — | Offline merge metadata produced by tardigrade merge-state-search. |
@@ -298,7 +298,7 @@ Canonical requested, executed, reused, skipped, missing, and issue accounting. `
 | `torn_word_modes` | object | `diagnostic` | no | — | Legacy alias for per-torn-word-mode breakdown. |
 | `trace_replay_cross_checks` | object | `diagnostic` | no | — | Counts of trace-replay cross-checks run, passed, and failed. |
 | `calibration` | object | `diagnostic` | no | — | Calibration-to-plan coverage accounting for program and erase operations. |
-| `first_cut_states` | object | `diagnostic` | no | — | First-cut state deduplication and sampling counts. |
+| `first_cut_states` | object | `diagnostic` | no | — | First-cut state deduplication and sampling counts; writeback identities describe durable storage after FIFO eviction, barriers and erases. |
 
 ### `summary.runtime_sweep.point_counts.kinds.<kind>`
 

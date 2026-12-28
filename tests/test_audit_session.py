@@ -80,6 +80,7 @@ while True:
             "calibration": True,
             "total_writes": 12,
             "total_erases": 1,
+            "writeback_capacity": 2,
             "calibration_stop_reason": "vtor_captured",
             "calibration_elapsed_s": 0.4,
             "calibration_emulated_s": 0.2,
@@ -158,6 +159,7 @@ while True:
         cal = session.run_calibration(profile=profile)
         assert cal.total_writes == 12
         assert cal.total_erases == 1
+        assert cal.writeback_capacity == 2
         assert cal.trace_file.endswith("cal_trace.csv")
 
         ctrl = session.run_control(fault_at=1000000, expected_exec_sha256="deadbeef")

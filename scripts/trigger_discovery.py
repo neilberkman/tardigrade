@@ -1071,6 +1071,10 @@ def _calibration_from_raw_data(profile: ProfileConfig, data: Dict[str, Any]) -> 
         total_writes = cap
     return CalibrationResult(
         total_writes=total_writes,
+        writeback_capacity=(
+            _strict_nonnegative_counter(data, "writeback_capacity")
+            if data.get("writeback_capacity") is not None else None
+        ),
         total_erases=_strict_nonnegative_counter(data, "total_erases"),
         trace_file=data.get("trace_file"),
         erase_trace_file=data.get("erase_trace_file"),

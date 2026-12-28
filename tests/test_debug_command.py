@@ -662,6 +662,30 @@ def test_refusals_for_invalid_points_and_unsupported_campaigns(tmp_path):
             )
 
 
+@pytest.mark.parametrize("capacity", ["auto", 2])
+def test_debug_replays_writeback_point_without_replanning(tmp_path, capacity):
+    raw = yaml.safe_load((ROOT / "examples/recovery_vector_fault/profile.yaml").read_text())
+    raw["fault_sweep"].pop("points")
+    raw["fault_sweep"].update(durability_model="writeback", writeback={"buffer_capacity": capacity})
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    from renode_runner import _synthetic_failed_batch_results
+    from report_points import reproduction
+    row = _synthetic_failed_batch_results(fault_points=[3], fault_types_list=["w"],
+        error="runner unavailable", timeout=False, error_kind="runner_error")[0]
+    target = resolve_debug_target(profile=path, reproduction=json.dumps(reproduction(row)),
+                                  repo_root=ROOT)
+    variables, base = build_debug_robot_vars(target, stop_at="recovery-reset",
+        port=4567, ready_file=tmp_path / "ready.json", timeout_s=180, repo_root=ROOT)
+    try:
+        values = dict(item.split(":", 1) for item in variables)
+        assert values["FAULT_POINTS_CSV"] == "3"
+        assert values["DURABILITY_MODEL"] == "writeback"
+        assert values["WRITEBACK_BUFFER_CAPACITY"] == str(capacity)
+    finally:
+        debug_point._cleanup_generated_robot_vars(base)
+
+
 def test_build_debug_robot_vars_and_docker_port_forwarding(tmp_path):
     report_path, state_id = _make_mram_state_search_report(tmp_path)
     target = resolve_debug_target(

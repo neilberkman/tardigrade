@@ -170,6 +170,10 @@ By default, `--quick` selects up to three representative points independently
 for each enabled fault family or selector, so mixed campaigns can run more
 than three points. If it passes, drop `--quick` for the full configured sweep.
 
+For single-cut power-loss campaigns with a width-explicit calibration trace,
+the smoke points represent distinct faulted states. See
+[quick selection](#running-sweeps) for the selection rule.
+
 ### Separate symbol and debug ELF
 
 `bootloader.elf` is always the only ELF loaded into the emulated machine. When
@@ -7118,11 +7122,12 @@ The audit does not execute user scripts when computing the key. Arbitrary
 code can hide dependencies, for example by passing a filename through a
 custom helper. Omit `--reuse-calibration` when those inputs can vary.
 
-Version 8 requires the recorded calibration notice aggregate, including when it
-is empty. Earlier versions are refused with a regenerate message; their missing
-notice history is not treated as an empty set.
+Version 9 requires the recorded calibration notice aggregate, including when it
+is empty, and `writeback_capacity`: the observed buffer capacity for writeback
+calibration, or `null` for direct durability. Earlier versions are refused with
+a regenerate message.
 
-Cache files use JSON schema version 8 with a 256 MiB input limit, bounded
+Cache files use JSON schema version 9 with a 256 MiB input limit, bounded
 counters, per-artifact digests, and agreement checks between CSV and binary
 traces. Exact MRAM program traces and writeback barrier diagnostics are also
 validated. A missing unpinned cache or a key mismatch on an authenticated
@@ -7294,9 +7299,24 @@ Pass `--allow-mcuboot-state-evaluator` only after reviewing the profile and
 campaign assumptions. It is intended for explicitly reviewed bulk-write
 campaigns; direct API callers can opt in with `allow_state_evaluator=True`.
 
-By default, `--quick` selects the first, middle, and last point independently
-for each enabled fault family or selector, so mixed campaigns can run more than
-three points. Set `quick_use_heuristic: true` in `fault_sweep` to use the
+By default, `--quick` selects the first, middle, and last distinct first-cut
+state independently for each enabled fault family or selector in single-cut
+campaigns containing only `power_loss`, `interrupted_erase` and `swap_progress`.
+The eligible states belong to operations whose completion or interruption
+changes persistent state. Repeats that change neither do not affect the ranking.
+Each state is represented by its first candidate operation, after range filters.
+If there is no eligible state, the first candidate is retained.
+Program indices retain every operation.
+Writeback states contain committed writes and completed erases; buffered writes
+are discarded using the observed buffer capacity. Torn-mode override points
+within the requested range are retained in addition to the smoke selection.
+
+This state grouping requires width-explicit calibration traces and a modeled
+first-cut state. Other fault families, recovery-fault campaigns, and campaigns
+with an adjacent torn word, retained memory, an explicit backup-domain setting,
+wear, marginal operations or an update sequence use first, middle and last
+operation indices. Mixed campaigns can run more than three points.
+Set `quick_use_heuristic: true` in `fault_sweep` to use the
 heuristic-selected set for write-indexed faults when an address-bearing write
 trace is available; the ordinary three-point reductions are then not applied to
 other enabled families either. If no address-bearing trace is available,

@@ -66,6 +66,19 @@ def _write_erase_trace(path: Path, rows: list[dict[str, int]]) -> None:
             writer.writerow(row)
 
 
+def test_trigger_calibration_retains_observed_writeback_capacity():
+    from dataclasses import asdict
+    from renode_runner import CalibrationResult
+    from trigger_discovery import _calibration_from_raw_data
+
+    profile = load_profile(ROOT / "examples/recovery_vector_fault/profile.yaml", repo_root=ROOT)
+    raw = asdict(CalibrationResult(total_writes=3, total_erases=0,
+        trace_file=None, erase_trace_file=None, trace_file_bin=None,
+        erase_trace_file_bin=None, writeback_capacity=2))
+    calibration = _calibration_from_raw_data(profile, raw)
+    assert calibration.writeback_capacity == 2
+
+
 class TriggerDiscoveryTests(unittest.TestCase):
     @staticmethod
     def _evidence_data(**signals):
