@@ -249,7 +249,7 @@ def _cuts_from_wire_code(fault_at: int, code: str) -> tuple[tuple[int, str], ...
         return ((p1_at, p1_code), (p2_at, p2_code))
     if prefix == "pc":
         tail = parts[1:]
-        if len(tail) < 6 or len(tail) % 2 != 0:
+        if len(tail) < 4 or len(tail) % 2 != 0:
             raise DebugError(f"malformed phase2 fault chain wire code {code!r}")
         cuts = []
         for idx in range(0, len(tail), 2):
@@ -391,6 +391,8 @@ def _parse_reproduction_dict(
             p1_code = _fault_type_to_code(first_types[0])
             p2_code = _fault_type_to_code(second_types[0])
             code = f"p2:{p1_at}:{p2_at}:{p1_code}:{p2_code}"
+            if point_kind == "n_cut_explicit":
+                code = f"pc:{p1_at}:{p1_code}:{p2_at}:{p2_code}"
             cuts = ((p1_at, p1_code), (p2_at, p2_code))
             label = (
                 f"{CODE_TO_FAULT_NAME.get(p1_code, p1_code)}[{p1_at}] → "
@@ -423,14 +425,10 @@ def _parse_reproduction_dict(
                         f"chain cut {idx + 1} fault type must be power_loss or interrupted_erase, got {item[1]!r}"
                     )
                 parsed_cuts.append((cut_at, cut_code))
-            if len(parsed_cuts) == 2:
-                code = f"p2:{parsed_cuts[0][0]}:{parsed_cuts[1][0]}:{parsed_cuts[0][1]}:{parsed_cuts[1][1]}"
-                inferred_kind = "two_cut_pairs"
-            else:
-                if len(parsed_cuts) > 8:
-                    raise DebugError("phase2_fault.chains supports at most 8 cuts")
-                code = "pc:" + ":".join(f"{c_at}:{c_code}" for c_at, c_code in parsed_cuts)
-                inferred_kind = "n_cut_explicit"
+            if len(parsed_cuts) > 8:
+                raise DebugError("phase2_fault.chains supports at most 8 cuts")
+            code = "pc:" + ":".join(f"{c_at}:{c_code}" for c_at, c_code in parsed_cuts)
+            inferred_kind = "n_cut_explicit"
             label = " → ".join(
                 f"{CODE_TO_FAULT_NAME.get(c_code, c_code)}[{c_at}]"
                 for c_at, c_code in parsed_cuts
@@ -570,7 +568,7 @@ def _row_to_execution_spec(row: dict[str, Any], point_name: str, point_kind: str
         )
         if len(parsed_cuts) == 1:
             fault_at, code = parsed_cuts[0]
-        elif len(parsed_cuts) == 2:
+        elif len(parsed_cuts) == 2 and not row.get("phase2_fault_chain"):
             fault_at = parsed_cuts[0][0]
             code = f"p2:{parsed_cuts[0][0]}:{parsed_cuts[1][0]}:{parsed_cuts[0][1]}:{parsed_cuts[1][1]}"
         else:
@@ -1172,6 +1170,41 @@ def _validate_stop_at_compatibility(target: DebugTarget, stop_at: str) -> None:
             "cannot debug profile with fault_sweep.evaluation_mode 'state': "
             "state mode simulates copy operations without CPU execution"
         )
+    if len(target.cuts) > 1:
+        chain = (target.row or {}).get("phase2_fault_chain") or {}
+        if chain.get("first_unreached_cut") is not None:
+            raise DebugError(
+                f"cannot debug explicit chain point {target.point_name!r} with unreached "
+                f"cut {chain['first_unreached_cut']}: the audit evaluated its injected "
+                "prefix rather than the requested chain"
+            )
+        if target.fault_type_code.startswith("mf:") and any(
+            stage.get("retargeted") is True
+            for stage in (target.row or {}).get("per_fault_states", ())
+            if isinstance(stage, dict)
+        ):
+            raise DebugError(
+                f"cannot debug retargeted multi-fault point {target.point_name!r}: "
+                "the requested sequence differs from the injected stage indices"
+            )
+        for cut_idx, (_cut_at, cut_code) in enumerate(target.cuts, start=1):
+            if cut_code not in ("w", "e", "a"):
+                fault_label = CODE_TO_FAULT_NAME.get(cut_code, cut_code)
+                raise DebugError(
+                    f"cannot debug multi-cut point {target.point_name!r}: cut {cut_idx} "
+                    f"fault type {fault_label!r} ({cut_code}) cannot be rebuilt as a "
+                    "power-loss recovery boundary; only power_loss, interrupted_erase "
+                    "and multi_sector_atomicity cuts are supported"
+                )
+        if target.fault_type_code.startswith("mf:") and (
+            target.profile.flash_backend in ("mram", "mramTracker")
+            or target.profile.otp_peripheral
+        ):
+            raise DebugError(
+                f"cannot debug multi-fault point {target.point_name!r} with MRAM or "
+                "a separate otp_peripheral: multi-fault stages do not retain "
+                "uncorrectable words or separate persistent values"
+            )
     if not target.is_control and not target.cuts:
         if stop_at == "cut":
             raise DebugError(
@@ -2613,6 +2646,9 @@ def build_debug_robot_vars(
         f"DEBUG_EXPECTED_STATE_ID:{target.state_identity or ''}",
         f"DEBUG_STATE_SEARCH_GATED:{'true' if target.state_search_gated else 'false'}",
     ]
+    if target.fault_type_code.startswith(("mf:", "c:")):
+        # These campaigns count every recovery operation from reset.
+        overlay.append("RECOVERY_TRACKING_START_ADDRESS:0")
     # With the adjacent mode the replay applies what the row records for the
     # adjoining program, or nothing when the row records none; the cut's own
     # mode is the profile's single mode by now, so nothing is drawn again.

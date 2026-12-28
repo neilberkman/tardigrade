@@ -1718,6 +1718,13 @@ or a `Changelog: none` line in the PR description or commit message).
   symbol lookups share the same reader. Each audit prepares its symbol input
   once and shares the file across launches (`docs/writing-profiles.md`).
 
+- Debug replay and reproducer export preserve two-cut explicit chains in row,
+  reproduction and wire selectors, and count multi-fault and cascade recovery
+  operations from reset. They refuse unsupported multi-cut fault kinds,
+  unreached explicit chains, retargeted multi-fault stages and multi-fault
+  points missing MRAM ECC or separate persistent values before starting Renode
+  (`docs/installed-command.md`).
+
 - Live two-cut MRAM audits restore and evaluate the snapshot frozen at each
   power-loss or interrupted-erase boundary. They previously read memory after
   the emulator segment returned, which could include later programs on `mram`
