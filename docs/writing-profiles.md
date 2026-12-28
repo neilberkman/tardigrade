@@ -3689,6 +3689,12 @@ metadata_fault_regions:
 
 ### Phase 2 and hook faults
 
+Live MRAM pairs restore the snapshot frozen at each write or erase cut before
+starting the next recovery boot. Guest stores that execute after the cut do
+not enter that state. Single cuts, computed state search, explicit chains and
+flash-controller pairs use the same fault boundary.
+Recovery faults that let the boot continue use its completed persistent state.
+
 Inject faults during the recovery boot's own writes, or during between-boot hook writes:
 
 ```yaml
