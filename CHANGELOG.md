@@ -1727,6 +1727,10 @@ or a `Changelog: none` line in the PR description or commit message).
   described `wrong_image` clean controls. The sweeps run fault points and
   report firmware guard findings instead of aborting with a control error.
 
+- `tardigrade bisect --report` takes the torn-word mode and cut identity
+  from a complete observation of the requested point. It refuses a point
+  with no complete observation or conflicting modes or addresses.
+
 - Exact MRAM program traces now reject address and offset spans beyond
   32 bits on both the host and runtime. Replay and cache validation require
   contiguous records from index one and aligned power-of-two program units.

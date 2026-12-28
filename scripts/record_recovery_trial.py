@@ -214,8 +214,16 @@ def _configure_point_sweep(config, cuts, torn_word_mode=None):
     return ["--fault-start", str(MAX_PROFILE_FAULT_POINTS), *extra_args]
 
 
-def _observation_matches_point(row, cuts):
-    if row.get("fault_injected") is not True:
+def complete_point_observation(row, cuts):
+    """Whether a trial or campaign row observed every requested cut."""
+    if (
+        not isinstance(row, dict)
+        or row.get("is_control")
+        or row.get("fault_injected") is not True
+        or result_is_skipped(row)
+        or result_is_infrastructure_error(row)
+        or result_is_timeout(row)
+    ):
         return False
     if len(cuts) == 1:
         op, index = cuts[0]
@@ -443,7 +451,9 @@ def _extract_cut_identity(row, elf_path=None):
     mfe = row.get("mram_fault_evidence") if isinstance(row.get("mram_fault_evidence"), dict) else {}
     sigs = row.get("signals") if isinstance(row.get("signals"), dict) else {}
     identity = {}
-    addr = row.get("fault_address") or mfe.get("fault_address")
+    addr = row.get("fault_address")
+    if addr is None:
+        addr = mfe.get("fault_address")
     if addr is not None:
         identity["fault_address"] = str(addr)
     pc = row.get("fault_pc") or mfe.get("fault_pc")
@@ -525,12 +535,7 @@ def measure(profile_path, point, *, torn_word_mode=None, point_keys=None):
     if len(rows) != 1:
         raise ValueError(f"expected one point observation, got {len(rows)}")
     row = rows[0]
-    if (
-        not _observation_matches_point(row, cuts)
-        or result_is_skipped(row)
-        or result_is_infrastructure_error(row)
-        or result_is_timeout(row)
-    ):
+    if not complete_point_observation(row, cuts):
         raise ValueError("the requested point did not yield a complete observation")
     if pinned_modes and len(cuts) == 1:
         sigs = row.get("signals") if isinstance(row.get("signals"), dict) else {}

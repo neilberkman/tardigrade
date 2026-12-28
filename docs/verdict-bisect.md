@@ -75,6 +75,12 @@ images referenced by the profile into `BISECT_OUT` from each build. Use
 `RENODE_TEST` to select the Renode installation. To use a custom point runner,
 supply its executable with `--trial`.
 
+With `--report`, only observations that injected every requested cut count.
+The search ignores controls, skipped points, infrastructure errors and
+timeouts. It stops before the first build if the report has no complete
+observation of the point or if complete observations disagree on a
+torn-word mode or fault address at any cut.
+
 The default is three trials, with 300 seconds per build or trial. Set
 `--repeat` and `--timeout` to change those limits. Give each search a new
 session directory and any shared cache outside the source checkout. Repeat the
