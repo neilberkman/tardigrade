@@ -208,9 +208,7 @@ def test_tracked_profiles_validate_inputs_or_refuse_compiled_map_mismatch() -> N
         text=True,
     ).splitlines()
 
-    expected_mismatches = {
-        "profiles/mcuboot_head_move_nrf52_seccounter_downgrade_rc_injection.yaml",
-    }
+    expected_mismatches = set()
     mismatches = set()
     checked = 0
     unmarked_failures: list[tuple[str, str]] = []

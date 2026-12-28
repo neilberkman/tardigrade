@@ -920,7 +920,14 @@ def test_unreadable_profile_is_a_profile_error(tmp_path, invalid):
 
 @pytest.mark.parametrize("options", [(), ("--no-assert-verdict",)], ids=["assert", "no_assert"])
 def test_compiled_map_mismatch_is_a_profile_error_only_when_checking(tmp_path, options):
-    profile = ROOT / "profiles/mcuboot_head_move_nrf52_seccounter_downgrade_rc_injection.yaml"
+    data = load_profile_raw(
+        ROOT / "profiles/mcuboot_head_move_nrf52_seccounter_downgrade_rc_injection.yaml"
+    )
+    data["memory"]["slots"] = {
+        "exec": {"base": 0xC000, "size": 0x6E000},
+        "staging": {"base": 0x7A000, "size": 0x6E000},
+    }
+    profile = _write_profile(tmp_path, data)
     output = tmp_path / "report.json"
     message = "geometry preflight mismatch: compiled flash map does not match declared slot layout"
     audit = [sys.executable, "-m", "tardigrade.cli", "audit", "--profile", str(profile),
@@ -936,6 +943,31 @@ def test_compiled_map_mismatch_is_a_profile_error_only_when_checking(tmp_path, o
         assert result.stderr.startswith("PROFILE ERROR") and message in result.stderr
         assert not result.stdout
         assert not output.exists()
+
+
+def test_security_counter_rc_profile_passes_compiled_layout_check():
+    profile = ROOT / "profiles/mcuboot_head_move_nrf52_seccounter_downgrade_rc_injection.yaml"
+    result = subprocess.run(
+        [sys.executable, "-m", "tardigrade.cli", "check", "--profile", str(profile),
+         "--repo-root", str(ROOT)],
+        cwd=ROOT, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "OK mcuboot_head_move_nrf52_seccounter_downgrade_rc_injection"
+    assert not result.stderr
+
+
+def test_security_counter_rc_profile_targets_the_rejection_erases():
+    from fault_plan import CalibrationInputs, build_fault_plan
+
+    profile = load_profile(
+        ROOT / "profiles/mcuboot_head_move_nrf52_seccounter_downgrade_rc_injection.yaml"
+    )
+    assert {"rc_injection", "power_loss"} <= set(profile.fault_sweep.fault_types)
+    # The clean downgrade calibration records no writes and 118 staging erases.
+    plan = build_fault_plan(profile, CalibrationInputs(max_writes=0, total_erases=118))
+    assert plan.fault_points == list(range(118))
+    assert plan.fault_types_list == ["e"] * 118
 
 
 @pytest.mark.parametrize("case", ["required", "replay", "malformed", "nontext_key", "unreadable"])

@@ -1676,6 +1676,12 @@ or a `Changelog: none` line in the PR description or commit message).
   Numeric instruction counts supplied as text are counted. Invalid counts
   leave the count and throughput unavailable instead of raising an error.
 
+- `mcuboot_head_move_nrf52_seccounter_downgrade_rc_injection.yaml` uses
+  the compiled `0x76000` slot sizes and `0x82000` staging base, allowing
+  its security-counter downgrade negative control to reach the audit.
+  It also includes `interrupted_erase` to cover rejection's staging erases
+  when calibration records zero flash programs.
+
 - `firmware_otp_blow_nop_harness.yaml` and `security_otp_blow_nop.yaml`
   execute the OTP advancement harness from mapped firmware storage. Both
   target five fuse blows, observe execution, and require floor advancement

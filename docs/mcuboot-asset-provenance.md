@@ -208,6 +208,15 @@ Six tracked `.bin` files in `results/oss_validation/assets/` are allowlisted in 
 
 All 102 MCUboot profiles in `profiles/*.yaml` match on bootloader ELF `slot0_partition` base, profile `memory.slots.exec.base`, image `ih_hdr_size`, image vector table offset, and application reset vector range when checked with `python3 scripts/check_mcuboot_images.py --check-profiles`:
 
+The security-counter downgrade return-code negative control
+(`mcuboot_head_move_nrf52_seccounter_downgrade_rc_injection.yaml`) uses
+`0xc000` for exec and `0x82000` for staging, each with size `0x76000`,
+matching the flash map compiled into its bootloader ELF. The update trailer
+belongs at the end of that staging slot.
+The clean downgrade rejection performs 118 staging-sector erases and zero
+flash programs. Its campaign includes `interrupted_erase` to cut those
+erases, retaining `rc_injection` and `power_loss` for write-producing paths.
+
 | Profile | Bootloader ELF | ELF `slot0_partition` base / size | Profile `exec` base / size | Profile `vector_table_offset` | `exec` image `ih_hdr_size` / vec / reset | `staging` image `ih_hdr_size` / vec / reset | Cross-check status |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `mcuboot_head_move_nrf52_downgrade_rejected_seccounter.yaml` | `oss_mcuboot_head_move_nrf52_seccounter.elf` | `0x0000c000` / `0x76000` | `0x0000c000` / `0x76000` | default `0x200` | `zephyr_head_move_nrf52_seccounter_v2.bin`: `0x200` / `0x200` / `0x0000d1e5` | `zephyr_head_move_nrf52_seccounter_v1.bin`: `0x200` / `0x200` / `0x0000d1e5` | `ok` |
@@ -228,7 +237,7 @@ All 102 MCUboot profiles in `profiles/*.yaml` match on bootloader ELF `slot0_par
 | `mcuboot_head_move_nrf52_revert_write_faults_long.yaml` | `oss_mcuboot_head_move_nrf52.elf` | `0x0000c000` / `0x76000` | `0x0000c000` / `0x76000` | default `0x200` | `zephyr_head_move_nrf52_slot1.bin`: `0x200` / `0x200` / `0x0000d1e5` | `zephyr_head_move_nrf52_slot0.bin`: `0x200` / `0x200` / `0x0000d1e5` | `ok` |
 | `mcuboot_head_move_nrf52_revert_write_faults_nohashbypass.yaml` | `oss_mcuboot_head_move_nrf52.elf` | `0x0000c000` / `0x76000` | `0x0000c000` / `0x76000` | default `0x200` | `zephyr_head_move_nrf52_slot1.bin`: `0x200` / `0x200` / `0x0000d1e5` | `zephyr_head_move_nrf52_slot0.bin`: `0x200` / `0x200` / `0x0000d1e5` | `ok` |
 | `mcuboot_head_move_nrf52_revert_write_faults_selftest.yaml` | `oss_mcuboot_head_move_nrf52.elf` | `0x0000c000` / `0x76000` | `0x0000c000` / `0x76000` | default `0x200` | `zephyr_head_move_nrf52_slot1.bin`: `0x200` / `0x200` / `0x0000d1e5` | `zephyr_head_move_nrf52_slot0.bin`: `0x200` / `0x200` / `0x0000d1e5` | `ok` |
-| `mcuboot_head_move_nrf52_seccounter_downgrade_rc_injection.yaml` | `oss_mcuboot_head_move_nrf52_seccounter.elf` | `0x0000c000` / `0x76000` | `0x0000c000` / `0x6e000` | default `0x200` | `zephyr_head_move_nrf52_seccounter_v2.bin`: `0x200` / `0x200` / `0x0000d1e5` | `zephyr_head_move_nrf52_seccounter_v1.bin`: `0x200` / `0x200` / `0x0000d1e5` | `ok` |
+| `mcuboot_head_move_nrf52_seccounter_downgrade_rc_injection.yaml` | `oss_mcuboot_head_move_nrf52_seccounter.elf` | `0x0000c000` / `0x76000` | `0x0000c000` / `0x76000` | default `0x200` | `zephyr_head_move_nrf52_seccounter_v2.bin`: `0x200` / `0x200` / `0x0000d1e5` | `zephyr_head_move_nrf52_seccounter_v1.bin`: `0x200` / `0x200` / `0x0000d1e5` | `ok` |
 | `mcuboot_head_move_nrf52_upgrade.yaml` | `oss_mcuboot_head_move_nrf52.elf` | `0x0000c000` / `0x76000` | `0x0000c000` / `0x76000` | default `0x200` | `zephyr_head_move_nrf52_slot0.bin`: `0x200` / `0x200` / `0x0000d1e5` | `zephyr_head_move_nrf52_slot1.bin`: `0x200` / `0x200` / `0x0000d1e5` | `ok` |
 | `mcuboot_head_move_nrf52_upgrade_extended.yaml` | `oss_mcuboot_head_move_nrf52.elf` | `0x0000c000` / `0x76000` | `0x0000c000` / `0x76000` | default `0x200` | `zephyr_head_move_nrf52_slot0.bin`: `0x200` / `0x200` / `0x0000d1e5` | `zephyr_head_move_nrf52_slot1.bin`: `0x200` / `0x200` / `0x0000d1e5` | `ok` |
 | `mcuboot_head_move_nrf52_upgrade_extended_selftest.yaml` | `oss_mcuboot_head_move_nrf52.elf` | `0x0000c000` / `0x76000` | `0x0000c000` / `0x76000` | default `0x200` | `zephyr_head_move_nrf52_slot0.bin`: `0x200` / `0x200` / `0x0000d1e5` | `zephyr_head_move_nrf52_slot1.bin`: `0x200` / `0x200` / `0x0000d1e5` | `ok` |
