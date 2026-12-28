@@ -1,0 +1,58 @@
+{
+  "actual_writes": 40,
+  "boot_outcome": "success",
+  "boot_slot": "exec",
+  "fault_address": "0x00000000",
+  "fault_at": 3,
+  "fault_class": "success",
+  "fault_injected": true,
+  "fault_requested": 3,
+  "fault_sequence": [
+    3,
+    100
+  ],
+  "fault_stage_codes": [
+    "w",
+    "w"
+  ],
+  "fault_type": "mf",
+  "per_fault_states": [
+    {
+      "actual_writes": 40,
+      "fault_at": 3,
+      "fault_code": "w",
+      "fault_injected": true,
+      "fault_type": "power_loss",
+      "outcome": "injected",
+      "signals": {
+        "emulated_s": 0.01,
+        "stage_ms": 0,
+        "stop_reason": "fault_fired"
+      },
+      "stage": 1
+    },
+    {
+      "actual_writes": 40,
+      "fault_at": 39,
+      "fault_code": "w",
+      "fault_injected": true,
+      "fault_type": "power_loss",
+      "observed_writes": 40,
+      "outcome": "injected",
+      "requested_fault_at": 100,
+      "retargeted": true,
+      "signals": {
+        "emulated_s": 0.01,
+        "stage_ms": 0,
+        "stop_reason": "fault_fired"
+      },
+      "stage": 2
+    }
+  ],
+  "signals": {
+    "followup_ms": 0,
+    "multi_fault_count": 2,
+    "multi_fault_recovery_ms": 0,
+    "trace_replay_mode": "execute"
+  }
+}

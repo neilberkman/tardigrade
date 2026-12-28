@@ -2386,7 +2386,7 @@
         },
         "signals": {
           "type": "object",
-          "description": "Raw evaluator/emulator signals dictionary.",
+          "description": "Raw evaluator/emulator signals dictionary; <phase>_operation_counts records observed program and erase counts with the phase stop reason.",
           "x-stability": "diagnostic",
           "additionalProperties": true
         },
@@ -2727,6 +2727,12 @@
             "type": "object",
             "additionalProperties": true
           }
+        },
+        "multi_fault_plan": {
+          "type": "object",
+          "description": "Multi-fault sequence plan; diagnostics.secondary_stage_bounds records each stage and prefix, operation, measured count, cap (null for explicit sequences), and planned_range.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
         },
         "multi_fault_runtime_sweep": {
           "$ref": "#/definitions/runtime_sweep_summary"

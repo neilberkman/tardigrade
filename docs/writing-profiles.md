@@ -5653,6 +5653,44 @@ flagged by several fault types yields one sequence per type combination,
 capped at `max_pairs`. Explicit `sequences` name no type and run as power
 loss.
 
+Before requesting a sequence, the audit measures each stage's programs and
+erases after its preceding cut prefix. Each distinct prefix costs one run of
+that prefix and an unfaulted stage; sequences sharing a prefix reuse its
+counts only when the prefix's indices, fault types and torn-word outcome,
+evaluation mode, phase and baseline are identical. Only completed, uncapped
+stage measurements supply planning bounds. Calibration, clean controls and
+single-cut recovery observations do not establish this equivalence; their
+counts are measured separately for the sequence. The empty prefix costs one
+complete, unfaulted initial stage, even when calibration used a shorter
+write range. Measurements sharing an identical prefix and context within an
+audit use the cached result. A sequence's measurement draws its torn-word
+outcome at the sequence's first index.
+`signals.<phase>_operation_counts` records the observed `program` and `erase`
+counts alongside the stop reason for inspection; these observations do not
+supply stage bounds.
+Generated later-stage indices are bounded by the smaller of the
+measured count and their selected first-stage operation domain. Write and
+erase domains have separate caps. Duplicate sequences produced by
+that bound are requested once. `--quick` seed points are bounded by these
+measurements too. The plan report records `stage`, `prefix`, `operation`,
+`measured`, `cap`, and `planned_range` in
+`summary.multi_fault_plan.diagnostics.secondary_stage_bounds`.
+
+An explicit sequence index outside its stage's measured range is refused
+with the stage number, operation, index, and count. Counts depend on runtime
+execution, so profile loading cannot decide this: the first stage is checked
+after measuring the unfaulted initial stage, and later stages are checked
+after measuring their prefixes. Explicit indices ignore the generated-plan
+cap. A missed cut during execution remains an incomplete sequence; it is not
+retried at another index. An explanation-only plan lists candidates without
+executing these measurements.
+
+On a controller-backed NVM profile with state evaluation, each power-loss
+stage uses the same modeled staging-to-exec copy as the main sweep. Its
+range comes from a complete copy after the preceding modeled cuts. This
+measurement performs the copy without starting a CPU boot.
+The effective `--evaluation-mode` applies to both measurements and sequences.
+
 Supported stage types are `power_loss` (including the `swap_progress` and
 `security_state_erase` selectors), `bit_corruption`, `silent_write_failure`,
 `driver_error`, `rc_injection`, `write_disturb`, `wear_leveling_corruption`,

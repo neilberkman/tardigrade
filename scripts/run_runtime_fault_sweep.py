@@ -9073,6 +9073,10 @@ def set_multiboot_cycles_run(signals, cycle_records):
 def merge_stop_status_signals(signals, prefix, status):
     if not isinstance(signals, dict) or not isinstance(status, dict):
         return
+    if all(type(status.get(key)) is int and status[key] >= 0 for key in ('writes', 'erases')):
+        signals[prefix + '_operation_counts'] = {
+            'program': status['writes'], 'erase': status['erases'],
+        }
     signals[prefix + '_stop_reason'] = status.get('reason')
     signals[prefix + '_emulated_s'] = status.get('emulated_s')
     signals[prefix + '_executed_instructions'] = status.get(
@@ -28047,14 +28051,56 @@ def _multi_fault_stage_fired(code):
     return was_write_fault_injected()
 
 
-def run_multi_fault_sequence(fault_sequence, stage_codes=None):
+def run_multi_fault_state_sequence(fault_sequence, stage_codes, measure_only=False):
+    seq = [int(point) for point in fault_sequence]
+    if any(code != 'w' for code in stage_codes):
+        raise RuntimeError('multi-fault state evaluation supports only power_loss stages')
+    reload_images()
+    apply_pre_boot_state()
+    states = []
+    for idx, point in enumerate(seq):
+        row = run_state_fault(point)
+        state = _multi_fault_stage_state(idx, point, 'w')
+        state.update({
+            'fault_injected': row['fault_injected'],
+            'outcome': 'injected' if row['fault_injected'] else 'not_injected',
+            'actual_writes': row['actual_writes'],
+            'signals': dict(row['signals']),
+        })
+        states.append(state)
+        if not row['fault_injected']:
+            row.update({
+                'fault_at': seq[0], 'fault_requested': seq[0],
+                'fault_type': 'mf', 'fault_sequence': seq,
+                'fault_stage_codes': list(stage_codes), 'per_fault_states': states,
+                'boot_outcome': 'skipped', 'fault_class': 'skipped',
+                'skip_reason': 'stage{}_fault_index_beyond_writes'.format(idx + 1),
+            })
+            return row
+    completed = run_state_fault(-1)
+    if measure_only:
+        return {'stage_measurement': {
+            'program': int(completed['actual_writes']), 'erase': 0,
+        }}
+    completed.update({
+        'fault_at': seq[0], 'fault_requested': seq[0], 'fault_type': 'mf',
+        'fault_sequence': seq, 'fault_stage_codes': list(stage_codes),
+        'fault_injected': True, 'per_fault_states': states,
+    })
+    return completed
+
+
+def run_multi_fault_sequence(fault_sequence, stage_codes=None, measure_only=False):
     cpu_ref = monitor.Machine['sysbus.cpu']
     seq = [int(x) for x in fault_sequence]
-    if len(seq) < 2:
+    if len(seq) < 2 and not measure_only:
         raise ValueError('multi-fault sequence needs >= 2 fault points')
     stage_codes = list(stage_codes or ['w'] * len(seq))
     if len(stage_codes) != len(seq):
         raise ValueError('multi-fault stage codes must match the sequence length')
+    if measure_only:
+        seq.append(0)
+        stage_codes.append('w')
 
     seq_t0 = _time.time()
     per_fault_states = []
@@ -28110,6 +28156,20 @@ def run_multi_fault_sequence(fault_sequence, stage_codes=None):
         reset_nvmc_for_sweep(tracking_start=None if idx == 0 else 0)
         _restore_mram_uncorrectable_offsets(stage_input_uncorrectable_offsets)
 
+        if measure_only and idx == len(seq) - 1:
+            disarm_fault()
+            arm_vtor_watchpoint()
+            try:
+                status = run_until_done(
+                    cpu_ref, label='secondary_multi_fault_measurement',
+                    stop_on_fault=False, expect_writes=False,
+                    zero_writes_is_brick=False, wall_timeout=stage_wall_timeout,
+                    time_slice=phase2_time_slice if idx > 0 else '0.02',
+                )
+            finally:
+                disarm_vtor_watchpoint()
+            return _secondary_stage_measurement(status)
+
         log('mf seq={} stage={} type={} arm fault_at={}'.format(
             seq, idx + 1, _FAULT_CODE_TO_NAME.get(code, code), fault_at))
         arm_skip = _arm_multi_fault_stage(code, fault_at)
@@ -28130,63 +28190,6 @@ def run_multi_fault_sequence(fault_sequence, stage_codes=None):
         injected = _multi_fault_stage_fired(code)
         disarm_fault()
         actual_writes = get_total_writes()
-        retargeted_from = None
-        observed_stage_writes = None
-        if (
-            idx > 0
-            and code == 'w'
-            and not injected
-            and actual_writes > 0
-            and fault_at >= actual_writes
-            and status is not None
-            and status.get('reason') in ('vtor_captured', 'pc_captured')
-        ):
-            retargeted_from = fault_at
-            observed_stage_writes = actual_writes
-            fault_at = actual_writes - 1
-            log(
-                'mf seq={} stage={} retarget_unreachable requested={} observed_writes={} retargeted={}'.format(
-                    seq, idx + 1, retargeted_from, observed_stage_writes, fault_at
-                )
-            )
-            _begin_tree_fn = globals().get('_begin_boot_tree')
-            if callable(_begin_tree_fn):
-                _begin_tree_fn()
-            prev_code = stage_codes[idx - 1]
-            stage_reset_kind = 'power_loss' if prev_code in ('w', 'e', 'a', 't') else 'warm'
-            _set_kind_fn = globals().get('_set_next_reset_kind')
-            if callable(_set_kind_fn):
-                _set_kind_fn(stage_reset_kind)
-            _set_boot_fn = globals().get('_set_boot_role')
-            if callable(_set_boot_fn):
-                _set_boot_fn(
-                    phase='recovery',
-                    generation=idx,
-                    source='live_injection',
-                    preceding_cut=per_fault_states[-1] if per_fault_states else None,
-                    preceding_cuts=per_fault_states,
-                    reset_kind=stage_reset_kind,
-                    cycle=0,
-                )
-            globals()['_pending_recovery_uncorrectable_offsets'] = stage_input_uncorrectable_offsets
-            restore_flash_and_boot(stage_input_flash)
-            if _hash_bypass_active:
-                apply_hash_bypass()
-            reset_nvmc_for_sweep(tracking_start=0)
-            _restore_mram_uncorrectable_offsets(stage_input_uncorrectable_offsets)
-            _arm_multi_fault_stage(code, fault_at)
-            arm_vtor_watchpoint()
-            status = run_until_done(
-                cpu_ref,
-                label='{}_retarget_{}'.format(stage_label, fault_at),
-                stop_on_fault=True,
-                wall_timeout=stage_wall_timeout,
-                time_slice=phase2_time_slice,
-            )
-            disarm_vtor_watchpoint()
-            injected = _multi_fault_stage_fired(code)
-            disarm_fault()
-            actual_writes = get_total_writes()
         rc_telemetry = None
         if _fault_uses_rc_injection_return_hook(code):
             rc_telemetry = rc_injection_telemetry()
@@ -28211,11 +28214,6 @@ def run_multi_fault_sequence(fault_sequence, stage_codes=None):
             stage_state['actual_erases'] = get_total_erases()
         if rc_telemetry is not None:
             stage_state['rc_injection'] = rc_telemetry
-        if retargeted_from is not None:
-            stage_state['requested_fault_at'] = retargeted_from
-            stage_state['observed_writes'] = observed_stage_writes
-            stage_state['retargeted'] = True
-
         if not injected:
             sequence_injected = False
             per_fault_states.append(stage_state)
@@ -29388,13 +29386,13 @@ def _native_writeback_replay(fault_at, page_size):
         raise NativeWritebackReplayError(str(exc))
 
 
-def decode_multi_fault_stages_local(encoded):
+def decode_multi_fault_stages_local(encoded, minimum_stages=2):
     # 'mf:<fault_at>[@<code>]:...' -> ([fault_at, ...], [code, ...]).
     # A stage without '@<code>' is power loss.
     if not encoded.startswith('mf:'):
         raise ValueError('not a multi-fault encoding: {!r}'.format(encoded))
     parts = encoded.split(':')
-    if len(parts) < 3:
+    if len(parts) < minimum_stages + 1:
         raise ValueError(
             'multi-fault encoding needs >= 2 fault points: {!r}'.format(encoded)
         )
@@ -35642,6 +35640,15 @@ def _dispatch_fault_point(fp, ft, default_run_fn):
                 result = {'stage_measurement': {'unsupported_fast_path_required': True}}
         elif parts[0] == 'cc':
             result = run_confirm_cycle_fault(0, measure_only=True)
+        elif parts[0] == 'mf':
+            if len(parts) == 1:
+                points, codes = [], []
+            else:
+                points, codes = decode_multi_fault_stages_local(':'.join(parts), minimum_stages=1)
+            if evaluation_mode == 'state' and backend.get('kind') == 'slow':
+                result = run_multi_fault_state_sequence(points, codes, measure_only=True)
+            else:
+                result = run_multi_fault_sequence(points, codes, measure_only=True)
         else:
             raise RuntimeError('unsupported secondary-stage measurement {}'.format(ft))
         if 'stage_measurement' not in result:
@@ -35726,6 +35733,8 @@ def _dispatch_fault_point(fp, ft, default_run_fn):
 
     if ft.startswith('mf:'):
         mf_points, mf_codes = decode_multi_fault_stages_local(ft)
+        if evaluation_mode == 'state' and backend.get('kind') == 'slow':
+            return run_multi_fault_state_sequence(mf_points, mf_codes)
         return run_multi_fault_sequence(mf_points, mf_codes)
 
     if ft.startswith('nv:'):

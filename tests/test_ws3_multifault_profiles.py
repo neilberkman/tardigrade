@@ -17,9 +17,10 @@ if str(SCRIPTS) not in sys.path:
 
 from fault_plan import CalibrationInputs, build_fault_plan
 from fault_inject import decode_multi_fault_sequence
-from profile_loader import load_profile, load_profile_raw
+from profile_loader import ProfileError, load_profile, load_profile_raw
 from self_test import discover_profiles
 from sweep import run_multi_fault_phase
+from test_multi_fault_stage_types import multi_measurement_response
 
 
 MOVE_P2 = ROOT / "profiles" / "mcuboot_head_move_nrf52_revert_phase2fault.yaml"
@@ -49,6 +50,20 @@ class WS3ProfileConfigTests(unittest.TestCase):
                     "pairwise_interesting",
                 )
                 self.assertEqual(profile.fault_sweep.multi_fault.max_pairs, 100)
+
+    def test_nxboot_multi_fault_uses_the_live_three_partition_configuration(self):
+        profile = load_profile(ROOT / "profiles/nxboot_style_update_multifault.yaml")
+        sibling = load_profile(ROOT / "profiles/nxboot_style_update.yaml")
+        self.assertEqual(profile.platform, sibling.platform)
+        self.assertEqual(profile.flash_backend, sibling.flash_backend)
+        self.assertEqual(profile.fault_sweep.evaluation_mode, "execute")
+        raw = load_profile_raw(ROOT / "profiles/nxboot_style_update_multifault.yaml")
+        sibling_raw = load_profile_raw(ROOT / "profiles/nxboot_style_update.yaml")
+        for field in ("memory", "success_criteria", "expect"):
+            self.assertEqual(raw[field], sibling_raw[field])
+        self.assertEqual(profile.fault_sweep.max_writes, 2048)
+        self.assertEqual(profile.fault_sweep.run_duration, "0.5")
+        self.assertEqual(profile.fault_sweep.multi_fault.max_pairs, 50)
 
     def test_phase2_and_multifault_smokes_are_campaign_only(self) -> None:
         discovered = {path.name for path in discover_profiles(ROOT)}
@@ -147,6 +162,8 @@ class WS3MultiFaultPhaseTests(unittest.TestCase):
         captured = {}
 
         def fake_run_runtime_sweep(**kwargs):
+            if kwargs["fault_types_list"][0].startswith("measure:"):
+                return [multi_measurement_response(kwargs["fault_types_list"][0][8:], 256, 256, 256)]
             captured["fault_points"] = list(kwargs["fault_points"])
             captured["fault_types_list"] = list(kwargs["fault_types_list"])
             results = []
@@ -190,162 +207,71 @@ class WS3MultiFaultPhaseTests(unittest.TestCase):
         self.assertIn("fault_sequence", out.results[0])
         self.assertIn("sequence_rationale", out.results[0])
 
-    def test_stage_relative_fallback_retries_reachable_point_and_keeps_issue(self) -> None:
+    def test_stage_relative_fallback_plans_reachable_points_and_keeps_issue(self) -> None:
         profile = load_profile(MOVE_MF_SELFTEST)
         fallback_points = [0, 7, 7181, 7513, 15025]
         sweep_results = [
-            {
-                "fault_at": point,
-                "fault_requested": point,
-                "fault_type": "w",
-                "fault_injected": True,
-                "boot_outcome": "success",
-                "boot_slot": "exec",
-                "signals": {"expectations_met": True},
-            }
+            {"fault_at": point, "fault_requested": point, "fault_type": "w",
+             "fault_injected": True, "boot_outcome": "success", "boot_slot": "exec",
+             "signals": {"expectations_met": True}}
             for point in fallback_points
         ]
         calls = []
 
         def fake_run_runtime_sweep(**kwargs):
             fault_types = list(kwargs["fault_types_list"])
+            if fault_types[0].startswith("measure:"):
+                return [multi_measurement_response(fault_types[0][8:], 10000, 0, 20000)]
             calls.append(fault_types)
-            results = []
-            for fault_type in fault_types:
-                sequence = decode_multi_fault_sequence(fault_type)
-                if len(calls) == 1 and sequence == [7513, 15025]:
-                    results.append(
-                        {
-                            "fault_at": 7513,
-                            "fault_requested": 7513,
-                            "fault_type": fault_type,
-                            "fault_injected": False,
-                            "boot_outcome": "skipped",
-                            "boot_slot": None,
-                            "skip_reason": "stage2_fault_index_beyond_writes",
-                            "actual_writes": 10000,
-                            "signals": {
-                                "failed_stage": 2,
-                                "stage_max_writes": 10000,
-                            },
-                            "per_fault_states": [
-                                {
-                                    "stage": 1,
-                                    "fault_at": 7513,
-                                    "fault_injected": True,
-                                    "actual_writes": 7514,
-                                    "signals": {"stop_reason": "fault_fired"},
-                                },
-                                {
-                                    "stage": 2,
-                                    "fault_at": 15025,
-                                    "fault_injected": False,
-                                    "actual_writes": 10000,
-                                    "signals": {"stop_reason": "vtor_captured"},
-                                },
-                            ],
-                        }
-                    )
-                    continue
+            rows = []
+            for wire in fault_types:
+                sequence = decode_multi_fault_sequence(wire)
+                self.assertLess(sequence[1], 10000)
+                issue = sequence == [7513, 9999]
+                rows.append({
+                    "fault_at": sequence[0], "fault_requested": sequence[0],
+                    "fault_type": wire, "fault_injected": True,
+                    "fault_address": "0x00000000",
+                    "boot_outcome": "wrong_image" if issue else "success",
+                    "boot_slot": "staging" if issue else "exec",
+                    "actual_writes": 10000, "signals": {},
+                })
+            return rows
 
-                is_retry = len(calls) > 1
-                if is_retry:
-                    self.assertEqual(sequence[0], 7513)
-                    self.assertLess(sequence[1], 10000)
-                results.append(
-                    {
-                        "fault_at": sequence[0],
-                        "fault_requested": sequence[0],
-                        "fault_type": fault_type,
-                        "fault_injected": True,
-                        "fault_address": "0x00000000",
-                        "boot_outcome": "wrong_image" if is_retry else "success",
-                        "boot_slot": "staging" if is_retry else "exec",
-                        "actual_writes": 10000,
-                        "signals": {},
-                    }
-                )
-            return results
-
-        with tempfile.TemporaryDirectory(prefix="ws3_mf_stage_relative_") as td:
+        with tempfile.TemporaryDirectory() as td:
             with mock.patch("sweep.run_runtime_sweep", side_effect=fake_run_runtime_sweep):
                 out = run_multi_fault_phase(
-                    profile=profile,
-                    sweep_results=sweep_results,
-                    repo_root=ROOT,
-                    renode_test="renode-test",
-                    robot_suite="tests/ota_fault_point.robot",
-                    robot_vars=[],
-                    work_dir=Path(td),
-                    renode_remote_server_dir="",
-                    num_workers=1,
-                    max_batch_points=0,
-                    max_writes=15026,
-                    explain_only=False,
+                    profile=profile, sweep_results=sweep_results, repo_root=ROOT,
+                    renode_test="renode-test", robot_suite="tests/ota_fault_point.robot",
+                    robot_vars=[], work_dir=Path(td), renode_remote_server_dir="",
+                    num_workers=1, max_batch_points=0, max_writes=15026,
                 )
-
-        self.assertGreater(len(calls), 1)
+        self.assertEqual(len(calls), 1)
         self.assertTrue(out.summary["campaign_integrity"]["complete"])
         self.assertEqual(out.summary["issue_points"], 1)
-        self.assertTrue(all(r["fault_injected"] for r in out.results))
 
-    def test_explicit_sequence_remains_exact_when_later_stage_is_unreachable(self) -> None:
+    def test_explicit_sequence_is_refused_before_unreachable_fault_execution(self) -> None:
         profile = load_profile(MOVE_MF_SELFTEST)
         profile.fault_sweep.multi_fault.strategy = "explicit"
         profile.fault_sweep.multi_fault.sequences = [[10, 100]]
         calls = []
 
         def fake_run_runtime_sweep(**kwargs):
-            calls.append(list(kwargs["fault_types_list"]))
-            return [
-                {
-                    "fault_at": 10,
-                    "fault_requested": 10,
-                    "fault_type": "mf:10:100",
-                    "fault_injected": False,
-                    "boot_outcome": "skipped",
-                    "boot_slot": None,
-                    "skip_reason": "stage2_fault_index_beyond_writes",
-                    "actual_writes": 50,
-                    "signals": {"failed_stage": 2, "stage_max_writes": 50},
-                    "per_fault_states": [
-                        {
-                            "stage": 1,
-                            "fault_at": 10,
-                            "fault_injected": True,
-                            "actual_writes": 11,
-                            "signals": {"stop_reason": "fault_fired"},
-                        },
-                        {
-                            "stage": 2,
-                            "fault_at": 100,
-                            "fault_injected": False,
-                            "actual_writes": 50,
-                            "signals": {"stop_reason": "vtor_captured"},
-                        },
-                    ],
-                }
-            ]
+            wire = kwargs["fault_types_list"][0]
+            self.assertTrue(wire.startswith("measure:"))
+            calls.append(wire)
+            return [multi_measurement_response(wire[8:], 50, 0, 20000)]
 
-        with tempfile.TemporaryDirectory(prefix="ws3_mf_explicit_") as td:
+        with tempfile.TemporaryDirectory() as td:
             with mock.patch("sweep.run_runtime_sweep", side_effect=fake_run_runtime_sweep):
-                out = run_multi_fault_phase(
-                    profile=profile,
-                    sweep_results=[],
-                    repo_root=ROOT,
-                    renode_test="renode-test",
-                    robot_suite="tests/ota_fault_point.robot",
-                    robot_vars=[],
-                    work_dir=Path(td),
-                    renode_remote_server_dir="",
-                    num_workers=1,
-                    max_batch_points=0,
-                    max_writes=101,
-                )
-
-        self.assertEqual(calls, [["mf:10:100"]])
-        self.assertFalse(out.summary["campaign_integrity"]["complete"])
-        self.assertEqual(out.results[0]["fault_sequence"], [10, 100])
+                with self.assertRaisesRegex(ProfileError, "stage 2: program index 100 is outside measured count 50"):
+                    run_multi_fault_phase(
+                        profile=profile, sweep_results=[], repo_root=ROOT,
+                        renode_test="renode-test", robot_suite="tests/ota_fault_point.robot",
+                        robot_vars=[], work_dir=Path(td), renode_remote_server_dir="",
+                        num_workers=1, max_batch_points=0, max_writes=101,
+                    )
+        self.assertEqual(calls, ["measure:mf", "measure:mf:10@w"])
 
     def test_enabled_multifault_empty_plan_is_incomplete(self) -> None:
         profile = load_profile(MOVE_MF_SELFTEST)

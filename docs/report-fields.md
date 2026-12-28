@@ -133,6 +133,7 @@ Structured verdict status and per-campaign summary sections.
 | `unclassified_findings` | integer | `stable` | no | — | Total findings not matched by configured known_findings. |
 | `runtime_sweep` | object | `stable` | no | — | Aggregated counts, integrity checks, control baseline, and diagnostics for a runtime fault sweep. |
 | `secondary_stage_bounds` | array | `diagnostic` | no | — | Measured secondary-stage ranges: stage prefix, operation, measured count, configured cap, and planned_range before sampling. |
+| `multi_fault_plan` | object | `diagnostic` | no | — | Multi-fault sequence plan; diagnostics.secondary_stage_bounds records each stage and prefix, operation, measured count, cap (null for explicit sequences), and planned_range. |
 | `multi_fault_runtime_sweep` | object | `stable` | no | — | Aggregated counts, integrity checks, control baseline, and diagnostics for a runtime fault sweep. |
 | `terminal_error_campaign` | object | `diagnostic` | no | — | Summary for terminal-error-path campaign. |
 | `combined` | object | `stable` | no | — | Combined summary for multi-component profiles. |
@@ -485,7 +486,7 @@ Core outcome, classification, check, and evidence fields emitted per fault or co
 | `failure_explanation` | object | `stable` | no | — | Structured root-cause explanation attached to failing rows. |
 | `corpus_replay` | object \\| null | `stable` | no | — | Chain-corpus replay resolution record for this row. |
 | `corpus_replay_step` | boolean \\| null | `diagnostic` | no | — | True when the row is a recovery boot of a chain-corpus replay (a prefix step or the final cut of an entry). |
-| `signals` | object | `diagnostic` | no | — | Raw evaluator/emulator signals dictionary. |
+| `signals` | object | `diagnostic` | no | — | Raw evaluator/emulator signals dictionary; <phase>_operation_counts records observed program and erase counts with the phase stop reason. |
 | `boot_cycles` | array | `diagnostic` | no | — | Per-boot-cycle observation list for multi-boot rows. |
 
 ### `runtime_sweep_results[].failure_explanation`

@@ -6259,10 +6259,6 @@ def _main_single(
                 fault_end=fault_end, max_cuts=args.max_cuts, repo_root=repo_root,
             )
         stage_measurements = {}
-        if cal is not None:
-            stage_measurements["mf"] = {
-                "program": int(cal.total_writes), "erase": int(cal.total_erases),
-            }
         plan = build_fault_plan(
             profile=profile,
             calibration=calibration_inputs,
@@ -6586,12 +6582,12 @@ def _main_single(
             sweep_results = [ctrl_row]
         finally:
             if audit_session is not None:
-                if shared_session_holder is None:
+                if (not getattr(audit_session, "is_alive", False)
+                        or (shared_session_holder is None
+                            and not profile.fault_sweep.multi_fault.enabled)):
                     audit_session.close()
-                    audit_session = None
-                elif not getattr(audit_session, "is_alive", False):
-                    audit_session.close()
-                    if shared_session_holder.get("session") is audit_session:
+                    if (shared_session_holder is not None
+                            and shared_session_holder.get("session") is audit_session):
                         shared_session_holder["session"] = None
                     audit_session = None
         # Compact any incremental journal_v1 checkpoint in CPython so the
@@ -7041,6 +7037,7 @@ def _main_single(
                 num_workers=effective_workers,
                 max_batch_points=args.max_batch_points,
                 max_writes=max_writes,
+                evaluation_mode=eval_mode,
                 no_hash_bypass=effective_no_hash_bypass,
                 explain_only=args.explain_multi_fault_plan,
                 keep_run_artifacts=args.keep_run_artifacts,
@@ -7048,6 +7045,9 @@ def _main_single(
                 trace_file=trace_file,
                 profile_strict=args.strict_profile,
                 profile_strict_root=strict_root,
+                stage_measurements=stage_measurements,
+                audit_session=(audit_session if audit_session is not None
+                               and getattr(audit_session, "is_alive", False) else None),
             )
             multi_fault_plan: Optional[MultiFaultPlan] = mf_phase.plan
             multi_fault_plan_data = mf_phase.plan_data
@@ -7822,6 +7822,7 @@ def _main_single(
                 pass
             if shared_session_holder is not None and shared_session_holder.get("session") is active_session:
                 shared_session_holder["session"] = None
+            audit_session = None
         stopped = session_stopped + terminate_registered_process_groups(
             pgid_registry_dir, grace_s=2.0
         )
