@@ -4,6 +4,21 @@ This guide walks through creating a tardigrade profile for your bootloader, from
 
 For recovery searches carried across firmware builds, see [Recovery chain corpus](chain-corpus.md).
 
+Profile settings apply to standalone audits, every profile in a persistent
+session, worker batches and debug runs. Launching the bundled Robot suite
+directly also applies supplied variables for metadata deltas, confirmation
+cycles, function-return probes, residual images and reset-vector bounds.
+
+Metadata-delta checks require execute evaluation with ordinary single-cut
+faults. Profiles refuse them with instruction skips, read bit flips, timed
+resets, timed bit corruption, NVS corruption, phase-two faults (including
+recovery-state searches), hook faults, confirmation cycles, metadata faults,
+multi-fault sequences or marginal operations: these runs do not collect the
+required before-and-after field snapshots. Confirmation cycles require execute
+evaluation and a fast or MRAM backend; the slow `nvm_ctrl` backend is refused.
+Evaluation-mode overrides are subject to these restrictions too.
+Direct Robot launches refuse these combinations before running a fault point.
+
 ## Pinning image and ELF contents
 
 Use `input_sha256` to check that an audit uses the files you expect. A binary
@@ -480,6 +495,10 @@ memory:
 
 `write_granularity` is the minimum write unit in bytes (4 for typical NOR flash, 8 for MRAM).
 
+State evaluation supports write units of 4 or 8 bytes and refuses other
+`write_granularity` values. Execute evaluation uses the storage model's
+program operations.
+
 `page_size` is the effective erase unit used by state evaluation and as a fallback geometry hint for semantic cutpoints like `swap_progress`. On uniform flash, this is usually the real sector size. On non-uniform flash, calibration erase traces are preferred because they provide the actual per-sector map; `page_size` is only a fallback.
 
 `erase_fill` is an optional single-byte value (`0x00`–`0xFF`) that overrides the default erased-memory byte used to pad short images for digest checks and writeback reconstruction. Set it when a backend erases to a non-default byte (for example, `memory.erase_fill: 0xFF` for an MRAM peripheral with `EraseFill: 0xFF`). At runtime, before images load, the sweep compares the padding byte in use against the live backend's `EraseFill` and stops with an error if they differ.
@@ -743,10 +762,10 @@ The `residual_image` section simulates this scenario by loading a prior (larger)
 residual_image:
   slot: staging # which slot to contaminate
   prior_image: path/to/old_large.bin # the prior (larger) image
-  fill_pattern: 0x00 # optional: fill slot before prior image
+  fill_pattern: 0x00 # optional: fill the tail between the two image sizes
 ```
 
-`slot` must name a slot defined in `memory.slots`. `prior_image` is the path to the larger binary that was previously in the slot. `fill_pattern` optionally fills the entire slot with a byte value before loading the prior image (use `0x00` for MRAM or `0xFF` for flash to simulate a full erase).
+`slot` must name a slot defined in `memory.slots`. `prior_image` is the path to the larger binary that was previously in the slot. With a prior image, `fill_pattern` fills the tail between the actual image's end and the prior image's end after loading both images. Without a prior image, it fills the entire slot before the actual image is loaded.
 
 ### Detecting stale tail execution
 
@@ -786,7 +805,7 @@ expect:
   control_outcome: wrong_image
 ```
 
-A safe bootloader that erases the full slot (simulated with `fill_pattern: 0x00`):
+To set the tail between the smaller image and the prior image to zero:
 
 ```yaml
 residual_image:
@@ -1901,6 +1920,9 @@ execute-mode campaign, including control runs and non-instruction faults. The
 same entry/return hook and telemetry path is used as `verification_probes`.
 `capture` may be `first`, `last`, or `all`; `all` retains every raw 32-bit
 return value and requires an explicit contract call selector.
+
+Profiles and command-line evaluation-mode overrides refuse these probes with
+state evaluation, which does not execute the probed functions.
 
 ```yaml
 fault_sweep:
@@ -8005,7 +8027,7 @@ Renode emulation clock settings.
 | `expected_rollback_at_cycle` | int (>= 2) | none | `boot_cycles >= 2` | Boot cycle on which an unconfirmed image is expected to roll back. |
 | `phase2_fault` | mapping | disabled | always | Secondary/chained power-loss fault injection and recovery state search. |
 | `hook_fault` | mapping | disabled | `boot_cycles >= 2` + `boot_cycle_hook` | Fault injection during `boot_cycle_hook` execution. |
-| `confirm_cycle` | mapping | disabled | always | Fault injection during post-boot image confirmation cycles. |
+| `confirm_cycle` | mapping | disabled | `evaluation_mode: execute`, fast or MRAM backend | Fault injection during post-boot image confirmation cycles. |
 | `multi_fault` | mapping | disabled | always | Multi-stage combined fault sequences. |
 | `read_fault_config` | mapping | none | `read_bit_flip` in fault types | Read-time bit-flip target regions, bit count, probability, and seed. |
 | `instruction_skip_config` | mapping | none | `instruction_skip` in fault types | Instruction-skip target ranges/symbols, skip count, literal pools, and severity model. |
@@ -8014,7 +8036,7 @@ Renode emulation clock settings.
 | `function_return_probes` | list<mapping> | `[]` | `mode: runtime`, `evaluation_mode: execute` | Function return-value telemetry probes for `success_implies_effect` contracts. |
 | `verification_bypass_probe` | mapping | disabled | always | Multi-layer verification-bypass detection probe. |
 | `metadata_fault` | mapping | disabled | always | Targeted faults restricted to `metadata_fault_regions`. |
-| `metadata_delta` | mapping | disabled | always | Post-fault metadata delta assertions on counter/version fields. |
+| `metadata_delta` | mapping | disabled | single-cut `evaluation_mode: execute` | Post-fault metadata delta assertions on counter/version fields. |
 | `partial_staging` | mapping | disabled | always | Truncated/partial staging-image campaign configuration. |
 | `nvs_corruption` | mapping | disabled | `nvs_corruption` in fault types | NVS corruption modes, bit-flip counts, erase fractions, truncation offsets, and seed. |
 | `fault_distribution` | mapping | `{mode: uniform}` | `bit_corruption` in fault types | Spatial distribution of bit-corruption faults (`uniform` or `clustered`). |

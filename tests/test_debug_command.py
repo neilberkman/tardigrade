@@ -267,6 +267,40 @@ def test_normalize_stop_at_and_invalid_value():
         normalize_stop_at("after-boot")
 
 
+def test_debug_refuses_metadata_delta_before_starting_a_runner(tmp_path, capsys):
+    data = yaml.safe_load((ROOT / "examples/phase2_mram_parity/profile_followup.yaml").read_text())
+    data["fault_sweep"]["phase2_fault"] = {"enabled": False}
+    data["fault_sweep"]["metadata_delta"] = {"fields": [
+        {"address": 0x10101FE0, "name": "boot_count", "min_delta": 1},
+    ]}
+    profile = tmp_path / "metadata.yaml"
+    profile.write_text(yaml.safe_dump(data))
+    with pytest.raises(SystemExit) as error:
+        debug_point.main([
+            "--report", str(MRAM_FIXTURE), "--point", "control",
+            "--profile", str(profile), "--repo-root", str(ROOT),
+            "--renode-test", str(tmp_path / "unavailable-runner"),
+        ])
+    assert error.value.code == 2
+    message = capsys.readouterr().err
+    assert "metadata_delta" in message
+    assert "debug" in message
+
+
+def test_debug_refuses_confirmation_cycle_before_starting_a_runner(tmp_path, capsys):
+    profile = ROOT / "profiles/esp_idf_ota_upgrade_confirm_cycle.yaml"
+    with pytest.raises(SystemExit) as error:
+        debug_point.main([
+            "--report", str(MRAM_FIXTURE), "--point", "control",
+            "--profile", str(profile), "--repo-root", str(ROOT),
+            "--renode-test", str(tmp_path / "unavailable-runner"),
+        ])
+    assert error.value.code == 2
+    message = capsys.readouterr().err
+    assert "confirm_cycle" in message
+    assert "debug" in message
+
+
 def test_format_gdb_command_and_port_validation():
     elf = Path("/tmp/test firmware/bootloader.elf")
     cmd = format_gdb_command("arm-none-eabi-gdb", elf, 3333)

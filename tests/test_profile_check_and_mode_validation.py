@@ -822,6 +822,101 @@ def test_audit_check_only_checks_zero_point_plans_without_calibration(tmp_path):
     assert "requested fault kind(s) yielded zero planned points" in result.stderr
 
 
+def _runtime_observation_profile():
+    data = yaml.safe_load((ROOT / "examples/phase2_mram_parity/profile_followup.yaml").read_text())
+    data["fault_sweep"]["phase2_fault"] = {"enabled": False}
+    data["fault_sweep"]["mram_torn_word"] = "half"
+    return data
+
+
+@pytest.mark.parametrize("setting,source", [
+    ("metadata_delta", "profile"), ("metadata_delta", "command"),
+    ("confirm_cycle", "profile"), ("confirm_cycle", "command"),
+    ("function_return_probes", "command"),
+    ("write_granularity", "profile"), ("write_granularity", "command"),
+])
+def test_check_only_refuses_runtime_observations_in_state_mode(tmp_path, setting, source):
+    data = _runtime_observation_profile()
+    if setting == "write_granularity":
+        data["memory"][setting] = 16
+    elif setting == "metadata_delta":
+        data["fault_sweep"][setting] = {"fields": [
+            {"address": 0x10100100, "name": "boot_count", "min_delta": 1},
+        ]}
+    elif setting == "confirm_cycle":
+        data["fault_sweep"][setting] = {"enabled": True, "confirm_function": "0x10000000", "max_points": 1}
+    else:
+        symbol, _ = _first_elf_func_symbol(ROOT / data["bootloader"]["elf"])
+        data["fault_sweep"][setting] = [{"symbol": symbol, "label": "effect"}]
+    options = []
+    if source == "profile":
+        data["fault_sweep"]["evaluation_mode"] = "state"
+    else:
+        options = ["--evaluation-mode", "state"]
+    profile = _write_profile(tmp_path, data)
+    result = subprocess.run(_check_only_command(profile, *options),
+                            cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert setting in result.stderr
+    assert "state" in result.stderr
+    supported = subprocess.run(_check_only_command(profile, "--evaluation-mode", "execute"),
+                               cwd=ROOT, capture_output=True, text=True)
+    assert supported.returncode == 0, supported.stdout + supported.stderr
+
+
+@pytest.mark.parametrize("path", [
+    "phase2_fault", "hook_fault", "confirm_cycle", "metadata_fault", "multi_fault",
+    "marginal_operations", "instruction_skip", "read_bit_flip", "reset_at_time",
+    "timed_bit_corruption", "nvs_corruption",
+])
+def test_check_only_refuses_paths_without_metadata_delta_observations(tmp_path, path):
+    data = _runtime_observation_profile()
+    fs = data["fault_sweep"]
+    fs["metadata_delta"] = {"fields": [
+        {"address": 0x10100100, "name": "boot_count", "min_delta": 1},
+    ]}
+    if path in {"instruction_skip", "read_bit_flip", "reset_at_time", "timed_bit_corruption", "nvs_corruption"}:
+        fs["fault_types"] = [path]
+        if path == "instruction_skip":
+            fs["instruction_skip_config"] = {"target_addresses": [{"start": 0x10000000, "end": 0x10000002}]}
+        elif path == "nvs_corruption":
+            data["memory"]["slots"]["exec"]["size"] = 0x1000
+            data["memory"]["slots"]["staging"] = {"base": 0x10101000, "size": 0x1000}
+            data["nvs_region"] = {"address": 0x10103000, "size": 0x100}
+            fs["nvs_corruption"] = {"enabled": True}
+        elif path == "timed_bit_corruption":
+            fs["timed_bit_corruption_config"] = {"pairs": [
+                {"trigger": {"address": 0x10000000}, "corrupt_address": 0x10100100},
+            ]}
+    elif path == "phase2_fault":
+        fs[path] = yaml.safe_load((ROOT / "examples/phase2_mram_parity/profile_followup.yaml").read_text())["fault_sweep"][path]
+    elif path == "confirm_cycle":
+        fs[path] = {"enabled": True, "confirm_function": "0x10000000", "max_points": 1}
+    elif path == "marginal_operations":
+        del fs["mram_torn_word"]
+        fs[path] = {"enabled": True, "window_us": 1, "bit_fraction": 0.5, "direction": "erased"}
+    else:
+        fs[path] = {"enabled": True}
+    result = subprocess.run(_check_only_command(_write_profile(tmp_path, data)),
+                            cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "metadata_delta" in result.stderr
+    assert path in result.stderr
+
+
+def test_check_only_refuses_confirm_cycle_on_slow_backend(tmp_path):
+    data = _runtime_observation_profile()
+    data["platform"] = "platforms/cortex_m0_hybrid_nvm.repl"
+    data["flash_backend"] = "nvm_ctrl"
+    del data["fault_sweep"]["mram_torn_word"]
+    data["fault_sweep"]["confirm_cycle"] = {"enabled": True, "confirm_function": "0x10000000", "max_points": 1}
+    result = subprocess.run(_check_only_command(_write_profile(tmp_path, data)),
+                            cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "confirm_cycle" in result.stderr
+    assert "nvm_ctrl" in result.stderr
+
+
 def _check_only_command(profile, *options):
     return [sys.executable, "-m", "tardigrade.cli", "audit", "--profile", str(profile),
             "--repo-root", str(ROOT), "--check-only", *map(str, options)]

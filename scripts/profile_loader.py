@@ -9436,6 +9436,55 @@ def check_fault_platform_compatibility(
     return all_unsupported
 
 
+def validate_runtime_observation_compat(
+    profile: ProfileConfig, evaluation_mode: Optional[str] = None,
+) -> None:
+    """Refuse observations that the selected runtime path does not collect."""
+    fs = profile.fault_sweep
+    mode = evaluation_mode or fs.evaluation_mode
+    if mode != "execute":
+        if profile.memory.write_granularity not in (4, 8):
+            raise ProfileError(
+                "memory.write_granularity {} is not supported with evaluation_mode {!r}; "
+                "state copies require 4 or 8 bytes".format(profile.memory.write_granularity, mode)
+            )
+        for key, configured in (
+            ("fault_sweep.metadata_delta", bool(fs.metadata_delta.enabled and fs.metadata_delta.fields)),
+            ("fault_sweep.confirm_cycle", fs.confirm_cycle.enabled),
+            ("fault_sweep.function_return_probes", bool(fs.function_return_probes)),
+        ):
+            if configured:
+                raise ProfileError("{} is not supported with evaluation_mode {!r}".format(key, mode))
+    if (
+        fs.confirm_cycle.enabled
+        and "nvm_ctrl" in str(profile.flash_backend).lower()
+        and not _is_mram_backend(
+            profile.platform, profile.flash_backend, profile.extra_peripherals,
+            profile_path=profile.profile_path,
+        )
+    ):
+        raise ProfileError(
+            "fault_sweep.confirm_cycle is not supported with the slow nvm_ctrl backend"
+        )
+    if not (fs.metadata_delta.enabled and fs.metadata_delta.fields):
+        return
+    unsupported = sorted(set(fs.fault_types) & {
+        "instruction_skip", "read_bit_flip", "reset_at_time",
+        "timed_bit_corruption", "nvs_corruption",
+    })
+    unsupported.extend(
+        "fault_sweep." + name for name in (
+            "phase2_fault", "hook_fault", "confirm_cycle", "metadata_fault",
+            "multi_fault", "marginal_operations",
+        ) if getattr(getattr(fs, name), "enabled", False)
+    )
+    if unsupported:
+        raise ProfileError(
+            "fault_sweep.metadata_delta is not supported with {}: "
+            "these paths do not collect metadata deltas".format(", ".join(unsupported))
+        )
+
+
 def _validate_component_runtime_inputs(
     profile: ProfileConfig,
     repo_root: Path,
@@ -9742,6 +9791,8 @@ def _validate_component_runtime_inputs_inner(
 def validate_profile_runtime_inputs(
     profile: ProfileConfig,
     repo_root: Path | str,
+    *,
+    evaluation_mode: Optional[str] = None,
 ) -> List[Dict[str, str]]:
     """Validate all runtime input paths, platform .repl backend/memory, and fault compatibility."""
     root = Path(repo_root)
@@ -9749,6 +9800,9 @@ def validate_profile_runtime_inputs(
         dropped: List[Dict[str, str]] = []
         for component in profile.multi_component.components:
             comp_profile = component.to_profile_config(profile)
+            validate_runtime_observation_compat(
+                comp_profile, comp_profile.fault_sweep.evaluation_mode or evaluation_mode,
+            )
             comp_dropped = _validate_component_runtime_inputs(
                 comp_profile,
                 root,
@@ -9757,6 +9811,7 @@ def validate_profile_runtime_inputs(
             dropped.extend(comp_dropped)
         profile.dropped_fault_types = dropped
         return dropped
+    validate_runtime_observation_compat(profile, evaluation_mode)
     dropped = _validate_component_runtime_inputs(profile, root)
     profile.dropped_fault_types = dropped
     return dropped

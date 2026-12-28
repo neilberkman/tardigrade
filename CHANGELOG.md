@@ -1740,6 +1740,17 @@ or a `Changelog: none` line in the PR description or commit message).
   and bytes written after power loss. This also aligns live pairs with single
   cuts and explicit chains
   (`docs/installed-command.md`).
+- Bundled-suite launches omitted declared metadata-delta checks, confirmation
+  assertions and ratchet checks, function-return probes and write granularity. Single-point, batch,
+  initial-session, worker and debug launches deliver these settings,
+  matching profile switches in persistent sessions. Robot overrides for backend
+  addresses, no-boot thresholds and diff lookahead reach the emulator too.
+  Profiles and effective command-line modes refuse checks whose runtime path
+  cannot collect their evidence, including metadata deltas in compound sweeps
+  or debug runs, confirmation cycles in debug runs and state-copy write
+  units other than 4 or 8 bytes.
+  Residual fills on MRAM use the storage address even when the bootloader
+  resides in a separate mapped region.
 
 - On macOS, audits sample memory by looking up the children of each process
   in the audit. This avoids querying every process on a busy host for each

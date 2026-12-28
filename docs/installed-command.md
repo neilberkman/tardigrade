@@ -332,6 +332,14 @@ Profiles with `fault_sweep.evaluation_mode: state` (including non-hybrid
 with an explicit diagnostic because `state` mode simulates word copies without
 CPU execution.
 
+Profiles that enable `fault_sweep.metadata_delta` are refused by `debug`:
+debug runs do not collect the before-and-after snapshots required by those
+checks. Use an audit to evaluate the declared metadata-delta bounds.
+
+Profiles that enable `fault_sweep.confirm_cycle` are refused by `debug`:
+debug runs do not inject confirmation-hook faults or evaluate post-confirm
+assertions. Use an audit to evaluate confirmation cycles.
+
 ### Profiles with `update_trigger: auto`
 
 A profile with `update_trigger: auto` names no trigger. The audit discovers one

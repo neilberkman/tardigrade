@@ -12,6 +12,8 @@ import sys
 import textwrap
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -454,6 +456,35 @@ class TestResidualImageRobotVars(unittest.TestCase):
         self.assertNotIn("RESIDUAL_IMAGE_SLOT", var_keys)
         self.assertNotIn("RESIDUAL_IMAGE_PRIOR", var_keys)
         self.assertNotIn("MAX_RESET_VECTOR_OFFSET", var_keys)
+
+
+# ---------------------------------------------------------------------------
+# Residual fill address translation
+# ---------------------------------------------------------------------------
+
+
+def test_mram_residual_fill_uses_the_storage_bus_origin():
+    profile = load_profile(ROOT / "examples/phase2_mram_parity/profile_followup.yaml")
+    origin = profile.memory.slots["exec"].base
+    size = profile.memory.slots["exec"].size
+    memory = bytearray(size)
+
+    def write_bytes(offset, data, index, length):
+        assert 0 <= offset <= len(memory) - length
+        memory[offset:offset + length] = data[index:index + length]
+
+    source = ROOT / "scripts/run_runtime_fault_sweep.py"
+    tree = ast.parse(source.read_text())
+    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_fill_slot_region")
+    namespace = {
+        "backend": {"kind": "mram", "bus_base": origin, "data": SimpleNamespace(WriteBytes=write_bytes)},
+        "nvm_base_address": profile.bootloader_entry,
+    }
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
+    system = SimpleNamespace(Byte=int, Array=SimpleNamespace(CreateInstance=lambda _type, length: bytearray(length)))
+    with patch.dict(sys.modules, System=system):
+        namespace["_fill_slot_region"](origin + size - 4, 4, 0xA5)
+    assert memory == bytearray(size - 4) + b"\xa5" * 4
 
 
 # ---------------------------------------------------------------------------

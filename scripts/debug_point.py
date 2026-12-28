@@ -1205,6 +1205,17 @@ def _validate_stop_at_compatibility(target: DebugTarget, stop_at: str) -> None:
                 "a separate otp_peripheral: multi-fault stages do not retain "
                 "uncorrectable words or separate persistent values"
             )
+    metadata_delta = target.profile.fault_sweep.metadata_delta
+    if metadata_delta.enabled and metadata_delta.fields:
+        raise DebugError(
+            "fault_sweep.metadata_delta is not supported by debug: "
+            "debug runs do not collect before-and-after metadata snapshots"
+        )
+    if target.profile.fault_sweep.confirm_cycle.enabled:
+        raise DebugError(
+            "fault_sweep.confirm_cycle is not supported by debug: "
+            "debug runs do not inject confirmation-hook faults or check post-confirm assertions"
+        )
     if not target.is_control and not target.cuts:
         if stop_at == "cut":
             raise DebugError(

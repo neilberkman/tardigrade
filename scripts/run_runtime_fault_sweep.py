@@ -4242,8 +4242,7 @@ def _after_machine_reset():
 
 _ensure_power_reset_domain()
 
-# Legacy alias retained for non-read-fault call sites (slot-fill residual
-# writes, timed_bit_corruption); do not use for read-fault address
+# Legacy alias retained for timed_bit_corruption; do not use for read-fault address
 # translation. Read faults use backend['bus_base'] +
 # translate_bus_address_to_backend_offset. Keep this as the original
 # min()-of-entries so those call sites' offset math is unchanged by the
@@ -7565,6 +7564,37 @@ if _terminal_error_state['paths']:
 
 _verification_probe_cfgs = _load_verification_probe_configs(_verification_probes_raw)
 _function_return_probe_cfgs = _load_function_return_probe_configs(_function_return_probes_raw)
+
+
+def validate_runtime_observation_path():
+    # Direct suite launches and persistent batches can bypass host validation.
+    if evaluation_mode != 'execute':
+        if write_granularity not in (4, 8):
+            raise RuntimeError('write_granularity {} is not supported with evaluation_mode state; state copies require 4 or 8 bytes'.format(write_granularity))
+        for name, active in (
+            ('metadata_delta', metadata_delta_enabled),
+            ('confirm_cycle', _confirm_cycle_enabled),
+            ('function_return_probes', bool(_function_return_probe_cfgs)),
+        ):
+            if active:
+                raise RuntimeError('{} is not supported with evaluation_mode {}'.format(name, evaluation_mode))
+    if _confirm_cycle_enabled and backend['kind'] == 'slow':
+        raise RuntimeError('confirm_cycle is not supported with the slow nvm_ctrl backend')
+    if _confirm_cycle_enabled and debug_mode:
+        raise RuntimeError('confirm_cycle is not supported by debug: confirmation-hook faults and post-confirm assertions are not collected')
+    if metadata_delta_enabled:
+        if debug_mode:
+            raise RuntimeError('metadata_delta is not supported by debug: metadata snapshots are not collected')
+        if marginal_operations_config:
+            raise RuntimeError('metadata_delta is not supported with marginal_operations')
+        unsupported = sorted(set(str(code).split(':', 1)[0] for code in fault_type_list) & set((
+            'i', 'f', 't', 'tb', 'nv', 'p2', 'pc', 'h', 'cc', 'm', 'mf', 'c', 'rs', 'rs_worker',
+        )))
+        if unsupported:
+            raise RuntimeError('metadata_delta is not supported with fault path(s) {}'.format(', '.join(unsupported)))
+
+
+validate_runtime_observation_path()
 if _verification_probe_cfgs or _function_return_probe_cfgs:
     _verification_probe_order = [cfg['label'] for cfg in _verification_probe_cfgs]
     _function_return_probe_order = [cfg['label'] for cfg in _function_return_probe_cfgs]
@@ -13844,7 +13874,7 @@ def _fill_slot_region(base, size, pattern):
             fill_arr[i] = pattern
     b = backend
     if b['kind'] == 'mram':
-        periph_offset = base - nvm_base_address
+        periph_offset = base - b['bus_base']
         b['data'].WriteBytes(periph_offset, fill_arr, 0, size)
     elif b['kind'] == 'fast':
         flash_ref = b['data'].Flash
@@ -38007,6 +38037,7 @@ def _reset_machine_for_calibration_phase():
 
 def _execute_main_dispatch():
     global progress_stall_timeout_s
+    validate_runtime_observation_path()
     if calibration_mode:
         _notice_recorders.pop(globals().get('_notice_directory'), None)
         _begin_fault_point()
