@@ -1733,6 +1733,11 @@ or a `Changelog: none` line in the PR description or commit message).
   starts no symbol helper. Checkpoint resume includes the prepared input;
   calibration excludes it. Debug launches and reproducer reconstruction carry it.
 
+- STM32F4 fast flash faults retain the CPU program address with tracing enabled
+  or disabled, including programs that leave the word unchanged. Silent write
+  failure, neighbor disturb, wear corruption and driver error apply at that
+  program using the pre-write flash state.
+
 - Firmware and symbol-input load records use the same path form, retaining
   an absolute path when files are on a different drive (`docs/report-formats.md`).
 
