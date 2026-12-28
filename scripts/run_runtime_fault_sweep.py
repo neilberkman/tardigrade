@@ -10608,7 +10608,7 @@ def _evaluate_confirm_assertions(assertions, ratchet_version):
     return meta
 
 
-def run_confirm_cycle_fault(cc_fault_at, cc_fault_type='w'):
+def run_confirm_cycle_fault(cc_fault_at, cc_fault_type='w', measure_only=False):
     # Fault injection during the confirm phase.
     #
     # The confirm_function address is resolved as a validation gate (must
@@ -10709,7 +10709,7 @@ def run_confirm_cycle_fault(cc_fault_at, cc_fault_type='w'):
     # Phase 2: Run confirm function with fault injection.
     # Use the hook fault bus to intercept writes during confirm.
     confirm_t0 = _time.time()
-    hook_bus = _FaultInjectingHookBus(bus, cc_fault_at, cc_fault_type)
+    hook_bus = _FaultInjectingHookBus(bus, -1 if measure_only else cc_fault_at, cc_fault_type)
 
     # Simulate the confirm function's NVM writes using the hook bus.
     # If a boot_cycle_hook is configured, run it with the fault-injecting bus.
@@ -10760,6 +10760,9 @@ def run_confirm_cycle_fault(cc_fault_at, cc_fault_type='w'):
                 pass
 
     confirm_ms = int((_time.time() - confirm_t0) * 1000)
+
+    if measure_only:
+        return {'stage_measurement': {'program': int(hook_bus.ops), 'erase': 0}}
 
     cc_meta = {
         'cc_fault_at': int(cc_fault_at),
@@ -35637,6 +35640,8 @@ def _dispatch_fault_point(fp, ft, default_run_fn):
             result = run_hook_fault(0, measure_only=True)
             if result.get('skip_reason') == 'unsupported_fast_path_required':
                 result = {'stage_measurement': {'unsupported_fast_path_required': True}}
+        elif parts[0] == 'cc':
+            result = run_confirm_cycle_fault(0, measure_only=True)
         else:
             raise RuntimeError('unsupported secondary-stage measurement {}'.format(ft))
         if 'stage_measurement' not in result:

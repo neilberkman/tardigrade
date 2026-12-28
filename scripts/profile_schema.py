@@ -695,7 +695,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
             _f("post_confirm_assertions", "list<mapping>", "`[]`", "always", "Memory assertions verified after confirmation completes."),
             _f("expected_ratchet_version", "int", "none", "always", "Expected anti-rollback ratchet counter after confirmation."),
             _f("fault_types", "list<string>", "`[power_loss]`", "always", "Fault types injected during the confirm cycle."),
-            _f("max_points", "int (>= 0)", "`0` (unlimited)", "always", "Cap on confirm-cycle fault points."),
+            _f("max_points", "int (>= 0)", "`0` (default cap)", "always", "Cap the measured confirmation write range before sampling; zero uses the smaller of 50 and the first-stage write bound (at least one)."),
         ),
     ),
     SectionSpec(

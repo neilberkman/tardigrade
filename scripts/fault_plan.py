@@ -2482,6 +2482,7 @@ def build_fault_plan(
                 if cc_config.max_points > 0
                 else min(50, max(max_writes, 1))
             )
+            cc_max = stage_limit("cc", "w", cc_max)
             cc_types = [FAULT_TYPE_NAME_TO_CODE[ft] for ft in cc_config.fault_types]
             cc_fps = list(range(0, cc_max))
             cc_fps = _slice_explicit_points(

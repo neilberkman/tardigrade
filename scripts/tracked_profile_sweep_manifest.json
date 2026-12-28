@@ -65,15 +65,6 @@
       ],
       "observed": "campaign executes no fault points"
     },
-    "profiles/esp_idf_ota_upgrade_confirm_cycle.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "fail",
-      "verdict_causes": [
-        "coverage_incomplete:not_injected"
-      ],
-      "observed": "some requested faults do not fire"
-    },
     "profiles/esp_idf_ota_upgrade_instruction_skip.yaml": {
       "mode": "quick",
       "exit_status": 3,

@@ -1759,6 +1759,10 @@ or a `Changelog: none` line in the PR description or commit message).
   and `--quick` sampling. Reports record the measured count and cap in
   `summary.secondary_stage_bounds`.
 
+- Confirmation-cycle plans measure confirmation writes before applying
+  `max_points` and `--quick` sampling. Reports record the measured count and
+  cap in `summary.secondary_stage_bounds`.
+
 - Phase-two recovery grids sample within the programs and erases measured
   after each first cut, bounded by `max_points`. Explicit pairs and chains
   refuse indices outside their measured recovery range. Reports include
