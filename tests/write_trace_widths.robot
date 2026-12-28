@@ -88,13 +88,69 @@ Check F4 Fast Unchanged Monitor Fault
         Should Start With    ${state}    00000000 True FFFFFFFF FFFFFFFF 2
     END
 
+Check F4 Controller Unchanged Program Fault
+    [Arguments]    ${mode}    ${driver}=False
+    Prepare F4 Program Fault    Controller    true    2    ${mode}
+    Program F4 Fast Word With CPU    0x08000011    0xFF    2    0x2300700A
+    ${traced}=    Read F4 Program Fault State    controller trace=true mode=${mode}
+    Execute Command    mach clear
+    Prepare F4 Program Fault    Controller    false    2    ${mode}
+    Program F4 Fast Word With CPU    0x08000011    0xFF    2    0x2300700A
+    ${untraced}=    Read F4 Program Fault State    controller trace=false mode=${mode}
+    Should Be Equal    ${untraced}    ${traced}
+    Should Start With    ${traced}    08000010 True FFFFFFFF FFFFFFFF 2 ${driver}
+    Check F4 Controller Unchanged Monitor Fault    ${mode}    ${driver}
+
+Check F4 Controller Unchanged Monitor Fault
+    [Arguments]    ${mode}    ${driver}=False
+    FOR    ${trace}    IN    false    true
+        Execute Command    mach clear
+        Prepare F4 Program Fault    Controller    ${trace}    2    ${mode}
+        FOR    ${index}    IN RANGE    2
+            Execute Command    sysbus WriteDoubleWord 0x40023C10 1
+            Execute Command    sysbus WriteByte 0x08000011 0xFF
+            Execute Command    sysbus WriteDoubleWord 0x40023C10 0
+        END
+        ${state}=    Read F4 Program Fault State    controller monitor trace=${trace} mode=${mode}
+        Should Start With    ${state}    00000000 True FFFFFFFF FFFFFFFF 2 ${driver}
+    END
+
+Run F4 Controller Fault After Monitor Update
+    [Arguments]    ${trace}
+    Prepare F4 Program Fault    Controller    ${trace}    2    0
+    Execute Command    python "c=monitor.Machine['sysbus.faultFlash']; c.BeginFirstReadObservation(monitor.Machine['sysbus.cpu']); c.StopFirstReadObservation()"
+    Program F4 Fast Word With CPU    0x08000010    0x44332211
+    Execute Command    sysbus WriteDoubleWord 0x08000010 0xAABBCCDD
+    Program F4 Fast Word With CPU    0x08000010    0xAABBCCDD
+    ${state}=    Read F4 Program Fault State    controller fresh target trace=${trace}
+    RETURN    ${state}
+
+Check F4 Controller Program Indexes
+    FOR    ${trace}    ${fault_at}    IN    false    0    true    0    false    3
+        Execute Command    mach clear
+        Prepare F4 Program Fault    Controller    ${trace}    ${fault_at}    0
+        Program F4 Fast Word With CPU    0x08000011    0xFF    2    0x2300700A    0x2211D1F8
+        ${total}=    Execute Command    faultFlash TotalWordWrites
+        Should Be Equal As Integers    ${total}    3
+        ${word}=    Execute Command    sysbus ReadDoubleWord 0x08000010
+        ${expected}=    Set Variable If    '${fault_at}' == '0'    0xFF11FFFF    0xFFFFFFFF
+        Should Be Equal As Numbers    ${word}    ${expected}
+    END
+    ${address}=    Execute Command    faultFlash LastFaultAddress
+    Should Be Equal As Numbers    ${address}    0x08000010
+
 Program F4 Fast Word With CPU
-    [Arguments]    ${address}    ${value}    ${count}=1
+    [Arguments]    ${address}    ${value}    ${count}=1    ${store}=0x2300600A    ${tail}=0xE7FED1F8
     # Firmware toggles PG around each store.
     Execute Command    sysbus WriteDoubleWord 0x20000000 0x60032301
-    Execute Command    sysbus WriteDoubleWord 0x20000004 0x2300600A
+    Execute Command    sysbus WriteDoubleWord 0x20000004 ${store}
     Execute Command    sysbus WriteDoubleWord 0x20000008 0x3D016003
-    Execute Command    sysbus WriteDoubleWord 0x2000000C 0xE7FED1F8
+    Execute Command    sysbus WriteDoubleWord 0x2000000C ${tail}
+    # Optional tail: one byte program after the repeated-byte loop.
+    Execute Command    sysbus WriteDoubleWord 0x20000010 0x23013101
+    Execute Command    sysbus WriteDoubleWord 0x20000014 0x700A6003
+    Execute Command    sysbus WriteDoubleWord 0x20000018 0x60032300
+    Execute Command    sysbus WriteDoubleWord 0x2000001C 0xE7FE
     Execute Command    nvic Reset
     Execute Command    cpu Reset
     Execute Command    cpu SetRegister 0 0x40023C10
@@ -204,6 +260,40 @@ STM32F4 Controller Trace Captures First And Second PG Writes
     ${trace}=    Execute Command    faultFlash WriteTraceToString
     Should Contain    ${trace}    1:0:1144201745:4
     Should Contain    ${trace}    2:4:2289526357:4
+
+STM32F4 Controller Unchanged Program Power Cut Agrees Across Trace Modes
+    Check F4 Controller Unchanged Program Fault    0    False
+
+STM32F4 Controller Unchanged Program Bit Corruption Agrees Across Trace Modes
+    Check F4 Controller Unchanged Program Fault    1    False
+
+STM32F4 Controller Unchanged Program Silent Failure Agrees Across Trace Modes
+    Check F4 Controller Unchanged Program Fault    2    False
+
+STM32F4 Controller Unchanged Program Write Rejection Agrees Across Trace Modes
+    Check F4 Controller Unchanged Program Fault    3    False
+
+STM32F4 Controller Unchanged Program Write Disturb Agrees Across Trace Modes
+    Check F4 Controller Unchanged Program Fault    4    False
+
+STM32F4 Controller Unchanged Program Driver Error Agrees Across Trace Modes
+    Check F4 Controller Unchanged Program Fault    6    True
+
+STM32F4 Controller Unchanged Monitor Program Index Agrees Across Trace Modes
+    Check F4 Controller Unchanged Monitor Fault    0
+
+STM32F4 Controller Unchanged Monitor Program Driver Error Agrees Across Trace Modes
+    Check F4 Controller Unchanged Monitor Fault    6    True
+
+STM32F4 Controller Program Indexes Agree Across Run Kinds
+    Check F4 Controller Program Indexes
+
+STM32F4 Controller Fault Target Uses Fresh State Across Trace Modes
+    ${traced}=    Run F4 Controller Fault After Monitor Update    true
+    Execute Command    mach clear
+    ${untraced}=    Run F4 Controller Fault After Monitor Update    false
+    Should Be Equal    ${untraced}    ${traced}
+    Should Start With    ${traced}    08000010 True AABBCCDD AABBCCDD 2 False
 
 STM32F4 Controller Fault Reverts Full Aligned Word
     Create STM32F4 Controller Machine

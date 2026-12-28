@@ -1733,6 +1733,17 @@ or a `Changelog: none` line in the PR description or commit message).
   starts no symbol helper. Checkpoint resume includes the prepared input;
   calibration excludes it. Debug launches and reproducer reconstruction carry it.
 
+- STM32F4 flash controller faults retain the CPU store address when a program
+  leaves its word unchanged, including skip-scan runs. The configured write
+  fault applies to that word. Programs with an empty monitor-write diff occupy
+  one program index with either trace setting; a fault there has address zero
+  and reports driver error when that mode is selected.
+  Fault targets use a fresh pre-write baseline with either trace setting.
+  A traced calibration on this controller counts those programs too, so its
+  total equals the live program count: firmware that programs one byte at a
+  time over erased flash was calibrated at a fraction of its programs, and
+  `max_writes: auto` bounded the sweep to that fraction.
+
 - STM32F4 fast flash faults retain the CPU program address with tracing enabled
   or disabled, including programs that leave the word unchanged. Silent write
   failure, neighbor disturb, wear corruption and driver error apply at that
