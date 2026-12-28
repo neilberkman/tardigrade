@@ -60,6 +60,7 @@ from writeback_reconstruction import (
     is_known_writeback_fault_type,
     is_unsupported_writeback_fault_type,
 )
+from metadata_delta import metadata_delta_violations
 from recovery_state import (
     PersistentState,
     adjacent_program_before_cut,
@@ -16885,23 +16886,10 @@ def capture_metadata_delta_snapshot():
     return snapshot
 
 
-def evaluate_metadata_delta(pre_snapshot, post_snapshot, marker_written):
-    """Compare pre-fault and post-boot metadata field values.
-
-    Returns (violations_list, delta_signals_dict).
-    Each violation is a dict with field name, expected delta range, actual delta,
-    and a finding_category string.
-
-    Only supported by fault runners that perform real emulated boot cycles
-    (run_execute_fault, run_trace_replay_fault and their native variants).
-    Not supported by run_state_fault (no bootloader execution),
-    instruction_skip, or hook_fault runners (which build results via
-    _build_fault_result with metadata_delta_pre_snapshot=None).
-    """
-    if not metadata_delta_enabled or pre_snapshot is None or post_snapshot is None:
-        return [], {}
-    violations = []
+def evaluate_metadata_delta(pre_snapshot, post_snapshot, signals):
+    """Record every readable delta, including fields skipped by a marker condition."""
     delta_signals = {}
+    fields = []
     for field in metadata_delta_fields:
         name = field['name']
         pre_val = pre_snapshot.get(name)
@@ -16912,116 +16900,13 @@ def evaluate_metadata_delta(pre_snapshot, post_snapshot, marker_written):
         delta_signals[name + '_pre'] = fmt_u32(pre_val)
         delta_signals[name + '_post'] = fmt_u32(post_val)
         delta_signals[name + '_delta'] = delta
+        fields.append((
+            name, field['address'] & 0xFFFFFFFF,
+            field['min_delta'], field['max_delta'], field['when'],
+        ))
 
-        # Check 'when' condition.
-        when = field.get('when', 'always')
-        if when == 'marker_written' and not marker_written:
-            continue
-        if when == 'marker_not_written' and marker_written:
-            continue
-
-        # Check delta bounds.
-        min_d = field.get('min_delta')
-        max_d = field.get('max_delta')
-        violation = None
-        if min_d is not None and delta < min_d:
-            # Delta below minimum: boot count suppressed (never committed)
-            # or rollback floor decreased.
-            if 'boot_count' in name:
-                category = 'boot_count_suppressed'
-            elif 'rollback' in name or 'version' in name:
-                category = 'rollback_floor_decreased'
-            else:
-                category = 'metadata_delta_below_min'
-            violation = {
-                'field': name,
-                'address': fmt_u32(field['address']),
-                'pre_value': fmt_u32(pre_val),
-                'post_value': fmt_u32(post_val),
-                'delta': delta,
-                'min_delta': min_d,
-                'max_delta': max_d,
-                'when': when,
-                'finding_category': category,
-            }
-        elif max_d is not None and delta > max_d:
-            # Delta above maximum: boot count exhausted (trial burned
-            # without firmware running).
-            if 'boot_count' in name:
-                category = 'boot_count_exhausted'
-            else:
-                category = 'metadata_delta_above_max'
-            violation = {
-                'field': name,
-                'address': fmt_u32(field['address']),
-                'pre_value': fmt_u32(pre_val),
-                'post_value': fmt_u32(post_val),
-                'delta': delta,
-                'min_delta': min_d,
-                'max_delta': max_d,
-                'when': when,
-                'finding_category': category,
-            }
-        if violation is not None:
-            violations.append(violation)
+    violations = metadata_delta_violations(fields, delta_signals, signals)
     return violations, delta_signals
-
-
-def _metadata_delta_marker_written(signals):
-    """Determine if firmware actually wrote its success marker.
-
-    The 'marker_ok' signal defaults to True when no content criterion is
-    configured (no marker address, no image hash).  That default does NOT
-    mean the marker was written -- it means content verification was not
-    performed.  For metadata_delta 'when=marker_written' checks we need
-    to know if the marker was *actually* written, not just whether content
-    criteria were skipped.
-
-    Returns True only when a content criterion was actively checked and
-    passed: either the marker address value matched, or the image hash
-    matched a known image.
-    """
-    if not isinstance(signals, dict):
-        return False
-    # If an image hash was computed, use that as the authoritative signal.
-    hash_match = str(signals.get('image_hash_match', '') or '').strip().lower()
-    if hash_match and hash_match not in ('', 'skipped', 'unknown'):
-        return True
-    if hash_match == 'unknown':
-        return False
-    # If a marker address was configured, check whether the actual marker
-    # value is non-zero (the default/unconfigured state emits '0x00000000').
-    marker_actual = signals.get('marker_actual')
-    if marker_actual is not None:
-        try:
-            val = int(str(marker_actual), 0)
-        except (ValueError, TypeError):
-            val = 0
-        if val != 0:
-            # A non-zero marker_actual means the marker address was
-            # configured and read.  marker_ok tells us if it matched.
-            return bool(signals.get('marker_ok', False))
-    # No content criterion was configured -- we cannot determine if the
-    # marker was written.
-    return False
-
-
-def annotate_result_metadata_delta(result, pre_snapshot, marker_written=False):
-    """Read post-boot metadata, evaluate deltas, and annotate the result dict."""
-    if not metadata_delta_enabled or pre_snapshot is None:
-        return
-    post_snapshot = capture_metadata_delta_snapshot()
-    if post_snapshot is None:
-        return
-    violations, delta_signals = evaluate_metadata_delta(
-        pre_snapshot, post_snapshot, marker_written
-    )
-    if delta_signals:
-        signals = result.get('signals')
-        if isinstance(signals, dict):
-            signals['metadata_delta'] = delta_signals
-    if violations:
-        result['metadata_delta_violations'] = violations
 
 
 def run_state_fault(fault_at):
@@ -23707,9 +23592,8 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
     if metadata_delta_pre_snapshot is not None:
         _md_post_snapshot = capture_metadata_delta_snapshot()
         if _md_post_snapshot is not None:
-            _md_marker_written = _metadata_delta_marker_written(signals)
             _md_violations, _md_delta_signals = evaluate_metadata_delta(
-                metadata_delta_pre_snapshot, _md_post_snapshot, _md_marker_written
+                metadata_delta_pre_snapshot, _md_post_snapshot, signals
             )
     _fu_t0 = _time.time() if _active_boot_ctx is not None else 0.0
     _counters_fu_start = (

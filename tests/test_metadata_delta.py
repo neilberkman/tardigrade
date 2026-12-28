@@ -8,11 +8,14 @@ and rollback floor regression detection.
 
 from __future__ import annotations
 
+import ast
 import sys
 import unittest
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -33,8 +36,10 @@ from profile_loader import (
     ProfileError,
     _warn_fault_backend_compat,
     _parse_metadata_delta,
+    load_profile,
 )
-from result_checks import _evaluate_metadata_delta, _marker_actually_written
+from result_checks import _evaluate_metadata_delta, annotate_result_checks
+from test_post_reset_success_window import _build_integrated_harness
 
 
 def _make_profile_stub(fields=None, enabled=True):
@@ -413,43 +418,130 @@ class EvaluateMetadataDeltaTests(unittest.TestCase):
         self.assertEqual(violations[0]["post_value"], "0x00000005")
 
 
-class MarkerActuallyWrittenTests(unittest.TestCase):
-    """Test _marker_actually_written helper."""
+@pytest.fixture(scope="module")
+def metadata_sweep():
+    """Load the sweep's field parser and result builder without starting Renode."""
+    memory = {}
+    image = {}
+    runtime, *_ = _build_integrated_harness(
+        memory_specs=[], mem_values=memory, image_hash_ref=image, step_fn=lambda *_: None,
+    )
+    path = SCRIPTS / "run_runtime_fault_sweep.py"
+    source = path.read_text(encoding="utf-8")
+    names = {
+        "_build_fault_result", "fmt_u32", "as_int", "set_multiboot_cycles_run",
+        "_match_configured_image_hash", "evaluate_boot_outcome",
+    }
+    selected = []
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.ImportFrom) and node.module == "metadata_delta":
+            selected.append(node)
+        elif isinstance(node, ast.FunctionDef):
+            if node.name in names or "metadata_delta" in node.name:
+                selected.append(node)
+        elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+            if node.targets[0].id.startswith("metadata_delta_"):
+                selected.append(node)
+        elif isinstance(node, ast.If) and isinstance(node.test, ast.Name):
+            if node.test.id == "metadata_delta_fields_raw":
+                selected.append(node)
+    sweep = compile(ast.Module(body=selected, type_ignores=[]), str(path), "exec")
 
-    def test_no_signals_returns_false(self):
-        self.assertFalse(_marker_actually_written({}))
+    def followup(*args, **kwargs):
+        # The hook writes after the first recovery boot.
+        memory[0x10100110] = 0x4150504C
+        return None, None, 0
 
-    def test_marker_ok_true_alone_returns_false(self):
-        """marker_ok=True without evidence of content criteria is False."""
-        self.assertFalse(_marker_actually_written({"marker_ok": True}))
+    runtime.update(
+        success_marker_value=0x50325041, success_terminal_after_reset=False,
+        allowed_image_hashes=[], image_exec_sha256="11" * 32, image_staging_sha256="22" * 32,
+        merge_verification_probe_signals=lambda signals: None,
+        run_followup_boot_cycles=followup, collect_semantic_state=lambda context: None,
+        _apply_rc_injection_result_contract=lambda *args: None,
+        writeback_active=lambda: False, durability_model="direct",
+    )
 
-    def test_marker_actual_nonzero_with_marker_ok_returns_true(self):
-        signals = {"marker_ok": True, "marker_actual": "0xDEADBEEF"}
-        self.assertTrue(_marker_actually_written(signals))
+    def point(profile, marker, digest, post):
+        variables = dict(item.split(":", 1) for item in profile.robot_vars(ROOT, materialize=False))
+        runtime.update(
+            get_optional_var=lambda name, default: variables.get(name.upper(), default),
+            success_marker_addr=0x20000100 if marker is not None else 0,
+            success_image_hash=digest is not None,
+            success_image_hash_slot="staging" if digest == "skipped" else "exec",
+        )
+        exec(sweep, runtime)
+        memory.clear()
+        memory.update((field.address, 5) for field in profile.fault_sweep.metadata_delta.fields)
+        pre = runtime["capture_metadata_delta_snapshot"]()
+        memory.update(post)
+        memory[0x20000100] = marker or 0
+        image["digest"] = digest
+        outcome, slot, signals = runtime["evaluate_boot_outcome"](
+            0x10100000, 0x10100050, fault_injected=True,
+        )
+        return runtime["_build_fault_result"](
+            0, "w", True, 0x10100100, 1, signals, boot_outcome=outcome,
+            boot_slot=slot, metadata_delta_pre_snapshot=pre,
+        )
 
-    def test_marker_actual_nonzero_with_marker_ok_false_returns_false(self):
-        signals = {"marker_ok": False, "marker_actual": "0xDEADBEEF"}
-        self.assertFalse(_marker_actually_written(signals))
+    return point
 
-    def test_marker_actual_zero_returns_false(self):
-        signals = {"marker_ok": True, "marker_actual": "0x00000000"}
-        self.assertFalse(_marker_actually_written(signals))
 
-    def test_image_hash_match_exec_returns_true(self):
-        signals = {"image_hash_match": "exec_image"}
-        self.assertTrue(_marker_actually_written(signals))
+@pytest.mark.parametrize(("marker", "digest", "written"), [
+    pytest.param(None, None, False, id="no-content-check"),
+    pytest.param(0, None, False, id="zero-marker"),
+    pytest.param(1, None, False, id="mismatched-marker"),
+    pytest.param(0x50325041, None, True, id="written-marker"),
+    pytest.param(None, "11" * 32, True, id="exec-hash"),
+    pytest.param(0, "22" * 32, True, id="staging-hash"),
+    pytest.param(0x50325041, "33" * 32, False, id="unknown-hash"),
+    pytest.param(None, "skipped", False, id="skipped-hash"),
+    pytest.param(0x50325041, "skipped", True, id="skipped-hash-with-marker"),
+])
+def test_first_recovery_metadata_records(metadata_sweep, marker, digest, written):
+    profile = load_profile(ROOT / "tests/fixtures/profiles/metadata_delta_violation.yaml")
+    fields = profile.fault_sweep.metadata_delta.fields
+    fields.extend(_parse_metadata_delta({"fields": [
+        dict(address=0x10100114, name="boot_count", min_delta=1, max_delta=2,
+             when="marker_not_written"),
+        dict(address=0x10100118, name="trial_boot_count", min_delta=1, max_delta=2),
+        dict(address=0x1010011C, name="rollback_floor", min_delta=0),
+        dict(address=0x10100120, name="version", min_delta=0),
+        dict(address=0x10100124, name="state", max_delta=1, when="always"),
+        dict(address=0x10100128, name="at_min", min_delta=1, max_delta=2),
+        dict(address=0x1010012C, name="at_max", min_delta=1, max_delta=2),
+    ]}).fields)
+    row = metadata_sweep(profile, marker, digest, {
+        0x10100118: 8, 0x1010011C: 4, 0x10100120: 4,
+        0x10100124: 7, 0x10100128: 6, 0x1010012C: 7,
+    })
 
-    def test_image_hash_match_staging_returns_true(self):
-        signals = {"image_hash_match": "staging_image"}
-        self.assertTrue(_marker_actually_written(signals))
+    def record(name, address, post, minimum, maximum, category, when="always"):
+        return {
+            "field": name, "address": address, "pre_value": "0x00000005",
+            "post_value": f"0x{post:08X}", "delta": post - 5,
+            "min_delta": minimum, "max_delta": maximum, "when": when,
+            "finding_category": category,
+        }
 
-    def test_image_hash_match_unknown_returns_false(self):
-        signals = {"image_hash_match": "unknown"}
-        self.assertFalse(_marker_actually_written(signals))
-
-    def test_image_hash_match_skipped_returns_false(self):
-        signals = {"image_hash_match": "skipped"}
-        self.assertFalse(_marker_actually_written(signals))
+    expected = [
+        record("hook_marker", "0x10100110", 5, 1, None, "metadata_delta_below_min", "marker_written")
+        if written else
+        record("boot_count", "0x10100114", 5, 1, 2, "boot_count_suppressed", "marker_not_written"),
+        record("trial_boot_count", "0x10100118", 8, 1, 2, "boot_count_exhausted"),
+        record("rollback_floor", "0x1010011C", 4, 0, None, "rollback_floor_decreased"),
+        record("version", "0x10100120", 4, 0, None, "rollback_floor_decreased"),
+        record("state", "0x10100124", 7, None, 1, "metadata_delta_above_max"),
+    ]
+    deltas = row["signals"]["metadata_delta"]
+    assert deltas["hook_marker_delta"] == 0
+    assert deltas["at_min_delta"] == 1
+    assert deltas["at_max_delta"] == 2
+    runtime_records = row.pop("metadata_delta_violations", [])
+    annotate_result_checks([row], profile)
+    host_records = row.get("metadata_delta_violations", [])
+    assert runtime_records == host_records
+    assert runtime_records == expected
 
 
 class FaultClassificationTests(unittest.TestCase):

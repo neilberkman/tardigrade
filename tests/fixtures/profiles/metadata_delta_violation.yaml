@@ -1,0 +1,9 @@
+base_profile: metadata_delta.yaml
+name: early_hook_marker_required
+description: Require the hook marker to advance during the first recovery boot.
+fault_sweep:
+  metadata_delta:
+    fields:
+      - { address: 0x10100110, name: hook_marker, min_delta: 1, when: marker_written }
+expect:
+  should_find_issues: true

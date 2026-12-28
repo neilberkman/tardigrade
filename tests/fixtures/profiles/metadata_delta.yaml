@@ -1,0 +1,8 @@
+base_profile: ../../../examples/phase2_mram_parity/profile_followup.yaml
+name: first_recovery_metadata
+description: The follow-up hook writes its marker after the first recovery snapshot.
+fault_sweep:
+  phase2_fault: null
+  metadata_delta:
+    fields:
+      - { address: 0x10100110, name: hook_marker, min_delta: 0, max_delta: 0, when: marker_written }
