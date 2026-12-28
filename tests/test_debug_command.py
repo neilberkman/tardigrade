@@ -1117,6 +1117,53 @@ def test_checkpoint_debug_matches_audit_failure_explanation(tmp_path, reference_
     assert target.row["failure_explanation"] == expected
 
 
+@pytest.mark.parametrize("caller", ["export", "explanation", "debug"])
+def test_saved_state_identity_absence_and_corruption(tmp_path, caller):
+    import base64
+    from dataclasses import replace
+    import os
+
+    from export_repro import _decode_preloaded_state_from_target
+    from recovery_explanation import _decode_pre_recovery_state
+    from recovery_state import PersistentState, RecoveryStateError
+
+    state = PersistentState.from_bytes(
+        b"abcdefgh", base_address=0x1000, uncorrectable_words=[4],
+        persistent_values={"otp": b"\x00\xff"},
+    )
+    saved = debug_point._encode_persistent_state_for_debug(state)
+    if caller == "export":
+        target = resolve_debug_target(report=_make_pr3011_report(tmp_path), point="3,0", repo_root=ROOT)
+
+        def decode(encoded):
+            return _decode_preloaded_state_from_target(replace(target, pre_recovery_state=encoded))
+    elif caller == "debug":
+        source = (SCRIPTS_DIR / "run_runtime_fault_sweep.py").read_text()
+        block = source[source.index("def _debug_snapshot_from_persistent_state"):
+                       source.index("def _debug_apply_snapshot_in_place")]
+        ns = dict(json=json, os=os, base64=base64, PersistentState=PersistentState)
+        exec(block, ns)
+        path = tmp_path / "expected.json"
+
+        def decode(encoded):
+            path.write_text(json.dumps({"pre_recovery_state": encoded} if encoded is not None else {}))
+            return ns["_debug_load_expected_state_payload"](str(path))[1]
+    else:
+        decode = _decode_pre_recovery_state
+
+    assert decode(saved).identity_hex() == state.identity_hex()
+    assert decode(None) is None
+    for damage in (
+        {"zlib_b64": base64.b64encode(b"broken").decode("ascii")},
+        {"zlib_b64": "!" + saved["zlib_b64"]},
+        {"size": 1},
+        {"uncorrectable_words": ["0x0fff"]},
+        {"persistent_values": {"otp": "!"}},
+    ):
+        with pytest.raises(RecoveryStateError, match="corrupt"):
+            decode(dict(saved, **damage))
+
+
 def test_debug_state_verification_matches_failure_explanation_and_checkpoint_snapshots(tmp_path):
     import binascii
     import hashlib

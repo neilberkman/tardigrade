@@ -36319,30 +36319,6 @@ def _debug_snapshot_from_persistent_state(state):
     }
 
 
-def _debug_decode_pre_recovery_state_dict(encoded):
-    if not isinstance(encoded, dict) or not encoded.get('zlib_b64'):
-        return None
-    import zlib as _zlib
-    raw = _zlib.decompress(base64.b64decode(encoded['zlib_b64']))
-    base = int(str(encoded.get('base_address', '0')), 0)
-    marks = []
-    for item in encoded.get('uncorrectable_words') or ():
-        addr = int(str(item), 0)
-        if addr >= base:
-            marks.append(('nvm', addr - base))
-    persistent_values = {}
-    for name, val_b64 in (encoded.get('persistent_values') or {}).items():
-        if isinstance(val_b64, str) and val_b64:
-            persistent_values[str(name)] = bytearray(base64.b64decode(val_b64))
-    return PersistentState.from_bytes(
-        bytearray(raw),
-        name='nvm',
-        base_address=base,
-        uncorrectable_words=tuple(marks),
-        persistent_values=persistent_values,
-    )
-
-
 def _debug_load_expected_state_payload(path=None):
     target_path = debug_expected_state_file if path is None else path
     if not target_path or not os.path.isfile(target_path):
@@ -36361,10 +36337,9 @@ def _debug_load_expected_state_payload(path=None):
                 preloaded_state = restored[target_id]
             else:
                 preloaded_state = next(iter(restored.values()))
-    if preloaded_state is None and isinstance(payload.get('pre_recovery_state'), dict):
-        preloaded_state = _debug_decode_pre_recovery_state_dict(
-            payload['pre_recovery_state']
-        )
+    if preloaded_state is None:
+        from recovery_state import decode_pre_recovery_state
+        preloaded_state = decode_pre_recovery_state(payload.get('pre_recovery_state'))
     return payload, preloaded_state
 
 

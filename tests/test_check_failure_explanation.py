@@ -187,6 +187,17 @@ def live(index, data, violations=()):
     return row
 
 
+def test_corrupt_saved_evidence_does_not_prevent_finding_comparison():
+    failed = live(3, b"ab", [RELATION])
+    failed["_pre_recovery_state"]["persistent_values"] = ["invalid"]
+    other = live(4, b"cd", [SEQUENCE])
+    explain_recovery_failures([failed, other], "success", None, ROOT)
+    for item in (failed, other):
+        explanation = item["failure_explanation"]
+        assert explanation["comparison_reference"]["differences"] == ["finding"]
+        assert explanation["state_comparison"]["status"] == "corrupt_pre_recovery_state"
+
+
 def test_identical_neighbours_are_skipped_for_a_cut_whose_finding_differs():
     rows = [live(3, b"\x01\x01", [RELATION]), live(4, b"\x01\x01", [RELATION]),
             live(5, b"\x01\x01", [RELATION]), live(7, b"\x01\x01", [SEQUENCE])]

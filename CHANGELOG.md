@@ -1727,6 +1727,11 @@ or a `Changelog: none` line in the PR description or commit message).
   described `wrong_image` clean controls. The sweeps run fault points and
   report firmware guard findings instead of aborting with a control error.
 
+- Failure explanations identify corrupt saved pre-recovery evidence with
+  `state_comparison.status: corrupt_pre_recovery_state` and retain the boot
+  outcome. Debugging, reproducer export and explanations use the same checks
+  on saved bytes, uncorrectable words and persistent values.
+
 - `tardigrade bisect --report` takes the torn-word mode and cut identity
   from a complete observation of the requested point. It refuses a point
   with no complete observation or conflicting modes or addresses.

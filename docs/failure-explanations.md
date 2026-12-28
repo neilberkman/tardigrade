@@ -111,7 +111,13 @@ Either `null` or an object naming the passing cut used as the comparison baselin
 | `no_passing_sibling` | No passing sibling (and, for check failures, no differing cut) was available to compare against. |
 | `no_complete_common_extent` | Both cuts had snapshots, but they shared no complete common memory extent to diff. |
 | `inconsistent_reference` | Comparison snapshots were inconsistent or malformed for comparison. |
+| `corrupt_pre_recovery_state` | The saved pre-recovery state for the failing or comparison cut is corrupt. The explanation reports the boot outcome and omits the byte comparison. |
 | `snapshots_unavailable` | Required persistent-state or fault snapshots were unavailable on one or both cuts. |
+
+`debug` and `export-repro` reject corrupt saved states. The state must contain
+valid compressed bytes, match the recorded size when given, and place each
+uncorrectable word inside the saved region. Persistent values must contain
+valid base64 data.
 
 ### `state_comparison.ranges[]`
 

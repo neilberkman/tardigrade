@@ -9,6 +9,7 @@ dataclasses, type annotations, and implementation-specific bytearray tricks.
 
 from __future__ import division
 
+import base64
 import hashlib
 import binascii
 import struct
@@ -99,6 +100,9 @@ def _coerce_bytes(value):
         return value
     if isinstance(value, bytearray):
         return bytes(value)
+    if isinstance(value, _string_types):
+        # IronPython's zlib and base64 modules return one character per octet.
+        return bytes(bytearray(value, "latin-1"))
     return bytes(bytearray((int(item) & 0xFF) for item in value))
 
 
@@ -401,6 +405,44 @@ class PersistentState(object):
 
     def materialize(self):
         return dict((region.name, region.materialize()) for region in self.regions)
+
+
+def _decode_saved_bytes(text):
+    # Python 2.7 has no validate option for b64decode.
+    if not isinstance(text, _string_types):
+        raise ValueError("expected base64 text")
+    encoded = text.encode("ascii")
+    raw = base64.b64decode(encoded)
+    if base64.b64encode(raw) != encoded:
+        raise ValueError("invalid base64 text")
+    return raw
+
+
+def decode_pre_recovery_state(encoded):
+    """Return None for absent evidence and reject a damaged saved state."""
+    if encoded is None:
+        return None
+    import zlib
+
+    try:
+        if not isinstance(encoded, dict):
+            raise ValueError("expected a saved state mapping")
+        raw = zlib.decompress(_decode_saved_bytes(encoded["zlib_b64"]))
+        if "size" in encoded and len(raw) != int(str(encoded["size"]), 0):
+            raise ValueError("saved size differs from decompressed size")
+        base = int(str(encoded.get("base_address", "0")), 0)
+        marks = encoded.get("uncorrectable_words", [])
+        values = encoded.get("persistent_values", {})
+        if not isinstance(marks, list) or not isinstance(values, dict):
+            raise ValueError("expected a list of uncorrectable words and a persistent value mapping")
+        return PersistentState.from_bytes(
+            raw,
+            base_address=base,
+            uncorrectable_words=[int(str(addr), 0) - base for addr in marks],
+            persistent_values=dict((name, _decode_saved_bytes(value)) for name, value in values.items()),
+        )
+    except (KeyError, TypeError, ValueError, OverflowError, binascii.Error, zlib.error) as exc:
+        raise RecoveryStateError("corrupt saved pre-recovery state: {}".format(exc))
 
 
 def region_list_or_single(region):
