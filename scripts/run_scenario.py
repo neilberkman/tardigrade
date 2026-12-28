@@ -28,6 +28,7 @@ from report_formats import add_report_options, child_report_args, collect_child_
 from profile_loader import load_profile_raw
 from point_counts import render_point_counts_text
 from process_cleanup import PGID_REGISTRY_ENV, terminate_registered_process_groups
+from result_checks import _MISSING, _lookup_path as _walk_path
 from verdicts import is_pass_verdict
 
 
@@ -304,54 +305,11 @@ def _deep_merge(base: Any, override: Any) -> Any:
     return override
 
 
-def _tokenize_path(path: str) -> List[Any]:
-    tokens: List[Any] = []
-    current = ""
-    i = 0
-    while i < len(path):
-        ch = path[i]
-        if ch == ".":
-            if current:
-                tokens.append(current)
-                current = ""
-            i += 1
-            continue
-        if ch == "[":
-            if current:
-                tokens.append(current)
-                current = ""
-            end = path.find("]", i)
-            if end == -1:
-                raise ScenarioError("unterminated path index in {!r}".format(path))
-            index_text = path[i + 1:end].strip()
-            if not index_text:
-                raise ScenarioError("empty path index in {!r}".format(path))
-            tokens.append(int(index_text))
-            i = end + 1
-            continue
-        current += ch
-        i += 1
-    if current:
-        tokens.append(current)
-    return tokens
-
-
-_MISSING = object()
-
-
 def _lookup_path(data: Any, path: str) -> Any:
-    current = data
-    for token in _tokenize_path(path):
-        if isinstance(token, int):
-            if not isinstance(current, list) or token < 0 or token >= len(current):
-                return _MISSING
-            current = current[token]
-            continue
-        if not isinstance(current, dict) or token not in current:
-            return _MISSING
-        current = current[token]
-    return current
-
+    try:
+        return _walk_path(data, path)
+    except ValueError as exc:
+        raise ScenarioError(str(exc)) from exc
 
 
 def _resolve_repo_or_scenario_path(repo_root: Path, scenario_dir: Path, value: str) -> str:
