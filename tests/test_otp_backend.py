@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import sys
+import runpy
 import tempfile
 import textwrap
 import unittest
 import warnings
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -149,6 +152,42 @@ class OTPOverblowProfileParsingTest(unittest.TestCase):
         code = FAULT_TYPE_NAME_TO_CODE["otp_overblow"]
         self.assertEqual(code, "oo")
         self.assertEqual(_fault_type_label(code), "otp_overblow")
+
+
+@pytest.mark.parametrize("name", ["firmware_otp_blow_nop_harness", "security_otp_blow_nop"])
+def test_blow_nop_profiles_execute_the_otp_harness(name):
+    from audit_bootloader import check_profile
+    from fault_plan import CalibrationInputs, build_fault_plan
+    from platform_repl import parse_platform_repl
+
+    path = ROOT / "profiles" / (name + ".yaml")
+    check_profile(path, repo_root=ROOT)
+    profile = load_profile(path, repo_root=ROOT)
+    assert profile.fault_sweep.evaluation_mode == "execute"
+    assert profile.bootloader_elf == "examples/firmware_otp_harness/harness.elf"
+    assert profile.success_criteria.pc_in_slot == "exec"
+    if name == "security_otp_blow_nop":
+        assert profile.success_criteria.vtor_in_slot == "exec"
+        assert [(write.address, write.u32) for write in profile.pre_boot_state] == [
+            (0xE000ED08, 0x10000000)
+        ]
+    assert profile.semantic_assertions["control"] == {"semantic_state.result": 1}
+    assert profile.semantic_assertions["faulted"] == {"semantic_state.result": 2}
+    assert profile.state_probe.required_paths == ["semantic_state.result"]
+    probe = runpy.run_path(str(ROOT / profile.state_probe.script))["collect_state"]
+    for result in (0, 1, 2):
+        class Bus:
+            def ReadDoubleWord(self, address):
+                assert address == 0x20010000
+                return result
+        assert probe(bus=Bus()) == {"result": result}
+    assert profile.expect.should_find_issues is False
+    platform = parse_platform_repl(ROOT / profile.platform, ROOT)
+    assert platform.peripherals["flash"].short_type == "MappedMemory"
+    assert platform.peripherals[profile.otp_peripheral].short_type == "OTPMemory"
+    plan = build_fault_plan(profile, CalibrationInputs(max_writes=100, total_otp_blows=5))
+    assert plan.fault_points == [0, 1, 2, 3, 4]
+    assert plan.fault_types_list == ["on"] * 5
 
 
 class OTPBlowNopRegistrationTest(unittest.TestCase):

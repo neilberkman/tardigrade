@@ -1,0 +1,6 @@
+using "./cortex_m0_mapped_faultctrl.repl"
+
+// Executable firmware storage with a separate OTP fuse array.
+otp: Memory.OTPMemory @ sysbus 0x40002000
+    Size: 0x100
+    WriteGranularity: 32

@@ -394,6 +394,7 @@ Tardigrade ships several platform backends. Pick the one that matches your MCU a
 | `platforms/cortex_m0_hybrid_nvm.repl`       | Yes             | `nvm_ctrl`      | `NVMemoryController`                       | Mapped boot ROM + NVMemory data        | 4 bytes           |
 | `platforms/cortex_m0_mram_tracked.repl`     | Yes             | `mramTracker`   | `MappedMRAMTracker`                        | Executable MappedMemory + MRAM tracker | 8 bytes           |
 | `platforms/cortex_m0_mapped_faultctrl.repl` | Yes             | `faultFlash`    | `NRF52NVMC` (NVMC / instruction-skip only) | MappedMemory + NVMC fault controller   | 4 bytes           |
+| `platforms/cortex_m0_otp_flash_fast.repl`       | Yes             | `faultFlash`    | `NRF52NVMC` with `OTPMemory`             | Executable mapped storage + OTP fuses  | 4 bytes           |
 | `platforms/nrf52840_external_nvm.repl`      | Yes             | `spiNor`        | `SPINORFlash` (also `faultFlash`, `i2cEeprom`) | External JEDEC SPI NOR / I2C EEPROM | 4 bytes           |
 | `platforms/stm32f103.repl`                  | Yes             | `faultFlash`    | `STM32F1FlashController`                   | STM32F103 NOR flash (1 KiB pages)      | 2 bytes           |
 | `platforms/stm32f4.repl`                    | Yes             | `faultFlash`    | `STM32F4FlashController`                   | STM32F4 NOR flash                      | 4 bytes           |

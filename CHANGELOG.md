@@ -1676,6 +1676,13 @@ or a `Changelog: none` line in the PR description or commit message).
   Numeric instruction counts supplied as text are counted. Invalid counts
   leave the count and throughput unavailable instead of raising an error.
 
+- `firmware_otp_blow_nop_harness.yaml` and `security_otp_blow_nop.yaml`
+  execute the OTP advancement harness from mapped firmware storage. Both
+  target five fuse blows, observe execution, and require floor advancement
+  on the clean control and a bounded graceful abort on faulted rows through
+  state-probe assertions. They avoid instruction fetches from non-executable
+  storage and an OTA fixture that never programs OTP.
+
 - Exact MRAM program traces now reject address and offset spans beyond
   32 bits on both the host and runtime. Replay and cache validation require
   contiguous records from index one and aligned power-of-two program units.

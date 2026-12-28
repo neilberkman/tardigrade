@@ -126,15 +126,6 @@
       ],
       "observed": "clean control ends in success where wrong_image is expected"
     },
-    "profiles/firmware_otp_blow_nop_harness.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
-      "verdict_causes": [
-        "infrastructure:infrastructure_errors"
-      ],
-      "observed": "some fault points end in an infrastructure error"
-    },
     "profiles/mcuboot_head_move_nrf52_revert_best_first.yaml": {
       "mode": "quick",
       "exit_status": 3,
@@ -518,15 +509,6 @@
         "coverage_incomplete:skipped_points"
       ],
       "observed": "multi_fault campaign: some fault points are skipped"
-    },
-    "profiles/security_otp_blow_nop.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
-      "verdict_causes": [
-        "infrastructure:infrastructure_errors"
-      ],
-      "observed": "some fault points end in an infrastructure error"
     },
     "profiles/security_toctou_no_protection.yaml": {
       "mode": "quick",
