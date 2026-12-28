@@ -41,8 +41,6 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
-import os
-import struct
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -54,6 +52,8 @@ except ImportError as exc:  # pragma: no cover - runtime dependency check
     raise SystemExit(
         "PyYAML is required for fuzz_crash_to_profile.py (pip install pyyaml)."
     ) from exc
+
+from metadata_writes import derive_meta_base, load_region_map, pack_metadata, parse_number
 
 
 # ---------------------------------------------------------------------------
@@ -91,105 +91,6 @@ def compute_crash_metadata(
 
 
 # ---------------------------------------------------------------------------
-# Address-map loading (reused from fuzz_to_profile.py)
-# ---------------------------------------------------------------------------
-
-def load_region_map(path: Optional[str]) -> List[Dict[str, Any]]:
-    """Load a region-based address map.
-
-    Returns a list of ``{"name": str, "address": int, "size": int}`` dicts
-    describing how to consume sequential crash bytes, or an empty list if
-    no map is provided.
-    """
-    if not path:
-        return []
-    p = Path(path)
-    raw = yaml.safe_load(p.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict) or "regions" not in raw:
-        raise ValueError(
-            "Address map must be a YAML object with a 'regions' list."
-        )
-    regions_raw = raw["regions"]
-    if not isinstance(regions_raw, list):
-        raise ValueError("'regions' must be a list.")
-
-    regions: List[Dict[str, Any]] = []
-    for i, entry in enumerate(regions_raw):
-        if not isinstance(entry, dict):
-            raise ValueError("regions[{}]: expected a mapping.".format(i))
-        name = str(entry.get("name", "region_{}".format(i)))
-        addr = entry.get("address")
-        size = entry.get("size")
-        if addr is None or size is None:
-            raise ValueError(
-                "regions[{}] ('{}'): 'address' and 'size' are required.".format(i, name)
-            )
-        if isinstance(addr, str):
-            addr = int(addr, 0)
-        if isinstance(size, str):
-            size = int(size, 0)
-        regions.append({"name": name, "address": int(addr), "size": int(size)})
-    return regions
-
-
-# ---------------------------------------------------------------------------
-# Crash bytes -> pre_boot_state writes
-# ---------------------------------------------------------------------------
-
-def crash_bytes_to_writes(
-    data: bytes,
-    regions: List[Dict[str, Any]],
-    base_address: int = 0,
-) -> List[Dict[str, str]]:
-    """Convert crash bytes to pre_boot_state write entries.
-
-    If *regions* is provided, bytes are consumed sequentially across
-    regions.  Otherwise all bytes go to sequential addresses starting
-    at *base_address*.
-    """
-    if regions:
-        return _writes_with_regions(data, regions)
-    return _writes_flat(data, base_address)
-
-
-def _writes_with_regions(
-    data: bytes,
-    regions: List[Dict[str, Any]],
-) -> List[Dict[str, str]]:
-    writes: List[Dict[str, str]] = []
-    offset = 0
-    for region in regions:
-        addr = region["address"]
-        size = region["size"]
-        chunk = data[offset : offset + size]
-        offset += size
-        if not chunk:
-            continue
-        padded = chunk + b"\x00" * ((4 - len(chunk) % 4) % 4)
-        for i in range(0, len(padded), 4):
-            if i >= len(chunk) and i > 0:
-                break
-            word = struct.unpack_from("<I", padded, i)[0]
-            writes.append({
-                "address": "0x{:08X}".format(addr + i),
-                "u32": "0x{:08X}".format(word),
-            })
-    return writes
-
-
-def _writes_flat(data: bytes, base_address: int) -> List[Dict[str, str]]:
-    writes: List[Dict[str, str]] = []
-    padded = data + b"\x00" * ((4 - len(data) % 4) % 4)
-    for i in range(0, len(data), 4):
-        word = struct.unpack_from("<I", padded, i)[0]
-        writes.append({
-            "address": "0x{:08X}".format(base_address + i),
-            "u32": "0x{:08X}".format(word),
-        })
-    return writes
-
-
-# ---------------------------------------------------------------------------
 # Staging image mode
 # ---------------------------------------------------------------------------
 
@@ -208,37 +109,6 @@ def crash_as_staging_image(
     image_path = output_dir / image_name
     image_path.write_bytes(crash_data)
     return str(image_path)
-
-
-# ---------------------------------------------------------------------------
-# Meta-base derivation
-# ---------------------------------------------------------------------------
-
-def derive_meta_base(template: Dict[str, Any], override: Optional[int]) -> int:
-    """Derive the metadata base address from the template profile."""
-    if override is not None:
-        return override
-    slots = (
-        template.get("memory", {}).get("slots", {})
-        if isinstance(template.get("memory"), dict)
-        else {}
-    )
-    slot_ends: List[int] = []
-    if isinstance(slots, dict):
-        for entry in slots.values():
-            if not isinstance(entry, dict):
-                continue
-            base = entry.get("base")
-            size = entry.get("size")
-            if base is None or size is None:
-                continue
-            b = int(base, 0) if isinstance(base, str) else int(base)
-            s = int(size, 0) if isinstance(size, str) else int(size)
-            slot_ends.append(b + s)
-    if slot_ends:
-        return max(slot_ends)
-    # Default metadata base when no slot geometry is available (512KB).
-    return 0x00080000
 
 
 # ---------------------------------------------------------------------------
@@ -312,12 +182,8 @@ def generate_profile(
         # binary; leftover pre_boot_state writes would conflict.
         profile.pop("pre_boot_state", None)
     else:
-        # pre_boot_state mode
-        if regions:
-            writes = crash_bytes_to_writes(crash_data, regions)
-        else:
-            base = derive_meta_base(template, meta_base)
-            writes = crash_bytes_to_writes(crash_data, [], base_address=base)
+        base = None if regions else derive_meta_base(template, meta_base)
+        writes = pack_metadata(crash_data, regions, base)
         if not writes:
             raise ValueError("No pre_boot_state writes generated from crash input.")
         profile["pre_boot_state"] = writes
@@ -418,7 +284,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--meta-base",
-        type=lambda v: int(v, 0),
+        type=parse_number,
         default=None,
         help="Metadata base address override (e.g. 0x00080000).",
     )
@@ -513,6 +379,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("ERROR: Not a directory: {}".format(crash_dir), file=sys.stderr)
             return 1
 
+        if args.mode == "pre_boot_state" and not regions:
+            args.meta_base = derive_meta_base(template, args.meta_base)
         output_dir = Path(args.output_dir) if args.output_dir else Path("fuzz_regression_profiles")
         output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -569,4 +437,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc

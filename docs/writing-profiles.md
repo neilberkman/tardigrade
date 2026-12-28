@@ -6710,6 +6710,19 @@ meta_bytes: 0x00080000
 header: 0x00040000
 ```
 
+For a single destination, CBMC uses `--meta-base` first, then the address
+of the matched array in `--address-map`, then the highest slot end in
+`memory.slots`. If none gives a base, supply `--meta-base` or a map for
+the array.
+
+To split one array across destinations, use the ordered `regions` list
+shown under [Converting crashes to profiles](#converting-crashes-to-profiles).
+A CBMC region map cannot be combined with variable addresses or
+`--meta-base`. Within the `--meta-size` window, unassigned bytes in a
+written word are zero and wholly unassigned words are skipped. At least
+one assigned byte must fall inside the mapped regions. Replay output uses
+the same writes and omits `source.meta_base` for region maps.
+
 ### Dry run
 
 Use `--dry-run` to see the generated profile without writing files:
@@ -6798,7 +6811,15 @@ regions:
     size: 256
 ```
 
-Without an address map, crash bytes go to sequential addresses starting at the end of the last slot (or `--meta-base` override).
+Both fuzzer converters and CBMC consume regions in list order, packing
+each region into little-endian 32-bit words. A partial final word in each
+region is padded with zeros. Bytes beyond the last region are ignored.
+Addresses and sizes can be integers or numeric strings such as `"0x1000"`.
+
+Without regions, the fuzzer converters start at `--meta-base` or the
+highest `base + size` in `memory.slots`. If the template has no complete
+slot, supply `--meta-base` or `--address-map`. This applies to batch
+conversion too. Staging images need no metadata base.
 
 #### Generated profile structure
 

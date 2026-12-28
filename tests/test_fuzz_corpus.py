@@ -5,6 +5,7 @@ import sys
 import textwrap
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -95,6 +96,17 @@ def test_corpus_status_matches_profiles_by_crash_hash(tmp_path: Path) -> None:
     assert summary["new_count"] == 1
     assert summary["converted"][0]["crash_file"] == "crash-a"
     assert summary["new"][0]["crash_file"] == "crash-b"
+
+
+def test_missing_geometry_refuses_corpus_conversion(tmp_path):
+    template = yaml.safe_load(BASE_PROFILE_YAML)
+    del template["memory"]["slots"]
+    base = tmp_path / "template.yaml"
+    base.write_text(yaml.safe_dump(template))
+    (tmp_path / "crash-1").write_bytes(b"abcd")
+    with pytest.raises(ValueError, match="--meta-base"):
+        fuzz_corpus.main(["convert", "--base-profile", str(base), "--crash-dir", str(tmp_path),
+                          "--output-dir", str(tmp_path / "profiles")])
 
 
 def test_convert_corpus_skip_existing_is_idempotent(tmp_path: Path) -> None:

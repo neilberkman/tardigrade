@@ -127,7 +127,7 @@ class TestLoadRegionMap:
 class TestCrashBytesToWrites:
     def test_flat_mode(self):
         data = struct.pack("<II", 0xDEADBEEF, 0xCAFEBABE)
-        writes = fcp.crash_bytes_to_writes(data, [], base_address=0x1000)
+        writes = fcp.pack_metadata(data, [], base_address=0x1000)
         assert len(writes) == 2
         assert writes[0] == {"address": "0x00001000", "u32": "0xDEADBEEF"}
         assert writes[1] == {"address": "0x00001004", "u32": "0xCAFEBABE"}
@@ -138,7 +138,7 @@ class TestCrashBytesToWrites:
             {"name": "a", "address": 0x1000, "size": 4},
             {"name": "b", "address": 0x2000, "size": 4},
         ]
-        writes = fcp.crash_bytes_to_writes(data, regions)
+        writes = fcp.pack_metadata(data, regions)
         assert len(writes) == 2
         assert writes[0]["address"] == "0x00001000"
         assert writes[1]["address"] == "0x00002000"
@@ -146,12 +146,12 @@ class TestCrashBytesToWrites:
     def test_excess_data_ignored(self):
         data = b"\x01\x02\x03\x04" + b"\xFF" * 100
         regions = [{"name": "a", "address": 0x1000, "size": 4}]
-        writes = fcp.crash_bytes_to_writes(data, regions)
+        writes = fcp.pack_metadata(data, regions)
         assert len(writes) == 1
 
     def test_non_aligned(self):
         data = b"\xAA\xBB\xCC"
-        writes = fcp.crash_bytes_to_writes(data, [], base_address=0x0)
+        writes = fcp.pack_metadata(data, [], base_address=0x0)
         assert len(writes) == 1
         assert writes[0]["u32"] == "0x00CCBBAA"
 
@@ -175,8 +175,9 @@ class TestDeriveMetaBase:
         }
         assert fcp.derive_meta_base(template, None) == 0x00078000
 
-    def test_default(self):
-        assert fcp.derive_meta_base({}, None) == 0x00080000
+    def test_requires_metadata_base(self):
+        with pytest.raises(ValueError, match="--meta-base"):
+            fcp.derive_meta_base({}, None)
 
 
 # ---------------------------------------------------------------------------
@@ -532,6 +533,16 @@ class TestCLISingleCrash:
 # ---------------------------------------------------------------------------
 
 class TestCLIBatch:
+    def test_missing_geometry_refuses_batch_before_converting(self, tmp_path):
+        template = yaml.safe_load(BASE_PROFILE_YAML)
+        del template["memory"]["slots"]
+        base = tmp_path / "template.yaml"
+        base.write_text(yaml.safe_dump(template))
+        (tmp_path / "crash-1").write_bytes(b"abcd")
+        with pytest.raises(ValueError, match="--meta-base"):
+            fcp.main(["--base-profile", str(base), "--crash-dir", str(tmp_path),
+                      "--output-dir", str(tmp_path / "profiles")])
+
     def test_batch_generates_profiles(self, tmp_path):
         template = tmp_path / "base.yaml"
         template.write_text(BASE_PROFILE_YAML)
