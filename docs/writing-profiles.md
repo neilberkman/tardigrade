@@ -6838,6 +6838,11 @@ python3 scripts/run_scenario.py \
   --output /tmp/mcuboot_scenario.json
 ```
 
+An `assert` step can select a list element by zero-based index, as in
+`steps.upgrade.report.runtime_sweep_results[0].boot_slot`. A field set to
+`null` passes `exists`. A missing field or a negative or out-of-range index
+fails `exists`.
+
 Pass `--quick` (typically under 1 minute) or bound each step with `--fault-start` / `--fault-end` during development; dropping `--quick` runs full sweeps across every step (30+ minutes for two-step power-loss + bit-corruption campaigns).
 
 ## Running sweeps

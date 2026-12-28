@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import textwrap
 import unittest
@@ -20,15 +21,17 @@ import sys
 
 sys.path.insert(0, str(SCRIPTS))
 
-from result_checks import annotate_result_checks  # noqa: E402
+from result_checks import _MISSING, _lookup_result_path, annotate_result_checks  # noqa: E402
 from profile_loader import load_profile  # noqa: E402
 from invariants import resolve_invariants  # noqa: E402
 from run_scenario import (  # noqa: E402
+    ScenarioError,
     _deep_merge,
     _scenario_asserts_step_verdict,
     apply_replay_to_profile,
     evaluate_assertions,
     load_replay_spec,
+    main as scenario_main,
     run_audit_step,
 )
 
@@ -648,6 +651,48 @@ class GenericFrameworkTest(unittest.TestCase):
             ],
         )
         self.assertEqual(failures, [])
+
+    def test_result_and_scenario_paths_distinguish_null_from_missing(self) -> None:
+        report = json.loads((ROOT / "tests/fixtures/report_formats_mram.json").read_text())
+        present = "runtime_sweep_results[0].boot_slot"
+        absent = "runtime_sweep_results[0].missing"
+        negative = "runtime_sweep_results[-1].boot_slot"
+        self.assertIsNone(_lookup_result_path(report, present))
+        self.assertIs(_lookup_result_path(report, absent), _MISSING)
+        self.assertIs(_lookup_result_path(report, negative), _MISSING)
+        failures = evaluate_assertions(report, [
+            {"op": "equals", "path": present, "value": None},
+            {"op": "exists", "path": absent},
+            {"op": "exists", "path": negative},
+        ])
+        self.assertEqual(failures, [f"{absent} missing", f"{negative} missing"])
+
+    def test_result_and_scenario_paths_reject_invalid_indices(self) -> None:
+        cases = {
+            "steps[0": "unterminated path index in 'steps[0'",
+            "steps[]": "empty path index in 'steps[]'",
+            "steps[x]": "invalid literal for int() with base 10: 'x'",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            scenario = Path(td) / "scenario.yaml"
+            output = Path(td) / "report.json"
+            argv = ["run_scenario.py", "--scenario", str(scenario), "--output", str(output)]
+            for path, message in cases.items():
+                with self.subTest(path=path):
+                    with self.assertRaises(ValueError) as result_error:
+                        _lookup_result_path({}, path)
+                    self.assertEqual(str(result_error.exception), message)
+                    scenario.write_text(yaml.safe_dump({
+                        "schema_version": 1,
+                        "base_profile": "profiles/naive_bare_copy.yaml",
+                        "steps": [{
+                            "id": "check", "kind": "assert",
+                            "assertions": [{"path": path, "op": "exists"}],
+                        }],
+                    }), encoding="utf-8")
+                    with mock.patch.object(sys, "argv", argv), self.assertRaises(ScenarioError) as error:
+                        scenario_main()
+                    self.assertEqual(str(error.exception), message)
 
     def test_audit_step_honors_failed_json_verdict_with_zero_exit(self) -> None:
         with tempfile.TemporaryDirectory() as td:
