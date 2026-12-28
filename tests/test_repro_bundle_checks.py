@@ -528,6 +528,40 @@ def test_bundle_carries_recovery_setup_and_boot_cycle_hook(tmp_path):
     ) == [0x10000014]
 
 
+def test_exported_lookup_names_the_overridden_elf_without_a_symbol_table(tmp_path):
+    import struct
+    from elftools.elf.elffile import ELFFile
+    from tardigrade import cli
+
+    original = ROOT / 'examples/phase2_mram_parity/firmware_deferred.elf'
+    with original.open('rb') as stream:
+        elf = ELFFile(stream)
+        index = next(index for index, section in enumerate(elf.iter_sections())
+                     if section.name == '.symtab')
+        type_offset = int(elf['e_shoff']) + index * int(elf['e_shentsize']) + 4
+    data = bytearray(original.read_bytes())
+    struct.pack_into('<I', data, type_offset, 1)
+    stripped = tmp_path / 'stripped.elf'
+    stripped.write_bytes(data)
+    profile = _write_profile(tmp_path)
+    report, state_id = _write_report(tmp_path, profile)
+    bundle = tmp_path / 'bundle'
+    assert cli.main(['export-repro', '--report', str(report), '--state', state_id[:12],
+                     '--elf', str(stripped), '--output', str(bundle), '--repo-root', str(ROOT)]) == 0
+    metadata = json.loads((bundle / 'state/persistent_state.json').read_text())
+    source = bundle / 'reproduce_recovery.py'
+    tree = ast.parse(source.read_text())
+    resolver = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                    and node.name == '_standalone_symbol_addresses')
+    namespace = {}
+    exec(compile(ast.Module(body=[resolver], type_ignores=[]), str(source), 'exec'), namespace)
+    with pytest.raises(ValueError) as error:
+        namespace['_standalone_symbol_addresses'](None, metadata['recovery_config'], 'requested_function')
+    assert str(stripped) in str(error.value)
+    assert 'requested_function' in str(error.value)
+    assert 'no symbol table' in str(error.value)
+
+
 def test_standalone_reset_gate_and_logical_cycle_preserve_reset_context() -> None:
     source = _render_reproduce_recovery_py()
     tree = ast.parse(source)

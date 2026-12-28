@@ -77,6 +77,7 @@ _SESSION_BATCH_OVERRIDE_KEYS = frozenset((
     "STATE_PROBE_CONFIG_FILE",
     "TORN_WORD_POINT_MODES_B64",
     "TORN_WORD_POINT_MODES_FILE",
+    "ELF_SYMBOLS_FILE",
     "REQUIRE_TRACE_REPLAY",
     "TRACE_REPLAY_CROSS_CHECK_EVERY",
     "TRACE_REPLAY_CROSS_CHECK_CUTS_B64",
@@ -150,6 +151,7 @@ def _extract_var_overrides(
                 "STIMULUS_FRAMES_FILE",
                 "STATE_PROBE_CONFIG_FILE",
                 "TORN_WORD_POINT_MODES_FILE",
+                "ELF_SYMBOLS_FILE",
             ):
                 overrides[upper.lower()] = _resolve_path_str(value)
             else:
@@ -223,10 +225,14 @@ def _build_reconfigure_payload(
     env: Dict[str, str],
 ) -> Tuple[Dict[str, Any], List[str]]:
     """Build a complete ``reconfigure`` IPC request for switching profiles in-session."""
+    from elf_symbols import _variable_key
+
+    elf_keys = {'bootloaderelf': 'BOOTLOADER_ELF', 'symbolself': 'SYMBOLS_ELF',
+                'firmwareelf': 'FIRMWARE_ELF'}
     prepared_vars = attach_peripheral_compile_vars(
         list(robot_vars), profile, repo_root, work_dir, env=env
     )
-    prepared_vars = externalize_large_runtime_payloads(prepared_vars, session_dir)
+    prepared_vars = externalize_large_runtime_payloads(prepared_vars, session_dir, input_root=repo_root)
 
     upper_vars = _default_robot_and_resc_vars(robot_suite, repo_root)
     tool_root = Path(__file__).resolve().parent.parent
@@ -236,7 +242,7 @@ def _build_reconfigure_payload(
         if not isinstance(entry, str) or ":" not in entry:
             continue
         k, v = entry.split(":", 1)
-        upper_key = k.strip().upper()
+        upper_key = elf_keys.get(_variable_key(k), k.strip().upper())
         if not upper_key or upper_key in ("TEST_TIMEOUT", "HOST_LAUNCH_EPOCH_S", "AUDIT_SESSION_DIR"):
             continue
         upper_vars[upper_key] = v
@@ -307,6 +313,7 @@ def _build_reconfigure_payload(
         "STIMULUS_FRAMES_FILE",
         "STATE_PROBE_CONFIG_FILE",
         "TORN_WORD_POINT_MODES_FILE",
+        "ELF_SYMBOLS_FILE",
         "SUCCESS_CRITERIA_OVERRIDES_FILE",
         "STATE_SEARCH_CHECKPOINT",
         "STATE_SEARCH_RESUME",
@@ -318,7 +325,10 @@ def _build_reconfigure_payload(
     }
     for pk in path_keys:
         if pk in upper_vars and upper_vars[pk]:
-            upper_vars[pk] = _resolve_path_str(upper_vars[pk])
+            value = upper_vars[pk]
+            if pk in elf_keys.values() and not Path(value).is_absolute():
+                value = str(repo_root / value)
+            upper_vars[pk] = _resolve_path_str(value)
 
     raw_sources = upper_vars.get("PERIPHERAL_SOURCES", "").strip()
     peripheral_sources = [
@@ -424,7 +434,7 @@ class PersistentAuditSession:
         startup_vars = attach_peripheral_compile_vars(
             startup_vars, self.profile, self.repo_root, self.work_dir, env=env
         )
-        startup_vars = externalize_large_runtime_payloads(startup_vars, self.session_dir)
+        startup_vars = externalize_large_runtime_payloads(startup_vars, self.session_dir, input_root=self.repo_root)
 
         cmd = [
             self.renode_test,
@@ -895,7 +905,7 @@ class PersistentAuditSession:
             if fault_types is not None
             else ["w"] * len(fault_points)
         )
-        prepared_vars = externalize_large_runtime_payloads(list(robot_vars), self.session_dir)
+        prepared_vars = externalize_large_runtime_payloads(list(robot_vars), self.session_dir, input_root=self.repo_root)
         is_state_search = normalized_fault_types == ["rs"]
         explicit_point_budget = configured_renode_point_budget(self._env)
         if (
@@ -1021,7 +1031,7 @@ class PersistentAuditSession:
         worker_dir = Path(worker_dir).resolve()
         worker_dir.mkdir(parents=True, exist_ok=True)
         prepared_vars = externalize_large_runtime_payloads(
-            list(robot_vars), self.session_dir
+            list(robot_vars), self.session_dir, input_root=self.repo_root
         )
         explicit_point_budget = configured_renode_point_budget(self._env)
         if (

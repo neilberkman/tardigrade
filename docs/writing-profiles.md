@@ -171,9 +171,47 @@ symbols_elf: app.elf
 Tardigrade then uses `app.elf` for chain-key and corpus-replay naming,
 write-site naming, recovery-coverage symbols, DWARF and code bytes, failure
 explanations, flash-wear issuer attribution, and runtime symbol lookups.
-Runtime lookup checks `symbols_elf` first and then `bootloader.elf`. Recovery
-resets still reload only `bootloader.elf`, so interrupted slot contents are not
-overwritten. Omitting `symbols_elf` preserves the original behavior.
+Runtime lookup checks `symbols_elf` first and then `bootloader.elf`; a glob
+returns matches from the first ELF containing a match. Function addresses have
+the Thumb bit cleared. Data addresses retain their byte offset. Confirm-cycle
+function lookup checks `firmware_elf` first when it is declared, then uses the
+ordinary symbol sources. Recovery resets reload only `bootloader.elf`, so
+interrupted slot contents are not overwritten.
+
+Symbol features require a readable ELF with a symbol table and the host
+Python dependency `pyelftools`, installed by `requirements.txt`. The host
+supplies the symbol data to the emulator. Neither `nm` nor an Arm toolchain
+is required where Renode runs, including in the runner container. Exported
+reproducers carry their symbol data with them. Exact and glob lookups use
+these tables; additional symbols registered only with Renode are not
+searched.
+
+A declared `symbols_elf` must be readable and contain a symbol table. The
+profile is refused at load if either requirement fails, even without a
+configured symbol. A bootloader ELF without a symbol table is accepted when
+no symbol lookup is requested; diagnostic context then omits the function
+name. Loading the bootloader itself has the ordinary ELF requirements.
+
+A requested lookup against an unreadable ELF or an ELF without a symbol
+table is refused. Configured names are checked when the profile is loaded;
+names chosen by setup scripts are checked at lookup. Direct Robot launches
+check symbol sources at first use. Errors name the file and requested symbol.
+`resolve_symbol` refuses missing or ambiguous matches. `resolve_symbols`
+returns an empty list when an exact name or glob has no matches.
+
+Every `sweep_hash_bypass_symbols` name must resolve. Each name uses the first
+source with a match: `symbols_elf`, then `bootloader.elf`. Every matching
+address in that source is patched, including multiple definitions of one
+name. An absent name refuses the profile and lists the files searched. Audits,
+debugger runs and exported reproducers use this order.
+
+`--robot-var` ELF path overrides supply the symbol data for that run.
+Relative ELF overrides use the audit working directory. ELF variable names
+follow Robot rules: case, underscores and spaces are ignored.
+ELF contents and the symbol reader participate in calibration caching. Reports
+record the digest of the ELF bytes used to prepare symbol data. An audit
+prepares one table file and shares it across its launches; temporary audit
+files are removed when the audit ends. `--keep-run-artifacts` retains them.
 
 ### Precise write-trace activation
 
@@ -2933,8 +2971,8 @@ Setup scripts, boot-cycle hooks, and exported standalone reproducer bundles also
 expose two ELF symbol lookup helpers:
 
 - `resolve_symbol(name) -> int` resolves `name` using the configured ELF sources
-  (`symbols_elf`, then `bootloader.elf`, falling back to the bus symbol table)
-  and returns its single address (with the Thumb bit cleared). It raises a
+  (`symbols_elf`, then `bootloader.elf`) and returns its single address.
+  Function addresses have the Thumb bit cleared. It raises a
   `ValueError` naming `name` if no match exists, or listing every matching
   address if `name` resolves ambiguously to multiple addresses.
 - `resolve_symbols(pattern) -> list[int]` resolves an exact name or `fnmatch`

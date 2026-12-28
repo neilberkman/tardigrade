@@ -75,7 +75,9 @@ def test_parse_fault_handler_early_stop_forms_and_validation():
 
 def test_profile_loader_emits_fault_handler_early_stop_and_skip_followup_vars(tmp_path):
     (tmp_path / "app.bin").write_bytes(b"\x00" * 64)
-    (tmp_path / "boot.elf").write_bytes(b"\x7fELF")
+    from tests.test_resolve_symbol import _write_minimal_elf32
+
+    _write_minimal_elf32(tmp_path / "boot.elf", [("Error_Handler", 0x201, 0x12)])
     (tmp_path / "plat.repl").write_text("cpu: CPU.CortexM @ sysbus\n", encoding="utf-8")
     profile_path = tmp_path / "profile.yaml"
     profile_path.write_text(

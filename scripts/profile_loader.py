@@ -113,12 +113,6 @@ try:
 except ImportError:
     yaml = None  # type: ignore[assignment]
 
-try:
-    from elftools.elf.elffile import ELFFile
-except ImportError:
-    ELFFile = None  # type: ignore[assignment]
-
-
 SUPPORTED_SCHEMA_VERSIONS = {1}
 
 MAX_PROFILE_FAULT_POINTS = 1_000_000
@@ -4772,38 +4766,15 @@ def _resolve_elf_symbol_address(
     *,
     ctx: str,
 ) -> int:
-    if ELFFile is None:
-        raise ProfileError(
-            "{}: symbol resolution requires pyelftools. "
-            "Install it with: pip install -r requirements.txt".format(ctx)
-        )
+    from elf_symbols import read_elf_symbols, SymbolError
+
     try:
         with _open_symbol_elf(elf_path) as handle:
-            elf = ELFFile(handle)
-            symtab = elf.get_section_by_name(".symtab")
-            if symtab is None:
-                raise ProfileError(
-                    "{}: ELF '{}' has no .symtab".format(ctx, elf_path)
-                )
-            addresses = sorted(
-                {
-                    (
-                        int(symbol["st_value"]) & ~1
-                        if symbol["st_info"]["type"] == "STT_FUNC"
-                        else int(symbol["st_value"])
-                    )
-                    for symbol in symtab.iter_symbols()
-                    if symbol.name == symbol_name
-                    and symbol["st_shndx"] != "SHN_UNDEF"
-                    and symbol["st_info"]["type"] not in ("STT_SECTION", "STT_FILE")
-                }
-            )
-    except ProfileError:
-        raise
-    except Exception as exc:
-        raise ProfileError(
-            "{}: failed to read symbols from '{}': {}".format(ctx, elf_path, exc)
-        ) from exc
+            source = read_elf_symbols(elf_path, contents=handle.read())
+        addresses = sorted({symbol['address'] for symbol in source['symbols']
+                            if symbol['name'] == symbol_name})
+    except (OSError, SymbolError) as exc:
+        raise ProfileError('{}: symbol {!r}: {}'.format(ctx, symbol_name, exc)) from exc
 
     if not addresses:
         raise ProfileError(
@@ -9828,34 +9799,22 @@ def _resolve_boundary_symbol(
     elf_path = _resolve_existing_profile_path(
         symbol_elf, profile_path=profile_path, ctx=field
     )
-    if ELFFile is None:
-        raise ProfileError("{}: symbol resolution requires pyelftools".format(field))
+    from elf_symbols import read_elf_symbols, SymbolError
+
     name = symbol.strip()
     try:
         with _open_symbol_elf(elf_path) as handle:
-            symtab = ELFFile(handle).get_section_by_name(".symtab")
-            if symtab is None:
-                raise ProfileError("{}: ELF '{}' has no .symtab".format(field, elf_path))
-            matches = [
-                entry
-                for entry in symtab.iter_symbols()
-                if entry.name == name
-                and entry["st_shndx"] != "SHN_UNDEF"
-                and entry["st_info"]["type"] not in ("STT_SECTION", "STT_FILE")
-            ]
-    except ProfileError:
-        raise
-    except Exception as exc:
-        raise ProfileError(
-            "{}: failed to read symbols from '{}': {}".format(field, elf_path, exc)
-        ) from exc
+            source = read_elf_symbols(elf_path, contents=handle.read())
+        matches = [entry for entry in source['symbols'] if entry['name'] == name]
+    except (OSError, SymbolError) as exc:
+        raise ProfileError('{}: symbol {!r}: {}'.format(field, name, exc)) from exc
     if not matches:
         raise ProfileError("{}: symbol {!r} not found in '{}'".format(field, name, elf_path))
     if len(matches) != 1:
         raise ProfileError(
             "{}: symbol {!r} is duplicated in '{}'".format(field, name, elf_path)
         )
-    return name, int(matches[0]["st_value"]) & ~1
+    return name, int(matches[0]["address"]) & ~1
 
 
 def _parse_calibration_stop(
@@ -12239,37 +12198,16 @@ def _resolve_existing_profile_path(
 
 @lru_cache(maxsize=None)
 def _load_elf_function_symbols(elf_path: str, digest: Optional[str] = None) -> List[Tuple[str, int, Optional[int]]]:
-    if ELFFile is None:
-        raise ProfileError(
-            "instruction_skip_config symbol resolution requires pyelftools. "
-            "Install it with: pip install -r requirements.txt"
-        )
+    from elf_symbols import read_elf_symbols, SymbolError
+
     elf_file_path = Path(elf_path)
     try:
         with _open_symbol_elf(elf_file_path) as handle:
-            elf = ELFFile(handle)
-            symtab = elf.get_section_by_name(".symtab")
-            if symtab is None:
-                raise ProfileError(
-                    "bootloader ELF '{}' has no .symtab; symbol-based "
-                    "instruction_skip targets require function symbols".format(elf_file_path)
-                )
-            raw_symbols: List[Tuple[str, int, int]] = []
-            for symbol in symtab.iter_symbols():
-                if not symbol.name or symbol["st_info"]["type"] != "STT_FUNC":
-                    continue
-                if symbol["st_shndx"] == "SHN_UNDEF":
-                    continue
-                # Clear the Thumb-state bit so address ranges stay halfword-aligned.
-                start = int(symbol["st_value"]) & ~1
-                size = int(symbol["st_size"])
-                raw_symbols.append((symbol.name, start, size))
-    except ProfileError:
-        raise
-    except Exception as exc:
-        raise ProfileError(
-            "failed to read function symbols from '{}': {}".format(elf_file_path, exc)
-        ) from exc
+            source = read_elf_symbols(elf_file_path, contents=handle.read())
+        raw_symbols = [(s['name'], s['address'], s['size']) for s in source['symbols']
+                       if s['type'] == 'STT_FUNC']
+    except (OSError, SymbolError) as exc:
+        raise ProfileError("failed to read function symbols from '{}': {}".format(elf_file_path, exc)) from exc
 
     raw_symbols.sort(key=lambda item: (item[1], item[0]))
     resolved_symbols: List[Tuple[str, int, Optional[int]]] = []
@@ -12358,13 +12296,18 @@ def _resolve_instruction_skip_symbol_targets(
         raise ProfileError(
             "{}: symbol resolution requires bootloader.elf".format(ctx)
         )
-    elf_path = _resolve_existing_profile_path(
-        bootloader_elf,
-        profile_path=profile_path,
-        ctx="bootloader.elf",
-    )
-    # Include the verified digest in the symbol cache key across profile loads.
-    functions = _load_elf_function_symbols(str(elf_path), _check_load_input(elf_path))
+    try:
+        elf_path = _resolve_existing_profile_path(
+            bootloader_elf,
+            profile_path=profile_path,
+            ctx="bootloader.elf",
+        )
+        # Include the verified digest in the symbol cache key across profile loads.
+        functions = _load_elf_function_symbols(str(elf_path), _check_load_input(elf_path))
+    except InputDigestError:
+        raise
+    except ProfileError as exc:
+        raise ProfileError('{}: symbol {!r}: {}'.format(ctx, symbol_query, exc)) from exc
     available_symbols = sorted({name for name, _, _ in functions})
     query_matches = [
         (name, start, end)
@@ -20057,12 +20000,77 @@ def _load_profile_after_header(
             "success_criteria.bootloader_integrity requires bootloader_region"
         )
 
+    _validate_runtime_symbol_sources(profile, effective_load_root)
+
     profile.dropped_fault_types = dropped_fault_types
     profile.unknown_profile_keys = list(unknown_profile_keys)
     if validate_runtime:
         validate_profile_runtime_inputs(profile, effective_load_root)
 
     return profile
+
+
+def _validate_runtime_symbol_sources(profile, repo_root):
+    from elf_symbols import read_elf_symbols, symbol_addresses, SymbolError
+
+    fs = profile.fault_sweep
+    queries = list(fs.sweep_hash_bypass_symbols or [])
+    queries.extend(value for value in (fs.firmware_reset_symbol,
+                   fs.stimulus_tick_counter_symbol, fs.stimulus_scheduler_state_symbol) if value)
+    queries.extend(probe.symbol for probe in fs.verification_probes + fs.function_return_probes)
+    if 'rc_injection' in fs.fault_types:
+        queries.extend(fs.rc_injection_config.symbols)
+    for terminal in profile.terminal_error_paths:
+        queries.extend(terminal.handler_symbols + terminal.containing_symbols + terminal.forbidden_sink_symbols)
+
+    for frame in profile.stimulus_frames:
+        queries.extend(frame[key] for key in ('idle_symbol', 'operation_symbol') if frame.get(key))
+    early_stop = fs.fault_handler_early_stop
+    if early_stop.get('mode', 'off') != 'off':
+        queries.extend(early_stop.get('symbols', []))
+    search = fs.phase2_fault.state_search
+    if search.snapshot_start_enabled and isinstance(search.snapshot_start_address, str):
+        try:
+            int(search.snapshot_start_address, 0)
+        except ValueError:
+            queries.append(search.snapshot_start_address)
+
+    sources = {}
+
+    def lookup(value, query):
+        try:
+            path = Path(profile.resolve_path(repo_root, value))
+            if path not in sources:
+                with _open_symbol_elf(path) as stream:
+                    sources[path] = read_elf_symbols(path, contents=stream.read())
+            return symbol_addresses(sources[path], query)
+        except (OSError, SymbolError, ProfileError) as exc:
+            raise ProfileError('symbol {!r}: {}'.format(query, exc)) from exc
+
+    if profile.symbols_elf:
+        lookup(profile.symbols_elf, queries[0] if queries else 'symbols_elf')
+    for query in fs.sweep_hash_bypass_symbols or []:
+        searched = []
+        for value in (profile.symbols_elf, profile.bootloader_elf):
+            if value:
+                searched.append(str(profile.resolve_path(repo_root, value)))
+                if lookup(value, query):
+                    break
+        else:
+            raise ProfileError("symbol {!r} was not found in ELF sources: {}".format(
+                query, ', '.join(searched)))
+
+    confirm = fs.confirm_cycle.confirm_function if fs.confirm_cycle.enabled else None
+    if confirm:
+        try:
+            int(confirm, 0)
+        except ValueError:
+            if not profile.firmware_elf or not lookup(profile.firmware_elf, confirm):
+                queries.append(confirm)
+    for query in queries:
+        for value in (profile.symbols_elf, profile.bootloader_elf):
+            if value and lookup(value, query):
+                break
 
 
 def expand_initial_states(profile: ProfileConfig) -> List[ProfileConfig]:

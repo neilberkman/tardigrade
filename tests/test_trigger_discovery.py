@@ -1302,13 +1302,12 @@ class TriggerDiscoveryTests(unittest.TestCase):
         self.assertEqual(detected["status"], "detected")
         self.assertEqual(detected["algorithm"], "move")
 
-    def test_read_elf_symbol_names_nm_fallback(self) -> None:
-        """nm fallback produces symbol names from real ELF."""
+    def test_read_elf_symbol_names_without_nm(self) -> None:
+        """Read symbol names without an external tool."""
         elf_path = str(ROOT / "results" / "oss_validation" / "assets" / "oss_mcuboot_head_move_nrf52.elf")
         if not Path(elf_path).exists():
             self.skipTest("test ELF not available")
-        # Force the nm fallback by disabling pyelftools
-        with mock.patch("trigger_discovery.ELFFile", None):
+        with mock.patch.dict("os.environ", {"PATH": ""}):
             symbols, error = _read_elf_symbol_names(elf_path)
         self.assertIsNotNone(symbols)
         self.assertIn("main", symbols)
@@ -1318,14 +1317,13 @@ class TriggerDiscoveryTests(unittest.TestCase):
             "Expected CONFIG_BOOT_SWAP_USING_MOVE in symbols",
         )
 
-    def test_resolve_flash_map_from_real_elf(self) -> None:
-        """Flash map extraction works on real MCUboot ELF without pyelftools."""
+    def test_resolve_flash_map_without_nm(self) -> None:
+        """Read a compiled flash map without an external tool."""
         from trigger_discovery import _resolve_mcuboot_flash_map
         elf_path = str(ROOT / "results" / "oss_validation" / "assets" / "oss_mcuboot_head_move_nrf52.elf")
         if not Path(elf_path).exists():
             self.skipTest("test ELF not available")
-        # Force the toolchain fallback by disabling pyelftools
-        with mock.patch("trigger_discovery.ELFFile", None):
+        with mock.patch.dict("os.environ", {"PATH": ""}):
             entries, error = _resolve_mcuboot_flash_map(elf_path)
         self.assertIsNotNone(entries, "flash map extraction failed: {}".format(error))
         self.assertEqual(len(entries), 4)

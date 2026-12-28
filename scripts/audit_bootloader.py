@@ -341,49 +341,6 @@ def _resolved_runtime_profile(profile: Any) -> Optional[Dict[str, Any]]:
     }
 
 
-def _resolve_hash_bypass_addresses(
-    elf_path: str,
-    symbols: List[str],
-) -> Dict[str, List[int]]:
-    """Resolve hash bypass symbol names to addresses on the HOST side via nm.
-
-    Returns {symbol_name: [addr, ...]} for each symbol found.
-    IronPython's subprocess support inside Renode is unreliable for nm,
-    so we resolve here and pass addresses directly.
-    """
-    import shutil
-    nm_bin = shutil.which("arm-none-eabi-nm") or shutil.which("nm")
-    if not nm_bin or not elf_path or not symbols:
-        return {}
-    try:
-        result = subprocess.run(
-            [nm_bin, str(elf_path)],
-            capture_output=True, text=True, timeout=30,
-        )
-        if result.returncode != 0:
-            return {}
-    except Exception:
-        return {}
-
-    # Build lookup from nm output
-    nm_entries: Dict[str, List[int]] = {}
-    for line in result.stdout.splitlines():
-        parts = line.split()
-        if len(parts) >= 3:
-            try:
-                addr = int(parts[0], 16) & ~1  # clear Thumb bit
-            except ValueError:
-                continue
-            name = parts[2]
-            nm_entries.setdefault(name, []).append(addr)
-
-    resolved: Dict[str, List[int]] = {}
-    for sym in symbols:
-        if sym in nm_entries:
-            resolved[sym] = sorted(nm_entries[sym])
-    return resolved
-
-
 def _calibrated_program_operation_count(
     *,
     calibration: Optional[CalibrationResult],
@@ -1186,7 +1143,6 @@ def _without_hash_bypass(robot_vars: List[str]) -> List[str]:
         value
         for value in robot_vars
         if not value.startswith("HASH_BYPASS_SYMBOLS:")
-        and not value.startswith("HASH_BYPASS_ADDRS:")
     ]
 
 
@@ -2694,7 +2650,6 @@ _FAULT_PHASE_ONLY_CALIBRATION_ROBOT_VARS = frozenset((
     "FAULT_HANDLER_EARLY_STOP_B64",
     "FAULT_TYPES",
     "FUNCTION_RETURN_PROBES",
-    "HASH_BYPASS_ADDRS",
     "HASH_BYPASS_SYMBOLS",
     "HEURISTIC_TRACE_REQUIRED",
     "I2C_FAULT_AT_TRANSACTION",
@@ -3078,6 +3033,7 @@ def _compute_calibration_cache_key(
     scripts_dir = runtime_root / "scripts"
     if not (scripts_dir / "run_runtime_fault_sweep.py").is_file():
         scripts_dir = REPO_ROOT / "scripts"
+    platform_files['elf_symbol_reader'] = str(Path(__file__).with_name('elf_symbols.py'))
     platform_files["runtime_fault_sweep"] = str(scripts_dir / "run_runtime_fault_sweep.py")
     platform_files.update(_calibration_runtime_helper_files(scripts_dir))
     for path in (
@@ -3404,6 +3360,7 @@ def _cache_robot_var_material(
         "PRE_BOOT_STATE_BIN",
         "UPDATE_SEQUENCE_FILE",
         "SUCCESS_CRITERIA_OVERRIDES_FILE",
+        "ELF_SYMBOLS_FILE",
     }
     material: List[Dict[str, str]] = []
     for raw in robot_vars:
@@ -3429,6 +3386,8 @@ def _cache_robot_var_material(
             continue
         try:
             candidate = Path(value)
+            if checkout_root is not None and not candidate.is_absolute():
+                candidate = checkout_root / candidate
             if value and candidate.is_file():
                 entry["file_sha256"] = _sha256_path(candidate.resolve())
                 # Generated temp names vary on every invocation; their bytes
@@ -3443,6 +3402,10 @@ def _cache_robot_var_material(
             entry["value"] = _checkout_relative_value(entry["value"], checkout_root)
             if key == "EXTRA_PERIPHERALS":
                 entry["value"] = json_digest(_cache_manifest_material(value.split(","), checkout_root))
+            if key == "ELF_SYMBOLS_FILE" and "file_sha256" in entry:
+                envelope = json.loads(candidate.read_bytes())
+                sources = json.loads(base64.b64decode(envelope['payload_b64']))
+                entry['file_sha256'] = json_digest(_cache_manifest_material(sources, checkout_root))
             if key == "UPDATE_SEQUENCE_FILE" and "file_sha256" in entry:
                 # Keep the manifest and its file references stable across checkouts.
                 manifest = json.loads(candidate.read_bytes())
@@ -5713,6 +5676,12 @@ def _main_single(
         robot_vars = attach_peripheral_compile_vars(
             robot_vars, profile, repo_root, work_dir
         )
+        from renode_runner import prepare_elf_symbol_table
+        symbol_input_dir = work_dir / 'symbol_inputs'
+        if shared_session_holder is not None and shared_session_holder.get('work_dir'):
+            symbol_input_dir = (Path(shared_session_holder['work_dir']) / 'symbol_inputs'
+                                / hashlib.sha256(str(work_dir).encode('utf-8')).hexdigest())
+        robot_vars = prepare_elf_symbol_table(robot_vars, symbol_input_dir, input_root=repo_root)
 
         timing_budget = None
         discovery: Optional[TriggerDiscoveryResult] = None
@@ -5878,18 +5847,6 @@ def _main_single(
                 robot_vars.append(
                     "HASH_BYPASS_SYMBOLS:{}".format(",".join(bypass_syms))
                 )
-                # Pre-resolve symbol addresses on the host side so the
-                # Renode-embedded IronPython doesn't need to call nm.
-                elf_path = profile.resolve_path(repo_root, profile.bootloader_elf)
-                pre_resolved = _resolve_hash_bypass_addresses(elf_path, bypass_syms)
-                if pre_resolved:
-                    addr_parts = []
-                    for sym, addrs in pre_resolved.items():
-                        for addr in addrs:
-                            addr_parts.append("{}=0x{:08X}".format(sym, addr))
-                    robot_vars.append(
-                        "HASH_BYPASS_ADDRS:{}".format(",".join(addr_parts))
-                    )
 
         _session_workers = _resolve_effective_workers(args, profile)
         _use_persistent_session = _should_reuse_single_worker_audit_session(

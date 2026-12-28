@@ -689,11 +689,7 @@ def test_build_debug_robot_vars_and_docker_port_forwarding(tmp_path):
     )
     try:
         pr3011_map = dict(item.split(":", 1) for item in pr3011_vars if ":" in item)
-        if "HASH_BYPASS_ADDRS" in pr3011_map and pr3011_map["HASH_BYPASS_ADDRS"]:
-            for entry in pr3011_map["HASH_BYPASS_ADDRS"].split(","):
-                sym_name, addr_str = entry.split("=", 1)
-                assert sym_name == "bootutil_img_validate"
-                assert int(addr_str, 0) > 0
+        assert pr3011_map['HASH_BYPASS_SYMBOLS'] == 'bootutil_img_validate'
     finally:
         debug_point._cleanup_generated_robot_vars(pr3011_base)
 

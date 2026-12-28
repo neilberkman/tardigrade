@@ -54,6 +54,58 @@ def test_large_payload_is_externalized_without_changing_bytes(
     assert max(map(len, output)) < LARGE_RUNTIME_PAYLOAD_THRESHOLD
 
 
+def test_symbol_table_is_written_from_effective_elf_inputs(tmp_path):
+    from elf_symbols import read_elf_symbols
+    from tests.test_resolve_symbol import _write_minimal_elf32
+
+    elf = _write_minimal_elf32(tmp_path / 'symbols.elf', [('hook', 0x10000101, 0x12)])
+    output = externalize_large_runtime_payloads(['BOOTLOADER_ELF:' + str(elf)], tmp_path / 'run')
+    variables = dict(entry.split(':', 1) for entry in output)
+    assert 'ELF_SYMBOLS_B64' not in variables
+    namespace = _runtime_payload_loader()
+    namespace['get_optional_var'] = lambda key, default='': variables.get(key.upper(), default)
+    assert namespace['_load_runtime_json_payload'](
+        'elf_symbols_b64', 'elf_symbols_file', 'ELF symbols') == {'bootloader': read_elf_symbols(elf)}
+
+
+@pytest.mark.parametrize('overrides', ['case', 'spaces', 'last'])
+def test_symbol_table_uses_robot_variable_precedence(tmp_path, overrides):
+    from elf_symbols import read_elf_symbols, runtime_symbol_sources
+    from tests.test_resolve_symbol import _write_minimal_elf32
+
+    original = _write_minimal_elf32(tmp_path / 'original.elf', [('hook', 0x10000101, 0x12)])
+    selected = _write_minimal_elf32(tmp_path / 'selected.elf', [('hook', 0x10000201, 0x12)])
+    variables = ['BOOTLOADER_ELF:' + str(original)]
+    if overrides == 'case':
+        variables.append('Bootloader_Elf:' + str(selected))
+    elif overrides == 'spaces':
+        variables.append('Boot_loader Elf:' + str(selected))
+    else:
+        variables.extend(['bootloader_elf:' + str(original), 'Bootloader_Elf:' + str(selected)])
+    expected = {'bootloader': read_elf_symbols(selected)}
+    assert runtime_symbol_sources(dict(entry.split(':', 1) for entry in variables)) == expected
+    output = dict(entry.split(':', 1) for entry in externalize_large_runtime_payloads(variables, tmp_path / 'run'))
+    namespace = _runtime_payload_loader()
+    namespace['get_optional_var'] = lambda key, default='': output.get(key.upper(), default)
+    assert namespace['_load_runtime_json_payload'](
+        'elf_symbols_b64', 'elf_symbols_file', 'ELF symbols') == expected
+
+
+def test_audit_launches_reuse_one_prepared_symbol_file(tmp_path):
+    from tests.test_resolve_symbol import _write_minimal_elf32
+
+    elf = _write_minimal_elf32(tmp_path / 'boot.elf', [('hook', 0x10000101, 0x12)])
+    prepared = externalize_large_runtime_payloads(['BOOTLOADER_ELF:' + str(elf)], tmp_path / 'inputs')
+    expected = dict(raw.split(':', 1) for raw in prepared)['ELF_SYMBOLS_FILE']
+    original_bytes = Path(expected).read_bytes()
+    elf.write_bytes(b'not the prepared input')
+    for launch in range(10):
+        actual = externalize_large_runtime_payloads(prepared, tmp_path / 'launches' / str(launch))
+        assert dict(raw.split(':', 1) for raw in actual)['ELF_SYMBOLS_FILE'] == expected
+    assert list(tmp_path.rglob('elf_symbols_b64.json')) == [Path(expected)]
+    assert Path(expected).read_bytes() == original_bytes
+
+
 def test_small_payload_preserves_legacy_inline_variable(tmp_path: Path) -> None:
     original = "RECOVERY_COVERAGE_B64:{}".format(_encoded_payload(128))
     assert externalize_large_runtime_payloads([original], tmp_path) == [original]
