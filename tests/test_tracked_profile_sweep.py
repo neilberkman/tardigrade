@@ -945,6 +945,18 @@ def test_defect_guard_manifest_records_firmware_findings(profile) -> None:
     assert expected.outcomes == (tracked.Outcome(1, "fail", ("control_checks",)),)
 
 
+@pytest.mark.parametrize("profile", [
+    "security_toctou_no_protection",
+    "security_toctou_with_protection",
+])
+def test_toctou_manifest_expects_a_completed_passing_campaign(profile) -> None:
+    manifest = tracked.load_manifest(MANIFEST_PATH)
+    expected = tracked.expectation_for(manifest, "profiles/" + profile + ".yaml")
+    assert expected.mode == "quick"
+    assert not expected.listed
+    assert expected.outcomes == (tracked.PASS_OUTCOME,)
+
+
 def test_repository_manifest_is_valid_and_names_only_profiles_the_sweep_runs() -> None:
     raw = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     manifest = tracked.load_manifest(MANIFEST_PATH)

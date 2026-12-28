@@ -297,6 +297,7 @@ Common platform `.repl` files (see [Writing Profiles](writing-profiles.md#choosi
 | `platforms/stm32f4.repl`              | Yes             | `faultFlash`    | STM32F4 NOR flash     | STM32F4xx parts                 |
 | `platforms/stm32h743_tardigrade.repl` | Yes             | `faultFlash`    | STM32H7 dual-bank     | STM32H7xx parts                 |
 | `platforms/cortex_m0_mram_tracked.repl` | Yes           | `mramTracker`   | Tracked MRAM          | Direct-write Cortex-M0+ MRAM    |
+| `platforms/cortex_m0_copy_tracked.repl` | Yes           | `mramTracker`   | Tracked MRAM          | CRC copy-bootloader fixtures    |
 | `platforms/cortex_m0_nvm.repl`        | No (state only) | `nvm_ctrl`      | Generic NVMemory      | State-mode direct-copy modeling |
 
 See [Writing Profiles -- Choosing a platform](writing-profiles.md#choosing-a-platform) for the full table.

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -419,6 +420,36 @@ class SecurityProfileLoadTests(unittest.TestCase):
         self.assertEqual(profile.name, "security_toctou_with_protection")
         self.assertTrue(profile.security_policy.toctou_protection)
         self.assertIn("bit_corruption", profile.fault_sweep.fault_types)
+
+    def _check_copy_target(self, protection, validation, findings):
+        profile = load_profile(
+            ROOT / "profiles" / f"security_toctou_{protection}_protection.yaml",
+            repo_root=ROOT, validate_runtime=True,
+        )
+        self.assertEqual(
+            profile.bootloader_elf, f"examples/naive_copy/bootloader_crc_{validation}_copy.elf",
+        )
+        self.assertEqual(profile.flash_backend, "mramTracker")
+        self.assertEqual(profile.memory.write_granularity, 4)
+        self.assertEqual(profile.memory.slots["exec"].base, 0x10002000)
+        self.assertEqual(profile.memory.slots["staging"].base, 0x10039000)
+        self.assertTrue(profile.success_criteria.image_hash)
+        self.assertEqual(profile.success_criteria.image_hash_slot, "exec")
+        self.assertEqual(profile.success_criteria.expected_image, "staging")
+        self.assertEqual(profile.expect.should_find_issues, findings)
+        self.assertEqual(profile.fault_sweep.max_writes, "auto")
+        self.assertEqual(profile.fault_sweep.fault_types, ["bit_corruption"])
+        staging = Path(profile.resolve_path(ROOT, profile.images["staging"])).read_bytes()
+        staging = staging.ljust(profile.memory.slots["staging"].size, b"\xff")
+        writes = {write.address: write.u32 for write in profile.pre_boot_state}
+        self.assertEqual(writes[0x10070000], 1)
+        self.assertEqual(writes[0x10070004], zlib.crc32(staging))
+
+    def test_unprotected_toctou_checks_corruption_of_the_validated_copy(self):
+        self._check_copy_target("no", "pre", True)
+
+    def test_protected_toctou_checks_the_repaired_copy(self):
+        self._check_copy_target("with", "post", False)
 
     def test_toctou_profiles_validate_in_execute_mode_and_pure_nvm_state_still_refuses_bit_corruption(self):
         for name in (

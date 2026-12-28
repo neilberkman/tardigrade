@@ -1,0 +1,25 @@
+// Cortex-M0+ copy bootloader with directly tracked persistent slot writes.
+// Boot code, both slots and their pending/CRC words share one persistent window.
+
+cpu: CPU.CortexM @ sysbus
+    cpuType: "cortex-m0+"
+    nvic: nvic
+
+nvic: IRQControllers.NVIC @ sysbus 0xE000E000
+    -> cpu@0
+
+flash_boot_alias: Memory.MappedMemory @ sysbus 0x00000000
+    size: 0x80000
+
+flashStorage: Memory.MappedMemory @ sysbus 0x10000000
+    size: 0x80000
+
+mramTracker: Miscellaneous.MappedMRAMTracker @ sysbus 0x40000000
+    BackingMemory: flashStorage
+    FlashBaseAddress: 0x10000000
+    FlashSize: 0x80000
+    ProgramUnitSize: 4
+    EraseFill: 0xFF
+
+sram: Memory.MappedMemory @ sysbus 0x20000000
+    size: 0x20000
