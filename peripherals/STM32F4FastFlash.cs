@@ -121,7 +121,15 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         // --- Write tracking ---
 
         public ulong TotalWordWrites { get => tracker.TotalWordWrites; set => tracker.TotalWordWrites = value; }
-        public ulong FaultAtWordWrite { get => tracker.FaultAtWordWrite; set => tracker.FaultAtWordWrite = value; }
+        public ulong FaultAtWordWrite
+        {
+            get => tracker.FaultAtWordWrite;
+            set
+            {
+                tracker.FaultAtWordWrite = value;
+                UpdateTimedHook();
+            }
+        }
         public bool FaultFired { get => tracker.FaultFired; set => tracker.FaultFired = value; }
         public uint LastFaultAddress { get => tracker.LastFaultAddress; set => tracker.LastFaultAddress = value; }
         public ulong LastFaultPC { get => tracker.LastFaultPC; set => tracker.LastFaultPC = value; }
@@ -412,6 +420,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             if(wasPgActive && !pgActive)
             {
                 HandlePgDeactivation();
+                UpdateTimedHook();
             }
 
             // SER + STRT: sector erase.
@@ -549,6 +558,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         {
             bool enabled = (timing != FlashTiming.Off || Wear.FailureEnabled
                 || WriteTraceEnabled
+                || (!AnyFaultFired && FaultAtWordWrite != ulong.MaxValue
+                    && TotalWordWrites < FaultAtWordWrite)
                 || (readObserver.Enabled && !readObserver.Observed)) && machine.IsRegistered(this);
             if(enabled == timedHookInstalled) return;
             FlashDurations.SetCpuWriteHook(machine, this, enabled ? (Antmicro.Renode.Peripherals.CPU.MemoryAccessHook)OnCpuStore : null);

@@ -32,6 +32,62 @@ Run Repeated F4 Fast Programs
     Execute Command    sysbus WriteDoubleWord 0x40023C04 0xCDEF89AB
     Program F4 Fast Word With CPU    0x08000000    0x44332211    3
 
+Prepare F4 Program Fault
+    [Arguments]    ${controller}    ${trace}    ${fault_at}    ${mode}
+    Run Keyword    Create STM32F4 ${controller} Machine
+    Execute Command    python "import System; f=monitor.Machine['sysbus.flash']; b=System.Array[System.Byte]([255]*65536); f.WriteBytes(0,b,0,len(b))"
+    Execute Command    faultFlash SkipShadowScan true
+    Execute Command    faultFlash WriteTraceEnabled ${trace}
+    Execute Command    faultFlash FaultAtWordWrite ${fault_at}
+    Execute Command    faultFlash WriteFaultMode ${mode}
+    Execute Command    sysbus WriteDoubleWord 0x40023C04 0x45670123
+    Execute Command    sysbus WriteDoubleWord 0x40023C04 0xCDEF89AB
+
+Read F4 Program Fault State
+    [Arguments]    ${label}
+    ${state}=    Execute Command    python "import hashlib; c=monitor.Machine['sysbus.faultFlash']; s=c.FaultFlashSnapshot; s=None if s is None else bytearray(s); f=monitor.Machine['sysbus.flash']; m=bytearray(f.ReadBytes(0,int(c.FlashSize))); assert s is None or s==m; word=lambda b: 'none' if b is None else '%08X' % sum(int(b[16+i]) << (8*i) for i in range(4)); digest='-' if s is None else hashlib.sha256(s).hexdigest(); print('%08X %s %s %s %s %s %s' % (int(c.LastFaultAddress),c.FaultFired,word(s),word(m),c.TotalWordWrites,c.DriverErrorFired,digest))"
+    Log To Console    ${label}: ${state.strip()}
+    RETURN    ${state.strip()}
+
+Check F4 Fast Unchanged Program Fault
+    [Arguments]    ${mode}    ${word}    ${driver}=False
+    Prepare F4 Program Fault    Fast    true    2    ${mode}
+    Program F4 Fast Word With CPU    0x08000010    0x44332211    2
+    ${traced}=    Read F4 Program Fault State    fast trace=true mode=${mode}
+    Execute Command    mach clear
+    Prepare F4 Program Fault    Fast    false    2    ${mode}
+    Program F4 Fast Word With CPU    0x08000010    0x44332211    2
+    ${untraced}=    Read F4 Program Fault State    fast trace=false mode=${mode}
+    Should Be Equal    ${untraced}    ${traced}
+    Should Start With    ${traced}    08000010 True ${word} ${word} 2 ${driver}
+    Execute Command    mach clear
+    Check F4 Fast Unchanged Monitor Fault    ${mode}
+
+Check F4 Fast Program Indexes
+    FOR    ${trace}    ${fault_at}    IN    false    0    true    0    false    3
+        Execute Command    mach clear
+        Prepare F4 Program Fault    Fast    ${trace}    ${fault_at}    0
+        Program F4 Fast Word With CPU    0x08000010    0x44332211    3
+        ${total}=    Execute Command    faultFlash TotalWordWrites
+        Should Be Equal As Integers    ${total}    3
+    END
+    ${address}=    Execute Command    faultFlash LastFaultAddress
+    Should Be Equal As Numbers    ${address}    0x08000010
+
+Check F4 Fast Unchanged Monitor Fault
+    [Arguments]    ${mode}
+    FOR    ${trace}    IN    true    false
+        Execute Command    mach clear
+        Prepare F4 Program Fault    Fast    ${trace}    2    ${mode}
+        FOR    ${index}    IN RANGE    2
+            Execute Command    sysbus WriteDoubleWord 0x40023C10 1
+            Execute Command    sysbus WriteDoubleWord 0x08000010 0xFFFFFFFF
+            Execute Command    sysbus WriteDoubleWord 0x40023C10 0
+        END
+        ${state}=    Read F4 Program Fault State    fast monitor trace=${trace} mode=${mode}
+        Should Start With    ${state}    00000000 True FFFFFFFF FFFFFFFF 2
+    END
+
 Program F4 Fast Word With CPU
     [Arguments]    ${address}    ${value}    ${count}=1
     # Firmware toggles PG around each store.
@@ -195,6 +251,30 @@ STM32F4 Fast Unchanged CPU Program Retains Its Fault Address
     Should Be Equal    ${fired.strip()}    True
     Should Be Equal As Numbers    ${address}    0x08000000
     Should Be Equal As Integers    ${count}    2
+
+STM32F4 Fast Unchanged Program Power Cut Agrees Across Trace Modes
+    Check F4 Fast Unchanged Program Fault    0    44332211    False
+
+STM32F4 Fast Unchanged Program Bit Corruption Agrees Across Trace Modes
+    Check F4 Fast Unchanged Program Fault    1    44332211    False
+
+STM32F4 Fast Unchanged Program Silent Failure Agrees Across Trace Modes
+    Check F4 Fast Unchanged Program Fault    2    FFFFFFFF    False
+
+STM32F4 Fast Unchanged Program Write Rejection Agrees Across Trace Modes
+    Check F4 Fast Unchanged Program Fault    3    44332211    False
+
+STM32F4 Fast Unchanged Program Write Disturb Agrees Across Trace Modes
+    Check F4 Fast Unchanged Program Fault    4    44332211    False
+
+STM32F4 Fast Unchanged Program Wear Corruption Agrees Across Trace Modes
+    Check F4 Fast Unchanged Program Fault    5    44332211    False
+
+STM32F4 Fast Unchanged Program Driver Error Agrees Across Trace Modes
+    Check F4 Fast Unchanged Program Fault    6    44332211    True
+
+STM32F4 Fast Program Indexes Agree Across Run Kinds
+    Check F4 Fast Program Indexes
 
 STM32F4 Fast Trace Clear Captures A Fresh Monitor Baseline
     Run Repeated F4 Fast Programs
