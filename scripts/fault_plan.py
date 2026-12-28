@@ -2457,6 +2457,7 @@ def build_fault_plan(
                 if hf_config.max_points > 0
                 else min(50, max(max_writes, 1))
             )
+            hook_max = stage_limit("h", "w", hook_max)
             hf_types = [FAULT_TYPE_NAME_TO_CODE[ft] for ft in hf_config.fault_types]
             hook_fps = list(range(0, hook_max))
             hook_fps = _slice_explicit_points(

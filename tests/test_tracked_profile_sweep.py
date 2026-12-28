@@ -1047,6 +1047,17 @@ def test_phase2_manifest_expects_a_complete_quick_campaign(profile):
     assert expectation.outcomes == (tracked.PASS_OUTCOME,)
 
 
+@pytest.mark.parametrize("profile", ['esp_idf_ota_upgrade_hook_fault'])
+def test_hook_manifest_expects_a_complete_quick_campaign(profile):
+    manifest = tracked.load_manifest(MANIFEST_PATH)
+    expectation = tracked.expectation_for(manifest, "profiles/" + profile + ".yaml")
+    assert expectation.mode == "quick"
+    assert not expectation.listed
+    assert expectation.outcomes == (tracked.PASS_OUTCOME,)
+
+
+
+
 def test_repository_manifest_is_valid_and_names_only_profiles_the_sweep_runs() -> None:
     raw = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     manifest = tracked.load_manifest(MANIFEST_PATH)

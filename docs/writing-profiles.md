@@ -3841,6 +3841,13 @@ and `first_fault_types` is omitted, the loader derives it from
 erases as first cuts. This keeps the execute-mode search bounded while still
 exercising the second-stage recovery machinery.
 
+Hook faults measure the writes made through the hook's bus during a clean
+boot and the between-boot hook. This costs one clean boot and one complete
+hook invocation before planning. The `max_points` value caps the measured
+write range before `--quick` sampling. The report records the count and cap
+in `summary.secondary_stage_bounds` with `stage: h`. A later run that misses
+a planned operation remains incomplete with its existing skip reason.
+
 For a calibrated boundary that needs exact phase-1 and recovery operation
 indices, provide `pairs`. Each entry is `[first_operation_index,
 recovery_operation_index]`. The first index counts writes for the default
@@ -8300,7 +8307,7 @@ Renode emulation clock settings.
 | --- | --- | --- | --- | --- |
 | `enabled` | bool | `false` | `boot_cycles >= 2` + `boot_cycle_hook` | Enable fault injection during boot-cycle hooks. |
 | `fault_types` | list<string> | `[power_loss]` | always | Fault types injected during hook execution. |
-| `max_points` | int (>= 0) | `0` (unlimited) | always | Cap on hook fault points. |
+| `max_points` | int (>= 0) | `0` (default cap) | always | Cap the measured hook write range before sampling; zero uses the smaller of 50 and the first-stage write bound (at least one). |
 
 ### `fault_sweep.confirm_cycle`
 

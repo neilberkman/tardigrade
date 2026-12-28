@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import sys
 import unittest
+import time
+from types import SimpleNamespace
 from pathlib import Path
 from unittest import mock
 
@@ -212,6 +214,59 @@ class HookFaultPlanGenerationTest(unittest.TestCase):
         # max_points=15, 3 fault types => up to 15*3=45 hook points
         # Each fault index 0..14 gets 3 type variants
         self.assertEqual(len(hook_points), 15 * 3)
+
+    def test_hook_plan_samples_within_measured_writes(self):
+        import tempfile
+        for measured in (0, 2, 9):
+            for quick in (False, True):
+                with self.subTest(measured=measured, quick=quick), tempfile.TemporaryDirectory() as directory:
+                    profile = load_profile(HOOK_FAULT_PROFILE)
+                    profile.fault_sweep.hook_fault.max_points = 5
+                    counts = measure_hook_stage(Path(directory), measured, "h")
+                    plan = build_fault_plan(
+                        profile, CalibrationInputs(max_writes=10), quick=quick,
+                        measure_stage=lambda request: counts,
+                    )
+                    points = [fp for fp, wire in self._hook_entries(plan)]
+                    self.assertTrue(all(0 <= fp < min(measured, 5) for fp in points))
+                    self.assertEqual(max(points, default=-1), min(measured, 5) - 1)
+                    self.assertEqual(plan.secondary_stage_bounds[0]["measured"], measured)
+                    self.assertEqual(plan.secondary_stage_bounds[0]["cap"], 5)
+
+
+def measure_hook_stage(directory, writes, family):
+    hook = directory / "confirm.py"
+    hook.write_text("for index in range({}):\n    bus.WriteDoubleWord(0x1000 + 4 * index, index)\n".format(writes))
+    cpu = SimpleNamespace(IsHalted=False, GetRegisterUnsafe=lambda reg: 0)
+    names = {
+        "_HookFaultStop", "_FaultInjectingHookBus", "run_boot_cycle_hook_fault",
+        "run_hook_fault", "run_confirm_cycle_fault", "build_cycle_record",
+        "_resolve_confirm_function_address",
+    }
+    runtime = load_runtime_symbols(names, {
+        "_time": time, "boot_cycles": 3, "boot_cycle_hook": str(hook),
+        "backend": {"kind": "fast"}, "as_int": int,
+        "monitor": SimpleNamespace(Machine={"sysbus.cpu": cpu}),
+        "bus": mock.Mock(ReadDoubleWord=lambda address: 0),
+        "get_effective_criteria": lambda code: {}, "log": lambda message: None,
+        "restore_phase1_baseline": lambda: None, "reset_nvmc_for_recovery": lambda: None,
+        "disarm_fault": lambda: None, "arm_vtor_watchpoint": lambda: None,
+        "disarm_vtor_watchpoint": lambda: None,
+        "run_until_done": lambda *args, **kwargs: {"reason": "vtor_captured"},
+        "phase1_max_iters": lambda default_s: 100,
+        "phase1_wall_timeout": lambda default_s: default_s,
+        "get_total_writes": lambda: 0,
+        "evaluate_boot_outcome": lambda *args, **kwargs: ("success", "exec", {}),
+        "merge_stop_status_signals": lambda *args: None,
+        "collect_semantic_state": lambda context: None,
+        "_set_monitor_hook_var": lambda *args: None,
+        "_probe_memory_context": lambda: {}, "success_vtor_slot": "exec",
+        "resolve_symbol": lambda symbol: None, "resolve_symbols": lambda symbol: [],
+        "_confirm_cycle_enabled": True, "_confirm_cycle_function": "0x0",
+        "fmt_u32": lambda value: "0x{:08X}".format(value),
+    })
+    function = "run_hook_fault" if family == "h" else "run_confirm_cycle_fault"
+    return runtime[function](0, measure_only=True)["stage_measurement"]
 
 
 if __name__ == "__main__":
