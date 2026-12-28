@@ -11,6 +11,7 @@ import json
 import math
 import os
 import signal
+import sys
 import threading
 from fractions import Fraction
 from pathlib import Path
@@ -20,6 +21,17 @@ try:
     import psutil  # type: ignore
 except ImportError:  # pragma: no cover
     psutil = None  # type: ignore[assignment]
+
+_proc_listchildpids = None
+if sys.platform == "darwin":
+    try:
+        import ctypes
+
+        _proc_listchildpids = ctypes.CDLL(None).proc_listchildpids
+        _proc_listchildpids.argtypes = (ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int)
+        _proc_listchildpids.restype = ctypes.c_int
+    except (ImportError, AttributeError, OSError):
+        _proc_listchildpids = None
 
 
 CGROUP_DIR_ENV = "TARDIGRADE_CGROUP_DIR"
@@ -143,6 +155,44 @@ def _proc_tree_rss_bytes(root_pid: int) -> int:
     return total
 
 
+def _descendants(process: Any) -> Iterator[Any]:
+    # On macOS psutil builds a parent map by querying every PID on the host
+    # for each sample. Ask the kernel for just the children of each process.
+    if _proc_listchildpids is None:
+        yield from process.children(recursive=True)
+        return
+
+    pending = [process]
+    seen = {process.pid}
+    pids = (ctypes.c_int * 16)()
+    while pending:
+        parent = pending.pop()
+        # The buffer size is in bytes, but the result counts PIDs. A full
+        # buffer may have truncated the list, so retry with more room.
+        while True:
+            count = _proc_listchildpids(parent.pid, pids, ctypes.sizeof(pids))
+            if count < len(pids):
+                break
+            pids = (ctypes.c_int * (2 * len(pids)))()
+        if count < 0:
+            yield from parent.children(recursive=True)
+            continue
+        if not count or not parent.is_running():
+            continue
+        for pid in pids[:count]:
+            if pid in seen:
+                continue
+            try:
+                child = psutil.Process(pid)
+                if child.ppid() != parent.pid:
+                    continue
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+            seen.add(pid)
+            pending.append(child)
+            yield child
+
+
 def tree_rss_bytes(target: Union[int, Any]) -> int:
     """Return total RSS in bytes for a process and all its live descendants.
 
@@ -170,7 +220,7 @@ def tree_rss_bytes(target: Union[int, Any]) -> int:
     total = 0
     processes = [process]
     try:
-        processes.extend(process.children(recursive=True))
+        processes.extend(_descendants(process))
     except (psutil.NoSuchProcess, psutil.AccessDenied):
         pass
     seen = set()

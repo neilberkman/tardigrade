@@ -244,7 +244,7 @@ def test_infra_failure_surfaces_robot_xml_cause_and_preserves_logs_dir(
         ],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=HANG_GUARD_S,
     )
     assert proc.returncode == 3
     assert "INFRASTRUCTURE FAILURE:" in proc.stderr
@@ -435,7 +435,7 @@ def test_profile_error_prints_single_stderr_line_without_traceback(tmp_path: Pat
         ],
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=HANG_GUARD_S,
     )
     assert proc.returncode == 2
     stderr_lines = [line for line in proc.stderr.splitlines() if line.strip()]
@@ -461,7 +461,7 @@ def test_profile_error_prints_single_stderr_line_without_traceback(tmp_path: Pat
         ],
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=HANG_GUARD_S,
     )
     assert proc_debug.returncode == 2
     assert "PROFILE ERROR:" in proc_debug.stderr

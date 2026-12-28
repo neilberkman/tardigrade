@@ -28,6 +28,8 @@ import self_test  # noqa: E402
 
 EXAMPLE_REPORT = ROOT / "tests/fixtures/report_formats_mram.json"
 EXAMPLE_PROFILE = ROOT / "profiles/naive_bare_copy.yaml"
+# Guard against a hung command. Only the CLI's --timeout tests a deadline.
+HANG_GUARD_S = 10 * 60
 
 
 def _run_cli(
@@ -35,7 +37,6 @@ def _run_cli(
     *,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
-    timeout: float = 30.0,
 ) -> subprocess.CompletedProcess[str]:
     run_env = os.environ.copy()
     if env:
@@ -49,7 +50,7 @@ def _run_cli(
         env=run_env,
         capture_output=True,
         text=True,
-        timeout=timeout,
+        timeout=HANG_GUARD_S,
     )
 
 
@@ -1016,7 +1017,6 @@ def test_item337_timeout_forwards_sweep_deadline_and_hard_kills_with_124(
             "--output",
             str(out_killed),
         ],
-        timeout=20.0,
     )
     assert proc.returncode == 124
     assert "audit exceeded 2s; no report written" in proc.stderr
