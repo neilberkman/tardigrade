@@ -1700,6 +1700,15 @@ or a `Changelog: none` line in the PR description or commit message).
   state-probe assertions. They avoid instruction fetches from non-executable
   storage and an OTA fixture that never programs OTP.
 
+- `profiles/security_toctou_no_protection.yaml` and
+  `profiles/security_toctou_with_protection.yaml` now use the committed CRC
+  copy bootloaders with tracked direct stores, a pending update, the expected
+  staging CRC and an exec-image hash oracle. The unprotected variant checks
+  before copying; the protected variant checks after copying and repairs a
+  single corrupted copy. The protected profile expects no findings, matching
+  its negative-control description, instead of expecting issues from the
+  shared non-handoff fixture.
+
 - `profiles/fault_residual_image_naive.yaml` now directs its reset vector into
   retained prior-image bytes. Runtime audits receive the residual-image settings
   and reset-vector bound, and state evaluation enforces that bound instead of

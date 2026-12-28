@@ -503,24 +503,6 @@
       ],
       "observed": "multi_fault campaign: some fault points are skipped"
     },
-    "profiles/security_toctou_no_protection.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
-      "verdict_causes": [
-        "clean_control"
-      ],
-      "observed": "clean control times out"
-    },
-    "profiles/security_toctou_with_protection.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
-      "verdict_causes": [
-        "clean_control"
-      ],
-      "observed": "clean control times out"
-    },
     "profiles/zephyr_fcb_raw_internal_head_rotation_sweep.yaml": {
       "mode": "full",
       "exit_status": 0,

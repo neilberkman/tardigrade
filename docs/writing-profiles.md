@@ -393,6 +393,7 @@ Tardigrade ships several platform backends. Pick the one that matches your MCU a
 | `platforms/cortex_m4_flash.repl`            | Yes             | `faultFlash`    | `NRF52NVMC` (plus `nvm_ctrl` for slot NVM) | NOR flash (NVMemory for slot data)     | 4 bytes           |
 | `platforms/cortex_m0_hybrid_nvm.repl`       | Yes             | `nvm_ctrl`      | `NVMemoryController`                       | Mapped boot ROM + NVMemory data        | 4 bytes           |
 | `platforms/cortex_m0_mram_tracked.repl`     | Yes             | `mramTracker`   | `MappedMRAMTracker`                        | Executable MappedMemory + MRAM tracker | 8 bytes           |
+| `platforms/cortex_m0_copy_tracked.repl`     | Yes             | `mramTracker`   | Direct persistent-store tracking           | Executable MappedMemory + MRAM tracker | 4 bytes           |
 | `platforms/cortex_m0_mapped_faultctrl.repl` | Yes             | `faultFlash`    | `NRF52NVMC` (NVMC / instruction-skip only) | MappedMemory + NVMC fault controller   | 4 bytes           |
 | `platforms/cortex_m0_otp_flash_fast.repl`       | Yes             | `faultFlash`    | `NRF52NVMC` with `OTPMemory`             | Executable mapped storage + OTP fuses  | 4 bytes           |
 | `platforms/nrf52840_external_nvm.repl`      | Yes             | `spiNor`        | `SPINORFlash` (also `faultFlash`, `i2cEeprom`) | External JEDEC SPI NOR / I2C EEPROM | 4 bytes           |
@@ -5815,6 +5816,22 @@ security_policy:
   minimum_version: 5
   toctou_protection: true
 ```
+
+The `security_toctou_no_protection.yaml` and
+`security_toctou_with_protection.yaml` examples use the committed CRC copy
+bootloaders on `cortex_m0_copy_tracked.repl`. The former validates staging
+before copying; the latter validates exec after copying and retries a damaged
+copy once. The pending flag and expected CRC are seeded before boot. Direct
+stores are tracked in four-byte units, and automatic calibration counts the
+copy and pending-flag write.
+
+Both profiles require an exec-slot handoff and the staging image's content
+hash. Their quick campaigns retain bit corruption and prioritize the vector
+words. The unprotected target expects findings. The protected target is a
+negative control for one injected corruption and expects none; its retry is
+not tested against a second corruption. The explicit emulated stall period
+allows handoff settling to complete while classifying a damaged-vector hang
+before the run budget expires.
 
 ### Update-protocol content and metadata evidence
 
