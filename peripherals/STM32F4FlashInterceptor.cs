@@ -55,6 +55,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         public void WriteDoubleWord(long offset, uint value)
         {
+            if(Controller != null && Controller.FaultRequiresImmediateStop)
+            {
+                return;
+            }
             if(Controller != null && Controller.PgActive && !Controller.AnyFaultFired)
             {
                 if(!Controller.OnDirectFlashWrite(offset, value))
@@ -67,6 +71,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         public void WriteWord(long offset, ushort value)
         {
+            if(Controller != null && Controller.FaultRequiresImmediateStop)
+            {
+                return;
+            }
             if(Controller != null && Controller.PgActive && !Controller.AnyFaultFired)
             {
                 if(!Controller.OnDirectFlashWriteHalf(offset, value))
@@ -79,6 +87,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         public void WriteByte(long offset, byte value)
         {
+            if(Controller != null && Controller.FaultRequiresImmediateStop)
+            {
+                return;
+            }
             if(Controller != null && Controller.PgActive && !Controller.AnyFaultFired)
             {
                 if(!Controller.OnDirectFlashWriteByte(offset, value))
@@ -113,6 +125,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         public void WriteQuadWord(long offset, ulong value)
         {
+            if(Controller != null && Controller.FaultRequiresImmediateStop)
+            {
+                return;
+            }
             BackingMemory.WriteDoubleWord(offset, (uint)(value & 0xFFFFFFFF));
             BackingMemory.WriteDoubleWord(offset + 4, (uint)(value >> 32));
         }

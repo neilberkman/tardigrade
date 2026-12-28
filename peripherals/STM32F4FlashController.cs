@@ -298,7 +298,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
             if(AnyFaultFired || Flash == null || FlashSize == 0)
             {
-                return true;
+                return !FaultRequiresImmediateStop;
             }
 
             if(Wear.FailureEnabled && Wear.RejectProgram(offset, width, CurrentCpuPc()))
