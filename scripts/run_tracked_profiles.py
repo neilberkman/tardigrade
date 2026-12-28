@@ -27,7 +27,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import math
 import os
@@ -336,6 +336,7 @@ class Manifest:
     entries: Dict[str, Expectation]
     seconds: Dict[str, float]
     default_seconds: float = DEFAULT_PROFILE_SECONDS
+    traces: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
 
 
 EMPTY_MANIFEST = Manifest(entries={}, seconds={})
@@ -444,7 +445,8 @@ def parse_manifest(payload: Any) -> Manifest:
         raise ManifestError("manifest version must be {}".format(MANIFEST_VERSION))
     raw_profiles = payload.get("profiles", {})
     raw_seconds = payload.get("seconds", {})
-    for name, section in (("profiles", raw_profiles), ("seconds", raw_seconds)):
+    raw_traces = payload.get("traces", {})
+    for name, section in (("profiles", raw_profiles), ("seconds", raw_seconds), ("traces", raw_traces)):
         if not isinstance(section, dict):
             raise ManifestError("manifest {} must be an object".format(name))
         if list(section) != sorted(section):
@@ -461,7 +463,17 @@ def parse_manifest(payload: Any) -> Manifest:
         payload.get("default_seconds", DEFAULT_PROFILE_SECONDS),
         "manifest default_seconds",
     )
-    return Manifest(entries=entries, seconds=seconds, default_seconds=default_seconds)
+    traces = {}
+    for profile, paths in raw_traces.items():
+        if not isinstance(paths, list) or not paths or not all(
+            isinstance(path, str) and path.strip() and not Path(path).is_absolute()
+            and ".." not in Path(path).parts for path in paths
+        ):
+            raise ManifestError(
+                "manifest traces for {} must be a non-empty list of checkout-relative paths without '..'".format(profile)
+            )
+        traces[profile] = tuple(paths)
+    return Manifest(entries=entries, seconds=seconds, default_seconds=default_seconds, traces=traces)
 
 
 def load_manifest(path: Path) -> Manifest:
@@ -526,6 +538,7 @@ class AuditRequest:
     renode_test: Optional[str]
     workers: int
     time_limit_s: float
+    traces: Tuple[str, ...] = ()
 
 
 def audit_command(request: AuditRequest) -> List[str]:
@@ -543,6 +556,8 @@ def audit_command(request: AuditRequest) -> List[str]:
         command.extend(["--renode-test", request.renode_test])
     if request.mode == "quick":
         command.append("--quick")
+    for trace in request.traces:
+        command.extend(["--trace", str(request.repo_root / trace)])
     return command
 
 
@@ -694,6 +709,7 @@ def run_sweep(
             renode_test=renode_test,
             workers=workers,
             time_limit_s=time_limit_s,
+            traces=manifest.traces.get(profile, ()),
         )
         if github_groups:
             emit("::group::{}".format(profile))
@@ -886,12 +902,18 @@ def build_manifest(
             seconds[profile] = _settled_seconds(max(measured), recorded)
         elif recorded is not None:
             seconds[profile] = _plain_number(recorded)
-    return {
+    document = {
         "version": MANIFEST_VERSION,
         "default_seconds": _plain_number(existing.default_seconds),
         "profiles": profiles,
         "seconds": seconds,
     }
+    if existing.traces:
+        document["traces"] = {
+            profile: list(existing.traces[profile])
+            for profile in sorted(set(discovered) & set(existing.traces))
+        }
+    return document
 
 
 def _distinct_outcomes(
@@ -1093,6 +1115,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             return 0
 
+        unknown_traces = sorted(set(manifest.traces) - set(discovered))
+        if unknown_traces:
+            raise ManifestError(
+                "manifest traces for {} require a tracked runnable profile".format(
+                    ", ".join(unknown_traces)
+                )
+            )
         shard = parse_shard_spec(args.shard) if args.shard else None
         selected = select_profiles(
             discovered,
@@ -1129,7 +1158,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         workers=args.workers,
         time_limit_s=args.time_limit_s,
         force_mode=args.force_mode,
-        stale_entries=sorted(set(manifest.entries) - set(discovered)),
+        stale_entries=sorted((set(manifest.entries) | set(manifest.traces)) - set(discovered)),
         github_groups=args.github_groups,
         summary_path=summary_path,
         provenance={

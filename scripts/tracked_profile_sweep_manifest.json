@@ -2,23 +2,14 @@
   "version": 1,
   "default_seconds": 30,
   "profiles": {
-    "profiles/authorization_review_fixed.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
-      "verdict_causes": [
-        "authorization_review_incomplete"
-      ],
-      "observed": "authorization review evidence is incomplete"
-    },
     "profiles/authorization_review_vulnerable.yaml": {
       "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
+      "exit_status": 1,
+      "verdict_status": "fail",
       "verdict_causes": [
-        "authorization_review_incomplete"
+        "authorization_review"
       ],
-      "observed": "authorization review evidence is incomplete"
+      "observed": "authorization review analysis found a mismatch"
     },
     "profiles/esp_idf_fault_crc_covers_state_crc_schema_guard.yaml": {
       "mode": "quick",
@@ -888,5 +879,13 @@
     "profiles/zephyr_settings_fcb_spi_nor_state_search.yaml": 83,
     "profiles/zephyr_spi_nor_nvs_broken.yaml": 45,
     "profiles/zephyr_spi_nor_nvs_fixed.yaml": 47
+  },
+  "traces": {
+    "profiles/authorization_review_fixed.yaml": [
+      "examples/authorization_review/fixed_trace.json"
+    ],
+    "profiles/authorization_review_vulnerable.yaml": [
+      "examples/authorization_review/vulnerable_trace.json"
+    ]
   }
 }
