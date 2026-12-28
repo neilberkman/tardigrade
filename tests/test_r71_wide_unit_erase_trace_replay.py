@@ -1233,6 +1233,15 @@ def test_adjacent_program_is_torn_in_a_second_mode_on_replayed_cuts(tmp_path: Pa
     assert row["mram_torn_word_adjacent"] == record
 
 
+def test_adjacent_draw_uses_its_own_domain() -> None:
+    from recovery_state import adjacent_torn_word_mode
+
+    assert [
+        adjacent_torn_word_mode("untouched", _ADJ_CHOICES, 7, index)
+        for index in range(4)
+    ] == ["uncorrectable", "corrupted", "uncorrectable", "corrupted"]
+
+
 def test_adjacent_mode_never_equals_the_cut_mode_and_is_stable() -> None:
     from recovery_state import adjacent_torn_word_mode
 

@@ -44,6 +44,12 @@ from fault_types import (
     PHASE2_FAULT_TYPES,
     TRACE_COVERAGE_FAULT_TYPES,
 )
+from torn_word import (
+    DEFAULT_WEIGHT,
+    VALID_MRAM_TORN_WORD_MODES,
+    VALID_TORN_WORD_MODES,
+    choice_error,
+)
 from thumb_instructions import enumerate_instruction_skip_addresses, make_elf_halfword_reader
 from boot_outcomes import DEVICE_BOOT_OUTCOMES
 from layout_validation import LayoutValidationError, validate_ownership_plan
@@ -123,28 +129,6 @@ MAX_MULTI_FAULTS_PER_RUN = 64
 MAX_BOOT_CYCLES = 1_000
 DEFAULT_APPROVED_IMAGE_DWELL_S = 0.25
 
-VALID_MRAM_TORN_WORD_MODES: FrozenSet[str] = frozenset(
-    {
-        "half",
-        "half_retain",
-        "untouched",
-        "erased",
-        "programmed",
-        "uncorrectable",
-        "corrupted",
-    }
-)
-
-VALID_TORN_WORD_MODES: FrozenSet[str] = frozenset(
-    {
-        "fixed",
-        "untouched",
-        "programmed",
-        "partial_bits",
-        "uncorrectable",
-    }
-)
-
 from marginal_operations import parse_decay_trigger
 
 VALID_SWEEP_STRATEGIES: FrozenSet[str] = frozenset(
@@ -223,105 +207,61 @@ def _is_mram_backend(
 
 
 def _parse_mram_torn_word(value: Any) -> Tuple[str, Tuple[Tuple[str, int], ...]]:
-    """Return (first mode, per-cut choices) for ``fault_sweep.mram_torn_word``.
-
-    A string names one mode for every cut and returns no choices.  A list draws
-    each cut's mode from its entries; an entry is a mode name (weight 1) or a
-    one-key mapping ``{mode: weight}``.
-    """
-    if isinstance(value, str):
-        if value not in VALID_MRAM_TORN_WORD_MODES:
-            raise ProfileError(
-                "Invalid fault_sweep.mram_torn_word '{}'. Valid: {}".format(
-                    value, sorted(VALID_MRAM_TORN_WORD_MODES)
-                )
-            )
-        return value, ()
-    if not isinstance(value, list) or not value:
-        raise ProfileError(
-            "fault_sweep.mram_torn_word must be a mode name or a non-empty list "
-            "of modes, got {!r}".format(value)
-        )
-    choices: List[Tuple[str, int]] = []
-    for entry in value:
-        if isinstance(entry, str):
-            mode, weight = entry, 1
-        elif isinstance(entry, dict) and len(entry) == 1:
-            mode, weight = next(iter(entry.items()))
-        else:
-            raise ProfileError(
-                "fault_sweep.mram_torn_word list entries must be a mode name or "
-                "a one-key mapping {{mode: weight}}, got {!r}".format(entry)
-            )
-        if not isinstance(mode, str) or mode not in VALID_MRAM_TORN_WORD_MODES:
-            raise ProfileError(
-                "Invalid fault_sweep.mram_torn_word '{}'. Valid: {}".format(
-                    mode, sorted(VALID_MRAM_TORN_WORD_MODES)
-                )
-            )
-        if any(mode == seen for seen, _ in choices):
-            raise ProfileError(
-                "fault_sweep.mram_torn_word lists '{}' more than once".format(mode)
-            )
-        if isinstance(weight, bool) or not isinstance(weight, int) or weight <= 0:
-            raise ProfileError(
-                "fault_sweep.mram_torn_word weight for '{}' must be a positive "
-                "integer, got {!r}".format(mode, weight)
-            )
-        choices.append((mode, weight))
-    return choices[0][0], tuple(choices)
+    return _parse_torn_word_setting(
+        value, "fault_sweep.mram_torn_word", VALID_MRAM_TORN_WORD_MODES
+    )
 
 
 def _parse_torn_word(value: Any) -> Tuple[str, Tuple[Tuple[str, int], ...]]:
-    """Parse the backend-neutral flash interrupted-operation outcome."""
-    if isinstance(value, str):
-        if value not in VALID_TORN_WORD_MODES:
-            raise ProfileError(
-                "Invalid fault_sweep.torn_word '{}'. Valid: {}".format(
-                    value, sorted(VALID_TORN_WORD_MODES)
-                )
-            )
-        return value, ()
+    return _parse_torn_word_setting(value, "fault_sweep.torn_word", VALID_TORN_WORD_MODES)
+
+
+def _parse_torn_word_setting(
+    value: Any, field: str, valid_modes: Sequence[str]
+) -> Tuple[str, Tuple[Tuple[str, int], ...]]:
+    """Return the scalar or first mode and any per-cut choices."""
+    scalar = isinstance(value, str)
+    if scalar:
+        value = [value]
     if not isinstance(value, list) or not value:
         raise ProfileError(
-            "fault_sweep.torn_word must be a mode name or a non-empty list "
-            "of modes, got {!r}".format(value)
+            "{} must be a mode name or a non-empty list of modes, got {!r}".format(
+                field, value
+            )
         )
     choices: List[Tuple[str, int]] = []
     for entry in value:
         if isinstance(entry, str):
-            mode, weight = entry, 1
+            mode, weight = entry, DEFAULT_WEIGHT
         elif isinstance(entry, dict) and len(entry) == 1:
             mode, weight = next(iter(entry.items()))
         else:
             raise ProfileError(
-                "fault_sweep.torn_word list entries must be a mode name or "
-                "a one-key mapping {{mode: weight}}, got {!r}".format(entry)
+                "{} list entries must be a mode name or a one-key mapping "
+                "{{mode: weight}}, got {!r}".format(field, entry)
             )
-        if not isinstance(mode, str) or mode not in VALID_TORN_WORD_MODES:
+        error = choice_error(mode, weight, valid_modes, choices)
+        if error == "unknown":
             raise ProfileError(
-                "Invalid fault_sweep.torn_word '{}'. Valid: {}".format(
-                    mode, sorted(VALID_TORN_WORD_MODES)
+                "Invalid {} '{}'. Valid: {}".format(field, mode, sorted(valid_modes))
+            )
+        if error == "duplicate":
+            raise ProfileError("{} lists '{}' more than once".format(field, mode))
+        if error == "weight":
+            raise ProfileError(
+                "{} weight for '{}' must be a positive integer, got {!r}".format(
+                    field, mode, weight
                 )
             )
-        if any(mode == seen for seen, _ in choices):
-            raise ProfileError(
-                "fault_sweep.torn_word lists '{}' more than once".format(mode)
-            )
-        if isinstance(weight, bool) or not isinstance(weight, int) or weight <= 0:
-            raise ProfileError(
-                "fault_sweep.torn_word weight for '{}' must be a positive "
-                "integer, got {!r}".format(mode, weight)
-            )
         choices.append((mode, weight))
-    return choices[0][0], tuple(choices)
+    return choices[0][0], () if scalar else tuple(choices)
 
 
 def _parse_torn_word_overrides(
     value: Any,
     *,
     field: str,
-    valid_modes: set[str],
+    valid_modes: Sequence[str],
 ) -> Dict[Tuple[str, int], str]:
     """Parse ``program[N]`` / ``erase[N]`` per-cut mode overrides."""
     if value is None:

@@ -14,6 +14,8 @@ import hashlib
 import binascii
 import struct
 
+from torn_word import VALID_MRAM_TORN_WORD_MODES, VALID_TORN_WORD_MODES, draw_weighted_mode
+
 
 class RecoveryStateError(ValueError):
     pass
@@ -46,19 +48,7 @@ _ERASE_FAULT_NAMES = {
     "multi_sector_atomicity": "multi_sector_atomicity",
 }
 
-_TORN_WORD_MODES = frozenset(
-    (
-        "half",
-        "half_retain",
-        "untouched",
-        "erased",
-        "programmed",
-        "uncorrectable",
-        "corrupted",
-        "fixed",
-        "partial_bits",
-    )
-)
+_TORN_WORD_MODES = frozenset(VALID_MRAM_TORN_WORD_MODES + VALID_TORN_WORD_MODES)
 
 _STATE_CHUNK_SIZE = 4096
 _MAX_PROGRAM_WIDTH = 1 << 20
@@ -813,19 +803,6 @@ def _mram_fault_bytes(previous, intended, mode, erase_fill, operation_index, off
     )
 
 
-# MRAM torn-word modes a cut may leave in the unit programmed just before the
-# interrupted one (``fault_sweep.mram_torn_word_adjacent``).
-_ADJACENT_MRAM_MODES = (
-    "half",
-    "half_retain",
-    "untouched",
-    "erased",
-    "programmed",
-    "uncorrectable",
-    "corrupted",
-)
-
-
 def adjacent_program_before_cut(write_events, erase_events, cut_index):
     """Return the program a write cut leaves torn beside the interrupted one.
 
@@ -948,23 +925,9 @@ def adjacent_torn_word_mode(cut_mode, choices, seed, program_index):
             )
         )
     for mode, _weight in candidates:
-        if mode not in _ADJACENT_MRAM_MODES:
+        if mode not in VALID_MRAM_TORN_WORD_MODES:
             raise RecoveryStateError("unknown MRAM torn-word mode {!r}".format(mode))
-    mask64 = 0xFFFFFFFFFFFFFFFF
-    mixed = (
-        ((int(seed) & 0xFFFFFFFF) << 32) | (int(program_index) & 0xFFFFFFFF)
-    ) & mask64
-    mixed ^= 0x41444A4143454E54
-    mixed = (mixed + 0x9E3779B97F4A7C15) & mask64
-    mixed = ((mixed ^ (mixed >> 30)) * 0xBF58476D1CE4E5B9) & mask64
-    mixed = ((mixed ^ (mixed >> 27)) * 0x94D049BB133111EB) & mask64
-    mixed ^= mixed >> 31
-    pick = mixed % sum(weight for _mode, weight in candidates)
-    for mode, weight in candidates:
-        if pick < weight:
-            return mode
-        pick -= weight
-    return candidates[-1][0]
+    return draw_weighted_mode(program_index, candidates, seed, 0x41444A4143454E54)
 
 
 def apply_adjacent_torn_program(
@@ -983,7 +946,7 @@ def apply_adjacent_torn_program(
     kept on the fault point.
     """
     mode = str(mode).strip().lower()
-    if mode not in _ADJACENT_MRAM_MODES:
+    if mode not in VALID_MRAM_TORN_WORD_MODES:
         raise RecoveryStateError("unknown MRAM torn-word mode {!r}".format(mode))
     index = int(previous_event[0])
     offset = int(previous_event[1])

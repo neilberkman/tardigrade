@@ -27,7 +27,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from boot_time_breakdown import add_emulator_start_to_breakdown
 from chain_keys import entry_id as chain_entry_id
-from first_cut_states import compute_first_cut_states
+from first_cut_states import compute_first_cut_states, draw_torn_word_for_point
 from memory_telemetry import (
     RunMemoryTracker,
     detect_cgroup_oom_kill,
@@ -130,32 +130,6 @@ def _atomic_write_bytes(path: Path, raw: bytes) -> None:
                 pass
 
 
-def _mram_torn_word_for_point(
-    fault_at: int,
-    choices: Sequence[Tuple[str, int]],
-    seed: int = 0,
-    operation_kind: str = "",
-) -> str:
-    mask64 = 0xFFFFFFFFFFFFFFFF
-    x = (((int(seed) & 0xFFFFFFFF) << 32) | (int(fault_at) & 0xFFFFFFFF)) & mask64
-    normalized_kind = str(operation_kind or "").strip().lower()
-    if normalized_kind in ("erase", "e"):
-        x = x ^ 0xD6E8FEB86659FD93
-    elif normalized_kind in ("program", "write", "w"):
-        x = x ^ 0xA0761D6478BD642F
-    x = (x + 0x9E3779B97F4A7C15) & mask64
-    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & mask64
-    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & mask64
-    x = x ^ (x >> 31)
-    total = sum(weight for _, weight in choices)
-    pick = x % total
-    for mode, weight in choices:
-        if pick < weight:
-            return mode
-        pick -= weight
-    return choices[-1][0]
-
-
 def _generation_torn_word_mode(
     operation: Dict[str, Any],
     generation: int,
@@ -174,7 +148,7 @@ def _generation_torn_word_mode(
             return str(planned)
     if not active_choices:
         return active_mode
-    return _mram_torn_word_for_point(
+    return draw_torn_word_for_point(
         int(operation["operation_index"]),
         active_choices,
         active_seed,

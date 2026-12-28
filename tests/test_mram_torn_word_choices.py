@@ -21,12 +21,15 @@ from audit_report import (  # noqa: E402
     compute_verdict,
     summarize_runtime_sweep,
 )
+from concurrent_state_search import _generation_torn_word_mode  # noqa: E402
+from first_cut_states import draw_torn_word_for_point  # noqa: E402
 from point_counts import (  # noqa: E402
     merge_point_counts,
     render_point_counts_markdown,
     render_point_counts_text,
 )
-from profile_loader import ProfileError, load_profile  # noqa: E402
+from profile_loader import FaultSweepConfig, ProfileError, load_profile  # noqa: E402
+from recovery_state import merge_operation_traces  # noqa: E402
 from render_results_html import render_point_counts_panel  # noqa: E402
 
 
@@ -162,6 +165,45 @@ def test_list_form_rejects_bad_entries(tmp_path: Path, body: str, message: str) 
         load_profile(path, strict=True)
 
 
+@pytest.mark.parametrize(
+    "field, modes, other",
+    [
+        ("torn_word", "fixed untouched programmed partial_bits uncorrectable", "half"),
+        (
+            "mram_torn_word",
+            "half half_retain untouched erased programmed uncorrectable corrupted",
+            "fixed",
+        ),
+    ],
+)
+def test_profile_and_wire_validate_the_same_choices(field, modes, other):
+    parser = "_parse_{}_choices".format(field)
+    parse_wire = _runtime_functions(parser)[parser]
+
+    def parse_profile(value):
+        sweep = FaultSweepConfig(**{field: value})
+        return getattr(sweep, field + "_choices")
+
+    first, *rest = modes.split()
+    expected = [(first, 3)] + [(mode, 1) for mode in rest]
+    assert parse_profile([{first: 3}] + rest) == tuple(expected)
+    assert parse_wire(",".join([first + ":3"] + rest)) == expected
+    assert parse_profile(first) == ()
+    assert parse_wire("") == []
+    with pytest.raises(ProfileError):
+        parse_profile([])
+    for entries, wire in [
+        ([first, other], first + "," + other),
+        ([first, "unknown"], first + ",unknown"),
+        ([first, {first: 2}], first + "," + first + ":2"),
+        *[([{first: weight}], first + ":" + str(weight)) for weight in (0, -1, True, 1.5)],
+    ]:
+        with pytest.raises(ProfileError):
+            parse_profile(entries)
+        with pytest.raises(Exception, match=field + "_choices"):
+            parse_wire(wire)
+
+
 def test_uncorrectable_in_a_set_follows_the_single_mode_rules(tmp_path: Path) -> None:
     path = _write_profile(
         tmp_path,
@@ -218,6 +260,25 @@ def test_draw_is_reproducible_and_depends_only_on_seed_and_fault_index() -> None
     other = [draw(fp, choices, 1235) for fp in points]
     assert other != first
     assert sum(a != b for a, b in zip(first, other)) > len(points) // 2
+
+
+def test_seeded_draw_matches_planning_search_and_runtime_for_each_operation():
+    _, runtime_draw = _draw_functions()
+    choices = [("half", 2), ("untouched", 1), ("corrupted", 3)]
+    for seed, index, write_mode, erase_mode in [
+        (0, 0, "corrupted", "half"),
+        (6, 1, "untouched", "half"),
+        (6, 7, "half", "corrupted"),
+        (0xFFFFFFFF, 7, "half", "untouched"),
+    ]:
+        erase, write = merge_operation_traces(
+            [dict(write_index=index + 1, offset=0, width=4, value=0)],
+            [dict(erase_index=index + 1, offset=0, erase_size=4, writes_at_this_point=index)],
+        )
+        for op, expected in [(write, write_mode), (erase, erase_mode)]:
+            assert draw_torn_word_for_point(index, choices, seed, op["kind"]) == expected
+            assert _generation_torn_word_mode(op, 1, "half", choices, seed, {}) == expected
+            assert runtime_draw(index, choices, seed, op["kind"]) == expected
 
 
 def test_draw_pins_known_values() -> None:
