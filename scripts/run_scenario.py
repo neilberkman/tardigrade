@@ -24,11 +24,17 @@ try:
 except ImportError as exc:  # pragma: no cover - runtime dependency check
     raise SystemExit("PyYAML is required for run_scenario.py (pip install pyyaml).") from exc
 
+from audit_exit_codes import (
+    EXIT_ASSERTION_FAILURE,
+    EXIT_INFRA_FAILURE,
+    EXIT_TIMEOUT,
+    EXIT_USAGE_OR_PROFILE_ERROR,
+)
 from report_formats import add_report_options, child_report_args, collect_child_reports, validate_report_paths
-from profile_loader import load_profile_raw
+from profile_loader import ProfileError, _load_yaml_document, load_profile_raw
 from point_counts import render_point_counts_text
 from process_cleanup import PGID_REGISTRY_ENV, terminate_registered_process_groups
-from result_checks import _MISSING, _lookup_path as _walk_path
+from result_checks import _MISSING, _lookup_path as _walk_path, _tokenize_path
 from verdicts import is_pass_verdict
 
 
@@ -286,10 +292,19 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return args
 
 
-def _load_data(path: Path) -> Dict[str, Any]:
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+def _load_data(path: Path, kind: str) -> Dict[str, Any]:
+    try:
+        raw = _load_yaml_document(path.read_text(encoding="utf-8"), path)
+    except (OSError, ProfileError, ValueError) as exc:
+        raise ScenarioError(str(exc)) from exc
     if not isinstance(raw, dict):
         raise ScenarioError("{} must be a mapping/object".format(path))
+    try:
+        version = int(raw.get("schema_version", 0))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ScenarioError(f"{path}: schema_version must be an integer") from exc
+    if version not in SUPPORTED_SCHEMA_VERSIONS:
+        raise ScenarioError(f"Unsupported {kind} schema_version {version} in {path}")
     return raw
 
 
@@ -325,19 +340,25 @@ def _resolve_repo_or_scenario_path(repo_root: Path, scenario_dir: Path, value: s
     return str(scenario_candidate)
 
 
-def _parse_step_assertions(raw: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _parse_step_assertions(raw: Sequence[Dict[str, Any]], step_index: int) -> List[Dict[str, Any]]:
     parsed: List[Dict[str, Any]] = []
     for idx, entry in enumerate(raw):
+        context = f"steps[{step_index}].assertions[{idx}]"
         if not isinstance(entry, dict):
-            raise ScenarioError("assertions[{}]: expected mapping".format(idx))
-        path = str(entry.get("path", "")).strip()
-        if not path:
-            raise ScenarioError("assertions[{}].path: expected non-empty string".format(idx))
+            raise ScenarioError(f"{context}: expected mapping")
+        path = entry.get("path")
+        if not isinstance(path, str) or not path.strip():
+            raise ScenarioError(f"{context}.path: expected non-empty string")
+        path = path.strip()
+        try:
+            _tokenize_path(path)
+        except ValueError as exc:
+            raise ScenarioError(
+                f"{context}.path: invalid index in {path!r}, expected an integer in brackets"
+            ) from exc
         op = str(entry.get("op", "equals")).strip().lower()
         if op not in {"equals", "not_equals", "ge", "gt", "le", "lt", "exists", "in"}:
-            raise ScenarioError(
-                "assertions[{}].op: unsupported operator '{}'".format(idx, op)
-            )
+            raise ScenarioError(f"{context}.op: unsupported operator {op!r}")
         parsed.append(
             {
                 "path": path,
@@ -380,12 +401,7 @@ def evaluate_assertions(context: Dict[str, Any], assertions: Sequence[Dict[str, 
 
 
 def load_replay_spec(path: Path) -> Dict[str, Any]:
-    data = _load_data(path)
-    schema_version = int(data.get("schema_version", 0))
-    if schema_version not in SUPPORTED_SCHEMA_VERSIONS:
-        raise ScenarioError(
-            "Unsupported replay schema_version {} in {}".format(schema_version, path)
-        )
+    data = _load_data(path, "replay")
     kind = str(data.get("kind", "replay")).strip().lower()
     if kind not in SUPPORTED_REPLAY_KINDS:
         raise ScenarioError("Unsupported replay kind '{}' in {}".format(kind, path))
@@ -491,9 +507,12 @@ def run_audit_step(
     # files.  The per-step profile is written to a temporary directory, where
     # an unresolved relative ``base_profile`` reference would point at the
     # wrong location and make otherwise valid scenarios fail to load.
-    loaded_profile = load_profile_raw(base_profile_path)
+    try:
+        loaded_profile = load_profile_raw(base_profile_path)
+    except (OSError, ValueError, TypeError) as exc:
+        raise ProfileError(str(exc)) from exc
     if not isinstance(loaded_profile, dict):
-        raise ScenarioError(
+        raise ProfileError(
             "base profile {} did not resolve to a mapping".format(
                 base_profile_path
             )
@@ -535,12 +554,6 @@ def run_audit_step(
     report: Optional[Dict[str, Any]] = None
     if step_output.exists():
         report = json.loads(step_output.read_text(encoding="utf-8"))
-    if proc_returncode != 0 and report is None:
-        raise RuntimeError(
-            "audit step '{}' failed with exit {} and no report\nSTDOUT:\n{}\nSTDERR:\n{}".format(
-                step_id, proc_returncode, proc_stdout, proc_stderr
-            )
-        )
     _summarize_step_report(step_id, report)
     audit_status = "PASS" if (
         proc_returncode == 0
@@ -576,12 +589,7 @@ def run_audit_step(
 
 
 def load_scenario(path: Path) -> Dict[str, Any]:
-    data = _load_data(path)
-    schema_version = int(data.get("schema_version", 0))
-    if schema_version not in SUPPORTED_SCHEMA_VERSIONS:
-        raise ScenarioError(
-            "Unsupported scenario schema_version {} in {}".format(schema_version, path)
-        )
+    data = _load_data(path, "scenario")
     base_profile = str(data.get("base_profile", "")).strip()
     if not base_profile:
         raise ScenarioError("scenario.base_profile: expected non-empty string")
@@ -601,11 +609,21 @@ def load_scenario(path: Path) -> Dict[str, Any]:
             assertions = step.get("assertions")
             if not isinstance(assertions, list) or not assertions:
                 raise ScenarioError("steps[{}].assertions: expected non-empty list".format(idx))
+            step["assertions"] = _parse_step_assertions(assertions, idx)
     return data
 
 
 def main() -> int:
     args = parse_args()
+    try:
+        return _run_scenario(args)
+    except (ScenarioError, ProfileError) as exc:
+        label = "PROFILE ERROR" if isinstance(exc, ProfileError) else "SCENARIO ERROR"
+        print(f"{label}: {' '.join(str(exc).splitlines())}", file=sys.stderr)
+        return EXIT_USAGE_OR_PROFILE_ERROR
+
+
+def _run_scenario(args: argparse.Namespace) -> int:
     repo_root = Path(__file__).resolve().parent.parent
     scenario_path = Path(args.scenario).resolve()
     scenario_dir = scenario_path.parent
@@ -624,6 +642,7 @@ def main() -> int:
         "status": "PASS",
     }
 
+    audit_exit_codes: set[int] = set()
     received_signal: List[int] = []
     prev_sigterm = None
     installed_sigterm = False
@@ -664,12 +683,26 @@ def main() -> int:
                             scenario["steps"], step_id
                         ),
                     )
+                    code = step_result["exit_code"]
+                    if code != 0 and step_result["report"] is None:
+                        if code == EXIT_USAGE_OR_PROFILE_ERROR:
+                            # The child audit already labelled its input error.
+                            diagnostic = step_result["stderr"] or step_result["stdout"]
+                            print(" ".join(diagnostic.splitlines()), file=sys.stderr)
+                            return EXIT_USAGE_OR_PROFILE_ERROR
+                        print(
+                            f"INFRASTRUCTURE FAILURE: audit step {step_id!r} "
+                            f"exited with status {code} without a report",
+                            file=sys.stderr,
+                        )
+                        return EXIT_TIMEOUT if code == EXIT_TIMEOUT else EXIT_INFRA_FAILURE
+                    audit_exit_codes.add(code)
                     if step_result["status"] != "PASS":
                         results["status"] = "FAIL"
                     results["steps"][step_id] = step_result
                     continue
 
-                assertions = _parse_step_assertions(step.get("assertions", []))
+                assertions = step["assertions"]
                 failures = evaluate_assertions(results, assertions)
                 step_result = {
                     "id": step_id,
@@ -720,7 +753,11 @@ def main() -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(results, indent=2, sort_keys=True), encoding="utf-8")
     print(json.dumps(results, indent=2, sort_keys=True))
-    return 1 if results["status"] != "PASS" else 0
+    if EXIT_INFRA_FAILURE in audit_exit_codes:
+        return EXIT_INFRA_FAILURE
+    if EXIT_TIMEOUT in audit_exit_codes:
+        return EXIT_TIMEOUT
+    return EXIT_ASSERTION_FAILURE if results["status"] != "PASS" else 0
 
 
 if __name__ == "__main__":

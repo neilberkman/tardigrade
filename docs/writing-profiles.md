@@ -6841,7 +6841,26 @@ python3 scripts/run_scenario.py \
 An `assert` step can select a list element by zero-based index, as in
 `steps.upgrade.report.runtime_sweep_results[0].boot_slot`. A field set to
 `null` passes `exists`. A missing field or a negative or out-of-range index
-fails `exists`.
+fails `exists`. The command checks every assertion path before the first
+step runs. An empty, non-numeric or unterminated index produces one
+`SCENARIO ERROR` line on stderr identifying the assertion and path.
+
+The command writes a report and exits `0` when all steps pass or `1` for a
+failed verdict or assertion. A malformed scenario or replay file
+(`SCENARIO ERROR`) or a profile that cannot be loaded (`PROFILE ERROR`)
+produces one error line on stderr and exit status `2`. Interrupting a run
+with Ctrl+C gives status `130`. SIGTERM gives status `143`.
+
+If an audit or replay step writes a report, the scenario records its
+`exit_code` and runs the remaining steps. After writing the scenario report,
+the command exits `3` if any audit ended with an infrastructure failure,
+otherwise `124` if any audit timed out. Both take precedence over exit `1`.
+A later assertion that accepts the verdict cannot override either status.
+
+If an audit exits with a status other than `0` or `2` and writes no report,
+the scenario stops. One `INFRASTRUCTURE FAILURE` line on stderr identifies
+the step and the audit's exit status. The command exits `124` for an audit
+timeout and `3` for any other such failure.
 
 Pass `--quick` (typically under 1 minute) or bound each step with `--fault-start` / `--fault-end` during development; dropping `--quick` runs full sweeps across every step (30+ minutes for two-step power-loss + bit-corruption campaigns).
 

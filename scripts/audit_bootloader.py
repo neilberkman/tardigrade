@@ -66,6 +66,12 @@ from trigger_discovery import (
     should_auto_discover_trigger,
     validate_compiled_flash_map,
 )
+from audit_exit_codes import (
+    EXIT_ASSERTION_FAILURE,
+    EXIT_INFRA_FAILURE,
+    EXIT_TIMEOUT,
+    EXIT_USAGE_OR_PROFILE_ERROR,
+)
 from audit_report import (
     _VerdictState,
     _apply_authorization_review,
@@ -376,10 +382,6 @@ def _resolve_hash_bypass_addresses(
         if sym in nm_entries:
             resolved[sym] = sorted(nm_entries[sym])
     return resolved
-EXIT_ASSERTION_FAILURE = 1
-EXIT_USAGE_OR_PROFILE_ERROR = 2
-EXIT_INFRA_FAILURE = 3
-EXIT_TIMEOUT = 124
 
 
 def _calibrated_program_operation_count(

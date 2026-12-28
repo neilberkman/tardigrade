@@ -831,6 +831,17 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- The scenario command reports a malformed scenario or replay file as
+  `SCENARIO ERROR` and an unreadable or invalid profile as `PROFILE ERROR`.
+  It prints one line on stderr and exits 2. It rejects empty, non-numeric
+  and unterminated assertion indices before running any steps. Failed
+  assertions produce a report and exit 1. Audit infrastructure failures
+  (exit 3) take precedence over timeouts (exit 124), and both take
+  precedence over failed assertions. If an audit exits with a status other
+  than 0 or 2 without a report, the scenario stops with one
+  `INFRASTRUCTURE FAILURE` line naming the step and exit status
+  ([Scenarios](docs/writing-profiles.md#scenarios)).
+
 - `audit`, `audit --check-only` and `check` report profile, asset and audit
   option refusals as `PROFILE ERROR` (exit 2), including strict containment
   failures. Runner and host failures and refusals based on saved calibration

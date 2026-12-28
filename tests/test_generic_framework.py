@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import tempfile
 import textwrap
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from unittest import mock
 from types import SimpleNamespace
 from pathlib import Path
@@ -673,26 +676,214 @@ class GenericFrameworkTest(unittest.TestCase):
             "steps[]": "empty path index in 'steps[]'",
             "steps[x]": "invalid literal for int() with base 10: 'x'",
         }
+        for path, message in cases.items():
+            with self.subTest(path=path):
+                with self.assertRaises(ValueError) as result_error:
+                    _lookup_result_path({}, path)
+                self.assertEqual(str(result_error.exception), message)
+                with self.assertRaises(ScenarioError) as error:
+                    evaluate_assertions({}, [{"path": path, "op": "exists"}])
+                self.assertEqual(str(error.exception), message)
+
+    def _scenario_command(self, data):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        scenario = Path(directory.name) / "scenario.yaml"
+        output = Path(directory.name) / "report.json"
+        body = data if isinstance(data, str) else yaml.safe_dump(data)
+        scenario.write_text(body, encoding="utf-8")
+        return [
+            str(SCRIPTS / "run_scenario.py"), "--scenario", str(scenario), "--output", str(output),
+        ]
+
+    def _run_scenario(self, data, *, stdout=None):
+        argv = self._scenario_command(data)
+        stderr = StringIO()
+        with (
+            mock.patch.object(sys, "argv", argv),
+            redirect_stderr(stderr),
+            redirect_stdout(stdout if stdout is not None else StringIO()),
+        ):
+            status = scenario_main()
+        output = Path(argv[-1])
+        report = json.loads(output.read_text()) if output.exists() else None
+        return status, stderr.getvalue(), report
+
+    def _scenario(self, *steps):
+        return {
+            "schema_version": 1,
+            "base_profile": "profiles/naive_bare_copy.yaml",
+            "steps": list(steps),
+        }
+
+    def _assert_input_error(self, data, label, detail):
+        status, error, report = self._run_scenario(data)
+        self.assertEqual(status, 2)
+        self.assertEqual(len(error.splitlines()), 1)
+        self.assertTrue(error.startswith(f"{label}: "), error)
+        self.assertIn(detail, error)
+        self.assertIsNone(report)
+
+    def test_scenario_reports_malformed_input_on_one_line(self):
+        for data, detail in (
+            ([], "mapping"),
+            ("steps: [", "YAML syntax error"),
+            ({"schema_version": "bad"}, "schema_version"),
+            (self._scenario({"id": "check", "kind": "unknown"}), "steps[0].kind"),
+            (self._scenario({"id": "check", "kind": "assert", "assertions": [{}]}), "path"),
+            (self._scenario({"id": "check", "kind": "replay"}), "replay"),
+        ):
+            with self.subTest(data=data):
+                self._assert_input_error(data, "SCENARIO ERROR", detail)
+
+    def test_scenario_checks_indices_before_starting_an_audit(self):
+        for path in ("steps[0", "steps[]", "steps[x]"):
+            with self.subTest(path=path):
+                data = self._scenario(
+                    {"id": "first", "kind": "audit"},
+                    {"id": "check", "kind": "assert", "assertions": [{"path": path}]},
+                )
+                with mock.patch(
+                    "run_scenario._run_command_streamed",
+                    side_effect=AssertionError("audit started before validation"),
+                ) as audit:
+                    self._assert_input_error(data, "SCENARIO ERROR", path)
+                audit.assert_not_called()
+
+    def test_scenario_reports_unloadable_profiles_on_one_line(self):
         with tempfile.TemporaryDirectory() as td:
-            scenario = Path(td) / "scenario.yaml"
-            output = Path(td) / "report.json"
-            argv = ["run_scenario.py", "--scenario", str(scenario), "--output", str(output)]
-            for path, message in cases.items():
-                with self.subTest(path=path):
-                    with self.assertRaises(ValueError) as result_error:
-                        _lookup_result_path({}, path)
-                    self.assertEqual(str(result_error.exception), message)
-                    scenario.write_text(yaml.safe_dump({
-                        "schema_version": 1,
-                        "base_profile": "profiles/naive_bare_copy.yaml",
-                        "steps": [{
-                            "id": "check", "kind": "assert",
-                            "assertions": [{"path": path, "op": "exists"}],
-                        }],
-                    }), encoding="utf-8")
-                    with mock.patch.object(sys, "argv", argv), self.assertRaises(ScenarioError) as error:
-                        scenario_main()
-                    self.assertEqual(str(error.exception), message)
+            profile = Path(td) / "profile.yaml"
+            data = self._scenario({"id": "first", "kind": "audit"})
+            data["base_profile"] = str(profile)
+            for body, detail in (
+                (None, "profile.yaml"),
+                ("memory: [", "YAML syntax error"),
+                ("[]", "mapping"),
+                ("base_profile: missing.yaml", "missing.yaml"),
+            ):
+                with self.subTest(body=body):
+                    if body is not None:
+                        profile.write_text(body, encoding="utf-8")
+                    self._assert_input_error(data, "PROFILE ERROR", detail)
+
+    def test_scenario_reports_profile_refused_by_audit(self):
+        data = self._scenario({
+            "id": "first", "kind": "audit", "profile_overrides": {"schema_version": 0},
+        })
+        self._assert_input_error(data, "PROFILE ERROR", "schema_version")
+
+    def test_scenario_distinguishes_a_failed_assertion_from_an_invalid_path(self):
+        assertion = {"op": "exists", "path": "scenario.name"}
+        data = self._scenario({"id": "check", "kind": "assert", "assertions": [assertion]})
+        status, error, report = self._run_scenario(data)
+        self.assertEqual((status, error, report["status"]), (0, "", "PASS"))
+
+        assertion["path"] = "steps.previous"
+        status, error, report = self._run_scenario(data)
+        self.assertEqual((status, error, report["status"]), (1, "", "FAIL"))
+        self.assertEqual(report["steps"]["check"]["failures"], ["steps.previous missing"])
+
+        assertion["path"] = "steps[x]"
+        self._assert_input_error(data, "SCENARIO ERROR", "steps[x]")
+
+    def test_scenario_command_rejects_bad_index_without_traceback(self):
+        data = self._scenario({
+            "id": "check", "kind": "assert", "assertions": [{"path": "steps[x]"}],
+        })
+        proc = subprocess.run(
+            [sys.executable, *self._scenario_command(data)], capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertEqual(len(proc.stderr.splitlines()), 1)
+        self.assertTrue(proc.stderr.startswith("SCENARIO ERROR: "), proc.stderr)
+        self.assertIn("steps[x]", proc.stderr)
+        self.assertEqual(proc.stdout, "")
+
+    def test_scenario_reports_missing_audit_output_without_repeating_child_messages(self):
+        data = self._scenario({"id": "install", "kind": "audit"})
+        child = (
+            "import sys\n"
+            "print('child stdout', flush=True)\n"
+            "print('child stderr', file=sys.stderr)\n"
+            "sys.exit(int(sys.argv[1]))"
+        )
+        for code, expected in ((1, 3), (3, 3), (7, 3), (124, 124)):
+            with self.subTest(code=code):
+                stdout = StringIO()
+                cmd = [sys.executable, "-c", child, str(code)]
+                with mock.patch("run_scenario.build_audit_command", return_value=cmd):
+                    status, error, report = self._run_scenario(data, stdout=stdout)
+                self.assertEqual(status, expected)
+                self.assertIsNone(report)
+                self.assertEqual(
+                    error,
+                    f"INFRASTRUCTURE FAILURE: audit step 'install' exited with status {code} without a report\n",
+                )
+                for line in ("child stdout", "child stderr"):
+                    self.assertEqual(stdout.getvalue().splitlines().count(line), 1)
+
+    def _failed_audit_report(self):
+        from rejudge_report import rejudge_report
+
+        saved = json.loads((ROOT / "tests/fixtures/report_formats_mram.json").read_text())
+        profile = load_profile(ROOT / saved["profile_path"])
+        profile.expect.should_find_issues = False
+        return rejudge_report(saved, profile, repo_root=ROOT)
+
+    def _run_reported_audits(self, data, codes, child_report):
+        exits = iter(codes)
+
+        def audit(cmd, cwd):
+            output = Path(cmd[cmd.index("--output") + 1])
+            output.write_text(json.dumps(child_report), encoding="utf-8")
+            return next(exits), "", ""
+
+        with mock.patch("run_scenario._run_command_streamed", side_effect=audit):
+            return self._run_scenario(data)
+
+    def test_scenario_prioritizes_infrastructure_failure_over_timeout_in_either_order(self):
+        data = self._scenario(
+            {"id": "install", "kind": "audit"},
+            {"id": "retry", "kind": "replay", "replay": {}},
+        )
+        child = self._failed_audit_report()
+        for codes in ((3, 124), (124, 3)):
+            with self.subTest(codes=codes):
+                status, error, report = self._run_reported_audits(data, codes, child)
+                self.assertEqual((status, error, report["status"]), (3, "", "FAIL"))
+                for step_id, code in zip(("install", "retry"), codes):
+                    step = report["steps"][step_id]
+                    self.assertEqual((step["exit_code"], step["status"]), (code, "FAIL"))
+
+    def test_scenario_verdict_assertion_cannot_accept_infrastructure_failure_or_timeout(self):
+        child = self._failed_audit_report()
+        data = self._scenario(
+            {"id": "install", "kind": "audit"},
+            {"id": "check", "kind": "assert", "assertions": [
+                {"path": "steps.install.report.verdict", "op": "equals", "value": child["verdict"]},
+            ]},
+        )
+        for code in (3, 124):
+            with self.subTest(code=code):
+                status, error, report = self._run_reported_audits(data, [code], child)
+                self.assertEqual((status, error, report["status"]), (code, "", "FAIL"))
+                step = report["steps"]["install"]
+                self.assertEqual(step["verdict_policy"], "scenario_assertion")
+                self.assertEqual((step["exit_code"], step["status"]), (code, "FAIL"))
+                self.assertEqual(report["steps"]["check"]["status"], "PASS")
+
+    def test_scenario_returns_one_for_a_failed_audit_unless_another_audit_times_out(self):
+        child = self._failed_audit_report()
+        data = self._scenario({"id": "install", "kind": "audit"})
+        status, error, report = self._run_reported_audits(data, [1], child)
+        self.assertEqual((status, error, report["status"]), (1, "", "FAIL"))
+        self.assertEqual(report["steps"]["install"]["exit_code"], 1)
+
+        data["steps"].append({"id": "retry", "kind": "audit"})
+        for codes in ((1, 124), (124, 1)):
+            status, error, report = self._run_reported_audits(data, codes, child)
+            self.assertEqual((status, error, report["status"]), (124, "", "FAIL"))
 
     def test_audit_step_honors_failed_json_verdict_with_zero_exit(self) -> None:
         with tempfile.TemporaryDirectory() as td:
