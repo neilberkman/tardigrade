@@ -11,7 +11,6 @@ import shutil
 import stat
 import subprocess
 import sys
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -77,7 +76,6 @@ def publish(path: Path, text: str) -> None:
 
 
 def write_calibration(result_file: Path):
-    time.sleep(0.12)
     trace_file = result_file.parent / "write_trace.csv"
     trace_file.write_text(
         "write_index,flash_offset,value,width,pc\\n"
@@ -118,7 +116,6 @@ def run_rs_worker_loop(ipc_dir: Path):
         }}),
         encoding="utf-8",
     )
-    time.sleep(0.12)
     publish(
         ipc_dir / "ready.json",
         json.dumps({{
@@ -161,7 +158,6 @@ def run_rs_worker_loop(ipc_dir: Path):
             publish(resp_path, json.dumps({{"ok": True, "seq": seq}}))
             return
         if cmd == "boot":
-            time.sleep(0.08)
             publish(
                 resp_path,
                 json.dumps({{
@@ -201,8 +197,8 @@ def run_rs_worker_loop(ipc_dir: Path):
 
 def main():
     v = parse_robot_vars(sys.argv)
-    # Allocate a small buffer so the worker process has measurable RSS and stays
-    # alive long enough for host-side ProcessTreeSampler / RunMemoryTracker.
+    # Persistent workers stay alive until shutdown. Short-lived workers fill
+    # the stdout pipe, which the host drains only after its first RSS sample.
     _hold = bytearray(4 * 1024 * 1024)
     _hold[0] = 1
     _hold[-1] = 2
@@ -210,7 +206,6 @@ def main():
     if v.get("AUDIT_SESSION_DIR"):
         session_dir = Path(v["AUDIT_SESSION_DIR"])
         session_dir.mkdir(parents=True, exist_ok=True)
-        time.sleep(0.08)
         publish(
             session_dir / "ready.json",
             json.dumps({{"ok": True, "startup_s": 0.08}}),
@@ -231,7 +226,6 @@ def main():
                 write_calibration(Path(req["result_file"]))
                 publish(resp_path, json.dumps({{"ok": True}}))
             elif cmd == "control":
-                time.sleep(0.08)
                 publish(
                     Path(req["result_file"]),
                     json.dumps({{
@@ -256,6 +250,8 @@ def main():
                 )
         return 0
 
+    if v.get("FAULT_TYPE_CSV") != "rs_worker":
+        sys.stdout.buffer.write(b" " * len(_hold))
     if v.get("CALIBRATION_MODE", "").lower() == "true":
         write_calibration(Path(v["RESULT_FILE"]))
         return 0
@@ -265,7 +261,6 @@ def main():
         return 0
 
     # Control or ordinary batch run.
-    time.sleep(0.10)
     result_file = Path(v["RESULT_FILE"])
     if "FAULT_POINTS_CSV" in v and v["FAULT_POINTS_CSV"]:
         points = [int(x) for x in v["FAULT_POINTS_CSV"].split(",") if x.strip()]
@@ -420,7 +415,6 @@ while True:
         publish(resp_path, json.dumps({"ok": True}))
         break
     if req["cmd"] == "calibrate":
-        time.sleep(0.12)
         Path(req["result_file"]).write_text(
             json.dumps({
                 "calibration": True,

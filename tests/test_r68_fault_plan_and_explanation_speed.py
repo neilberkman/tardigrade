@@ -4,7 +4,6 @@ from __future__ import annotations
 import copy
 import random
 import sys
-import time
 from pathlib import Path
 from unittest import mock
 
@@ -221,28 +220,47 @@ def test_item373_fault_plan_equivalence_and_determinism(count_per_kind: int) -> 
     assert sampled == sampled_again
 
 
-def test_item373_fault_plan_linear_scaling_and_under_200ms_at_40k() -> None:
-    choices = [("untouched", 2), ("corrupted", 1)]
-    entries_20k = _make_entries(20_000, seed=101)
-    entries_40k = _make_entries(40_000, seed=102)
+@pytest.mark.parametrize("planner", ["assign", "sample"])
+def test_fault_plan_membership_work_grows_linearly(monkeypatch, planner) -> None:
+    # Count both set/dict probes and comparisons inside list membership.
+    # Assignment normalizes point numbers with int, sampling uses entry indices.
+    work = 0
 
-    t0 = time.perf_counter()
-    fault_plan.assign_operation_cut_modes(entries_20k, choices=choices, seed=7)
-    fault_plan.sample_operation_cuts(entries_20k, max_cuts=32)
-    elapsed_20k = time.perf_counter() - t0
+    class CountedInt(int):
+        def __hash__(self):
+            nonlocal work
+            work += 1
+            return super().__hash__()
 
-    t1 = time.perf_counter()
-    fault_plan.assign_operation_cut_modes(entries_40k, choices=choices, seed=7)
-    fault_plan.sample_operation_cuts(entries_40k, max_cuts=32)
-    elapsed_40k = time.perf_counter() - t1
+        def __eq__(self, other):
+            nonlocal work
+            work += 1
+            return super().__eq__(other)
 
-    assert elapsed_40k < 0.2, (
-        f"40k/kind assign_operation_cut_modes + sample_operation_cuts took {elapsed_40k:.3f}s (expected < 0.2s)"
-    )
-    # Linear scaling check (with generous jitter floor when elapsed_20k is tiny)
-    assert elapsed_40k <= max(elapsed_20k * 2.8, elapsed_20k + 0.05), (
-        f"Expected ~linear scaling: 20k={elapsed_20k:.4f}s, 40k={elapsed_40k:.4f}s"
-    )
+    def counted_enumerate(items):
+        for index, item in enumerate(items):
+            yield CountedInt(index), item
+
+    monkeypatch.setattr(fault_plan, "int", CountedInt, raising=False)
+    monkeypatch.setattr(fault_plan, "enumerate", counted_enumerate, raising=False)
+
+    def count(size):
+        nonlocal work
+        entries = _make_entries(size)
+        work = 0
+        if planner == "assign":
+            modes = fault_plan.assign_operation_cut_modes(
+                entries, choices=[("untouched", 2), ("corrupted", 1)], seed=7
+            )
+            assert len(modes) == len(entries)
+        else:
+            assert len(fault_plan.sample_operation_cuts(entries, max_cuts=32)) == 33
+        assert work >= size
+        return work
+
+    small = count(512)
+    large = count(1024)
+    assert large <= 2 * small
 
 
 # ---------------------------------------------------------------------------
@@ -324,36 +342,49 @@ def test_item374_operation_index_matches_reference_oracle_exactly(varied_sizes: 
         assert ranges_fast == ranges_ref
 
 
-def test_item374_operation_index_query_scaling_30_rows_20k_to_40k() -> None:
-    ops_20k = _make_operations(20_000, seed=11)
-    ops_40k = _make_operations(40_000, seed=11)
-    idx_20k = recovery_search.build_operation_index(ops_20k, flash_base=0x08000000)
-    idx_40k = recovery_search.build_operation_index(ops_40k, flash_base=0x08000000)
+def test_operation_index_query_work_grows_logarithmically() -> None:
+    probes = 0
 
-    row_specs = [
-        (_make_diff_ranges(16, seed=700 + i), ("write", 100 + i * 20), ("write", 110 + i * 20))
-        for i in range(30)
-    ]
+    class CountedSequence:
+        def __init__(self, values):
+            self.values = values
 
-    # Measure query cost across 30 rows (averaging 5 passes to smooth timer noise)
-    def _time_queries(idx, ops) -> float:
-        start = time.perf_counter()
-        for _ in range(5):
-            for base_ranges, fail_cut, pass_cut in row_specs:
-                ranges = copy.deepcopy(base_ranges)
-                recovery_search.attribute_ranges_to_operations(
-                    ranges, ops, flash_base=0x08000000, fail_cut=fail_cut, pass_cut=pass_cut, operation_index=idx
-                )
-        return (time.perf_counter() - start) / 5.0
+        def __len__(self):
+            return len(self.values)
 
-    t_20k = _time_queries(idx_20k, ops_20k)
-    t_40k = _time_queries(idx_40k, ops_40k)
+        def __getitem__(self, key):
+            nonlocal probes
+            result = self.values[key]
+            probes += len(result) if isinstance(key, slice) else 1
+            return result
 
-    # Doubling operation count should stay O(rows * log(ops)): well under 20% growth (and fast overall).
-    assert t_40k < 0.15, f"30-row 40k-op attribution took {t_40k:.4f}s"
-    assert t_40k <= max(t_20k * 1.20, t_20k + 0.015), (
-        f"Expected logarithmic scaling (<20% growth): 20k={t_20k:.4f}s, 40k={t_40k:.4f}s"
-    )
+    def query_cost(size):
+        nonlocal probes
+        ops = _make_operations(size, seed=11)
+        # Extend the trace outside the queried region so both sizes have
+        # the same matches. Count reads from the trace and the entire index.
+        for op in ops[20_000:]:
+            op["address"] = hex(int(op["address"], 0) + 0x100000)
+        index = recovery_search.build_operation_index(ops, flash_base=0x08000000)
+        index.entries = CountedSequence(index.entries)
+        index.buckets = tuple(
+            (size, limit, CountedSequence(starts), CountedSequence(group))
+            for size, limit, starts, group in index.buckets
+        )
+        probes = 0
+        for i in range(30):
+            ranges = _make_diff_ranges(16, seed=700 + i)
+            recovery_search.attribute_ranges_to_operations(
+                ranges, CountedSequence(ops), flash_base=0x08000000,
+                fail_cut=("write", 100 + i * 20), pass_cut=("write", 110 + i * 20),
+                operation_index=index,
+            )
+            assert any("operation" in span for span in ranges)
+        return probes
+
+    small = query_cost(20_000)
+    large = query_cost(40_000)
+    assert 0 < large <= 1.20 * small
 
 
 def test_item374_explain_recovery_failures_reuses_single_operation_index(monkeypatch) -> None:

@@ -71,9 +71,15 @@ def test_first_transition_and_repetitions(history, tmp_path, fix):
     data = report(tmp_path)
     assert data["first_changed_commit"] == commits[2]
     assert {row["commit"] for row in data["steps"]} >= {commits[0], commits[-1], commits[2]}
-    assert all(len(row["runs"]) == 3 and row["build"]["seconds"] > 0 for row in data["steps"])
-    assert all(run["seconds"] > 0 and run["verdict"] == row["verdict"]
-               for row in data["steps"] for run in row["runs"])
+    for row in data["steps"]:
+        assert row["build"]["cached"] is False
+        assert row["build"]["exit_code"] == 0
+        assert isinstance(row["build"]["seconds"], float)
+        assert len(row["runs"]) == 3
+        for run in row["runs"]:
+            assert run["exit_code"] == 0
+            assert isinstance(run["seconds"], float)
+            assert run["verdict"] == row["verdict"]
     assert (source / "state").read_text() == "caller's uncommitted data"
     assert len(git(source, "worktree", "list", "--porcelain").splitlines()) == 3
 

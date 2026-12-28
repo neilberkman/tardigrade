@@ -4,7 +4,6 @@
 import json
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -32,6 +31,7 @@ from performance_budget import (  # noqa: E402
     analyze_audit_report,
     check_budget,
 )
+import stimulus  # noqa: E402
 from stimulus import StimulusAPI  # noqa: E402
 from tardigrade.cli import main as tardigrade_cli_main  # noqa: E402
 
@@ -315,11 +315,15 @@ def test_performance_budget_rejects_malformed_boot_time_breakdown():
         analyze_audit_report(report)
 
 
-def test_stimulus_api_wall_time_is_reentrant_and_resets_on_clear():
+def test_stimulus_api_wall_time_is_reentrant_and_resets_on_clear(monkeypatch):
+    from tests.test_run_runtime_fault_sweep_script import _FakeClock
+
+    clock = _FakeClock()
+    monkeypatch.setattr(stimulus, "_time", clock)
     delivered = []
 
     def sink(frame):
-        time.sleep(0.015)
+        clock.advance(0.125)
         delivered.append(frame)
 
     api = StimulusAPI(
@@ -331,7 +335,6 @@ def test_stimulus_api_wall_time_is_reentrant_and_resets_on_clear():
     )
     assert api.wall_time_s == 0.0
 
-    t0 = time.time()
     api.queue_frame(
         "uart0",
         b"ping",
@@ -344,13 +347,11 @@ def test_stimulus_api_wall_time_is_reentrant_and_resets_on_clear():
     )
     # observe_response nests _response_handoff -> _deliver and pump(None)
     matched = api.observe_response("ok")
-    outer_elapsed = time.time() - t0
 
     assert matched == [1]
     assert delivered == [b"ping", b"next"]
-    # Must record real callback time without double-counting nested calls.
-    assert api.wall_time_s >= 0.025
-    assert api.wall_time_s <= outer_elapsed + 0.02
+    # Each callback counts once, including delivery nested inside observe_response.
+    assert api.wall_time_s == 0.25
 
     api.clear()
     assert api.wall_time_s == 0.0

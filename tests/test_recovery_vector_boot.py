@@ -216,9 +216,10 @@ def test_erased_reset_with_valid_hardfault_does_not_guard_erased_usagefault():
 
 
 def test_runtime_erased_vector_and_real_lockup_classify_identically():
-    import time as _time
+    from tests.test_run_runtime_fault_sweep_script import _FakeClock
 
     def _run_scenario(mode: str, allow_fault_after_success: bool = False):
+        clock = _FakeClock()
         initial_pc = {
             "initial_erased_vector": 0xFFFFFFFE,
             "initial_lockup": 0xEFFFFFFE,
@@ -321,7 +322,7 @@ def test_runtime_erased_vector_and_real_lockup_classify_identically():
             if not cmd.startswith("emulation RunFor"):
                 return
             if mode == "slow_success":
-                _time.sleep(0.06)
+                clock.advance(0.125)
             elif mode == "erased_hf":
                 state["insns"] += 5
                 state["pending"] = 3
@@ -338,7 +339,7 @@ def test_runtime_erased_vector_and_real_lockup_classify_identically():
 
         machine = {"sysbus.cpu": cpu, "sysbus.nvic": nvic}
         ns = {
-            "_time": _time,
+            "_time": clock,
             "as_int": int,
             "fmt_u32": lambda v: "0x{:08X}".format(int(v) & 0xFFFFFFFF),
             "log": lambda msg: None,
@@ -442,7 +443,7 @@ def test_runtime_erased_vector_and_real_lockup_classify_identically():
     assert cpu_real.IsHalted is True
 
     st_slow, out_slow, class_slow, _, _, _ = _run_scenario("slow_success")
-    assert st_slow["elapsed_s"] > 0.02
+    assert st_slow["elapsed_s"] == 0.25  # The returning slice and VTOR settling.
     assert st_slow["reason"] == "vtor_captured"
     assert out_slow == "success"
     assert class_slow == "recoverable"

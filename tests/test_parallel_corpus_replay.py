@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import itertools
 import json
 import sys
 import tempfile
@@ -113,7 +114,7 @@ def _deterministic_corpus_boot(state: PersistentState, chain, generation: int):
 
 
 class _ParallelReplayWorker:
-    """Async stub worker recording per-boot timestamps and supporting variable delays.
+    """Async stub worker recording dispatch order and delaying delivery by poll count.
 
     A peer with ``ready_when`` reports ready on the first ``poll_ready`` for
     which that callable is true. With ``dispatch_log``, the host's
@@ -133,6 +134,7 @@ class _ParallelReplayWorker:
         delay_fn,
         events: list,
         events_lock: threading.Lock,
+        event_order=None,
         ready_when=None,
         dispatch_log: list | None = None,
         boot_fn=None,
@@ -150,6 +152,8 @@ class _ParallelReplayWorker:
         self._delay_fn = delay_fn
         self._events = events
         self._events_lock = events_lock
+        self._event_order = event_order if event_order is not None else itertools.count()
+        self._polls_left = 0
         self._ready_when = ready_when
         self._dispatch_log = dispatch_log
 
@@ -247,14 +251,12 @@ class _ParallelReplayWorker:
         if self._dispatch_log is not None:
             self._dispatch_log.append(("submit", self.worker_id, seq, bool(corpus_replay)))
 
+        start = next(self._event_order)
+        self._polls_left = self._delay_fn(self.worker_id, chain_copy, generation, corpus_replay)
+
         def _work():
             try:
-                start_t = time.monotonic()
-                delay = float(self._delay_fn(self.worker_id, chain_copy, generation, corpus_replay))
-                if delay > 0:
-                    time.sleep(delay)
                 res, ops, base = self._boot_fn(state, chain_copy, generation)
-                end_t = time.monotonic()
                 with self._events_lock:
                     self._events.append({
                         "worker_id": self.worker_id,
@@ -264,11 +266,11 @@ class _ParallelReplayWorker:
                             (int(c["operation_index"]), str(c.get("address", "")))
                             for c in chain_copy
                         ),
-                        "start_t": start_t,
-                        "end_t": end_t,
+                        "start": start,
+                        "end": next(self._event_order),
                     })
                 with self._lock:
-                    self._pending_result = (seq, res, ops, base, max(0.001, end_t - start_t))
+                    self._pending_result = (seq, res, ops, base, 0.001)
             except BaseException as exc:
                 with self._lock:
                     self._pending_error = exc
@@ -277,6 +279,9 @@ class _ParallelReplayWorker:
         return seq
 
     def poll_boot(self):
+        if self._polls_left:
+            self._polls_left -= 1
+            return None
         with self._lock:
             if self._pending_error is not None:
                 err = self._pending_error
@@ -319,6 +324,7 @@ def _run_corpus_search(
     cal_ops = _make_calibration_ops()
     events: list[dict] = []
     events_lock = threading.Lock()
+    event_order = itertools.count()
 
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
@@ -366,6 +372,7 @@ def _run_corpus_search(
                 delay_fn=delay_fn,
                 events=events,
                 events_lock=events_lock,
+                event_order=event_order,
                 ready_when=None if wid == 0 else peer_ready_when,
                 dispatch_log=dispatch_log,
                 boot_fn=boot_fn,
@@ -493,10 +500,10 @@ def test_parallel_corpus_replay_matches_serial_resolutions_reuse_and_corpus_byte
     # the standalone 1-cut final [k0]) finishes BEFORE worker 0 (running entry 0's [k0]).
     def _skewed_delay(wid, chain, gen, is_replay):
         if not is_replay:
-            return 0.003
+            return 0
         if wid == 0 and int(chain[0]["operation_index"]) == 0:
-            return 0.06
-        return 0.005
+            return 4
+        return 0
 
     rows_1, _ = _run_corpus_search(
         num_workers=1, corpus_entries=entries, delay_fn=_skewed_delay, max_new_states=4
@@ -557,8 +564,8 @@ def test_parallel_corpus_replay_preserves_per_chain_boot_order() -> None:
 
     def _varied_delay(wid, chain, gen, is_replay):
         if not is_replay:
-            return 0.002
-        return 0.015 + 0.01 * ((int(chain[0]["operation_index"]) + int(gen) + wid) % 3)
+            return 0
+        return ((int(chain[0]["operation_index"]) + int(gen) + wid) % 3)
 
     rows, events = _run_corpus_search(
         num_workers=3, corpus_entries=entries, delay_fn=_varied_delay, max_new_states=2
@@ -575,10 +582,10 @@ def test_parallel_corpus_replay_preserves_per_chain_boot_order() -> None:
     assert set(by_root.keys()) == {0, 1, 2, 3}
     for root_idx, gen_map in by_root.items():
         assert set(gen_map.keys()) == {1, 2, 3}
-        assert gen_map[2]["start_t"] >= gen_map[1]["end_t"], (
+        assert gen_map[2]["start"] > gen_map[1]["end"], (
             f"chain {root_idx}: cut 2 started before cut 1 completed"
         )
-        assert gen_map[3]["start_t"] >= gen_map[2]["end_t"], (
+        assert gen_map[3]["start"] > gen_map[2]["end"], (
             f"chain {root_idx}: cut 3 started before cut 2 completed"
         )
     assert rows[0]["recovery_state_search_summary"]["corpus"]["entries_replayed"] == 4
@@ -594,8 +601,8 @@ def test_peer_admitted_mid_replay_joins_parallel_corpus_replay_and_wall_cap_defe
         for i in range(5)
     ]
 
-    def _delay(_wid, _chain, _gen, is_replay):
-        return 0.05 if is_replay else 0.005
+    def _no_delay(_wid, _chain, _gen, _is_replay):
+        return 0
 
     # Peer 1 finishes starting once worker 0 has been given its first replay
     # boot, so the host admits it while replay is under way, and it joins.
@@ -607,7 +614,7 @@ def test_peer_admitted_mid_replay_joins_parallel_corpus_replay_and_wall_cap_defe
     rows_admit, _ = _run_corpus_search(
         num_workers=2,
         corpus_entries=entries,
-        delay_fn=lambda _wid, _chain, _gen, _is_replay: 0.0,
+        delay_fn=_no_delay,
         max_new_states=2,
         peer_ready_when=_replay_under_way,
         dispatch_log=dispatch,
@@ -623,20 +630,30 @@ def test_peer_admitted_mid_replay_joins_parallel_corpus_replay_and_wall_cap_defe
     assert pw[0]["replay_boots_completed"] > 0
     assert pw[1]["replay_boots_completed"] > 0
 
-    # Tight replay wall-time cap defers remaining entries cleanly without losing invariants.
-    rows_cap, _ = _run_corpus_search(
-        num_workers=2,
-        corpus_entries=entries,
-        delay_fn=_delay,
-        max_new_states=2,
-        replay_max_wall_time_s=0.09,
-    )
+    # The first replay delivery consumes the entire allowance. The host
+    # must defer the remaining entries even when workers finish immediately.
+    dispatch.clear()
+
+    def replay_clock():
+        return 0.125 if any(
+            step == "deliver" and replay for step, _wid, _seq, replay in dispatch
+        ) else 0.0
+
+    with mock.patch("concurrent_state_search.time", wraps=time) as clock:
+        clock.monotonic = replay_clock
+        rows_cap, _ = _run_corpus_search(
+            num_workers=2,
+            corpus_entries=entries,
+            delay_fn=_no_delay,
+            max_new_states=2,
+            replay_max_wall_time_s=0.125,
+            dispatch_log=dispatch,
+        )
+    assert replay_clock() == 0.125
     corp_cap = rows_cap[0]["recovery_state_search_summary"]["corpus"]
-    assert corp_cap["entries_deferred"] > 0
+    assert corp_cap["entries_deferred"] == len(entries)
     assert len(corp_cap["records"]) == len(entries)
-    assert any(
-        r["status"] in ("deferred", "budget_exhausted") for r in corp_cap["records"]
-    )
+    assert all(r["reason"] == "replay_wall_time_limit" for r in corp_cap["records"])
 
 
 def _first_cut_zero_boot_stopped_once_by_point_budget():

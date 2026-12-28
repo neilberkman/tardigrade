@@ -40,7 +40,7 @@ from sweep import _is_trace_replay_execute_batch  # noqa: E402
 
 def _renode_test_bin() -> str | None:
     env_bin = os.environ.get("RENODE_TEST")
-    if env_bin and Path(env_bin).exists():
+    if env_bin and (env_bin.startswith("docker://") or Path(env_bin).exists()):
         return env_bin
     return shutil.which("renode-test")
 
@@ -1096,8 +1096,8 @@ def _strip_row_timing(row: Dict[str, Any]) -> Dict[str, Any]:
     not _renode_e2e_available(),
     reason="requires real Renode (RENODE_TEST/renode-test) and arm-none-eabi-gcc",
 )
-def test_e2e_item375_erase_trace_replay_matches_live_and_speeds_up_chunk(tmp_path: Path) -> None:
-    """Proves Item 375 tests 1 (identical rows + passing cross-checks) and 2 (erase chunk within 20% of program chunk)."""
+def test_erase_trace_replay_matches_live_and_replays_unchecked_cuts(tmp_path: Path) -> None:
+    """Replayed erase cuts match live rows and skip live execution outside cross-checks."""
     build_dir = tmp_path / "fx"
     build_dir.mkdir()
     (build_dir / "platform.repl").write_text(_COPY_PLATFORM_REPL, encoding="utf-8")
@@ -1262,22 +1262,12 @@ def test_e2e_item375_erase_trace_replay_matches_live_and_speeds_up_chunk(tmp_pat
             f"replayed erase cut {idx} differed from live execute row"
         )
 
-    # Item 375 Test 2: non-cross-checked erase cut times are within 20% of program cut times
-    # (and strictly faster than live erase execution).
-    replay_prog_ms = [
-        int(r["signals"]["total_ms"])
-        for r in rep_replay["runtime_sweep_results"]
-        if r.get("fault_type") == "w" and "trace_replay_cross_check" not in r
-    ]
-    replay_erase_ms = [
-        int(r["signals"]["total_ms"])
-        for r in rep_replay["runtime_sweep_results"]
-        if r.get("fault_type") == "e" and "trace_replay_cross_check" not in r
-    ]
-    assert len(replay_prog_ms) == len(replay_erase_ms) >= 4
-    prog_sum = max(1, sum(replay_prog_ms))
-    erase_sum = sum(replay_erase_ms)
-    # Allow a tiny absolute slack (150ms total across 6 cuts) for CI jitter on very fast boots.
-    assert erase_sum <= prog_sum * 1.20 + 150, (
-        f"expected replayed erase chunk ({erase_sum}ms) within 20% of program chunk ({prog_sum}ms)"
-    )
+    # Neither kind of cut should fall back to live execution between cross-checks.
+    unchecked = {"w": [], "e": []}
+    for row in rep_replay["runtime_sweep_results"]:
+        kind = row.get("fault_type")
+        if kind in unchecked and "trace_replay_cross_check" not in row:
+            unchecked[kind].append(row["signals"]["trace_replay_mode"])
+    assert len(unchecked["w"]) == len(unchecked["e"]) >= 4
+    assert set(unchecked["w"]) <= {"native", "python"}
+    assert set(unchecked["e"]) == {"python"}

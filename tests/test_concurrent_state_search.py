@@ -71,7 +71,6 @@ def _make_calibration_ops(count=8):
 
 def _make_deterministic_boot_fn(
     *,
-    delay_fn=None,
     read_set_mode=False,
     infra_error_at_first_cut=None,
 ):
@@ -79,8 +78,6 @@ def _make_deterministic_boot_fn(
 
     def boot(state, chain, generation):
         first_idx = int(chain[0]["operation_index"]) if chain else 0
-        if delay_fn is not None:
-            delay_fn(first_idx, generation)
         raw = bytearray(state.materialize()["nvm"])
         # Read only bytes [0..32) when read_set_mode is True, so cuts at offset >= 32
         # match earlier states on their read set and exercise speculative discard!
@@ -178,7 +175,7 @@ class _ThreadedFakeWorker(StateSearchWorkerInterface):
         *,
         crash_on_seq=None,
         protocol_bad_seq=False,
-        extra_delay_s=0.0,
+        delay_polls=0,
         dispatch_log=None,
     ):
         self.worker_id = int(worker_id)
@@ -187,7 +184,7 @@ class _ThreadedFakeWorker(StateSearchWorkerInterface):
         self._boot_fn = boot_fn
         self._crash_on_seq = crash_on_seq
         self._protocol_bad_seq = protocol_bad_seq
-        self._extra_delay_s = float(extra_delay_s)
+        self._delay_polls = delay_polls
         self._seq = 0
         self._lock = threading.Lock()
         self._busy = False
@@ -214,6 +211,7 @@ class _ThreadedFakeWorker(StateSearchWorkerInterface):
     ):
         self._seq += 1
         seq = self._seq
+        self._polls_left = self._delay_polls
         with self._lock:
             self._busy = True
             self._done_payload = None
@@ -222,25 +220,20 @@ class _ThreadedFakeWorker(StateSearchWorkerInterface):
             self._dispatch_log.append(("submit", self.worker_id))
 
         def _run():
-            t0 = time.monotonic()
             try:
                 if self._crash_on_seq is not None and seq == self._crash_on_seq:
-                    time.sleep(0.01)
                     raise WorkerInfrastructureError(
                         "simulated crash on worker {} seq {}".format(self.worker_id, seq),
                         worker_id=self.worker_id,
                         error_kind="worker_crash",
                     )
-                if self._extra_delay_s > 0:
-                    time.sleep(self._extra_delay_s)
                 res, ops, base = self._boot_fn(state, chain, generation)
                 res_copy = copy.deepcopy(res)
                 if not record_read_set and not capture_final_state:
                     res_copy.pop("_read_set_observation", None)
-                dt = max(0.0, time.monotonic() - t0)
                 ret_seq = seq + 99 if self._protocol_bad_seq else seq
                 with self._lock:
-                    self._done_payload = (ret_seq, res_copy, copy.deepcopy(ops), base, dt)
+                    self._done_payload = (ret_seq, res_copy, copy.deepcopy(ops), base, 0.001)
             except BaseException as exc:
                 with self._lock:
                     self._done_error = exc
@@ -250,6 +243,9 @@ class _ThreadedFakeWorker(StateSearchWorkerInterface):
         return seq
 
     def poll_boot(self):
+        if self._polls_left:
+            self._polls_left -= 1
+            return None
         with self._lock:
             if self._done_error is not None:
                 err = self._done_error
@@ -354,7 +350,7 @@ def _run_explorer_concurrent(
     workers = []
     for wid in range(workers_count):
         extra_delay = (
-            worker_delays[wid] if worker_delays and wid < len(worker_delays) else 0.0
+            worker_delays[wid] if worker_delays and wid < len(worker_delays) else 0
         )
         crash_seq = 1 if (crash_worker is not None and wid == crash_worker) else None
         workers.append(
@@ -362,11 +358,11 @@ def _run_explorer_concurrent(
                 wid,
                 boot_fn,
                 crash_on_seq=crash_seq,
-                extra_delay_s=extra_delay,
+                delay_polls=extra_delay,
                 dispatch_log=dispatch_log,
             )
         )
-    coord = ConcurrentBootCoordinator(workers, poll_interval_s=0.002)
+    coord = ConcurrentBootCoordinator(workers, poll_interval_s=0.002, clock=clock)
 
     def _boot(state, chain, generation):
         return coord.boot_state(
@@ -410,11 +406,9 @@ def _run_explorer_concurrent(
         verify_read_set_reuse=_verify if read_set_reuse else None,
         prefetch_frontier=coord.prefetch,
     )
-    t0 = time.monotonic()
     coord.start_window()
     results, summary = exp.run()
-    wall_s = max(0.0, time.monotonic() - t0)
-    util = coord.drain_and_summarize(wall_time_s=wall_s)
+    util = coord.drain_and_summarize()
     return results, summary, util, workers
 
 
@@ -446,7 +440,7 @@ class TestConcurrentStateSearch(unittest.TestCase):
                 workers_count=4,
                 order=order,
                 max_cuts=2,
-                worker_delays=[0.025, 0.015, 0.005, 0.001],
+                worker_delays=[3, 2, 1, 0],
             )
             self.assertEqual(
                 json.dumps(_strip_wall_summary_fields(serial_rows), sort_keys=True),
@@ -495,7 +489,7 @@ class TestConcurrentStateSearch(unittest.TestCase):
             workers_count=4,
             max_cuts=2,
             read_set_reuse=True,
-            worker_delays=[0.01, 0.005, 0.002, 0.001],
+            worker_delays=[3, 2, 1, 0],
         )
         self.assertGreater(serial_summary["states_reused_by_read_set"], 0)
         self.assertEqual(
@@ -516,10 +510,7 @@ class TestConcurrentStateSearch(unittest.TestCase):
         """Acceptance Test 2: N workers boot up to N frontier states at once + utilization."""
         initial = _make_initial_state()
         cal_ops = _make_calibration_ops(8)
-        # A boot takes some real time, so that the reported utilization is not zero.
-        boot_fn = _make_deterministic_boot_fn(
-            delay_fn=lambda _idx, _gen: time.sleep(0.06)
-        )
+        boot_fn = _make_deterministic_boot_fn()
 
         dispatch_1 = []
         r1, s1, u1, _ = _run_explorer_concurrent(
@@ -544,20 +535,22 @@ class TestConcurrentStateSearch(unittest.TestCase):
         self.assertEqual(_most_boots_in_flight(dispatch_4), 4)
         self.assertEqual(u4["workers"], 4)
         self.assertEqual(u4["workers_used"], 4)
-        self.assertGreater(u4["aggregate_utilization"], 0.0)
-        self.assertLessEqual(u4["aggregate_utilization"], 1.0)
+        self.assertEqual(u4["total_active_s"], u4["boots_completed"] * 0.001)
+        self.assertEqual(
+            u4["aggregate_utilization"],
+            round(u4["total_active_s"] / (4 * u4["wall_time_s"]), 4),
+        )
         self.assertEqual(len(u4["per_worker"]), 4)
         for pw in u4["per_worker"]:
             self.assertGreater(pw["boots_completed"], 0)
-            self.assertGreater(pw["utilization"], 0.0)
+            self.assertEqual(pw["active_s"], pw["boots_completed"] * 0.001)
+            self.assertEqual(pw["utilization"], round(pw["active_s"] / u4["wall_time_s"], 4))
 
     def test_worker_crash_aborts_cleanly_and_terminates_all_workers(self):
         """Acceptance Test 3a: Worker crash propagates as infrastructure error and terminates peers."""
         initial = _make_initial_state()
         cal_ops = _make_calibration_ops(8)
-        boot_fn = _make_deterministic_boot_fn(
-            delay_fn=lambda _idx, _gen: time.sleep(0.03)
-        )
+        boot_fn = _make_deterministic_boot_fn()
         workers = [
             _ThreadedFakeWorker(wid, boot_fn, crash_on_seq=(1 if wid == 2 else None))
             for wid in range(4)
@@ -599,7 +592,7 @@ class TestConcurrentStateSearch(unittest.TestCase):
             boot_fn,
             workers_count=4,
             max_cuts=2,
-            worker_delays=[0.02, 0.01, 0.005, 0.001],
+            worker_delays=[3, 2, 1, 0],
         )
         self.assertEqual(
             json.dumps(_strip_wall_summary_fields(serial_rows), sort_keys=True),
@@ -833,7 +826,7 @@ class TestConcurrentStateSearch(unittest.TestCase):
                 )
                 serial_rows, serial_summary = serial_exp.run()
 
-                workers = [_ThreadedFakeWorker(i, boot_fn, extra_delay_s=0.005) for i in range(2)]
+                workers = [_ThreadedFakeWorker(i, boot_fn, delay_polls=2) for i in range(2)]
                 coordinator = ConcurrentBootCoordinator(workers, poll_interval_s=0.001)
                 conc_exp = ShardedRecoveryStateExplorer(
                     initial,
@@ -1076,7 +1069,7 @@ class TestConcurrentStateSearch(unittest.TestCase):
         #    with raw CPython bytes on a corpus-replay row.
         for force_worker_obs_on_replay in (False, True):
             workers = [
-                _ThreadedFakeWorker(i, boot_with_writing_obs, extra_delay_s=0.01)
+                _ThreadedFakeWorker(i, boot_with_writing_obs, delay_polls=2)
                 for i in range(2)
             ]
             coordinator = ConcurrentBootCoordinator(workers, poll_interval_s=0.001)
