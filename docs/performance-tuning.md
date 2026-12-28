@@ -273,6 +273,11 @@ without a matching `oom_kill` increment retains the standard `runner_error` /
 
 ### Reading memory fields in audit reports
 
+On macOS, Tardigrade asks the system for each process's children when
+sampling the audit and its workers. This avoids looking up the parent of
+every process on a busy host. If child lookup is unavailable, sampling
+falls back to the system-wide process list.
+
 Every search and sweep report records sampled peak memory under top-level
 `memory`, `summary.runtime_sweep.memory`, and (for state searches)
 `summary.runtime_sweep.recovery_state_search.memory`:

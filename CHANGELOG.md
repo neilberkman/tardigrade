@@ -1658,6 +1658,10 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- On macOS, audits sample memory by looking up the children of each process
+  in the audit. This avoids querying every process on a busy host for each
+  sample, including during short fault batches.
+
 - Exact MRAM program traces now reject address and offset spans beyond
   32 bits on both the host and runtime. Replay and cache validation require
   contiguous records from index one and aligned power-of-two program units.

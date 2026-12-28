@@ -337,6 +337,30 @@ def test_tree_rss_and_cgroup_memory_peak_readers(tmp_path: Path, monkeypatch) ->
     assert memory_telemetry.read_cgroup_memory_peak() is None
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS child process lookup")
+def test_tree_rss_includes_grandchildren_without_listing_all_host_pids() -> None:
+    import cProfile
+
+    psutil = pytest.importorskip("psutil")
+    # The grandchild announces itself and waits for EOF on the inherited pipe.
+    grandchild = "import os, sys; print(os.getpid(), flush=True); sys.stdin.read()"
+    child = (
+        "import subprocess, sys; "
+        f"subprocess.run([sys.executable, '-c', {grandchild!r}], check=True)"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", child], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    ) as proc:
+        grandchild_pid = int(proc.stdout.readline())
+        root = psutil.Process()
+        with cProfile.Profile() as calls:
+            rss = memory_telemetry.tree_rss_bytes(root)
+        assert rss > 0
+        assert psutil.pids.__code__ not in {entry.code for entry in calls.getstats()}
+        descendants = {p.pid for p in memory_telemetry._descendants(root)}
+        assert {proc.pid, grandchild_pid} <= descendants
+
+
 def test_run_renode_subprocess_samples_peak_rss_into_active_tracker(tmp_path: Path) -> None:
     # The child holds a buffer larger than any pipe and writes it to stdout.
     # The write completes only once the host reads the pipe, and the host
