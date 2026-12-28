@@ -413,10 +413,7 @@ def test_item239_clean_shutdown_records_exit_status_zero_and_no_failure(tmp_path
     s0 = _make_fake_ipc_worker_script(tmp_path / "clean0.py", clean_exit_on_shutdown=True)
     w0 = _spawn_real_worker_wrapper(tmp_path, worker_id=0, script=s0)
     try:
-        w0.start()
-        deadline = time.monotonic() + 5.0
-        while w0.poll_ready(deadline=deadline) is None:
-            time.sleep(0.01)
+        _start_and_wait_ready(w0)
 
         assert w0.poll_idle_exit() is None
         w0.shutdown()
@@ -466,19 +463,14 @@ def test_item239_inflight_sigkill_still_raises_oom_infrastructure_error(
     killer.chmod(0o755)
     w = _spawn_real_worker_wrapper(tmp_path, worker_id=1, script=killer, cgroup_dir=cgroup_dir)
     try:
-        w.start()
-        deadline = time.monotonic() + 5.0
-        while w.poll_ready(deadline=deadline) is None:
-            time.sleep(0.01)
+        _start_and_wait_ready(w)
         base_state = PersistentState.from_bytes(
             bytearray(b"\xff" * 64), name="nvm", base_address=0x08000000
         )
         w.submit_boot(state=base_state, chain=[{"operation": "write", "operation_index": 0}], generation=1)
+        assert w._proc.wait(timeout=120) == -9
         with pytest.raises(css.WorkerInfrastructureError) as exc_info:
-            poll_deadline = time.monotonic() + 5.0
-            while time.monotonic() < poll_deadline:
-                w.poll_boot()
-                time.sleep(0.01)
+            w.poll_boot()
         assert exc_info.value.error_kind == "worker_oom_kill"
     finally:
         w.terminate()

@@ -1,10 +1,11 @@
 import ast
 import threading
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+from tests.test_run_runtime_fault_sweep_script import _FakeClock
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -28,7 +29,7 @@ def _runtime_namespace():
     namespace = {
         "as_int": int,
         "fmt_u32": lambda value: f"0x{int(value) & 0xFFFFFFFF:08X}",
-        "_time": time,
+        "_time": _FakeClock(),
     }
     exec(
         compile(ast.Module(body=functions, type_ignores=[]), str(RUNTIME), "exec"),
@@ -165,8 +166,36 @@ def test_runfor_preflight_leaves_firmware_fault_fetches_to_runtime(
     assert fault_class == "unrecoverable"
 
 
+class WatchdogClock:
+    """Advance on watchdog polls only while the simulated RunFor is blocked."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.owner = threading.current_thread()
+        self.armed = threading.Event()
+        self.ticks = iter(())
+
+    def time(self):
+        if threading.current_thread() is not self.owner:
+            # The watchdog reads its start time before computing the deadline.
+            if not self.armed.is_set():
+                self.armed.set()
+                return 0.0
+            self.now = next(self.ticks, self.now)
+        return self.now
+
+    def block_until(self, release, *ticks):
+        assert self.armed.wait(120), "watchdog never started"
+        # The last tick also expires an unclamped watchdog, so ignoring a
+        # point budget produces a wrong stop reason without hanging the test.
+        self.ticks = iter(ticks)
+        assert release.wait(120), "watchdog never released RunFor"
+
+
 def test_runfor_watchdog_pauses_a_blocked_emulation_slice() -> None:
     namespace = _runtime_namespace()
+    clock = namespace["_time"] = WatchdogClock()
+    namespace["_stuck_pc_poll_interval_s"] = 0.01
     release = threading.Event()
     machine = SimpleNamespace(pause_calls=0)
 
@@ -176,10 +205,7 @@ def test_runfor_watchdog_pauses_a_blocked_emulation_slice() -> None:
 
     def parse(command: str) -> None:
         assert command == 'emulation RunFor "0.02"'
-        # The slice stays blocked until the watchdog pauses the machine. The
-        # bound only ends a run in which no pause ever comes.
-        if not release.wait(120.0):
-            raise AssertionError("watchdog did not release blocked RunFor")
+        clock.block_until(release, 0.125, 0.25, 1.0)
 
     machine.Pause = pause
     namespace["monitor"] = SimpleNamespace(Parse=parse, Machine=machine)
@@ -190,13 +216,10 @@ def test_runfor_watchdog_pauses_a_blocked_emulation_slice() -> None:
     )
     cpu = _CPU(0x08000101)
 
-    started = time.monotonic()
     error = namespace["_run_for_with_watchdog"](
-        cpu, "0.02", 0.05, label="deliberately_blocked"
+        cpu, "0.02", 0.25, label="deliberately_blocked"
     )
-    elapsed = time.monotonic() - started
-
-    assert elapsed >= 0.04
+    assert clock.time() == 0.25
     assert error["error_kind"] == "runfor_watchdog"
     assert error["pc"] == "0x08000100"
     assert "watchdog expired" in error["message"]
@@ -213,43 +236,35 @@ def test_runfor_watchdog_pauses_a_blocked_emulation_slice() -> None:
 
 
 def test_returning_slice_past_phase_limit_keeps_historical_classification() -> None:
+    from tests.test_stimulus_early_stop import _FakeCPU, _make_runtime_env
+
     namespace = _runtime_namespace()
-    phase_wall_limit_s = 0.02
-    # Far beyond the slice below on any host: this watchdog must not fire.
-    watchdog_limit_s = 120.0
+    clock = namespace["_time"]
+    cpu = _FakeCPU()
 
     def parse(command: str) -> None:
         assert command == 'emulation RunFor "0.02"'
-        time.sleep(0.06)
+        clock.advance(0.125)
+        cpu.ExecutedInstructions += 1
 
-    namespace["monitor"] = SimpleNamespace(
-        Parse=parse,
-        Machine=SimpleNamespace(Pause=lambda: None),
+    namespace["monitor"] = SimpleNamespace(Parse=parse, Machine=SimpleNamespace(Pause=lambda: None))
+    runtime, _ = _make_runtime_env(
+        stimulus_api=None,
+        stimulus_early_stop_config={"mode": "off"},
+        runfor_handler=namespace["_run_for_with_watchdog"],
+        pc_in_slot=None,
     )
-    namespace["bus"] = SimpleNamespace(
-        WhatPeripheralIsAt=lambda address: _Peripheral(
-            "Antmicro.Renode.Peripherals.Memory.MappedMemory"
-        )
-    )
-
-    started = time.monotonic()
-    error = namespace["_run_for_with_watchdog"](
-        _CPU(0x08000101), "0.02", watchdog_limit_s, label="slow_return"
-    )
-    elapsed = time.monotonic() - started
-    evidence = {
-        "stop_reason": "wall_timeout({:.0f}s)".format(phase_wall_limit_s),
-    }
+    runtime["_time"] = clock
+    namespace["bus"] = runtime["bus"]
+    status = runtime["run_until_done"](cpu, time_slice="0.02", max_iters=3, wall_timeout=0.02)
+    assert status["elapsed_s"] == 0.125
+    assert status["reason"] == "wall_timeout(0s)"
+    assert not status.get("infrastructure_error")
     outcome = namespace["recovery_failure_outcome"](
-        evidence, execution_observed=False
+        {"stop_reason": status["reason"]}, execution_observed=False
     )
-    fault_class = namespace["classify_fault_result"](outcome, None, {})
-
-    assert phase_wall_limit_s < elapsed
-    assert error is None
-    assert evidence["stop_reason"] == "wall_timeout(0s)"
     assert outcome == "timeout"
-    assert fault_class == "incomplete"
+    assert namespace["classify_fault_result"](outcome, None, {}) == "incomplete"
     source = RUNTIME.read_text(encoding="utf-8")
     run_until = source[
         source.index("def run_until_done(") : source.index(

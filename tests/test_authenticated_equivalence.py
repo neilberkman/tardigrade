@@ -432,13 +432,15 @@ def test_input_digest_cannot_be_declared_as_outcome() -> None:
         run_campaign(config)
 
 
-def test_harness_timeout_fails_closed() -> None:
+def test_harness_timeout_fails_closed(monkeypatch) -> None:
     config = _config()
-    config["harness"] = {
-        "command": [sys.executable, "-c", "import time; time.sleep(1)", "{input}"],
-        "timeout_seconds": 0.01,
-        "cwd": str(ROOT),
-    }
+    config["harness"]["timeout_seconds"] = 7
+
+    def timeout(command, **kwargs):
+        assert kwargs["timeout"] == 7
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(ae.subprocess, "run", timeout)
     with pytest.raises(CampaignError, match="harness timed out"):
         run_campaign(config)
 

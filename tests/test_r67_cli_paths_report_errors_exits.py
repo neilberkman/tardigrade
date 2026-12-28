@@ -1000,7 +1000,7 @@ def test_item337_timeout_forwards_sweep_deadline_and_hard_kills_with_124(
     monkeypatch.undo()
     sleeper = tmp_path / "slow_renode.py"
     sleeper.write_text(
-        f"#!{sys.executable}\nimport time\ntime.sleep(30)\n",
+        f"#!{sys.executable}\nimport threading\nthreading.Event().wait(120)\n",
         encoding="utf-8",
     )
     sleeper.chmod(0o755)

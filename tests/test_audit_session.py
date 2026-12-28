@@ -186,7 +186,7 @@ def test_persistent_audit_session_timeout_kills_hung_process(tmp_path, monkeypat
     hung_worker = tmp_path / "hung_worker.py"
     hung_worker.write_text(
         """
-import json, os, sys, time
+import json, os, sys, threading
 from pathlib import Path
 
 def publish(path, text):
@@ -197,7 +197,7 @@ def publish(path, text):
 
 session_dir = Path(sys.argv[1])
 publish(session_dir / "ready.json", json.dumps({"ok": True, "startup_s": 0.1}))
-time.sleep(60)
+threading.Event().wait(120)
 """.lstrip(),
         encoding="utf-8",
     )
@@ -220,8 +220,19 @@ time.sleep(60)
         robot_vars=[],
         work_dir=work_dir,
     ) as session:
-        with pytest.raises(RenodeTimeoutError, match="timed out during control"):
-            session.run_control(fault_at=1000000, timeout_s=0.15)
+        from tests.test_run_runtime_fault_sweep_script import _FakeClock
+
+        proc = session._proc
+        clock = _FakeClock(start=0)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                audit_session_mod, "time",
+                SimpleNamespace(monotonic=clock.time, sleep=clock.advance),
+            )
+            with pytest.raises(RenodeTimeoutError, match="timed out during control"):
+                session.run_control(fault_at=1000000, timeout_s=0.15)
+        assert clock.time() == pytest.approx(0.15)
+        assert proc.poll() is not None
 
 
 def test_run_runtime_sweep_uses_audit_session_and_fails_closed_on_control_error(tmp_path, monkeypatch):

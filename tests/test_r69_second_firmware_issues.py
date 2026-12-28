@@ -303,7 +303,7 @@ def _run_item_473_scenario(
     poll_interval_s: float = 0.03,
 ) -> tuple[Dict[str, Any], str, str, Dict[str, Any], float]:
     import threading
-    import time as _time
+    from tests.test_runfor_abort_detection import WatchdogClock
 
     state: Dict[str, Any] = {
         "pc": 0x10000100,
@@ -373,7 +373,7 @@ def _run_item_473_scenario(
 
     cpu = _FakeCpu()
     machine = _FakeMachine({"sysbus.cpu": cpu})
-    budget_start = _time.time()
+    clock = WatchdogClock()
 
     def _parse_cmd(cmd: str) -> None:
         if not cmd.startswith("emulation RunFor"):
@@ -383,10 +383,7 @@ def _run_item_473_scenario(
             # The slice returns only once the runtime halts or pauses it.
             state["pc"] = 0xFFFF7FFE
             state["ipsr"] = 3
-            hang_guard = _time.time() + 120.0
-            while not cpu.IsHalted and not state["paused"].is_set():
-                assert _time.time() < hang_guard, "blocked RunFor was never halted or paused"
-                _time.sleep(0.01)
+            clock.block_until(state["paused"], 0.03125, 0.0625, 0.09375, 5.0)
         elif scenario == "stuck_exc_return_0xffff7ffe_slice":
             # Simulates RunFor returning with 0 insns and 0 vtime at 0xFFFF7FFE.
             state["pc"] = 0xFFFF7FFE
@@ -399,17 +396,15 @@ def _run_item_473_scenario(
             # The slice returns only once the runtime halts or pauses it.
             state["pc"] = 0x10000240
             state["ipsr"] = 0
-            hang_guard = _time.time() + 120.0
-            while not cpu.IsHalted and not state["paused"].is_set():
-                assert _time.time() < hang_guard, "busy RunFor was never halted or paused"
-                state["insns"] += 100
-                state["vtime_s"] += 0.005
-                _time.sleep(0.01)
-
-    def _pb_remaining() -> float:
-        return point_budget_s - (_time.time() - budget_start)
+            state["insns"] += 100
+            state["vtime_s"] += 0.005
+            clock.block_until(state["paused"], 0.125, point_budget_s, 5.0)
 
     ns = _load_runtime_nodes(
+        "_start_point_budget",
+        "_point_budget_remaining_s",
+        "_point_budget_elapsed_s",
+        "_point_budget_timeout_reason",
         "_runfor_fetch_preflight",
         "_run_for_with_watchdog",
         "run_until_done",
@@ -418,7 +413,7 @@ def _run_item_473_scenario(
         "evaluate_boot_outcome",
         "classify_fault_result",
         globals_dict={
-            "_time": _time,
+            "_time": clock,
             "as_int": int,
             "fmt_u32": lambda v: "0x{:08X}".format(int(v) & 0xFFFFFFFF),
             "log": lambda _msg: None,
@@ -459,11 +454,6 @@ def _run_item_473_scenario(
             "_recovery_zero_vector_guard": False,
             "_recovery_erased_vector_lockup": None,
             "_stuck_pc_poll_interval_s": poll_interval_s,
-            "_point_budget_remaining_s": _pb_remaining,
-            "_point_budget_timeout_reason": lambda: "wall_timeout({:.1f}s;point_budget)".format(
-                point_budget_s
-            ),
-            "_active_point_budget_exceeded": False,
             "get_total_writes": lambda: 0,
             "get_total_erases": lambda: 0,
             "capture_console_state": lambda include_recent=False: {},
@@ -480,11 +470,11 @@ def _run_item_473_scenario(
         },
     )
 
-    t0 = _time.time()
+    ns["_start_point_budget"](point_budget_s)
     status = ns["run_until_done"](
         cpu, time_slice="0.1", max_iters=50, wall_timeout=max(10.0, point_budget_s)
     )
-    elapsed = _time.time() - t0
+    elapsed = ns["_point_budget_elapsed_s"]()
     outcome, slot, signals = ns["evaluate_boot_outcome"](
         state["vtor"], state["pc"], fault_injected=True, p2_status=status
     )
@@ -506,12 +496,10 @@ def test_item_473_stuck_exc_return_0xffff7ffe_judged_as_lockup_inside_budget(
         summarize_runtime_sweep,
     )
 
-    # The blocking RunFor returns only when the runtime stops it, and the point
-    # budget is far beyond the detection on any host, so the lockup verdict
-    # below can only come from the detection.
-    status, outcome, fault_class, signals, _ = _run_item_473_scenario(
+    status, outcome, fault_class, signals, elapsed = _run_item_473_scenario(
         scenario, point_budget_s=120.0, poll_interval_s=0.03
     )
+    assert elapsed < 5.0  # Detected before the watchdog deadline.
     assert status["reason"] == "cpu_lockup"
     assert not status.get("point_budget_exceeded")
     assert not status.get("infrastructure_error")
@@ -598,11 +586,11 @@ def test_item_473_erased_0xffffffff_still_judged_as_erased_vector_lockup() -> No
 
 def test_item_473_busy_loop_in_expected_range_still_hits_point_budget_timeout() -> None:
     """AT3: Executing busy loop inside pc_expected_range still hits point-budget timeout."""
-    status, outcome, _fault_class, _signals, _ = _run_item_473_scenario(
+    status, outcome, _fault_class, _signals, elapsed = _run_item_473_scenario(
         "busy_loop_in_range", point_budget_s=0.25, poll_interval_s=0.03
     )
     assert status.get("point_budget_exceeded") is True
-    assert "point_budget" in str(status.get("reason") or "")
+    assert elapsed == 0.25
     assert outcome == "timeout"
 
 

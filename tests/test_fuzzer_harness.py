@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 
@@ -30,9 +31,8 @@ def _config(tmp_path: Path, command: list[str]) -> dict:
 def _write_harness(tmp_path: Path, *, behavior: str = "normal") -> Path:
     path = tmp_path / "harness.py"
     path.write_text(
-        "import json, pathlib, sys, time\n"
+        "import json, pathlib, sys\n"
         "data = pathlib.Path(sys.argv[1]).read_bytes()\n"
-        + ("time.sleep(2)\n" if behavior == "timeout" else "")
         + ("raise SystemExit(3)\n" if behavior == "abort" else "")
         + "print(json.dumps({'accepted': data == b'valid'}))\n",
         encoding="utf-8",
@@ -49,7 +49,15 @@ def test_valid_and_invalid_controls_pass(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("behavior,reason", [("abort", "expected exit"), ("timeout", "timed out")])
-def test_abort_and_timeout_are_infrastructure_failures(tmp_path: Path, behavior: str, reason: str) -> None:
+def test_abort_and_timeout_are_infrastructure_failures(
+    tmp_path: Path, behavior: str, reason: str, monkeypatch
+) -> None:
+    def timeout(command, **kwargs):
+        assert kwargs["timeout"] == 1
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    if behavior == "timeout":
+        monkeypatch.setattr(fuzzer_harness.subprocess, "run", timeout)
     harness = _write_harness(tmp_path, behavior=behavior)
     result = fuzzer_harness.qualify_harness(_config(tmp_path, [sys.executable, str(harness), "{input}"]))
     assert result["status"] == "INFRASTRUCTURE_FAILURE"

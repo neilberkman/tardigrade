@@ -3,10 +3,14 @@
 
 from __future__ import annotations
 
+import itertools
+import math
+import random
 import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -849,39 +853,56 @@ class TestLargeCandidateSets(unittest.TestCase):
         )
         self.assertEqual(plan1.sequences, plan2.sequences)
 
-    def test_pairwise_large_runs_quickly(self) -> None:
-        """5000 candidates with low cap should return near-instantly."""
-        import time
+    def _check_capped_work(self, strategy, cap):
+        # Count sample draws, rank probes and enumerated pairs. Stop
+        # an exhaustive generator before it allocates millions of pairs.
+        comb = math.comb
+        combinations = itertools.combinations
 
-        pts = list(range(5000))
-        t0 = time.monotonic()
-        plan = generate_multi_fault_sequences(
-            strategy="pairwise_interesting",
-            interesting_points=pts,
-            max_pairs=20,
-        )
-        elapsed = time.monotonic() - t0
-        self.assertEqual(len(plan.sequences), 20)
-        # C(5000,2) = 12497500 -- must not materialize all of them
-        self.assertEqual(plan.diagnostics["theoretical_combinations"], 12497500)
-        self.assertLess(elapsed, 2.0, "should complete in under 2 seconds")
+        def count(size):
+            work = 0
 
-    def test_random_sample_large_runs_quickly(self) -> None:
-        """5000 candidates sampled down to 50 should return quickly."""
-        import time
+            class CountedRandom(random.Random):
+                def sample(self, population, k):
+                    nonlocal work
+                    work += k
+                    return super().sample(population, k)
 
-        pts = list(range(5000))
-        t0 = time.monotonic()
-        plan = generate_multi_fault_sequences(
-            strategy="random_sample",
-            interesting_points=pts,
-            max_pairs=50,
-            seed=1,
-        )
-        elapsed = time.monotonic() - t0
-        self.assertEqual(len(plan.sequences), 50)
-        self.assertEqual(plan.diagnostics["theoretical_combinations"], 12497500)
-        self.assertLess(elapsed, 2.0, "should complete in under 2 seconds")
+            def counted_comb(n, k):
+                nonlocal work
+                work += 1
+                return comb(n, k)
+
+            def counted_pairs(points, k):
+                nonlocal work
+                for pair in combinations(points, k):
+                    work += 1
+                    self.assertLessEqual(work, size * cap)
+                    yield pair
+
+            with (
+                mock.patch("fault_inject.random.Random", CountedRandom),
+                mock.patch("fault_inject.math.comb", counted_comb),
+                mock.patch("fault_inject.itertools.combinations", counted_pairs),
+            ):
+                plan = generate_multi_fault_sequences(
+                    strategy=strategy, interesting_points=list(range(size)),
+                    max_pairs=cap, seed=1,
+                )
+            self.assertEqual(len(plan.sequences), cap)
+            self.assertEqual(plan.diagnostics["theoretical_combinations"], comb(size, 2))
+            return work
+
+        small = count(2500)
+        large = count(5000)
+        self.assertGreaterEqual(small, cap)
+        self.assertLessEqual(large, 2.5 * small)
+
+    def test_pairwise_cap_avoids_enumerating_all_pairs(self) -> None:
+        self._check_capped_work("pairwise_interesting", 20)
+
+    def test_random_sample_cap_avoids_enumerating_all_pairs(self) -> None:
+        self._check_capped_work("random_sample", 50)
 
 
 class TestMultiFaultResult(unittest.TestCase):

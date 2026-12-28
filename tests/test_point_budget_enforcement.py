@@ -216,6 +216,8 @@ def test_audit_session_forwards_point_budget_override(tmp_path: Path) -> None:
 
 def test_per_point_budget_aborts_stalled_point_without_harming_following_points() -> None:
     """Simulated 3-point batch: point 0 stalls inside RunFor, points 1 & 2 finish fast."""
+    from tests.test_runfor_abort_detection import WatchdogClock
+
     wanted = {
         "_start_point_budget",
         "_clear_point_budget",
@@ -250,7 +252,6 @@ def test_per_point_budget_aborts_stalled_point_without_harming_following_points(
     active_point = {"id": 0}
     release = threading.Event()
     machine = SimpleNamespace()
-    stall_ended_by_pause = []
 
     def pause() -> None:
         release.set()
@@ -260,9 +261,7 @@ def test_per_point_budget_aborts_stalled_point_without_harming_following_points(
     def parse(command: str) -> None:
         assert command.startswith('emulation RunFor "')
         if active_point["id"] == 0:
-            # Point 0 stalls until the per-point watchdog pauses it. The bound
-            # only ends a run in which no pause ever comes.
-            stall_ended_by_pause.append(release.wait(120.0))
+            clock.block_until(release, 0.25, 0.5, 300.0)
         else:
             # Points 1 and 2 finish promptly and advance instructions/VTOR.
             cpu.ExecutedInstructions += 100
@@ -318,12 +317,14 @@ def test_per_point_budget_aborts_stalled_point_without_harming_following_points(
             "check_console_fatal": lambda: None,
             "_calibration_success_stop_observation": lambda *_a, **_kw: None,
             "backend": {"kind": "fast", "data": None},
-            "point_budget_s": 0.3,
+            "_stuck_pc_poll_interval_s": 0.01,
+            "point_budget_s": 0.5,
         },
     )
 
     statuses = []
     for pid in (0, 1, 2):
+        clock = ns["_time"] = WatchdogClock()
         active_point["id"] = pid
         release.clear()
         cpu.IsHalted = False
@@ -343,13 +344,14 @@ def test_per_point_budget_aborts_stalled_point_without_harming_following_points(
             )
         finally:
             ns["_clear_point_budget"]()
+        assert release.is_set() == (pid == 0)
         statuses.append(st)
 
     # Point 0's stall was ended by the per-point budget pausing the machine.
-    assert stall_ended_by_pause == [True]
+    assert statuses[0]["elapsed_s"] == 0.5
     assert statuses[0].get("point_budget_exceeded") is True
     assert statuses[0].get("infrastructure_error") is not True
-    assert str(statuses[0]["reason"]).startswith("wall_timeout(")
+    assert statuses[0]["reason"] == "wall_timeout(0.5s;point_budget)"
     outcome0 = ns["recovery_failure_outcome"](
         {"stop_reason": statuses[0]["reason"]}, execution_observed=False
     )
