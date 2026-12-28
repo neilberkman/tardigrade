@@ -31,13 +31,14 @@ def _load_phase2_fault(namespace: dict) -> None:
         and any(isinstance(target, ast.Name) and target.id == "_WRITE_FAULT_MODE" for target in node.targets)
     )
     exec(compile(ast.Module(body=[mapping], type_ignores=[]), str(RUNNER), "exec"), namespace)
-    function = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "run_phase2_fault"
-    )
+    functions = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in {
+            "run_phase2_fault", "run_cascading_fault", "_capture_fault_flash", "_snapshot_current_flash"
+        }
+    ]
     exec(
-        compile(ast.Module(body=[function], type_ignores=[]), str(RUNNER), "exec"),
+        compile(ast.Module(body=functions, type_ignores=[]), str(RUNNER), "exec"),
         namespace,
         namespace,
     )
@@ -47,6 +48,8 @@ def _load_phase2_fault_chain(namespace: dict) -> None:
     tree = ast.parse(RUNNER.read_text(encoding="utf-8"))
     names = {
         "_phase2_chain_snapshot",
+        "_capture_fault_flash",
+        "_snapshot_current_flash",
         "_phase2_chain_restore",
         "_phase2_chain_cross_check",
         "_phase2_chain_skip_result",
@@ -158,6 +161,7 @@ class _FakeMram:
     FaultFlashSnapshot = None
 
     def __init__(self) -> None:
+        self.storage = bytearray(self.Size)
         self.TotalWordWrites = 0
         self.FaultFired = False
         self.marks: set[int] = set()
@@ -166,7 +170,7 @@ class _FakeMram:
         self.Nvm = self
 
     def ReadBytes(self, offset: int, count: int) -> bytes:
-        return bytes(count)
+        return bytes(self.storage[offset:offset + count])
 
 
 class _FakeController:
@@ -181,9 +185,18 @@ class _FakeController:
     def FaultFlashSnapshot(self):
         return self.Nvm.FaultFlashSnapshot
 
+    @FaultFlashSnapshot.setter
+    def FaultFlashSnapshot(self, value):
+        self.Nvm.FaultFlashSnapshot = value
+
 
 class _Phase2Runtime:
-    def __init__(self, *, boot_cycles: int = 1, backend_kind: str = "mram") -> None:
+    def __init__(self, *, boot_cycles: int = 1, backend_kind: str = "mram",
+                 missing_snapshot_cut: int | None = None, post_cut_stores: bool = False) -> None:
+        self.missing_snapshot_cut = missing_snapshot_cut
+        self.post_cut_stores = post_cut_stores
+        self.restored_flash: list[bytes] = []
+        self.frozen_flash: list[bytes] = []
         self.nvm = _FakeMram()
         self.data = self.nvm if backend_kind == "mram" else _FakeController(self.nvm)
         self.cpu = SimpleNamespace(
@@ -210,6 +223,12 @@ class _Phase2Runtime:
             "backend": {"kind": backend_kind, "data": self.data},
             "log": lambda _message: None,
             "restore_phase1_baseline": self._restore_phase1,
+            "_reset_trial_boot_history": lambda *_a: None,
+            "_machine_reset": self._restore_phase1,
+            "reload_images_cached": lambda: None,
+            "apply_pre_boot_state": lambda: None,
+            "was_write_fault_injected": lambda: self.last_injected,
+            "was_erase_fault_injected": lambda: self.last_injected,
             "restore_flash_and_boot": self._restore_flash_and_boot,
             "tracking_start_address_config": 0,
             "recovery_tracking_start_address": None,
@@ -277,6 +296,8 @@ class _Phase2Runtime:
         self.nvm.TotalWordWrites = 0
 
     def _restore_flash_and_boot(self, _saved_flash: bytes) -> None:
+        self.restored_flash.append(bytes(_saved_flash))
+        self.nvm.storage[:] = _saved_flash
         # A reset/reload drops peripheral-only ECC metadata.
         self.nvm.marks.clear()
         self.nvm.fault_marks.clear()
@@ -288,6 +309,10 @@ class _Phase2Runtime:
 
     def _run_until_done(self, _cpu, *, label: str, **_kwargs) -> dict:
         self.marks_seen_by_boot[label] = set(self.nvm.marks)
+        if label.startswith("debug_cut_"):
+            self.last_injected = True
+            self._apply_cut(self.current_cut * 8)
+            return {"reason": "fault_fired", "emulated_s": 0.01}
         if label.startswith("pchain_cut_"):
             ordinal = int(label.split("_")[2])
             if ordinal == self.missed_chain_cut:
@@ -300,12 +325,12 @@ class _Phase2Runtime:
             return {"reason": "fault_fired", "emulated_s": 0.01}
         if label.startswith("pchain_final_"):
             return {"reason": "vtor_captured", "emulated_s": 0.03}
-        if "_p1_" in label:
+        if "_p1_" in label or label.endswith("_p1"):
             self.last_injected = True
             self.nvm.TotalWordWrites = 1
             self._apply_cut(8)
             return {"reason": "fault_fired", "emulated_s": 0.01}
-        if "_p2_" in label:
+        if "_p2_" in label or label.endswith("_p2"):
             # The recovery boot observes cut one's word and then repairs it
             # before cut two interrupts a different program operation.
             if 8 in self.nvm.marks:
@@ -326,6 +351,13 @@ class _Phase2Runtime:
         if self.ns["mram_torn_word"] == "uncorrectable":
             self.nvm.marks.add(offset)
         self.nvm.fault_marks = set(self.nvm.marks)
+        self.nvm.storage[offset % self.nvm.Size] = self.current_cut
+        self.nvm.FaultFlashSnapshot = self.nvm.ReadBytes(0, self.nvm.Size)
+        self.frozen_flash.append(self.nvm.FaultFlashSnapshot)
+        if self.current_cut == self.missing_snapshot_cut:
+            self.nvm.FaultFlashSnapshot = None
+        if self.post_cut_stores:
+            self.nvm.storage[-1] = 0xA5
 
     def _evaluate_boot_outcome(self, *_args, **kwargs):
         reason = (kwargs.get("p2_status") or {}).get("reason")
@@ -408,7 +440,7 @@ class _Phase2Runtime:
                 "reads": list(self.nvm.reads),
             }
 
-    def _select_mode(self, fault_at: int):
+    def _select_mode(self, fault_at: int, fault_type: str = "w"):
         choices = self.ns["mram_torn_word_choices"]
         if not choices:
             return None
@@ -416,7 +448,7 @@ class _Phase2Runtime:
         self.ns["mram_torn_word"] = mode
         return mode
 
-    def _select_flash_mode(self, fault_at: int):
+    def _select_flash_mode(self, fault_at: int, fault_type: str = "w"):
         return self.flash_choices.get(int(fault_at))
 
     def run(
@@ -443,6 +475,85 @@ class _Phase2Runtime:
         return self.ns["run_phase2_fault_chain"](
             cuts, cross_check_expected=cross_check_expected
         )
+
+
+@pytest.mark.parametrize("backend_kind", ["mram", "fast", "slow"])
+@pytest.mark.parametrize("cut", [1, 2, 3])
+@pytest.mark.parametrize("operation", ["w", "e"])
+def test_live_chain_rejects_a_missing_frozen_cut_snapshot(backend_kind, cut, operation):
+    runtime = _Phase2Runtime(backend_kind=backend_kind, missing_snapshot_cut=cut)
+    result = runtime.run_chain([(0, operation), (1, operation), (2, operation)])
+    assert result.get("infrastructure_error") is True
+    assert result["error_kind"] == "missing_power_cut_snapshot"
+    assert backend_kind in result["error"]
+    assert "chain cut {}".format(cut) in result["error"]
+    assert "missing frozen" in result["error"]
+    assert len(runtime.restored_flash) == cut - 1
+
+
+@pytest.mark.parametrize("backend_kind", ["mram", "fast"])
+@pytest.mark.parametrize("cut", [1, 2])
+@pytest.mark.parametrize("operation", ["w", "e"])
+def test_live_pair_rejects_a_missing_frozen_cut_snapshot(backend_kind, cut, operation):
+    runtime = _Phase2Runtime(backend_kind=backend_kind, missing_snapshot_cut=cut)
+    result = runtime.run(p1_type=operation, p2_type=operation)
+    assert result.get("infrastructure_error") is True
+    assert result["error_kind"] == "missing_power_cut_snapshot"
+    assert "live pair cut {}".format(cut) in result["error"]
+    assert len(runtime.restored_flash) == cut - 1
+
+
+@pytest.mark.parametrize("cut", [1, 2])
+def test_cascade_rejects_a_missing_frozen_cut_snapshot(cut):
+    runtime = _Phase2Runtime(backend_kind="fast", missing_snapshot_cut=cut)
+    result = runtime.ns["run_cascading_fault"](0, 1)
+    assert result.get("infrastructure_error") is True
+    assert result["error_kind"] == "missing_power_cut_snapshot"
+    assert "cascade cut {}".format(cut) in result["error"]
+    assert len(runtime.restored_flash) == cut - 1
+
+
+@pytest.mark.parametrize("exact_stop", [False, True])
+@pytest.mark.parametrize("code", ["w", "e"])
+def test_debug_replay_refuses_a_fired_cut_without_a_frozen_snapshot(exact_stop, code):
+    runtime = _Phase2Runtime(missing_snapshot_cut=1)
+    runtime.cpu.SetHookAtBlockBegin = lambda callback: None
+    runtime.cpu.ClearHookAtBlockBegin = lambda: None
+    runtime.nvm.RestoreSnapshotRaw = lambda image: runtime.nvm.storage.__setitem__(slice(None), image)
+    runtime.ns.update({
+        "writeback_active": lambda: False, "_base_fault_type_code": lambda code: code,
+        "_fault_uses_rc_injection_return_hook": lambda code: False,
+        "reset_rc_injection_state": lambda **kwargs: None,
+        "_I2C_WIRE_CODE_TO_FAULT_TYPE": {}, "_OTP_WIRE_CODES": (),
+        "runfor_watchdog_timeout_s": 1,
+        "_run_for_with_watchdog": lambda cpu, *args, **kwargs: (
+            runtime._run_until_done(cpu, label="debug_cut_slice") and None
+        ),
+    })
+    names = {
+        "_debug_cut_is_reset_boundary", "_debug_prepare_and_arm_cut", "_debug_has_cut_fired",
+        "_debug_run_cut_segment_live", "_debug_run_cut_segment", "_debug_apply_snapshot_in_place",
+    }
+    functions = [node for node in ast.parse(RUNNER.read_text()).body
+                 if isinstance(node, ast.FunctionDef) and node.name in names]
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(RUNNER), "exec"), runtime.ns)
+    with pytest.raises(RuntimeError, match="backend mram debug cut 1.*missing frozen"):
+        runtime.ns["_debug_run_cut_segment"](0, 0, code, None, stop_at_this_cut=exact_stop)
+
+
+@pytest.mark.parametrize("chain", [False, True])
+def test_live_recovery_restores_frozen_bytes_despite_later_stores(chain):
+    runtime = _Phase2Runtime(backend_kind="fast", post_cut_stores=True)
+    if chain:
+        result = runtime.run_chain([(0, "w"), (1, "w"), (2, "w")])
+    else:
+        result = runtime.run()
+    assert result["fault_injected"] is True
+    assert runtime.restored_flash == runtime.frozen_flash
+    assert all(image[-1] == 0 for image in runtime.restored_flash)
+    missing = _Phase2Runtime(backend_kind="fast", missing_snapshot_cut=1)
+    failed = missing.run_chain([(0, "w"), (1, "w"), (2, "w")]) if chain else missing.run()
+    assert failed.get("error_kind") == "missing_power_cut_snapshot"
 
 
 @pytest.mark.parametrize("recovery_fault", ["w", "b"])
@@ -625,7 +736,7 @@ def test_chain_cross_check_reports_missed_computed_cut_as_infrastructure() -> No
 
     status = result["phase2_fault_chain"]["cross_check_persistent_state"]
     assert result["boot_outcome"] == "hard_fault"
-    assert result["infrastructure_error"] is True
+    assert result.get("infrastructure_error") is True
     assert result["error_kind"] == "recovery_state_cross_check_cut_not_reached"
     assert status["matched"] is False
     assert status["first_unreached_cut"] == 3
@@ -642,12 +753,39 @@ def test_pair_cross_check_reports_missed_computed_cut_as_infrastructure() -> Non
 
     status = result["phase2_fault"]["cross_check_persistent_state"]
     assert result["boot_outcome"] == "hard_fault"
-    assert result["infrastructure_error"] is True
+    assert result.get("infrastructure_error") is True
     assert result["error_kind"] == "recovery_state_cross_check_cut_not_reached"
     assert status["matched"] is False
     assert status["first_unreached_cut"] == 2
     assert status["live_boot_outcome"] == "hard_fault"
     assert "cut 2" in status["error"]
+
+
+def test_live_pair_cross_check_uses_frozen_marks_after_later_programs_clear_live_marks():
+    from recovery_search import first_persistent_difference
+    from recovery_state import PersistentState
+
+    control = _Phase2Runtime()
+    control.ns["mram_torn_word"] = "uncorrectable"
+    control.run()
+    expected = PersistentState.from_bytes(
+        control.restored_flash[-1], base_address=0x10000000,
+        uncorrectable_words=tuple(
+            ("nvm", offset) for offset in control.marks_seen_by_boot["p2fault_p3_0_1"]
+        ),
+    )
+
+    class LaterPrograms(_Phase2Runtime):
+        def _apply_cut(self, offset):
+            super()._apply_cut(offset)
+            self.nvm.marks.clear()
+
+    runtime = LaterPrograms()
+    runtime.ns["mram_torn_word"] = "uncorrectable"
+    runtime.ns["_snapshot_mram_uncorrectable_offsets"] = lambda: sorted(runtime.nvm.marks)
+    runtime.ns["first_persistent_difference"] = first_persistent_difference
+    result = runtime.run(cross_check_expected=expected)
+    assert result["phase2_fault"]["cross_check_persistent_state"]["matched"] is True
 
 
 def test_matched_pair_cross_check_defers_recovery_boot_to_explorer() -> None:
@@ -802,6 +940,28 @@ def test_state_search_live_cross_check_routes_deeper_chains_to_chain_injector() 
 
     assert calls == [([(3, "w"), (7, "e"), (2, "w")], expected_state)]
     assert status == {"matched": True}
+
+
+@pytest.mark.parametrize("is_chain", [False, True])
+def test_state_search_live_cross_check_keeps_the_missing_cut_snapshot_error(is_chain):
+    from recovery_search import first_persistent_difference
+    from recovery_state import PersistentState
+
+    cuts = [(0, "w"), (1, "w"), (2, "w")] if is_chain else [(0, "w"), (1, "w")]
+    control = _Phase2Runtime()
+    control.run_chain(cuts) if is_chain else control.run()
+    expected = PersistentState.from_bytes(control.restored_flash[-1], base_address=0x10000000)
+    runtime = _Phase2Runtime(missing_snapshot_cut=1)
+    runtime.ns["first_persistent_difference"] = first_persistent_difference
+    runtime.ns["_snapshot_mram_uncorrectable_offsets"] = lambda: sorted(runtime.nvm.marks)
+    names = {"_base_fault_type_code", "_debug_cut_role_record", "_debug_cut_role_records"}
+    functions = [node for node in ast.parse(RUNNER.read_text()).body
+                 if isinstance(node, ast.FunctionDef) and node.name in names]
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(RUNNER), "exec"), runtime.ns)
+    _load_state_search_live_cross_check(runtime.ns)
+    recorded_cuts = runtime.ns["_debug_cut_role_records"](cuts)
+    with pytest.raises(RuntimeError, match="backend mram.*cut 1.*missing frozen"):
+        runtime.ns["_state_search_live_cross_check"](expected, recorded_cuts, len(cuts), None)
 
 
 def test_state_search_live_cross_check_names_a_computed_cut_not_reached_live() -> None:

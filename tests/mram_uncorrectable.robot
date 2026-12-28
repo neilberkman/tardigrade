@@ -21,30 +21,47 @@ Read Normalized Bool
     ${text}=       Convert To Lower Case    ${text}
     RETURN    ${text}
 
+Run Mapped Flash Recovery Probe
+    [Arguments]    ${model}
+    Load MRAM Peripherals
+    Execute Command    include "${ROOT}/peripherals/${model}.cs"
+    Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/post_cut.py'); probe_other_models('${CAPTURE_OUTPUT}.${model}.json', '${ROOT}', '${model}')"
+
 *** Test Cases ***
 NVMemory Cut Snapshot Matches Post Segment Memory And ECC Marks
     Load MRAM Peripherals
     Execute Command    mach create
     Execute Command    machine LoadPlatformDescription @${ROOT}/platforms/cortex_m0_mram.repl
-    Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/probe.py'); probe_capture('mram', '${CAPTURE_OUTPUT}', 4); probe_capture('mram', '${CAPTURE_OUTPUT}', 8); probe_capture('mram', '${CAPTURE_OUTPUT}', 16)"
+    Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/probe.py'); probe_capture('mram', '${CAPTURE_OUTPUT}', '${ROOT}', 4); probe_capture('mram', '${CAPTURE_OUTPUT}', '${ROOT}', 8); probe_capture('mram', '${CAPTURE_OUTPUT}', '${ROOT}', 16)"
 
 MappedMRAMTracker Cut Snapshot Matches Post Segment Memory
     Load MRAM Peripherals
     Execute Command    mach create
     Execute Command    machine LoadPlatformDescription @${ROOT}/platforms/cortex_m0_self_update.repl
     Execute Command    mramTracker ProgramUnitSize 8
-    Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/probe.py'); probe_capture('mramTracker', '${CAPTURE_OUTPUT}', 4); probe_capture('mramTracker', '${CAPTURE_OUTPUT}', 8); probe_capture('mramTracker', '${CAPTURE_OUTPUT}', 16)"
+    Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/probe.py'); probe_capture('mramTracker', '${CAPTURE_OUTPUT}', '${ROOT}', 4); probe_capture('mramTracker', '${CAPTURE_OUTPUT}', '${ROOT}', 8); probe_capture('mramTracker', '${CAPTURE_OUTPUT}', '${ROOT}', 16)"
 
-FaultFlash Cut Snapshot Records The Audited Boundary
+NRF52 Mapped Recovery Reads The Frozen Cut
     Load MRAM Peripherals
     Execute Command    include "${ROOT}/peripherals/NRF52NVMC.cs"
     Execute Command    mach create
     Execute Command    machine LoadPlatformDescription @${ROOT}/tests/fixtures/power_cut_capture/flash.repl
-    Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/probe.py'); probe_capture('faultFlash', '${CAPTURE_OUTPUT}')"
-    FOR    ${model}    IN    STM32F4FlashController    STM32F4FastFlash    STM32H7FlashController    SPINORFlash    I2CEEPROM
-        Execute Command    include "${ROOT}/peripherals/${model}.cs"
-    END
-    Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/post_cut.py'); probe_other_models('${CAPTURE_OUTPUT}.other.json')"
+    Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/probe.py'); probe_capture('faultFlash', '${CAPTURE_OUTPUT}', '${ROOT}')"
+
+STM32F4 Controller Recovery Reads The Frozen Cut
+    Run Mapped Flash Recovery Probe    STM32F4FlashController
+
+STM32F4 Fast Recovery Reads The Frozen Cut
+    Run Mapped Flash Recovery Probe    STM32F4FastFlash
+
+STM32H7 Controller Recovery Reads The Frozen Cut
+    Run Mapped Flash Recovery Probe    STM32H7FlashController
+
+Serial Storage Inspection Windows Refuse CPU Writes And Permit Tooling
+    Load MRAM Peripherals
+    Execute Command    include "${ROOT}/peripherals/SPINORFlash.cs"
+    Execute Command    include "${ROOT}/peripherals/I2CEEPROM.cs"
+    Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/post_cut.py'); probe_other_models('${CAPTURE_OUTPUT}.inspection.json', '${ROOT}', 'inspection')"
 
 NVMemory Stops Programs And Erases At Power Cuts And Continues Other Faults
     Load MRAM Peripherals
@@ -57,12 +74,12 @@ Intercepted Flash Stops Programs After A Power Cut And Continues Corruption
     Load MRAM Peripherals
     Execute Command    include "${ROOT}/peripherals/STM32F4FlashController.cs"
     Execute Command    include "${ROOT}/peripherals/STM32F4FlashInterceptor.cs"
-    Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/post_cut.py'); probe_other_models('${CAPTURE_OUTPUT}.intercepted.json', 'intercepted')"
+    Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/post_cut.py'); probe_other_models('${CAPTURE_OUTPUT}.intercepted.json', '${ROOT}', 'intercepted')"
 
 H7 Stops Erases After Program And Erase Power Cuts
     Load MRAM Peripherals
     Execute Command    include "${ROOT}/peripherals/STM32H7FlashController.cs"
-    Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/post_cut.py'); probe_other_models('${CAPTURE_OUTPUT}.h7-erase.json', 'h7_erase')"
+    Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/post_cut.py'); probe_other_models('${CAPTURE_OUTPUT}.h7-erase.json', '${ROOT}', 'h7_erase')"
 
 NVMemory Uncorrectable Cut Marks Word Raises Bus Error On CPU Read And Clears On Program Or Erase
     Load MRAM Peripherals

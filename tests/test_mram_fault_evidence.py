@@ -825,6 +825,41 @@ def test_live_power_loss_refuses_a_torn_word_mode_the_mram_peripheral_ignores() 
         )
 
 
+def test_cut_ecc_capture_keeps_an_empty_frozen_table_and_reads_live_marks_for_other_faults():
+    model = SimpleNamespace(
+        FaultEverFired=True, WriteFaultMode=0,
+        MarkWordUncorrectable=lambda offset: None,
+        FaultUncorrectableWordsToString=lambda: "",
+        UncorrectableWordsToString=lambda: "0:0x10100000",
+    )
+    ns = _runtime_functions(
+        "_mram_uncorrectable_target", "_parse_uncorrectable_words_table",
+        "_snapshot_mram_fault_uncorrectable_entries", "fault_requires_immediate_stop",
+        "_capture_fault_flash", "_snapshot_current_flash",
+        globals_dict={
+            "backend": {"kind": "mram", "data": model, "bus_base": 0x10100000},
+            "was_controller_fault_injected": lambda: False,
+            "fmt_u32": lambda value: "0x{:08X}".format(value),
+        },
+    )
+    capture = ns["_snapshot_mram_fault_uncorrectable_entries"]
+    assert capture() == []
+    model.FaultEverFired = False
+    assert [entry["offset"] for entry in capture()] == [0]
+    ns["was_controller_fault_injected"] = lambda: True
+    assert [entry["offset"] for entry in capture()] == [0]
+    model.FaultEverFired = True
+    model.WriteFaultMode = 1
+    assert [entry["offset"] for entry in capture()] == [0]
+    model.WriteFaultMode = 0
+    model.FaultMemorySnapshot = bytes(64)
+    del model.FaultUncorrectableWordsToString
+    image, error = ns["_capture_fault_flash"](0, "w", "single", True)
+    assert image is None
+    assert error["error_kind"] == "missing_power_cut_snapshot"
+    assert "FaultUncorrectableWordsToString" in error["error"]
+
+
 def test_uncorrectable_read_observation_and_sweep_summary_distinguish_handled_vs_faulted() -> None:
     def _make_obs(boot_outcome, exec_ev, p2_status, remaining_text):
         data = SimpleNamespace(
@@ -1954,6 +1989,8 @@ def test_live_and_replay_mram_fault_evidence_parity_for_erase_and_program_cuts(
             "run_followup_boot_cycles",
             "_build_fault_result",
             "run_execute_fault",
+            "_capture_fault_flash",
+            "_snapshot_current_flash",
             "_trace_replay_recovery_decision",
             "_evaluate_trace_replay_recovery",
             "run_trace_replay_fault",

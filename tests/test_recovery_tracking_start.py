@@ -71,7 +71,9 @@ def test_computed_and_live_recovery_select_same_boundary(address):
         raise ResetObserved(settings)
 
     ns["reset_nvmc_for_recovery"] = observe_reset
-    state = SimpleNamespace(materialize=lambda: {"nvm": b"1234"}, uncorrectable_words=())
+    from recovery_state import PersistentState
+
+    state = PersistentState.from_bytes(runtime.nvm.ReadBytes(0, runtime.nvm.Size))
     with pytest.raises(ResetObserved) as reset:
         ns["_state_search_boot_state"](state, (), 1)
     search_start = 0x10000200 if address is None else address

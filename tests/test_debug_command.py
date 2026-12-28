@@ -1029,10 +1029,12 @@ def test_retargeted_multifault_refusal_precedes_runner_discovery(tmp_path, comma
         runtime.fired["write"] = arm_at <= 80
 
     runtime.ns["arm_fault"] = arm
-    runtime.ns["run_until_done"] = lambda *args, **kwargs: {
-        "reason": "fault_fired" if runtime.fired["write"] else "vtor_captured",
-        "emulated_s": 0.01,
-    }
+    def run_stage(*args, **kwargs):
+        status = runtime._run_until_done(*args, **kwargs)
+        status["reason"] = "fault_fired" if runtime.fired["write"] else "vtor_captured"
+        return status
+
+    runtime.ns["run_until_done"] = run_stage
     row = runtime.run("mf:3:100")
     assert row["fault_injected"] is True
     assert row["per_fault_states"][1]["retargeted"] is True

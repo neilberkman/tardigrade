@@ -42,19 +42,19 @@ class TestContinueAfterFaultWiring(unittest.TestCase):
         self.assertIn("b['data'].WriteFaultMode = write_fault_mode", source)
         self.assertIn("b['data'].Nvm.WriteFaultMode = write_fault_mode", source)
 
-    def test_execute_path_only_restarts_if_phase1_stopped_on_fault(self) -> None:
+    def test_execute_path_reboots_power_cuts_and_continues_stopped_non_power_faults(self) -> None:
         source = RESC_PATH.read_text(encoding="utf-8")
         self.assertIn(
             "phase1_stopped_on_fault = phase1_status is not None and phase1_status.get('reason') == 'fault_fired'",
             source,
         )
-        self.assertIn("if phase1_stopped_on_fault and is_power_loss_fault:", source)
+        self.assertIn("\n        if is_power_loss_fault:\n", source)
         self.assertIn(
             "elif phase1_stopped_on_fault and is_non_power_write_fault:",
             source,
         )
         self.assertIn(
-            "elif backend['kind'] == 'slow' and fault_injected and is_power_loss_fault and phase1_stopped_on_fault:",
+            "elif backend['kind'] == 'slow' and fault_injected and is_power_loss_fault:",
             source,
         )
 

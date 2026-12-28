@@ -1700,6 +1700,19 @@ namespace Antmicro.Renode.Peripherals.SPI
             }
         }
 
+        private bool RejectCpuInspectionWrite(long offset)
+        {
+            ICPU cpu;
+            if(machine.SystemBus.TryGetCurrentCPU(out cpu) && cpu != null)
+            {
+                // The inspection window is not a firmware programming path.
+                // Match an unhandled bus write: report it and discard the data.
+                this.Log(LogLevel.Warning, "Unhandled CPU write to inspection window at offset 0x{0:X}", offset);
+                return true;
+            }
+            return false;
+        }
+
         // --- IMemory / Direct Bus Access (for host image loading, probes, and TraceReplayEngine) ---
 
         public byte ReadByte(long offset)
@@ -1709,6 +1722,10 @@ namespace Antmicro.Renode.Peripherals.SPI
 
         public void WriteByte(long offset, byte value)
         {
+            if(RejectCpuInspectionWrite(offset))
+            {
+                return;
+            }
             WriteStorageByteRaw(offset, value);
         }
 
@@ -1719,6 +1736,10 @@ namespace Antmicro.Renode.Peripherals.SPI
 
         public void WriteWord(long offset, ushort value)
         {
+            if(RejectCpuInspectionWrite(offset))
+            {
+                return;
+            }
             WriteStorageValueRaw(offset, value, 2);
         }
 
@@ -1732,6 +1753,10 @@ namespace Antmicro.Renode.Peripherals.SPI
 
         public void WriteDoubleWord(long offset, uint value)
         {
+            if(RejectCpuInspectionWrite(offset))
+            {
+                return;
+            }
             WriteStorageValueRaw(offset, value, 4);
         }
 
@@ -1742,6 +1767,10 @@ namespace Antmicro.Renode.Peripherals.SPI
 
         public void WriteQuadWord(long offset, ulong value)
         {
+            if(RejectCpuInspectionWrite(offset))
+            {
+                return;
+            }
             WriteStorageValueRaw(offset, value, 8);
         }
 
@@ -1752,6 +1781,10 @@ namespace Antmicro.Renode.Peripherals.SPI
 
         public void WriteBytes(long offset, byte[] value, int startingIndex, int count, IPeripheral context = null)
         {
+            if(RejectCpuInspectionWrite(offset))
+            {
+                return;
+            }
             WriteStorageBytesRaw(offset, value, startingIndex, count);
         }
 
@@ -1759,7 +1792,7 @@ namespace Antmicro.Renode.Peripherals.SPI
         {
             if(value != null)
             {
-                WriteStorageBytesRaw(offset, value, 0, value.Length);
+                WriteBytes(offset, value, 0, value.Length);
             }
         }
     }

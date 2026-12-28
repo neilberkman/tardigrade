@@ -61,6 +61,8 @@ _RUNTIME_NAMES = {
     "_arm_multi_fault_stage",
     "_multi_fault_stage_fired",
     "run_multi_fault_sequence",
+        "_capture_fault_flash",
+        "_snapshot_current_flash",
     "decode_multi_fault_stages_local",
     "_mram_torn_word_for_point",
     "_select_point_mram_torn_word",
@@ -87,16 +89,29 @@ class _Bytes:
     def __init__(self, size: int) -> None:
         self.Size = size
         self.FlashSize = size
+        self.storage = bytearray(size)
 
     def ReadBytes(self, offset: int, count: int) -> bytes:
-        return bytes(count)
+        return bytes(self.storage[offset:offset + count])
 
 
 class _FakeRuntime:
     """Minimal Renode stand-in that records how each stage was armed."""
 
     def __init__(self, kind: str = "mram", read_supported: bool = True,
-                 read_arm_skip=None) -> None:
+                 read_arm_skip=None, missing_snapshot_stage=None,
+                 continuing_stage=None, unfired_stage=None,
+                 post_cut_programs=False) -> None:
+        self.missing_snapshot_stage = missing_snapshot_stage
+        self.continuing_stage = continuing_stage
+        self.unfired_stage = unfired_stage
+        self.stage_count = 0
+        self.post_cut_programs = post_cut_programs
+        self.marks = set()
+        self.frozen_marks = set()
+        self.marks_seen_by_boot = []
+        self.restored_flash = []
+        self.frozen_flash = []
         self.calls = []
         self.fired = {"write": False, "erase": False}
         data = _Bytes(64)
@@ -122,7 +137,7 @@ class _FakeRuntime:
             "as_int": int,
             "phase1_wall_timeout": lambda default_s: default_s,
             "restore_phase1_baseline": lambda: None,
-            "restore_flash_and_boot": lambda flash: None,
+            "restore_flash_and_boot": self._restore_flash,
             "apply_hash_bypass": lambda: None,
             "reset_nvmc_for_sweep": self._reset,
             "reset_nvmc_for_recovery": lambda: None,
@@ -146,6 +161,9 @@ class _FakeRuntime:
             "ensure_rc_injection_preflight": lambda: {"supported": True, "reason": ""},
             "reset_rc_injection_state": self._reset_rc,
             "rc_injection_telemetry": lambda: {"applied": self.rc["applied"]},
+            "_snapshot_mram_fault_uncorrectable_offsets": lambda: sorted(self.frozen_marks),
+            "_snapshot_mram_uncorrectable_offsets": lambda: sorted(self.marks),
+            "_restore_mram_uncorrectable_offsets": lambda offsets: self.marks.update(offsets),
             "get_effective_criteria": lambda code: None,
             "evaluate_boot_outcome": lambda *a, **k: ("success", "exec", {}),
             "merge_stop_status_signals": lambda *a, **k: None,
@@ -171,7 +189,13 @@ class _FakeRuntime:
         self.torn_word_applied.append(self.ns["mram_torn_word"])
         return True
 
+    def _restore_flash(self, flash) -> None:
+        self.restored_flash.append(bytes(flash))
+        self.data.storage[:] = flash
+        self.marks.clear()
+
     def _reset(self, tracking_start=None) -> None:
+        self.marks.clear()
         self.fired = {"write": False, "erase": False}
 
     def _arm_fault(self, arm_at, write_fault_mode=0) -> None:
@@ -196,8 +220,25 @@ class _FakeRuntime:
         self.rc = {"enabled": bool(enabled), "applied": False}
 
     def _run_until_done(self, cpu, **kwargs):
+        self.marks_seen_by_boot.append(set(self.marks))
         if self.rc["enabled"]:
             self.rc["applied"] = True
+        if not kwargs.get("label", "").startswith("mf_final"):
+            self.stage_count += 1
+            self.data.storage[0] = self.stage_count
+            self.data.FaultFlashSnapshot = self.data.ReadBytes(0, self.data.Size)
+            self.frozen_flash.append(self.data.FaultFlashSnapshot)
+            if self.post_cut_programs:
+                self.marks.add(self.stage_count * 8)
+                self.frozen_marks = set(self.marks)
+                self.marks.clear()
+                self.data.storage[-1] = 0xA5
+            if self.stage_count == self.missing_snapshot_stage:
+                self.data.FaultFlashSnapshot = None
+            if self.stage_count == self.unfired_stage:
+                self.fired = {"write": False, "erase": False}
+            if self.stage_count == self.continuing_stage:
+                self.data.storage[-1] = 0xA5
         return {"reason": "fault_fired", "emulated_s": 0.01}
 
     def arms(self):
@@ -247,6 +288,50 @@ def test_each_supported_stage_runs_as_its_own_type(code: str, position: int) -> 
     assert result["per_fault_states"][1 - position]["fault_type"] == "power_loss"
 
 
+@pytest.mark.parametrize("kind", ["mram", "fast"])
+@pytest.mark.parametrize("stage", [1, 2])
+@pytest.mark.parametrize("code", ["w", "e", "a"])
+def test_multi_fault_rejects_a_missing_frozen_cut_snapshot(kind, stage, code):
+    runtime = _FakeRuntime(kind=kind, missing_snapshot_stage=stage)
+    result = runtime.run(encode_multi_fault_sequence([3, 9], [code, code]))
+    assert result.get("infrastructure_error") is True
+    assert result["error_kind"] == "missing_power_cut_snapshot"
+    assert "multi-fault stage {}".format(stage) in result["error"]
+    assert kind in result["error"]
+    assert len(runtime.restored_flash) == stage - 1
+
+
+@pytest.mark.parametrize("kind", ["mram", "fast"])
+def test_multi_fault_recovery_uses_frozen_bytes_and_marks_after_later_programs(kind):
+    runtime = _FakeRuntime(kind=kind, post_cut_programs=True)
+    result = runtime.run("mf:3:9")
+    assert result["fault_injected"] is True
+    assert runtime.marks_seen_by_boot == [set(), {8}, {8, 16}]
+    assert runtime.restored_flash == runtime.frozen_flash
+    assert all(image[-1] == 0 for image in runtime.restored_flash)
+
+
+@pytest.mark.parametrize("kind", ["mram", "fast"])
+def test_multi_fault_continuing_stage_reads_current_memory_without_a_snapshot(kind):
+    runtime = _FakeRuntime(kind=kind, missing_snapshot_stage=1, continuing_stage=1)
+    result = runtime.run("mf:3@b:9")
+    assert result["fault_injected"] is True
+    assert runtime.restored_flash[0][-1] == 0xA5
+    missing = _FakeRuntime(kind=kind, missing_snapshot_stage=1)
+    assert missing.run("mf:3:9").get("error_kind") == "missing_power_cut_snapshot"
+
+
+@pytest.mark.parametrize("kind", ["mram", "fast"])
+def test_multi_fault_unfired_stage_needs_no_frozen_snapshot(kind):
+    runtime = _FakeRuntime(kind=kind, missing_snapshot_stage=1, unfired_stage=1)
+    result = runtime.run("mf:3:9")
+    assert result["boot_outcome"] == "skipped"
+    assert not result.get("infrastructure_error")
+    assert runtime.restored_flash == []
+    missing = _FakeRuntime(kind=kind, missing_snapshot_stage=1)
+    assert missing.run("mf:3:9").get("error_kind") == "missing_power_cut_snapshot"
+
+
 def test_write_stage_past_max_writes_cap_is_armed_at_its_own_index() -> None:
     runtime = _FakeRuntime()
     runtime.ns["max_writes_cap"] = 256
@@ -289,7 +374,7 @@ def test_unsupported_stage_is_an_error_naming_stage_and_type(
     result = runtime.run(encoded)
 
     assert runtime.arms() == [], "no stage may run, least of all as power loss"
-    assert result["infrastructure_error"] is True
+    assert result.get("infrastructure_error") is True
     assert result["boot_outcome"] == "infra_error"
     assert result["error_kind"] == "multi_fault_stage_unsupported"
     assert "multi-fault stage {} ({})".format(stage, label) in result["error"]
@@ -304,7 +389,7 @@ def test_unsupported_stage_is_an_error_naming_stage_and_type(
 def test_read_stage_that_cannot_arm_is_an_error_naming_the_stage() -> None:
     runtime = _FakeRuntime(read_arm_skip="probability_gate")
     result = runtime.run("mf:3:9@f")
-    assert result["infrastructure_error"] is True
+    assert result.get("infrastructure_error") is True
     assert "multi-fault stage 2 (read_bit_flip)" in result["error"]
     assert "probability_gate" in result["error"]
     assert [s["outcome"] for s in result["per_fault_states"]] == ["injected", "unsupported"]

@@ -1188,6 +1188,19 @@ namespace Antmicro.Renode.Peripherals.I2C
             }
         }
 
+        private bool RejectCpuInspectionWrite(long offset)
+        {
+            ICPU cpu;
+            if(machine.SystemBus.TryGetCurrentCPU(out cpu) && cpu != null)
+            {
+                // The inspection window is not a firmware programming path.
+                // Match an unhandled bus write: report it and discard the data.
+                this.Log(LogLevel.Warning, "Unhandled CPU write to inspection window at offset 0x{0:X}", offset);
+                return true;
+            }
+            return false;
+        }
+
         // --- IMemory / Direct Bus Access (for host probes, preloading, and TraceReplayEngine) ---
 
         public byte ReadByte(long offset)
@@ -1197,6 +1210,10 @@ namespace Antmicro.Renode.Peripherals.I2C
 
         public void WriteByte(long offset, byte value)
         {
+            if(RejectCpuInspectionWrite(offset))
+            {
+                return;
+            }
             if(offset >= 0 && offset < storage.Length)
             {
                 storage[offset] = value;
@@ -1210,6 +1227,10 @@ namespace Antmicro.Renode.Peripherals.I2C
 
         public void WriteWord(long offset, ushort value)
         {
+            if(RejectCpuInspectionWrite(offset))
+            {
+                return;
+            }
             WriteStorageValueRaw(checked((int)offset), value, 2);
         }
 
@@ -1223,6 +1244,10 @@ namespace Antmicro.Renode.Peripherals.I2C
 
         public void WriteDoubleWord(long offset, uint value)
         {
+            if(RejectCpuInspectionWrite(offset))
+            {
+                return;
+            }
             WriteStorageValueRaw(checked((int)offset), value, 4);
         }
 
@@ -1233,6 +1258,10 @@ namespace Antmicro.Renode.Peripherals.I2C
 
         public void WriteQuadWord(long offset, ulong value)
         {
+            if(RejectCpuInspectionWrite(offset))
+            {
+                return;
+            }
             WriteStorageValueRaw(checked((int)offset), value, 8);
         }
 
@@ -1257,6 +1286,10 @@ namespace Antmicro.Renode.Peripherals.I2C
 
         public void WriteBytes(long offset, byte[] value, int startingIndex, int count, IPeripheral context = null)
         {
+            if(RejectCpuInspectionWrite(offset))
+            {
+                return;
+            }
             if(value == null || count <= 0 || offset < 0 || offset >= DeviceSize)
             {
                 return;

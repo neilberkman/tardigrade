@@ -3784,11 +3784,15 @@ metadata_fault_regions:
 
 ### Phase 2 and hook faults
 
-Live MRAM pairs restore the snapshot frozen at each write or erase cut before
-starting the next recovery boot. Guest stores that execute after the cut do
-not enter that state. Single cuts, computed state search, explicit chains and
-flash-controller pairs use the same fault boundary.
-Recovery faults that let the boot continue use its completed persistent state.
+Single cuts, live pairs, explicit chains, cascades and multi-fault stages
+capture the snapshot the storage model froze at each fired program or erase
+power cut and restore it before the recovery boot. Guest stores that execute
+after the cut do not enter that state. A fired cut without a frozen snapshot
+is an infrastructure error for that point, identifying the backend and cut.
+Frozen uncorrectable-word marks are authoritative even when the table is empty.
+An armed cut that does not fire uses the current boot's state; faults that let
+the boot continue use its completed persistent state. Computed state search
+reconstructs the same fault boundary from the recorded operations.
 
 Inject faults during the recovery boot's own writes, or during between-boot hook writes:
 

@@ -361,6 +361,42 @@ def test_setup_script_runs_on_recovery_with_boot_role_after_snapshot_and_marks_r
     assert rec_setup[8] == [16]
 
 
+@pytest.mark.parametrize("cached", [False, True])
+def test_recovery_restores_separate_otp_before_setup_after_reset_or_shell_reload(cached):
+    otp_bytes = bytearray([0xA5])
+    flash_bytes = bytearray(16)
+    observed = []
+    otp = SimpleNamespace(
+        TestSnapshot=lambda: bytes(otp_bytes),
+        TestRestore=lambda image: otp_bytes.__setitem__(slice(None), image),
+    )
+    flash = SimpleNamespace(
+        WriteBytes=lambda offset, image: flash_bytes.__setitem__(slice(offset, offset + len(image)), image)
+    )
+    reset_otp = lambda *args, **kwargs: otp_bytes.__setitem__(slice(None), b"\x00")
+    ns = {
+        "_time": time,
+        "backend": {"kind": "fast", "data": SimpleNamespace(Flash=flash), "otp": otp},
+        "enable_machine_snapshots": cached, "_cached_recovery_snapshot_path": "shell",
+        "reset_mode": "warm", "bootloader_elf": "boot.elf", "setup_script": "setup.resc",
+        "_capture_recovery_marker_precondition": lambda: None,
+        "_verify_recovery_marker_cleared": lambda: None,
+        "_machine_reset": reset_otp, "load_machine_snapshot": reset_otp,
+        "_clear_volatile_memory": lambda: None,
+        "_bus_load_elf": lambda path: None, "restore_hw_init": lambda: None,
+        "monitor": SimpleNamespace(Parse=lambda command: observed.append(bytes(otp_bytes))
+                                   if command.startswith("include @") else None),
+        "prime_bootloader_entry": lambda: observed.append(bytes(otp_bytes)),
+    }
+    _load_sweep_defs({"prepare_recovery_shell_state", "_restore_flash_and_boot_contents", "restore_flash_and_boot"}, ns)
+    for value in (0xA5, 0x5A):
+        otp_bytes[:] = bytes([value])
+        image = bytes(range(16))
+        ns["restore_flash_and_boot"](image)
+        assert observed[-2:] == [bytes([value]), bytes([value])]
+        assert flash_bytes == image
+
+
 def test_computed_source_and_live_recovery_boots_share_identical_hook_sequence_and_boot_role() -> None:
     def run_recovery_path(mode: str) -> tuple[list[tuple[str, dict]], dict]:
         trace: list[tuple[str, dict]] = []
@@ -681,6 +717,8 @@ def test_computed_source_and_live_recovery_boots_share_identical_hook_sequence_a
                 "run_followup_boot_cycles",
                 "_build_fault_result",
                 "run_execute_fault",
+                "_capture_fault_flash",
+                "_snapshot_current_flash",
                 "_state_search_trace_target",
                 "_state_search_should_capture_trace",
                 "_state_search_mark_addresses",
@@ -1433,6 +1471,8 @@ def test_live_and_replay_recovery_boot_role_cut_parity(
                 "run_followup_boot_cycles",
                 "_build_fault_result",
                 "run_execute_fault",
+                "_capture_fault_flash",
+                "_snapshot_current_flash",
                 "_trace_replay_recovery_decision",
                 "_evaluate_trace_replay_recovery",
                 "run_trace_replay_fault",

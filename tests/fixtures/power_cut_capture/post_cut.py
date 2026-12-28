@@ -82,6 +82,8 @@ def probe_mram_paths(output):
                 assert bool(model.FaultRequiresImmediateStop) == stopped
                 if stopped:
                     assert post == frozen, 'post-cut program or erase changed memory'
+                    assert int(model.TotalWordWrites) == (1 if cut == 'program' else 0), 'post-cut program was counted'
+                    assert int(model.TotalPageErases) == (1 if cut == 'erase' else 0), 'post-cut erase was counted'
                     assert str(model.UncorrectableWordsToString()) == str(model.FaultUncorrectableWordsToString())
                     assert int(model.WordWearCount(0x110)) == 0
                     assert int(model.Wear.ObservedErases) == (1 if cut == 'erase' else 0)
@@ -133,15 +135,18 @@ def probe_mram_paths(output):
     print(json.dumps(records))
 
 
-def probe_other_models(output, selection='mapped'):
+def probe_other_models(output, root, selection='mapped'):
     records = []
+    recovery = {'monitor': monitor}
+    execfile(root + '/tests/fixtures/power_cut_capture/recovery.py', recovery)
     common = ('cpu: CPU.CortexM @ sysbus { cpuType: "cortex-m4"; nvic: nvic }; '
               'nvic: IRQControllers.NVIC @ sysbus 0xe000e000 { -> cpu@0 }; '
               'boot: Memory.MappedMemory @ sysbus 0x10000000 { size: 0x1000 }; '
               'sram: Memory.MappedMemory @ sysbus 0x20000000 { size: 0x2000 }; ')
     kinds = (('STM32F4FlashInterceptor',) if selection == 'intercepted' else
              ('STM32H7FlashController',) if selection == 'h7_erase' else
-             ('STM32F4FlashController', 'STM32F4FastFlash', 'STM32H7FlashController'))
+             ('STM32F4FlashController', 'STM32F4FastFlash', 'STM32H7FlashController') if selection == 'mapped' else
+             () if selection == 'inspection' else (selection,))
     for kind in kinds:
         monitor.Parse('mach create "%s"' % kind)
         if kind == 'STM32H7FlashController':
@@ -210,6 +215,9 @@ def probe_other_models(output, selection='mapped'):
             assert int(model.Flash.ReadDoubleWord(0x124)) == 0x5a5a5a5a, 'program after corruption did not land'
         else:
             assert later, kind + ' mapped probe must expose post-cut stores'
+            if selection != 'h7_erase':
+                records[-1]['recovery_first_reads'] = recovery['restore_and_read_cut'](
+                    root, model, 'sysbus.ctl', 0x10000000, frozen)
         if selection == 'h7_erase':
             bus.WriteDoubleWord(control, 0x34)
             bus.WriteDoubleWord(control, 0xb4)
@@ -230,7 +238,7 @@ def probe_other_models(output, selection='mapped'):
             assert model.EraseFaultFired, 'H7 erase fault did not fire'
             assert bytearray(model.Flash.ReadBytes(0, len(raw))) == bytearray(model.FaultFlashSnapshot), 'H7 repeated erase changed cut memory'
             assert int(model.TotalPageErases) == 1, 'H7 counted an erase after power loss'
-    for kind in ('SPINORFlash', 'I2CEEPROM') if selection == 'mapped' else ():
+    for kind in ('SPINORFlash', 'I2CEEPROM') if selection in ('mapped', 'inspection') else ():
         monitor.Parse('mach create "%s"' % kind)
         namespace = 'SPI' if kind == 'SPINORFlash' else 'I2C'
         monitor.Parse("machine LoadPlatformDescriptionFromString '%snvm: %s.%s @ sysbus 0x10100000 { size: 0x2000 }'" % (common, namespace, kind))
@@ -261,10 +269,28 @@ def probe_other_models(output, selection='mapped'):
                 model.Transmit(value)
             model.FinishTransmission()
             assert bytearray(model.ReadBytes(0, 0x2000)) == frozen
-        run_stores([(0x10100140, 0x5a5a5a5a, 4)])
-        assert int(model.ReadDoubleWord(0x140)) == 0x5a5a5a5a, 'raw inspection probe must expose the guest-write bypass'
+        for after_cut in (True, False):
+            if not after_cut:
+                monitor.Parse('machine Reset')
+            run_stores([(0x11000000, 0x5a5a5a5a, 4), (0x20000000, 0x5a, 4)])
+            assert int(monitor.Machine.SystemBus.ReadDoubleWord(0x20000000)) == 0x5a, 'unhandled bus write stopped the CPU'
+            run_stores([(0x10100140, 0x5a, 1), (0x10100142, 0x5a5a, 2),
+                        (0x10100144, 0x5a5a5a5a, 4), (0x20000000, 0xa5, 4)])
+            assert int(monitor.Machine.SystemBus.ReadDoubleWord(0x20000000)) == 0xa5, 'inspection write differs from an unhandled bus write'
+            assert bytearray(model.ReadBytes(0, 0x2000)) == frozen, 'CPU inspection writes changed the device'
+        # Both scalar and bulk monitor paths remain available for provisioning.
+        bus = monitor.Machine.SystemBus
+        bus.WriteByte(0x10100140, 0x5a)
+        bus.WriteWord(0x10100142, 0x5a5a)
+        bus.WriteDoubleWord(0x10100144, 0x5a5a5a5a)
+        bus.WriteQuadWord(0x10100148, 0x5a5a5a5a5a5a5a5a)
+        model.WriteBytes(0x150, Array[Byte]([0x5a] * 8))
+        model.WriteBytes(0x158, Array[Byte]([0x5a] * 8), 0, 8)
+        assert int(model.ReadByte(0x140)) == 0x5a
+        assert int(model.ReadWord(0x142)) == 0x5a5a
+        assert bytearray(model.ReadBytes(0x144, 28)) == bytearray([0x5a] * 28)
         records.append({'backend': kind, 'later_units_changed': [], 'post_matches_frozen': post == frozen,
-                        'raw_window_write_landed': True})
+                        'raw_window_write_landed': False})
     with open(output, 'w') as stream:
         json.dump(records, stream, indent=2)
     print(json.dumps(records))
