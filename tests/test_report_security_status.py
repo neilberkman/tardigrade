@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import shlex
@@ -19,8 +20,11 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import action_helpers  # noqa: E402
 import report_formats  # noqa: E402
 from audit_report import compute_verdict, summarize_runtime_sweep  # noqa: E402
+from boot_outcomes import SUPPORTED_BOOT_OUTCOMES  # noqa: E402
+from fault_inject import classify_multi_component_outcome  # noqa: E402
 from partial_staging import PartialStagingResult, TruncationPoint, summarize_partial_staging  # noqa: E402
 from profile_loader import ExpectConfig, load_profile, load_profile_raw  # noqa: E402
+from renode_runner import normalize_classic_result  # noqa: E402
 from self_test import check_verdict  # noqa: E402
 from trace_utils import summarize_calibration_coverage  # noqa: E402
 from action_helpers import publish_report  # noqa: E402
@@ -588,6 +592,43 @@ def test_canonical_nested_component_map_mismatch_is_rejected():
     )
     report["combined_results"][0]["per_component"]["app"]["faulted"] = False
     with pytest.raises(ValueError, match="fault/control map"):
+        build_security_aggregate(report)
+
+
+def _report_for_component_outcomes(app, radio):
+    fault = normalize_classic_result(
+        {"boot_outcome": app, "nvm_state": {"faulted": True}}, 0
+    )
+    control = normalize_classic_result({"boot_outcome": radio}, -1)
+    label = classify_multi_component_outcome({"app": fault, "radio": control})
+    record = _multi_component_issue_annotation(
+        fault, expected_outcome="success", combined_outcome=label,
+        relation_violations=[], require_fault=True,
+    )
+    report = _canonical_multi_component_report(
+        record={**record, "combined_outcome": label},
+        component_issue_points=int("component" in record["issue_sources"]),
+    )
+    nested = report["combined_results"][0]["per_component"]
+    nested["app"]["boot_outcome"] = app
+    nested["radio"]["boot_outcome"] = radio
+    return report
+
+
+def test_reader_accepts_producer_label_for_every_ordered_outcome_pair():
+    labels = set()
+    for app, radio in itertools.product(sorted(SUPPORTED_BOOT_OUTCOMES), repeat=2):
+        report = _report_for_component_outcomes(app, radio)
+        build_security_aggregate(report)
+        labels.add(report["combined_results"][0]["combined_outcome"])
+    assert labels == {"success", "all_failed", "split_brain", "degraded"}
+
+
+def test_reader_rejects_changed_combined_label():
+    report = _report_for_component_outcomes("success", "timeout")
+    build_security_aggregate(report)
+    report["combined_results"][0]["combined_outcome"] = "success"
+    with pytest.raises(ValueError, match="combined_outcome does not match nested"):
         build_security_aggregate(report)
 
 

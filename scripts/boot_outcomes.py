@@ -38,6 +38,24 @@ PREVIOUS_IMAGE_VERDICT_NOTE = (
 )
 
 
+def classify_combined_outcome(outcomes):
+    """Classify normalised component boot outcomes, independent of their order."""
+    values = set(outcomes)
+    if not values:
+        return "unknown"
+    if values == {"success"}:
+        return "success"
+    failed = {
+        "no_boot", "hard_fault", "wrong_pc", "misaligned_vtor",
+        "wrong_image", "previous_image", "memory_checks_unmet",
+    }
+    if values <= failed:
+        return "all_failed"
+    if "success" in values and values & failed:
+        return "split_brain"
+    return "degraded"
+
+
 def boot_outcome_after_stop(boot_outcome, stop_reason):
     """Promote an exhausted observation budget to the timeout status."""
     reason = str(stop_reason or "").strip()

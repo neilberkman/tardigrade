@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, Mapping, MutableMapping, Sequence, Set, Tuple
 
+from boot_outcomes import classify_combined_outcome
 from report_integrity import report_integrity_reasons
 from verdicts import (
     EXPECTATION_MODES,
@@ -83,26 +84,6 @@ def _collection_count(value: Any, context: str) -> int:
 
 def _normalise_outcome(value: Any) -> str:
     return str(value or "unknown").strip().lower()
-
-
-def _classify_combined_outcome(outcomes: Mapping[str, Any]) -> str:
-    """Mirror the producer's combined-outcome classifier for validation."""
-    if not outcomes:
-        return "unknown"
-    values = {_normalise_outcome(value) for value in outcomes.values()}
-    success = values == {"success"}
-    brick = {"no_boot", "hard_fault", "wrong_pc", "misaligned_vtor"}
-    failed = brick | {"wrong_image", "previous_image", "memory_checks_unmet"}
-    all_failed = all(value in failed for value in values)
-    any_success = "success" in values
-    any_failed = any(value in failed for value in values)
-    if success:
-        return "success"
-    if all_failed:
-        return "all_failed"
-    if any_success and any_failed:
-        return "split_brain"
-    return "degraded"
 
 
 def _relation_findings(value: Any, context: str) -> Tuple[List[Mapping[str, Any]], List[Mapping[str, Any]]]:
@@ -850,7 +831,7 @@ def _validate_multi_component_point_evidence(report: Mapping[str, Any]) -> None:
         }
     expected_combined_outcome = _normalise_outcome(
         combined.get("expected_combined_outcome")
-        or _classify_combined_outcome(expected_outcomes)
+        or classify_combined_outcome(expected_outcomes.values())
     )
     if expected_combined_outcome not in {
         "success", "split_brain", "all_failed", "degraded", "unknown"
@@ -908,7 +889,7 @@ def _validate_multi_component_point_evidence(report: Mapping[str, Any]) -> None:
                 raise ValueError("{}.per_component.{} expected_outcome disagrees with canonical map".format(context, name))
         if faulted_count != 1:
             raise ValueError("{} must identify exactly one faulted component".format(context))
-        computed_outcome = _classify_combined_outcome(nested_outcomes)
+        computed_outcome = classify_combined_outcome(nested_outcomes.values())
         combined_outcome = _normalise_outcome(record.get("combined_outcome"))
         if computed_outcome != combined_outcome:
             raise ValueError("{} combined_outcome does not match nested component outcomes".format(context))
@@ -1094,7 +1075,8 @@ def _validate_multi_component_point_evidence(report: Mapping[str, Any]) -> None:
         nested_expected = child.get("expected_outcome")
         if nested_expected is not None and _normalise_outcome(nested_expected) != expected_outcomes[name]:
             raise ValueError("report control component expected_outcome disagrees with canonical map")
-    if _normalise_outcome(control.get("combined_outcome")) != _classify_combined_outcome(control_outcomes):
+    computed_control = classify_combined_outcome(control_outcomes.values())
+    if _normalise_outcome(control.get("combined_outcome")) != computed_control:
         raise ValueError("report control_combined_result combined_outcome does not match component outcomes")
     control_state = report.get("control_state")
     if control_state is not None:
