@@ -192,31 +192,6 @@
       ],
       "observed": "no findings where the profile expects some"
     },
-    "profiles/mcuboot_head_move_stm32f4_fast_revert.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
-      "verdict_causes": [
-        "infrastructure:infrastructure_errors"
-      ],
-      "observed": "some fault points end in an infrastructure error"
-    },
-    "profiles/mcuboot_head_move_stm32f4_fast_upgrade.yaml": {
-      "mode": "quick",
-      "exit_status": 1,
-      "verdict_status": "error",
-      "verdict_causes": [],
-      "unstable_outcomes": [
-        {
-          "exit_status": 3,
-          "verdict_status": "error",
-          "verdict_causes": [
-            "infrastructure:infrastructure_errors"
-          ]
-        }
-      ],
-      "observed": "verdict 'INCONCLUSIVE — could not trigger firmware update.' with no recorded causes or some fault points end in an infrastructure error"
-    },
     "profiles/mcuboot_head_move_stm32f4_revert_state_search.yaml": {
       "mode": "quick",
       "exit_status": 3,
@@ -299,23 +274,14 @@
       ],
       "observed": "state search stops at its configured max_new_states bound"
     },
-    "profiles/mcuboot_head_offset_stm32f4_fast_revert.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
-      "verdict_causes": [
-        "infrastructure:infrastructure_errors"
-      ],
-      "observed": "some fault points end in an infrastructure error"
-    },
     "profiles/mcuboot_head_offset_stm32f4_fast_upgrade.yaml": {
       "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
+      "exit_status": 1,
+      "verdict_status": "fail",
       "verdict_causes": [
-        "infrastructure:infrastructure_errors"
+        "sweep_findings"
       ],
-      "observed": "some fault points end in an infrastructure error"
+      "observed": "findings where the profile expects none"
     },
     "profiles/mcuboot_head_offset_stm32f4_revert_state_search.yaml": {
       "mode": "quick",
@@ -415,20 +381,6 @@
         "expected_findings_missing"
       ],
       "observed": "no findings where the profile expects some"
-    },
-    "profiles/mcuboot_head_scratch_stm32f4_fast_upgrade.yaml": {
-      "mode": "quick",
-      "exit_status": 1,
-      "verdict_status": "error",
-      "verdict_causes": [],
-      "unstable_outcomes": [
-        {
-          "exit_status": 0,
-          "verdict_status": "pass",
-          "verdict_causes": []
-        }
-      ],
-      "observed": "verdict 'INCONCLUSIVE — could not trigger firmware update.' with no recorded causes or passes"
     },
     "profiles/mcuboot_head_scratch_stm32f4_upgrade_state_search.yaml": {
       "mode": "quick",
@@ -728,8 +680,8 @@
     "profiles/mcuboot_head_move_nrf52_verify_instruction_skip_probe.yaml": 38,
     "profiles/mcuboot_head_move_nrf52_writeback.yaml": 66,
     "profiles/mcuboot_head_move_small_upgrade.yaml": 60,
-    "profiles/mcuboot_head_move_stm32f4_fast_revert.yaml": 1669,
-    "profiles/mcuboot_head_move_stm32f4_fast_upgrade.yaml": 1859,
+    "profiles/mcuboot_head_move_stm32f4_fast_revert.yaml": 326,
+    "profiles/mcuboot_head_move_stm32f4_fast_upgrade.yaml": 452,
     "profiles/mcuboot_head_move_stm32f4_revert.yaml": 127,
     "profiles/mcuboot_head_move_stm32f4_revert_driver_error.yaml": 64,
     "profiles/mcuboot_head_move_stm32f4_revert_driver_error_selftest.yaml": 47,
@@ -750,8 +702,8 @@
     "profiles/mcuboot_head_offset_nrf52_upgrade_phase2fault.yaml": 91,
     "profiles/mcuboot_head_offset_nrf52_upgrade_state_search.yaml": 88,
     "profiles/mcuboot_head_offset_small_upgrade.yaml": 49,
-    "profiles/mcuboot_head_offset_stm32f4_fast_revert.yaml": 1265,
-    "profiles/mcuboot_head_offset_stm32f4_fast_upgrade.yaml": 1241,
+    "profiles/mcuboot_head_offset_stm32f4_fast_revert.yaml": 222,
+    "profiles/mcuboot_head_offset_stm32f4_fast_upgrade.yaml": 304,
     "profiles/mcuboot_head_offset_stm32f4_revert.yaml": 71,
     "profiles/mcuboot_head_offset_stm32f4_revert_state_search.yaml": 218,
     "profiles/mcuboot_head_offset_stm32f4_upgrade.yaml": 112,
@@ -770,7 +722,7 @@
     "profiles/mcuboot_head_scratch_nrf52_upgrade_state_search.yaml": 141,
     "profiles/mcuboot_head_scratch_nrf52_writeback.yaml": 70,
     "profiles/mcuboot_head_scratch_small_upgrade.yaml": 59,
-    "profiles/mcuboot_head_scratch_stm32f4_fast_upgrade.yaml": 2126,
+    "profiles/mcuboot_head_scratch_stm32f4_fast_upgrade.yaml": 250,
     "profiles/mcuboot_head_scratch_stm32f4_upgrade.yaml": 122,
     "profiles/mcuboot_head_scratch_stm32f4_upgrade_state_search.yaml": 243,
     "profiles/mcuboot_head_scratch_stm32f4_writeback.yaml": 138,

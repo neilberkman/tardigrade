@@ -1767,6 +1767,18 @@ or a `Changelog: none` line in the PR description or commit message).
   from a complete observation of the requested point. It refuses a point
   with no complete observation or conflicting modes or addresses.
 
+- `mcuboot_head_move_stm32f4_fast_revert.yaml`,
+  `mcuboot_head_move_stm32f4_fast_upgrade.yaml`,
+  `mcuboot_head_offset_stm32f4_fast_revert.yaml`,
+  `mcuboot_head_offset_stm32f4_fast_upgrade.yaml`, and
+  `mcuboot_head_scratch_stm32f4_fast_upgrade.yaml` retain address-bearing
+  traces for CPU programs that leave flash unchanged. The fast controller
+  uses observed store addresses and a cached trace baseline, so replay
+  cross-checks can compare every indexed program without repeated full-flash
+  scans and trigger discovery can calibrate the firmware update.
+  The offset-upgrade audit reports one boot mismatch. Its sweep entry records
+  that finding while the profile keeps its expectation of no findings.
+
 - `authorization_review_fixed.yaml` and `authorization_review_vulnerable.yaml`
   receive their matching synthetic observations in the tracked-profile sweep.
   The manifest's `traces` mapping passes checkout-relative files with `--trace`

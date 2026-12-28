@@ -22,6 +22,33 @@ Create STM32F4 Controller Machine
     Execute Command    mach create
     Execute Command    machine LoadPlatformDescription @${root}/platforms/stm32f4.repl
 
+Run Repeated F4 Fast Programs
+    [Arguments]    ${fault_at}=0
+    Create STM32F4 Fast Machine
+    Execute Command    sysbus WriteDoubleWord 0x08000000 0xFFFFFFFF
+    Execute Command    faultFlash WriteTraceEnabled true
+    Execute Command    faultFlash FaultAtWordWrite ${fault_at}
+    Execute Command    sysbus WriteDoubleWord 0x40023C04 0x45670123
+    Execute Command    sysbus WriteDoubleWord 0x40023C04 0xCDEF89AB
+    Program F4 Fast Word With CPU    0x08000000    0x44332211    3
+
+Program F4 Fast Word With CPU
+    [Arguments]    ${address}    ${value}    ${count}=1
+    # Firmware toggles PG around each store.
+    Execute Command    sysbus WriteDoubleWord 0x20000000 0x60032301
+    Execute Command    sysbus WriteDoubleWord 0x20000004 0x2300600A
+    Execute Command    sysbus WriteDoubleWord 0x20000008 0x3D016003
+    Execute Command    sysbus WriteDoubleWord 0x2000000C 0xE7FED1F8
+    Execute Command    nvic Reset
+    Execute Command    cpu Reset
+    Execute Command    cpu SetRegister 0 0x40023C10
+    Execute Command    cpu SetRegister 1 ${address}
+    Execute Command    cpu SetRegister 2 ${value}
+    Execute Command    cpu SetRegister 5 ${count}
+    Execute Command    cpu SetRegister 13 0x20040000
+    Execute Command    cpu PC 0x20000001
+    Execute Command    emulation RunFor "10us"
+
 Create STM32H7 Fast Machine
     ${root}=    Set Variable    ${CURDIR}/..
     Execute Command    include "${root}/peripherals/ITardigradeFaultInjectable.cs"
@@ -149,6 +176,78 @@ STM32F4 Fast Trace Carries Reconstructed Word Width
     ${value}=    Execute Command    sysbus ReadDoubleWord 0x08000000
     Should Contain    ${trace}    1:0:1144201745:4
     Should Be Equal As Numbers    ${value}    0x44332211
+
+STM32F4 Fast Trace Includes Unchanged CPU Programs
+    Run Repeated F4 Fast Programs
+    ${count}=    Execute Command    faultFlash WriteTraceCount
+    ${total}=    Execute Command    faultFlash TotalWordWrites
+    ${trace}=    Execute Command    faultFlash WriteTraceToString
+    Should Be Equal As Integers    ${count}    3
+    Should Be Equal As Integers    ${total}    3
+    Should Contain    ${trace}    2:0:1144201745:4
+    Should Contain    ${trace}    3:0:1144201745:4
+
+STM32F4 Fast Unchanged CPU Program Retains Its Fault Address
+    Run Repeated F4 Fast Programs    2
+    ${fired}=    Execute Command    faultFlash FaultFired
+    ${address}=    Execute Command    faultFlash LastFaultAddress
+    ${count}=    Execute Command    faultFlash WriteTraceCount
+    Should Be Equal    ${fired.strip()}    True
+    Should Be Equal As Numbers    ${address}    0x08000000
+    Should Be Equal As Integers    ${count}    2
+
+STM32F4 Fast Trace Clear Captures A Fresh Monitor Baseline
+    Run Repeated F4 Fast Programs
+    Execute Command    sysbus WriteDoubleWord 0x08000008 0xAABBCCDD
+    Execute Command    faultFlash WriteTraceClear
+    Execute Command    sysbus WriteDoubleWord 0x40023C10 1
+    Execute Command    sysbus WriteDoubleWord 0x08000018 0x11223344
+    Execute Command    sysbus WriteDoubleWord 0x40023C10 0
+    Program F4 Fast Word With CPU    0x08000018    0x11223344
+    ${trace}=    Execute Command    faultFlash WriteTraceToString
+    ${count}=    Execute Command    faultFlash WriteTraceCount
+    Should Be Equal As Integers    ${count}    2
+    Should Contain    ${trace}    4:24:287454020:4
+    Should Contain    ${trace}    5:24:287454020:4
+
+STM32F4 Fast Erase Invalidates The Shared Trace Baseline
+    Run Repeated F4 Fast Programs
+    Execute Command    sysbus WriteDoubleWord 0x40023C10 0x10002
+    ${erased}=    Execute Command    sysbus ReadDoubleWord 0x08000000
+    Should Be Equal As Numbers    ${erased}    0xFFFFFFFF
+    Execute Command    sysbus WriteDoubleWord 0x40023C10 1
+    Execute Command    sysbus WriteDoubleWord 0x08000010 0x11223344
+    Execute Command    sysbus WriteDoubleWord 0x40023C10 0
+    Program F4 Fast Word With CPU    0x08000010    0x11223344
+    ${trace}=    Execute Command    faultFlash WriteTraceToString
+    Should Contain    ${trace}    4:16:287454020:4
+    Should Contain    ${trace}    5:16:287454020:4
+
+STM32F4 Fast Monitor Program Between CPU Programs Preserves Indexes
+    Run Repeated F4 Fast Programs
+    Execute Command    sysbus WriteDoubleWord 0x40023C10 1
+    Execute Command    sysbus WriteDoubleWord 0x08000004 0x88776655
+    Execute Command    sysbus WriteDoubleWord 0x40023C10 0
+    Program F4 Fast Word With CPU    0x08000004    0x88776655
+    ${trace}=    Execute Command    faultFlash WriteTraceToString
+    ${count}=    Execute Command    faultFlash WriteTraceCount
+    Should Be Equal As Integers    ${count}    5
+    Should Contain    ${trace}    4:4:2289526357:4
+    Should Contain    ${trace}    5:4:2289526357:4
+
+STM32F4 Fast Fault Target Captures Fresh State After Shared Baseline
+    Run Repeated F4 Fast Programs
+    Execute Command    sysbus WriteDoubleWord 0x08000010 0xAABBCCDD
+    Execute Command    faultFlash FaultAtWordWrite 4
+    Program F4 Fast Word With CPU    0x08000000    0x44332211
+    ${snapshot}=    Execute Command    python "s=monitor.Machine['sysbus.faultFlash'].FaultFlashSnapshot; print(sum(int(s[16+i]) << (8*i) for i in range(4)))"
+    ${preserved}=    Execute Command    sysbus ReadDoubleWord 0x08000010
+    ${address}=    Execute Command    faultFlash LastFaultAddress
+    ${trace}=    Execute Command    faultFlash WriteTraceToString
+    Should Be Equal As Numbers    ${snapshot}    0xAABBCCDD
+    Should Be Equal As Numbers    ${preserved}    0xAABBCCDD
+    Should Be Equal As Numbers    ${address}    0x08000000
+    Should Contain    ${trace}    4:0:1144201745:4
 
 STM32H7 Fast Trace Carries Reconstructed Word Width
     Create STM32H7 Fast Machine

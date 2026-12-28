@@ -1012,9 +1012,6 @@ class BootstrapMcubootMatrixAssetsScriptTests(unittest.TestCase):
         self.assertFalse(over_stm["separates"])
 
     def test_pr_differential_elfs_are_stripped(self) -> None:
-        readelf = shutil.which("arm-none-eabi-readelf")
-        if not readelf:
-            self.skipTest("arm-none-eabi-readelf not installed")
         for name in (
             "oss_mcuboot_head_offset.elf",
             "oss_mcuboot_pr2199_move_broken.elf",
@@ -1027,16 +1024,11 @@ class BootstrapMcubootMatrixAssetsScriptTests(unittest.TestCase):
             "oss_mcuboot_pr2214_offset_nrf52_fixed.elf",
         ):
             with self.subTest(elf=name):
-                proc = subprocess.run(
-                    [readelf, "-S", str(ASSETS / name)],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertNotIn(".debug_", proc.stdout)
-                self.assertNotIn(".zdebug_", proc.stdout)
-                self.assertIn(".symtab", proc.stdout)
+                with (ASSETS / name).open("rb") as stream:
+                    sections = [section.name for section in ELFFile(stream).iter_sections()]
+                self.assertFalse(any(name.startswith((".debug_", ".zdebug_"))
+                                     for name in sections))
+                self.assertIn(".symtab", sections)
 
     def test_pr2214_profile_elfs_match_upstream_boot_swap_tables(self) -> None:
         upstream_table = (
