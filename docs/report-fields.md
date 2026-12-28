@@ -462,6 +462,7 @@ Core outcome, classification, check, and evidence fields emitted per fault or co
 | `fault_type` | string \\| null | `stable` | no | — | Canonical wire/planner fault type code (for example w, e, control, rs, p2:..., mf:...). |
 | `fault_requested_type` | string \\| null | `diagnostic` | no | — | Requested fault type code before runtime normalization. |
 | `fault_observed_type` | string \\| null | `diagnostic` | no | — | Runtime's own observed fault label. |
+| `cascade` | object | `diagnostic` | no | — | Cascading write/erase cut evidence; stage_bounds records the recovery erase operation, measured count, null cap, and planned_range. |
 | `operation_kind` | string \\| null | `stable` | no | `program`, `erase`, `control`, `other`, `null` | Operation domain of the row (program, erase, control, or other). |
 | `fault_injected` | boolean | `stable` | no | — | True when the configured fault was injected during execution. |
 | `boot_outcome` | string \\| null | `stable` | no | `bus_fault`, `criteria_unmet`, `hard_fault`, `infra_error`, `memory_checks_unmet`, `misaligned_vtor`, `no_boot`, `previous_image`, `skipped`, `success`, `timeout`, `wrong_image`, `wrong_pc`, `checkpoint_pending`, `checkpoint_snapshot`, `pending_shard_merge`, `power_loss_boundary`, `null` | Raw boot outcome recorded by the evaluator. |

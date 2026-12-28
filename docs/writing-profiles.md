@@ -3912,6 +3912,15 @@ measured range is refused. Recovery-state searches select from their recorded
 recovery traces and need no separate range-measurement boots. Timed resets
 use elapsed-time positions rather than operation counts.
 
+Explicit cascading write/erase points measure an unfaulted recovery after
+their first write cut before arming the erase cut. This costs one additional
+first-cut boot and recovery boot per distinct first-cut prefix; points sharing
+that prefix and torn-word outcome reuse the completed, uncapped count.
+A different outcome requires another measurement. An erase index outside that
+measured range is refused. `cascade.stage_bounds` records `operation: erase`,
+the `measured` count, `cap: null` (the index is explicit), and `planned_range`.
+There is no generated cascade grid or cascade sampling cap.
+
 Each cut boot starts from the preceding cut's persistent bytes and MRAM
 uncorrectable-word marks. A configured separate OTP peripheral is snapshotted
 and restored too; a separate OTP peripheral without its snapshot contract is

@@ -26145,7 +26145,10 @@ def run_execute_fault(
         result['trace_replay_cross_check'] = replay_cross_check_status
     return result
 
-def run_cascading_fault(write_fault_at, erase_fault_at):
+_cascade_stage_measurements = {}
+
+
+def run_cascading_fault(write_fault_at, erase_fault_at, measure_only=False):
     # Cascading fault: write fault in Phase 1 creates dirty flash state,
     # erase fault in Phase 2 interrupts recovery.  Phase 3 checks if the
     # device survives two consecutive power losses.
@@ -26159,6 +26162,28 @@ def run_cascading_fault(write_fault_at, erase_fault_at):
     # General class: any bootloader with "resume interrupted operation"
     # is potentially vulnerable to faults during the resume itself.
 
+    measured = None
+    if not measure_only:
+        measurements = globals().setdefault('_cascade_stage_measurements', {})
+        context = stage_measurement_context(
+            'cascade:{}'.format(write_fault_at), globals().get('evaluation_mode', 'execute'),
+            'recovery', id(backend['data']),
+            (globals().get('mram_torn_word'), globals().get('torn_word')),
+        )
+        if not reusable_stage_measurement(measurements.get(write_fault_at), context):
+            probe = run_cascading_fault(write_fault_at, erase_fault_at, measure_only=True)
+            if isinstance(probe, dict) and probe.get('infrastructure_error'):
+                return probe
+            if not isinstance(probe, dict) or 'stage_measurement' not in probe:
+                raise RuntimeError('cascading stage measurement could not inject its first cut')
+            measurements[write_fault_at] = completed_stage_measurement(context, probe['stage_measurement'])
+        measured = int(measurements[write_fault_at]['counts']['erase'])
+        if erase_fault_at >= measured:
+            raise RuntimeError(
+                'cascading stage 2: erase index {} is outside measured count {}'.format(
+                    erase_fault_at, measured
+                )
+            )
     cpu_ref = monitor.Machine['sysbus.cpu']
     fp_t0 = _time.time()
     log('cascade w={} e={} phase1_setup'.format(write_fault_at, erase_fault_at))
@@ -26247,15 +26272,27 @@ def run_cascading_fault(write_fault_at, erase_fault_at):
     reset_nvmc_for_sweep(tracking_start=0)
     _restore_mram_uncorrectable_offsets(cut_offsets)
     disarm_write_fault()
-    arm_erase_fault(erase_fault_at + 1)  # 0-indexed → 1-indexed
+    if measure_only:
+        disarm_fault()
+    else:
+        arm_erase_fault(erase_fault_at + 1)  # 0-indexed → 1-indexed
 
     log('cascade w={} e={} phase2_step'.format(write_fault_at, erase_fault_at))
-    p2_status = run_until_done(
-        cpu_ref,
-        label='cascade_w{}_e{}_p2'.format(write_fault_at, erase_fault_at),
-        time_slice=phase2_time_slice,
-    )
+    arm_vtor_watchpoint()
+    try:
+        p2_status = run_until_done(
+            cpu_ref,
+            label=('secondary_cascade_measurement' if measure_only else
+                   'cascade_w{}_e{}_p2'.format(write_fault_at, erase_fault_at)),
+            time_slice=phase2_time_slice,
+            expect_writes=False, zero_writes_is_brick=False,
+            stop_on_fault=not measure_only,
+        )
+    finally:
+        disarm_vtor_watchpoint()
     disarm_fault()
+    if measure_only:
+        return _secondary_stage_measurement(p2_status)
 
     p2_injected = was_erase_fault_injected()
     p2_erases = get_total_erases()
@@ -26356,6 +26393,8 @@ def run_cascading_fault(write_fault_at, erase_fault_at):
             'p2_injected': p2_injected,
             'p2_erases': p2_erases,
             'p2_writes': p2_writes,
+            'stage_bounds': {'operation': 'erase', 'measured': measured,
+                             'cap': None, 'planned_range': measured},
             'elapsed_s': round(elapsed, 1),
         },
         'signals': signals,
@@ -39448,6 +39487,7 @@ def _cleanup_before_reconfigure():
     The session script builds a new machine from the next profile's platform
     description, so nothing in the old one is wiped here.
     """
+    globals().get('_cascade_stage_measurements', {}).clear()
     _cleanup_after_audit_session_command('reconfigure')
     try:
         stimulus.clear()
