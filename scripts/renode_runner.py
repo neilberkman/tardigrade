@@ -63,6 +63,7 @@ CALIBRATION_INCOMPLETE_PREFIXES = (
 LARGE_RUNTIME_PAYLOAD_THRESHOLD = 64 * 1024
 _FILE_TRANSPORT_PAYLOADS = {
     "ELF_SYMBOLS_B64": "ELF_SYMBOLS_FILE",
+    "RECOVERY_SYMBOLS_B64": "RECOVERY_SYMBOLS_FILE",
     "PHASE2_STATE_SEARCH_B64": "PHASE2_STATE_SEARCH_FILE",
     "RECOVERY_COVERAGE_B64": "RECOVERY_COVERAGE_FILE",
     "SETUP_ARGS_B64": "SETUP_ARGS_FILE",
@@ -268,7 +269,7 @@ def externalize_large_runtime_payloads(
     for raw in robot_vars:
         key, separator, value = str(raw).partition(":")
         file_key = _FILE_TRANSPORT_PAYLOADS.get(key)
-        if not separator or file_key is None or (key != "ELF_SYMBOLS_B64" and len(value) <= LARGE_RUNTIME_PAYLOAD_THRESHOLD):
+        if not separator or file_key is None or (key not in ("ELF_SYMBOLS_B64", "RECOVERY_SYMBOLS_B64") and len(value) <= LARGE_RUNTIME_PAYLOAD_THRESHOLD):
             output.append(raw)
             continue
         try:
@@ -1591,6 +1592,15 @@ def _validate_batch_results(
     return validated
 
 
+def without_recovery_symbols(robot_vars):
+    """Keep recovery function data out of calibration and idle sessions."""
+    return [
+        value for value in robot_vars
+        if str(value).partition(":")[0].strip().upper()
+        not in ("RECOVERY_SYMBOLS_B64", "RECOVERY_SYMBOLS_FILE")
+    ]
+
+
 def run_single_point(
     repo_root: Path,
     renode_test: str,
@@ -1607,6 +1617,13 @@ def run_single_point(
     control_budget_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Run a single fault point (or calibration) via renode-test."""
+    if calibration:
+        robot_vars = without_recovery_symbols(robot_vars)
+        robot_vars = [
+            value for value in robot_vars
+            if str(value).partition(":")[0].strip().upper()
+            not in ("PHASE2_STATE_SEARCH_B64", "PHASE2_STATE_SEARCH_FILE", "CHAIN_CORPUS_FILE")
+        ]
     label = "calibration" if calibration else ("control" if is_control else "fault_{}".format(fault_at))
     point_dir = work_dir / "{}_{}".format(profile.name, label)
     point_dir.mkdir(parents=True, exist_ok=True)

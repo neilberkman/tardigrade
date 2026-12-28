@@ -129,7 +129,7 @@ def test_discovery_candidates_with_stats_counts_keyless_candidates() -> None:
 def test_finish_chain_corpus_records_and_warns_candidates_without_keys(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     corpus_path = tmp_path / "corpus.yaml"
     args = SimpleNamespace(corpus=corpus_path)
     variables: list[str] = []
@@ -206,7 +206,7 @@ def test_corpus_merge_and_publish_shard_accept_base_profile(
     strict_src = yaml.safe_load(
         (ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml").read_text(encoding="utf-8")
     )
-    strict_src["base_profile"] = str(ROOT / "tests/fixtures/chain_corpus/profile.yaml")
+    strict_src["base_profile"] = str(ROOT / "tests/fixtures/chain_corpus/profile_host.yaml")
     strict_src["fault_sweep"]["phase2_fault"]["state_search"]["corpus"]["path"] = str(corpus_path)
     strict_src["fault_sweep"]["phase2_fault"]["state_search"]["corpus"]["replay_shard"] = "all"
     base_profile_path = tmp_path / "base_profile.yaml"

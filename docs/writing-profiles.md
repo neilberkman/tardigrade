@@ -180,7 +180,7 @@ interrupted slot contents are not overwritten.
 
 Symbol features require a readable ELF with a symbol table and the host
 Python dependency `pyelftools`, installed by `requirements.txt`. The host
-supplies the symbol data to the emulator. Neither `nm` nor an Arm toolchain
+supplies the symbol data to the emulator. Neither `nm`, an Arm toolchain nor a Python interpreter
 is required where Renode runs, including in the runner container. Exported
 reproducers carry their symbol data with them. Exact and glob lookups use
 these tables; additional symbols registered only with Renode are not
@@ -5023,11 +5023,18 @@ the four word writes of a compaction step resolve to
 
 **Where the names come from.** The flash model already records, with each
 traced operation, the program counter, link register, stack pointer and up to
-256 bytes of stack. A host helper (`scripts/write_sites.py`) unwinds that
-record against `bootloader.elf` using the ELF symbol table, `.ARM.exidx` or
-`.debug_frame` when present, and Thumb prologue analysis otherwise. It needs
-neither DWARF nor frame pointers. Nothing extra is captured at trace time and
-the calibration trace is used as recorded.
+256 bytes of stack. The host prepares the ELF symbol table, unwind rules and
+executable code from `symbols_elf`, or `bootloader.elf` when no separate symbol
+ELF is declared. Renode unwinds the recorded context using those tables:
+`.ARM.exidx` or `.debug_frame` when present, and Thumb prologue analysis
+otherwise. Write-site naming needs neither DWARF nor frame pointers. An
+unreadable ELF or one without function symbols is refused at profile load,
+naming `state_search.order: write_site` and the file, followed by the profile's
+`requires_build` command when declared. Nothing extra is captured
+at trace time and the calibration trace is used as recorded. The emulator
+starts no helper program for these lookups. Prepared function data is included
+in checkpoint identity and accompanies debug launches and reproducer
+reconstruction. Calibration runs and their cache keys exclude this data.
 
 **Fallbacks.** These are applied per operation, and the search never stops
 for a missing name:
@@ -5035,7 +5042,7 @@ for a missing name:
 | Available for the operation | Site used | `cuts_by_resolution` |
 | --- | --- | --- |
 | Function names from the symbol table | writing function and caller; the caller is empty when unwinding stopped at the writing function, and the outermost driver frame stands in when every unwound frame is a driver frame | `function` |
-| No symbol for the program counter, a stripped or unreadable ELF, or a helper that failed to start | the operation's program counter and link register | `address` |
+| No function symbol for the program counter | the operation's program counter and link register | `address` |
 | No recorded program counter | one shared site per operation kind, which leaves cuts in trace order | `unknown` |
 
 The link register is the caller's return address only while the driver's
@@ -5119,9 +5126,10 @@ caller) when names were resolved. The search summary adds:
 }
 ```
 
-`resolver` is `symbol_table` when the helper named at least one operation,
-`unavailable` (with a `reason`) when it could not start or answer, and
-`not_started` when no traced operation had a program counter.
+`resolver` is `symbol_table` when the prepared data was queried and
+`not_started` when no traced operation had a program counter. Unavailable or
+malformed prepared data stops the run with an infrastructure error and records
+`unavailable` with a `reason`.
 `cuts_taken` counts candidates ranked, including those that reused a state;
 `site_paths_cut` counts distinct site paths that led to a boot.
 

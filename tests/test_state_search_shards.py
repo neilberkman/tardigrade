@@ -129,7 +129,7 @@ def corpus_shard_reports(tmp_path, replay_shard, order="breadth_first"):
     deltas = []
     entries_by_shard = []
     for index in range(2):
-        profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+        profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
         search = profile.fault_sweep.phase2_fault.state_search
         search.shard_count = 2
         search.shard_index = index
@@ -1275,7 +1275,7 @@ def test_shard_replay_fails_policy_locally_and_once_after_merge(tmp_path):
     write_corpus_atomic(path, dict(empty_corpus(), entries=[entry]))
     paths = []
     for index in range(2):
-        profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+        profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
         search = profile.fault_sweep.phase2_fault.state_search
         search.shard_count = 2
         search.shard_index = index
@@ -1564,7 +1564,7 @@ def test_call_context_shard_partition_profile_and_no_corpus_runtime_wiring(tmp_p
         "      shard_count: 4\n"
         "      shard_index: 2\n"
         "      shard_partition: call_context\n".format(
-            ROOT / "tests/fixtures/chain_corpus/profile.yaml"
+            ROOT / "tests/fixtures/chain_corpus/profile_host.yaml"
         )
     )
     profile = load_profile(overlay, repo_root=ROOT)
@@ -1578,7 +1578,7 @@ def test_call_context_shard_partition_profile_and_no_corpus_runtime_wiring(tmp_p
     runtime = json.loads(base64.b64decode(encoded))
 
     assert runtime["shard_partition"] == "call_context"
-    assert runtime["chain_key_symbol_command"][2].endswith("firmware.elf")
+    assert any(v.startswith("RECOVERY_SYMBOLS_B64:") for v in profile.robot_vars(ROOT))
     assert runtime["chain_key_ranges"]
     assert "corpus" not in runtime
 
@@ -1686,7 +1686,7 @@ def test_nonzero_replay_shard_checkpoint_does_not_repeat_replay(tmp_path):
     entry = {"id": entry_id(keys), "keys": keys, "last_outcome": "pass", "ever_passed": True}
     path = tmp_path / "corpus.yaml"
     write_corpus_atomic(path, dict(empty_corpus(), entries=[entry]))
-    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     search = profile.fault_sweep.phase2_fault.state_search
     search.shard_count = 2
     search.shard_index = search.corpus.replay_shard = 1

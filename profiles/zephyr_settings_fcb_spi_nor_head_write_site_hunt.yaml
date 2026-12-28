@@ -1,5 +1,8 @@
 base_profile: zephyr_settings_fcb_spi_nor_head_state_search.yaml
 name: zephyr_settings_fcb_spi_nor_head_write_site_hunt
+requires_build: >-
+  ZEPHYR_FCB_BUILD_SCOPE=head-only ZEPHYR_FCB_RETAIN_DWARF=1
+  targets/zephyr_fcb_settings/build_public_targets.sh
 description: >
   Exploratory current-head Zephyr settings-on-FCB recovery search on external
   SPI NOR. The campaign covers every calibrated program and erase operation in

@@ -700,8 +700,10 @@ def test_symbols_elf_drives_coverage_and_state_search_symbol_commands(
         if item.startswith("PHASE2_STATE_SEARCH_B64:")
     )
     runtime = json.loads(base64.b64decode(encoded))
-    assert Path(runtime["chain_key_symbol_command"][2]) == symbol_elf
-    assert Path(runtime["write_site_symbol_command"][2]) == symbol_elf
+    import hashlib
+    table = json.loads(base64.b64decode(next(v.split(":", 1)[1] for v in variables
+                                           if v.startswith("RECOVERY_SYMBOLS_B64:"))))
+    assert table["elf_sha256"] == hashlib.sha256(symbol_elf.read_bytes()).hexdigest()
     assert "SYMBOLS_ELF:{}".format(symbol_elf) in variables
 
 

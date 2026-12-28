@@ -957,6 +957,8 @@ def _load_tracked_profile_with(tmp_path: Path, tracked: str, section_path: str, 
     from profile_loader import load_profile_raw
 
     raw = load_profile_raw(ROOT / tracked)
+    if tracked == "profiles/zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml":
+        raw["symbols_elf"] = str(ROOT / "examples/recovery_coverage_parity/firmware.elf")
     _first_section_node(raw, section_path)[key] = value
     profile_path = tmp_path / "profile.yaml"
     profile_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
@@ -977,6 +979,8 @@ def test_wrong_typed_or_out_of_range_nested_values_raise_profile_error_naming_th
 
     # The tracked profile itself loads, so each refusal below is caused by the one value.
     untouched = load_profile_raw(ROOT / tracked)
+    if tracked == "profiles/zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml":
+        untouched["symbols_elf"] = str(ROOT / "examples/recovery_coverage_parity/firmware.elf")
     profile_path = tmp_path / "untouched.yaml"
     profile_path.write_text(yaml.safe_dump(untouched, sort_keys=False), encoding="utf-8")
     with warnings.catch_warnings():

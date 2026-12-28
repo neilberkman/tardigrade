@@ -45,10 +45,6 @@ from chain_corpus import (  # noqa: E402
 from chain_keys import cut_keys, entry_id  # noqa: E402
 from chain_keys import TraceKeys  # noqa: E402
 from chain_corpus_symbols import DwarfFunctions, OperationNames  # noqa: E402
-from chain_corpus_command import (  # noqa: E402
-    build_chain_corpus_symbol_command,
-    validate_chain_corpus_symbol_command,
-)
 from profile_loader import (  # noqa: E402
     ChainCorpusConfig, ProfileError, RecoveryStateSearchConfig, load_profile,
 )
@@ -67,96 +63,46 @@ def make_delta(*args, **kwargs):
     return delta
 
 
-def test_corpus_uses_tool_helper_with_external_asset_root(tmp_path):
+def test_corpus_supplies_prepared_function_data_with_external_asset_root(tmp_path):
     from audit_bootloader import _chain_corpus_context
+    from chain_corpus_symbols import prepare_recovery_symbols
 
-    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     variables = []
     _chain_corpus_context(SimpleNamespace(corpus=tmp_path / "corpus.yaml"),
                           profile, tmp_path, variables)
     encoded = dict(item.split(":", 1) for item in variables)
-    command = json.loads(base64.b64decode(encoded["CHAIN_CORPUS_SYMBOL_COMMAND_B64"]))
     try:
-        assert Path(command[1]) == ROOT / "scripts/chain_corpus_symbols.py"
-        assert Path(command[2]) == Path(profile.resolve_path(tmp_path, profile.bootloader_elf))
+        assert json.loads(base64.b64decode(encoded["RECOVERY_SYMBOLS_B64"])) == json.loads(
+            json.dumps(prepare_recovery_symbols(profile.symbol_source_path(tmp_path), require_dwarf=True))
+        )
     finally:
         Path(encoded["CHAIN_CORPUS_FILE"]).unlink(missing_ok=True)
 
 
-def test_corpus_resolver_uses_symbols_elf_and_names_it_on_dwarf_refusal(tmp_path):
+def test_corpus_function_data_uses_symbols_elf(tmp_path):
     from audit_bootloader import _chain_corpus_context
 
-    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     symbols_elf = ROOT / "examples/recovery_coverage_parity/firmware.elf"
     profile.symbols_elf = str(symbols_elf)
     profile.fault_sweep.phase2_fault.state_search.shard_partition = "call_context"
     variables = []
-    _chain_corpus_context(
-        SimpleNamespace(corpus=tmp_path / "corpus.yaml"),
-        profile,
-        ROOT,
-        variables,
-    )
+    _chain_corpus_context(SimpleNamespace(corpus=tmp_path / "corpus.yaml"),
+                          profile, ROOT, variables)
     encoded = dict(item.split(":", 1) for item in variables)
-    command = json.loads(base64.b64decode(encoded["CHAIN_CORPUS_SYMBOL_COMMAND_B64"]))
     try:
-        assert command == [
-            sys.executable,
-            str(ROOT / "scripts/chain_corpus_symbols.py"),
-            str(symbols_elf),
-            "symbols_elf",
-        ]
-        state_search = json.loads(base64.b64decode(next(
-            value.split(":", 1)[1]
-            for value in profile.robot_vars(ROOT)
-            if value.startswith("PHASE2_STATE_SEARCH_B64:")
-        )))
-        assert state_search["chain_key_symbol_command"] == command
-
-        process = subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        assert process.stdout is not None
-        assert process.stdin is not None
-        assert json.loads(process.stdout.readline()) == {"ready": True}
-        process.stdin.write(json.dumps([[0x1000, ""]]) + "\n")
-        process.stdin.flush()
-        response = json.loads(process.stdout.readline())
-        assert response.keys() == {"frames"}
-        assert len(response["frames"]) == 1
-        process.stdin.close()
-        assert process.wait(timeout=5) == 0
+        table = json.loads(base64.b64decode(encoded["RECOVERY_SYMBOLS_B64"]))
+        assert table["elf_sha256"] == hashlib.sha256(symbols_elf.read_bytes()).hexdigest()
+        profile_table = next(v.split(":", 1)[1] for v in profile.robot_vars(ROOT)
+                             if v.startswith("RECOVERY_SYMBOLS_B64:"))
+        assert json.loads(base64.b64decode(profile_table)) == table
     finally:
         Path(encoded["CHAIN_CORPUS_FILE"]).unlink(missing_ok=True)
 
-    with pytest.raises(ValueError, match="symbols_elf"):
-        DwarfFunctions(
-            ROOT / "examples/nxboot_style/bootloader_nxboot_none.elf",
-            source_label="symbols_elf",
-        )
-
-
-@pytest.mark.parametrize(
-    "command",
-    [None, "python helper elf", [], ["python", "helper"], ["a"] * 5],
-)
-def test_corpus_symbol_command_rejects_invalid_element_counts(command):
-    with pytest.raises(ValueError, match="3 or 4 elements"):
-        validate_chain_corpus_symbol_command(command)
-
-
-def test_corpus_symbol_command_keeps_three_element_fallback():
-    assert build_chain_corpus_symbol_command("python", "helper", "firmware.elf") == [
-        "python", "helper", "firmware.elf",
-    ]
-
 
 def test_profile_symbol_source_falls_back_to_bootloader(tmp_path):
-    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     assert profile.symbol_source_path(tmp_path) == profile.resolve_path(
         tmp_path, profile.bootloader_elf
     )
@@ -181,7 +127,7 @@ def test_large_corpus_is_passed_by_file_and_mounted_for_docker(tmp_path):
         entries.append(corpus_entry([key]))
     path = tmp_path / "large-corpus.yaml"
     write_corpus_atomic(path, dict(empty_corpus(), entries=entries))
-    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     variables = []
 
     _chain_corpus_context(SimpleNamespace(corpus=path), profile, ROOT, variables)
@@ -1292,7 +1238,7 @@ def test_plan_resolves_only_the_first_cut_and_preserves_corpus_file(tmp_path):
     from recovery_search import RecoveryStateExplorer
     from recovery_state import PersistentState
 
-    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     search = profile.fault_sweep.phase2_fault.state_search
     search.plan_only = True
     path = tmp_path / "corpus.yaml"
@@ -1328,7 +1274,7 @@ def test_finish_replay_only_refreshes_exact_legacy_keys_without_discovery(
 ):
     from audit_bootloader import _finish_chain_corpus
 
-    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     search = profile.fault_sweep.phase2_fault.state_search
     search.replay_only = True
     observed = key_chain(function="stable", indices=(4, 9, 15))
@@ -1441,7 +1387,7 @@ def test_finish_preserves_failing_replay_prefix_for_known_findings(
     rows[0]["recovery_state_search_summary"] = {
         "corpus": explorer.summary["corpus"]
     }
-    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     search = profile.fault_sweep.phase2_fault.state_search
     search.shard_count = shard_count
     search.shard_index = 0
@@ -1517,7 +1463,7 @@ def test_finish_preserves_failing_replay_prefix_for_known_findings(
 def test_partial_search_can_resume_from_the_corpus_it_wrote(tmp_path):
     from audit_bootloader import _chain_corpus_context, _checkpoint_header, _finish_chain_corpus
 
-    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     search = profile.fault_sweep.phase2_fault.state_search
     search.corpus.seed_chains = ["w[0]"]
     path = tmp_path / "corpus.yaml"
@@ -2138,7 +2084,7 @@ def test_profile_loads_selected_corpus_replay_shard(tmp_path):
         "      shard_index: 1\n"
         "      corpus:\n"
         "        replay_shard: 1\n".format(
-            ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml"
+            ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml"
         )
     )
 
@@ -3160,6 +3106,15 @@ def test_protected_retirement_without_superseded_by_is_still_refused():
     }]
 
 
+def test_function_elf_preflight_does_not_read_a_request_stream():
+    done = subprocess.run([
+        sys.executable, str(ROOT / "scripts/chain_corpus_symbols.py"),
+        str(ROOT / "examples/phase2_mram_parity/firmware.elf"),
+    ], input="not a JSON request\n", capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0
+    assert done.stdout == ""
+
+
 def test_dwarf_symbol_resolver_returns_function_names_without_persisting_pcs():
     names = OperationNames(ROOT / "examples/phase2_mram_parity/firmware.elf")
     frames = names.resolve("0x10000024", None)
@@ -3169,8 +3124,197 @@ def test_dwarf_symbol_resolver_returns_function_names_without_persisting_pcs():
     assert "pc" not in key
 
 
+def _answer_digest(value):
+    return hashlib.sha256(json.dumps(
+        value, sort_keys=True, separators=(",", ":")
+    ).encode()).hexdigest()
+
+
+def _function_requests(functions):
+    addresses = sorted({pc for start in functions.starts
+                        for pc in (max(0, start - 2), start, start + 1)})
+    requests = [[hex(pc), None] for pc in addresses]
+    named = [pc for pc in addresses if functions.at(pc)]
+    for pc, caller in zip(named[:16], reversed(named[-16:])):
+        for stack in ("", (int(caller | 1).to_bytes(4, "little").hex() * 64)):
+            requests.append([hex(pc), "{}@{}@0x20000000@0x20000010@0x20000020@{}".format(
+                hex(pc), hex(caller | 1), stack)])
+        requests.append([hex(pc), "unavailable"])
+    requests.extend([[None, None], ["0xFFFFFFFF", None]])
+    return requests
+
+
+BASELINE_SYMBOL_ANSWERS = json.loads(
+    (ROOT / "tests/fixtures/recovery_symbol_answers.json").read_text()
+)
+
+
+@pytest.mark.parametrize("elf_name", sorted(BASELINE_SYMBOL_ANSWERS))
+def test_prepared_function_data_matches_recorded_helper_answers(elf_name, tmp_path):
+    from chain_corpus_symbols import prepare_recovery_symbols
+    from recovery_symbols import RecoverySymbols
+    from renode_runner import externalize_large_runtime_payloads
+    from tests.test_large_runtime_payload_transport import _runtime_payload_loader
+
+    elf = ROOT / elf_name
+    expected = BASELINE_SYMBOL_ANSWERS[elf_name]
+    requests = _function_requests(DwarfFunctions(elf))
+    assert hashlib.sha256(elf.read_bytes()).hexdigest() == expected["elf_sha256"]
+    assert len(requests) == expected["requests"]
+    assert _answer_digest(requests) == expected["request_sha256"]
+    table = prepare_recovery_symbols(elf, require_dwarf=True, require_sites=True)
+    encoded = base64.b64encode(json.dumps(table).encode()).decode()
+    variables = dict(v.split(":", 1) for v in externalize_large_runtime_payloads(
+        ["RECOVERY_SYMBOLS_B64:" + encoded], tmp_path))
+    namespace = _runtime_payload_loader()
+    namespace["get_optional_var"] = lambda key, default="": variables.get(key.upper(), default)
+    loaded = namespace["_load_runtime_json_payload"](
+        "recovery_symbols_b64", "recovery_symbols_file", "recovery symbols")
+    resolver = RecoverySymbols(loaded)
+    for key, method in (("frames", resolver.resolve_names), ("sites", resolver.resolve_site)):
+        answers = [method(pc, context) for pc, context in requests]
+        assert _answer_digest(answers) == expected[key + "_sha256"]
+
+
+def _runtime_function_lookups(profile, tmp_path, monkeypatch, *, omit_symbols=False):
+    import ast
+    from types import ModuleType
+    from recovery_symbols import RecoverySymbols
+    from renode_runner import externalize_large_runtime_payloads
+    from tests.test_large_runtime_payload_transport import _runtime_payload_loader
+
+    class Process:
+        def Start(self):
+            pytest.fail("recovery function lookup started a helper process")
+
+    diagnostics = ModuleType("System.Diagnostics")
+    diagnostics.Process = Process
+    diagnostics.ProcessStartInfo = SimpleNamespace
+    monkeypatch.setitem(sys.modules, "System.Diagnostics", diagnostics)
+    variables = dict(v.split(":", 1) for v in externalize_large_runtime_payloads(
+        profile.robot_vars(ROOT), tmp_path))
+    if omit_symbols:
+        variables.pop("RECOVERY_SYMBOLS_B64", None)
+        variables.pop("RECOVERY_SYMBOLS_FILE", None)
+    namespace = _runtime_payload_loader()
+    namespace.update({
+        "RecoverySymbols": RecoverySymbols,
+        "get_optional_var": lambda key, default="": variables.get(key.upper(), default),
+        "chain_corpus": None, "_recovery_symbols": None,
+    })
+    load = namespace["_load_runtime_json_payload"]
+    namespace["_recovery_symbol_table"] = load(
+        "recovery_symbols_b64", "recovery_symbols_file", "recovery symbols")
+    namespace["phase2_state_search"] = load(
+        "phase2_state_search_b64", "phase2_state_search_file", "state search")
+    path = ROOT / "scripts/run_runtime_fault_sweep.py"
+    tree = ast.parse(path.read_text())
+    names = {"_recovery_symbol_resolver", "_chain_corpus_enrich_operations", "_write_site_resolve",
+             "_write_site_order_active", "_write_site_enrich_operations"}
+    nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+    nodes[:0] = [n for n in tree.body if isinstance(n, ast.Assign)
+                 and any(isinstance(t, ast.Name) and t.id in ("_write_site_cache", "_write_site_status")
+                         for t in n.targets)]
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
+    return namespace
+
+
+def test_chain_keys_resolve_with_process_start_disabled(tmp_path, monkeypatch):
+    from recovery_state import merge_operation_traces
+
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
+    profile.fault_sweep.phase2_fault.state_search.shard_partition = "call_context"
+    profile.fault_sweep.phase2_fault.state_search.shard_count = 2
+    namespace = _runtime_function_lookups(profile, tmp_path, monkeypatch)
+    operations = merge_operation_traces([{
+        "write_index": 1, "offset": 0, "value": 1, "width": 8,
+        "pc": "0x10000024",
+    }], [])
+    expected = cut_keys(operations, [["Reset_Handler"]], 0x10100000,
+                        [("exec", 0x10100000, 0x10102000),
+                         ("staging", 0x10102000, 0x10104000)])
+    enriched = namespace["_chain_corpus_enrich_operations"](operations, 0x10100000)
+    assert [op["corpus_key"] for op in enriched] == expected
+
+
+@pytest.mark.parametrize("setting", ["corpus", "keys", "call_context", "known_finding"])
+@pytest.mark.parametrize("source", ["missing", "no_dwarf"])
+def test_profile_refuses_chain_key_elf_at_load(tmp_path, setting, source):
+    from profile_loader import load_profile_raw
+
+    raw = load_profile_raw(ROOT / "tests/fixtures/chain_corpus/profile_host.yaml")
+    elf = (tmp_path / "missing.elf" if source == "missing" else
+           ROOT / "targets/zephyr_fcb_settings/build/zephyr_settings_fcb_internal.elf")
+    raw["bootloader"]["elf"] = str(elf)
+    raw["requires_build"] = "scripts/build_example.sh"
+    search = raw["fault_sweep"]["phase2_fault"]["state_search"]
+    if setting == "corpus":
+        search["corpus"] = {"path": str(tmp_path / "corpus.yaml")}
+        label = "state_search.corpus"
+    elif setting == "keys":
+        search["first_cuts"] = {"mode": "keys", "keys": [cut_keys(
+            [operation(0, pc="0x10000024")], [["Reset_Handler"]], 0x1000, ())[0]]}
+        label = "state_search.first_cuts.mode"
+    elif setting == "call_context":
+        search.update(shard_partition="call_context", shard_count=2)
+        label = "state_search.shard_partition"
+    else:
+        raw["known_findings"] = {"record_lost": {
+            "finding_codes": ["acknowledged_record_lost_or_stale"],
+            "cut_chain": {"positions": {0: {"function": "Reset_Handler"}}},
+        }}
+        label = "known_findings.cut_chain"
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ProfileError) as refused:
+        load_profile(path)
+    assert str(elf) in str(refused.value)
+    assert label in str(refused.value)
+    assert str(refused.value).endswith("; build required artifacts first: scripts/build_example.sh")
+
+
+def test_check_only_refuses_hunt_function_data_before_runner_discovery():
+    done = subprocess.run([
+        sys.executable, str(ROOT / "scripts/audit_bootloader.py"), "--check-only",
+        "--profile", str(ROOT / "profiles/zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml"),
+    ], capture_output=True, text=True, timeout=120)
+    assert done.returncode == 2
+    assert "DWARF function information" in done.stderr
+    assert "state_search.shard_partition" in done.stderr
+    assert "zephyr_settings_fcb_spi_nor_head.elf" in done.stderr
+    assert "build required artifacts first: ZEPHYR_FCB_BUILD_SCOPE=head-only ZEPHYR_FCB_RETAIN_DWARF=1" in done.stderr
+    assert "targets/zephyr_fcb_settings/build_public_targets.sh" in done.stderr
+
+
+def test_check_only_refuses_corpus_elf_without_dwarf(tmp_path):
+    done = subprocess.run([
+        sys.executable, str(ROOT / "scripts/audit_bootloader.py"), "--check-only",
+        "--profile", str(ROOT / "profiles/zephyr_settings_fcb_internal_state_search.yaml"),
+        "--corpus", str(tmp_path / "corpus.yaml"),
+    ], capture_output=True, text=True, timeout=120)
+    assert done.returncode == 2
+    assert "--corpus requires function data" in done.stderr
+    assert "DWARF function information" in done.stderr
+    assert "zephyr_settings_fcb_internal.elf" in done.stderr
+
+
+def test_runtime_function_lookup_modules_support_ironpython_syntax():
+    import ast
+
+    for name in ("call_unwind", "recovery_symbols"):
+        tree = ast.parse((ROOT / "scripts" / (name + ".py")).read_text())
+        for node in ast.walk(tree):
+            assert not isinstance(node, (ast.AnnAssign, ast.JoinedStr, ast.NamedExpr))
+            if isinstance(node, ast.FunctionDef):
+                assert node.returns is None
+                assert not node.args.kwonlyargs
+                assert all(arg.annotation is None for arg in node.args.args)
+            if isinstance(node, ast.Raise):
+                assert node.cause is None
+
+
 def test_live_fixture_profile_inherits_strict_corpus_policy():
-    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     corpus = profile.fault_sweep.phase2_fault.state_search.corpus
 
     assert corpus.enabled is True
@@ -3635,7 +3779,7 @@ def _corpus_merge_profile(
     path.write_text(
         yaml.safe_dump({
             "base_profile": str(
-                ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml"
+                ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml"
             ),
             "fault_sweep": {
                 "phase2_fault": {
@@ -4414,7 +4558,7 @@ def test_corpus_merge_command_reports_retired_entries_and_refusal(tmp_path, caps
 def test_unsharded_audit_refuses_corpus_update_and_leaves_file(tmp_path):
     from audit_bootloader import _chain_corpus_context, _finish_chain_corpus
 
-    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     search = profile.fault_sweep.phase2_fault.state_search
     search.corpus.max_entries = 2
     base, rows = size_limit_fixture()
@@ -4446,7 +4590,7 @@ def test_unsharded_audit_refuses_corpus_update_and_leaves_file(tmp_path):
 def test_unsharded_audit_uses_publish_history_guard_for_boundary(tmp_path) -> None:
     from audit_bootloader import _finish_chain_corpus
 
-    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     search = profile.fault_sweep.phase2_fault.state_search
     search.corpus.retain_not_found_runs = 3
     boundary = corpus_entry(
@@ -4494,7 +4638,7 @@ def test_unsharded_audit_uses_publish_history_guard_for_boundary(tmp_path) -> No
 def test_unsharded_audit_preserves_empty_purpose_point_seed(tmp_path) -> None:
     from audit_bootloader import _finish_chain_corpus
 
-    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     search = profile.fault_sweep.phase2_fault.state_search
     search.corpus.retain_not_found_runs = 3
     search.corpus.error_on_not_found = False
@@ -4529,7 +4673,7 @@ def test_unsharded_audit_preserves_empty_purpose_point_seed(tmp_path) -> None:
 def test_unsharded_audit_preserves_passing_history_on_seed_collision(tmp_path) -> None:
     from audit_bootloader import _finish_chain_corpus
 
-    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     search = profile.fault_sweep.phase2_fault.state_search
     seed = seed_entry("w[3] -> w[15]")
     keys = key_chain(function="resolved", indices=(3, 15))
@@ -4579,7 +4723,7 @@ def test_unsharded_audit_preserves_passing_history_on_seed_collision(tmp_path) -
 def test_unsharded_audit_still_retires_unprotected_failure(tmp_path) -> None:
     from audit_bootloader import _finish_chain_corpus
 
-    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     search = profile.fault_sweep.phase2_fault.state_search
     search.corpus.retain_not_found_runs = 3
     failure = corpus_entry(
@@ -4767,7 +4911,7 @@ def test_replay_stopped_by_point_budget_before_last_cut_is_incomplete_not_not_fo
     assert rows[0]["corpus_replay"]["final"] is False
     assert rows[0]["boot_outcome"] == "timeout"
 
-    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     search = profile.fault_sweep.phase2_fault.state_search
     search.replay_only = replay_only
     base = dict(empty_corpus(), entries=[stopped, other])
@@ -4903,7 +5047,7 @@ def _regressed_replay_rows(tmp_path, profile):
 def _corpus_refusal_block(tmp_path):
     from audit_bootloader import _chain_corpus_context, _finish_chain_corpus
 
-    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     profile.fault_sweep.phase2_fault.state_search.corpus.max_entries = 2
     base, rows = size_limit_fixture()
     path = tmp_path / "corpus.yaml"
@@ -4922,7 +5066,7 @@ def _corpus_refusal_block(tmp_path):
 def _corpus_policy_block(tmp_path, *, sharded):
     from audit_bootloader import _finish_chain_corpus
 
-    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     search = profile.fault_sweep.phase2_fault.state_search
     if sharded:
         search.shard_count = 2
@@ -5088,7 +5232,7 @@ def test_rejudge_accepts_an_older_unsharded_report_whose_policy_passed(tmp_path)
     """The unsharded update with replay records always stored a policy failure."""
     from audit_bootloader import _finish_chain_corpus
 
-    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     search = profile.fault_sweep.phase2_fault.state_search
     failure = corpus_entry(
         key_chain(function="failure", indices=(3,)), purposes=["failure"]

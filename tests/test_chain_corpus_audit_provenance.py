@@ -58,7 +58,7 @@ def _completed_provenance(shard_index, shard_count):
 def _campaign_profile(path, corpus_path, firmware_path, shard_index, *, order=None):
     lines = [
         "base_profile: {}".format(
-            ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml"
+            ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml"
         ),
         "bootloader:",
         "  elf: {}".format(firmware_path),
@@ -106,7 +106,7 @@ def test_campaign_identity_uses_corpus_bytes_not_runner_local_path_and_cli_merge
     from tardigrade import cli
 
     firmware = tmp_path / "firmware.elf"
-    firmware.write_bytes(b"same firmware")
+    firmware.write_bytes((ROOT / "examples/phase2_mram_parity/firmware.elf").read_bytes())
     base = empty_corpus()
     profiles = []
     completed = []
@@ -140,7 +140,7 @@ def test_campaign_identity_retains_semantic_search_settings_and_cli_refuses(
     from tardigrade import cli
 
     firmware = tmp_path / "firmware.elf"
-    firmware.write_bytes(b"same firmware")
+    firmware.write_bytes((ROOT / "examples/phase2_mram_parity/firmware.elf").read_bytes())
     corpus_path = tmp_path / "corpus.yaml"
     write_corpus_atomic(corpus_path, empty_corpus())
     profiles = [
@@ -181,7 +181,7 @@ def test_campaign_identity_binds_base_corpus_bytes_and_cli_refuses(tmp_path):
     from tardigrade import cli
 
     firmware = tmp_path / "firmware.elf"
-    firmware.write_bytes(b"same firmware")
+    firmware.write_bytes((ROOT / "examples/phase2_mram_parity/firmware.elf").read_bytes())
     corpora = [empty_corpus(), empty_corpus()]
     corpora[1]["entries"].append(seed_entry("w[0]"))
     profiles = []
@@ -215,14 +215,14 @@ def test_campaign_identity_binds_base_corpus_bytes_and_cli_refuses(tmp_path):
 
 def test_effective_campaign_inputs_ignore_profile_shard_assignment(tmp_path):
     firmware = tmp_path / "firmware.elf"
-    firmware.write_bytes(b"same firmware")
+    firmware.write_bytes((ROOT / "examples/phase2_mram_parity/firmware.elf").read_bytes())
     profiles = []
     for shard_index in (0, 1):
         path = tmp_path / "shard-{}.yaml".format(shard_index)
         path.write_text(
             "\n".join([
                 "base_profile: {}".format(
-                    ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml"
+                    ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml"
                 ),
                 "bootloader:",
                 "  elf: {}".format(firmware),
@@ -250,7 +250,7 @@ def test_shard_delta_lifecycle_invalidates_stale_evidence_and_finishes_after_rep
     base = empty_corpus()
     write_corpus_atomic(corpus_path, base)
 
-    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     search = profile.fault_sweep.phase2_fault.state_search
     search.shard_count = 2
     search.shard_index = 1
@@ -338,7 +338,7 @@ def test_shard_delta_lifecycle_invalidates_stale_evidence_and_finishes_after_rep
 def test_new_shard_run_owns_all_later_delta_transitions(tmp_path):
     corpus_path = tmp_path / "corpus.yaml"
     write_corpus_atomic(corpus_path, empty_corpus())
-    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     search = profile.fault_sweep.phase2_fault.state_search
     search.shard_count = 2
     search.shard_index = 1

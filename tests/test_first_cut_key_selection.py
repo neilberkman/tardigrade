@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import ast
 import base64
-import inspect
 import json
 import sys
 from pathlib import Path
@@ -20,7 +19,7 @@ RUNTIME = SCRIPTS / "run_runtime_fault_sweep.py"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from profile_loader import ProfileError, load_profile  # noqa: E402
+from profile_loader import load_profile_raw, ProfileError, load_profile  # noqa: E402
 from profile_loader import _parse_known_findings  # noqa: E402
 from audit_report import summarize_known_findings  # noqa: E402
 from recovery_search import (  # noqa: E402
@@ -60,20 +59,9 @@ def _enrich_without_corpus(
         and item.name == "_chain_corpus_enrich_operations"
     )
 
-    class Input:
-        def WriteLine(self, _value):
-            pass
-
-        def Flush(self):
-            pass
-
-    class Output:
-        def ReadLine(self):
-            return json.dumps({"frames": [["persist_record", "commit_record", "main"]]})
-
-    class Process:
-        StandardInput = Input()
-        StandardOutput = Output()
+    class Resolver:
+        def resolve_names(self, pc, context):
+            return ["persist_record", "commit_record", "main"]
 
     namespace = {
         "chain_corpus": corpus,
@@ -83,7 +71,7 @@ def _enrich_without_corpus(
                 {"name": "exec", "start": 0x1000, "end": 0x1100}
             ],
         },
-        "_chain_corpus_start_symbols": symbol_start or (lambda: Process()),
+        "_recovery_symbol_resolver": symbol_start or (lambda: Resolver()),
         "json": json,
     }
     exec(
@@ -146,11 +134,7 @@ def test_key_selection_fails_closed_without_exact_resolution(requested, status) 
 
 
 def test_profile_provisions_key_resolution_without_a_corpus(tmp_path: Path) -> None:
-    raw = yaml.safe_load(
-        (ROOT / "tests/fixtures/chain_corpus/profile.yaml").read_text(
-            encoding="utf-8"
-        )
-    )
+    raw = load_profile_raw(ROOT / "tests/fixtures/chain_corpus/profile_host.yaml")
     search = raw["fault_sweep"]["phase2_fault"]["state_search"]
     search.pop("corpus", None)
     search["first_cuts"] = {"mode": "keys", "keys": [_key()]}
@@ -168,7 +152,7 @@ def test_profile_provisions_key_resolution_without_a_corpus(tmp_path: Path) -> N
 
     assert runtime["first_cuts"]["mode"] == "keys"
     assert runtime["first_cuts"]["keys"] == [_key()]
-    assert Path(runtime["chain_key_symbol_command"][1]).name == "chain_corpus_symbols.py"
+    assert any(v.startswith("RECOVERY_SYMBOLS_B64:") for v in profile.robot_vars(ROOT))
     assert {item["name"] for item in runtime["chain_key_ranges"]} >= {
         "exec", "staging"
     }
@@ -272,11 +256,7 @@ def test_ordinal_only_known_positions_do_not_start_symbol_resolver() -> None:
 
 
 def test_profile_provisions_symbols_for_known_write_site_class(tmp_path: Path) -> None:
-    raw = yaml.safe_load(
-        (ROOT / "tests/fixtures/chain_corpus/profile.yaml").read_text(
-            encoding="utf-8"
-        )
-    )
+    raw = load_profile_raw(ROOT / "tests/fixtures/chain_corpus/profile_host.yaml")
     search = raw["fault_sweep"]["phase2_fault"]["state_search"]
     search.pop("corpus", None)
     search["first_cuts"] = {"mode": "all"}
@@ -294,17 +274,11 @@ def test_profile_provisions_symbols_for_known_write_site_class(tmp_path: Path) -
 
     assert runtime["first_cuts"]["mode"] == "all"
     assert runtime["known_finding_key_classes"] == ["known_site"]
-    assert Path(runtime["chain_key_symbol_command"][1]).name == (
-        "chain_corpus_symbols.py"
-    )
+    assert any(v.startswith("RECOVERY_SYMBOLS_B64:") for v in profile.robot_vars(ROOT))
 
 
 def test_ordinal_only_known_class_provisions_no_symbol_command(tmp_path: Path) -> None:
-    raw = yaml.safe_load(
-        (ROOT / "tests/fixtures/chain_corpus/profile.yaml").read_text(
-            encoding="utf-8"
-        )
-    )
+    raw = load_profile_raw(ROOT / "tests/fixtures/chain_corpus/profile_host.yaml")
     search = raw["fault_sweep"]["phase2_fault"]["state_search"]
     search.pop("corpus", None)
     search["first_cuts"] = {"mode": "all"}
@@ -332,11 +306,7 @@ def test_ordinal_only_known_class_provisions_no_symbol_command(tmp_path: Path) -
 
 
 def test_known_write_site_class_without_symbol_source_names_class(tmp_path: Path) -> None:
-    raw = yaml.safe_load(
-        (ROOT / "tests/fixtures/chain_corpus/profile.yaml").read_text(
-            encoding="utf-8"
-        )
-    )
+    raw = load_profile_raw(ROOT / "tests/fixtures/chain_corpus/profile_host.yaml")
     raw["bootloader"].pop("elf")
     search = raw["fault_sweep"]["phase2_fault"]["state_search"]
     search.pop("corpus", None)
@@ -418,26 +388,11 @@ def test_runtime_enriches_before_selection_and_selects_before_explorer() -> None
     assert call_line("select_first_cut_operations") < call_line("explorer_class")
 
 
-def test_chain_key_host_command_is_excluded_from_path_local_hashing() -> None:
-    from audit_bootloader import _cache_robot_var_material, _state_search_checkpoint_vars
+def test_chain_key_inputs_participate_in_cache_identity() -> None:
+    from audit_bootloader import _cache_robot_var_material
 
-    def material(command_root):
-        payload = {
-            "enabled": True,
-            "first_cuts": {"mode": "keys", "keys": [_key()]},
-            "chain_key_symbol_command": [
-                str(command_root / "python"),
-                str(command_root / "chain_corpus_symbols.py"),
-                str(command_root / "firmware.elf"),
-            ],
-            "chain_key_ranges": [{"name": "exec", "start": 0x1000, "end": 0x2000}],
-        }
-        encoded = base64.b64encode(json.dumps(payload).encode()).decode()
-        return _cache_robot_var_material(
-            ["PHASE2_STATE_SEARCH_B64:" + encoded], checkout_root=ROOT
-        )
-
-    assert material(Path("/checkout-a")) == material(Path("/checkout-b"))
-    assert "chain_key_symbol_command" in inspect.getsource(
-        _state_search_checkpoint_vars
-    )
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
+    variables = profile.robot_vars(ROOT)
+    symbols = next(v for v in variables if v.startswith("RECOVERY_SYMBOLS_B64:"))
+    assert _cache_robot_var_material([symbols], checkout_root=ROOT)
+    assert _cache_robot_var_material([symbols], checkout_root=ROOT) != _cache_robot_var_material([], checkout_root=ROOT)

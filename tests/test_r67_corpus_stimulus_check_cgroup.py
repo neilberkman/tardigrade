@@ -53,7 +53,7 @@ def _write_minimal_state_search_profile(
         )
     elf = tmp_path / "boot.elf"
     if not elf.exists():
-        elf.write_bytes(b"\x7fELFboot")
+        elf.write_bytes((ROOT / "examples/phase2_mram_parity/firmware.elf").read_bytes())
     app = tmp_path / "app.bin"
     if not app.exists():
         app.write_bytes(b"\x00" * 64)

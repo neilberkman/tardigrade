@@ -675,7 +675,7 @@ FCB_HEADER_WRITE_PC = "0x00003D4A"
 
 
 def test_site_from_frames_skips_the_driver_layer_and_tolerates_short_chains():
-    from write_sites import site_from_frames
+    from recovery_symbols import site_from_frames
 
     chain = [
         {"function": "nvmc_word_write", "driver": True},
@@ -698,7 +698,8 @@ def test_site_from_frames_skips_the_driver_layer_and_tolerates_short_chains():
 
 def test_sites_resolve_from_a_symbol_table_without_dwarf_or_frame_pointers():
     from elftools.elf.elffile import ELFFile
-    from write_sites import WriteSites
+    from chain_corpus_symbols import prepare_recovery_symbols
+    from recovery_symbols import RecoverySymbols
 
     with FCB_ELF.open("rb") as stream:
         elf = ELFFile(stream)
@@ -708,9 +709,9 @@ def test_sites_resolve_from_a_symbol_table_without_dwarf_or_frame_pointers():
     contexts = json.loads(
         (ROOT / "tests/fixtures/write_site_fcb_contexts.json").read_text()
     )
-    sites = WriteSites(FCB_ELF)
+    sites = RecoverySymbols(prepare_recovery_symbols(FCB_ELF, require_sites=True))
     resolved = dict(
-        (name, sites.resolve(FCB_HEADER_WRITE_PC, context))
+        (name, sites.resolve_site(FCB_HEADER_WRITE_PC, context))
         for name, context in sorted(contexts.items())
     )
     # Every write leaves through the same driver instruction; the unwound
@@ -722,42 +723,79 @@ def test_sites_resolve_from_a_symbol_table_without_dwarf_or_frame_pointers():
         "sector_header": ["fcb_flash_write", "fcb_sector_hdr_init"],
     }
     # Without the captured stack only the driver's own frame is known.
-    assert sites.resolve(FCB_HEADER_WRITE_PC, None) == ["nvmc_word_write", None]
-    assert sites.resolve("0x7FFFFFF0", None) is None
+    assert sites.resolve_site(FCB_HEADER_WRITE_PC, None) == ["nvmc_word_write", None]
+    assert sites.resolve_site("0x7FFFFFF0", None) is None
 
 
-def test_write_sites_resolver_protocol_and_refusal_of_an_elf_without_symbols(tmp_path):
-    import subprocess
+def test_write_sites_resolve_with_process_start_disabled(tmp_path, monkeypatch):
+    from profile_loader import load_profile
+    from tests.test_chain_corpus import _runtime_function_lookups
 
-    contexts = json.loads(
-        (ROOT / "tests/fixtures/write_site_fcb_contexts.json").read_text()
-    )
-    request = json.dumps([
-        [FCB_HEADER_WRITE_PC, contexts["sector_header"]],
-        ["0x7FFFFFF0", None],
-    ])
-    done = subprocess.run(
-        [sys.executable, str(ROOT / "scripts/write_sites.py"), str(FCB_ELF), "[]"],
-        input=request + "\n", capture_output=True, text=True, timeout=120,
-    )
-    lines = [json.loads(line) for line in done.stdout.splitlines()]
-    assert lines == [
-        {"ready": True},
-        {"sites": [["fcb_flash_write", "fcb_sector_hdr_init"], None]},
+    profile = load_profile(ROOT / "profiles/zephyr_settings_fcb_internal_two_cut_write_site.yaml")
+    namespace = _runtime_function_lookups(profile, tmp_path, monkeypatch)
+    contexts = json.loads((ROOT / "tests/fixtures/write_site_fcb_contexts.json").read_text())
+    requests = [[FCB_HEADER_WRITE_PC, contexts[name]] for name in sorted(contexts)]
+    assert namespace["_write_site_resolve"](requests) == [
+        ["fcb_flash_write", "fcb_append_finish"],
+        ["fcb_flash_write", "fcb_append"],
+        ["settings_line_entry_copy", "settings_fcb_save"],
+        ["fcb_flash_write", "fcb_sector_hdr_init"],
     ]
 
-    missing = tmp_path / "missing.elf"
-    refused = subprocess.run(
-        [sys.executable, str(ROOT / "scripts/write_sites.py"), str(missing)],
-        input="", capture_output=True, text=True, timeout=120,
-    )
-    assert refused.returncode == 1
-    assert json.loads(refused.stdout) == {
-        "error": "the bootloader ELF has no function symbols"
-    }
+
+def test_write_site_search_refuses_missing_prepared_data(tmp_path, monkeypatch):
+    from profile_loader import load_profile
+    from tests.test_chain_corpus import _runtime_function_lookups
+
+    profile = load_profile(ROOT / "profiles/zephyr_settings_fcb_internal_two_cut_write_site.yaml")
+    namespace = _runtime_function_lookups(profile, tmp_path, monkeypatch, omit_symbols=True)
+    operations = merge_operation_traces([
+        _write(1, 0, 1, pc=FCB_HEADER_WRITE_PC),
+    ], [])
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="function lookup"):
+            namespace["_write_site_enrich_operations"](operations)
 
 
-def test_profile_passes_the_resolver_command_only_for_write_site(tmp_path):
+@pytest.mark.parametrize("strip_driver_functions", [True, False])
+def test_write_site_driver_patterns_apply_independently_of_chain_key_stripping(
+    tmp_path, monkeypatch, strip_driver_functions,
+):
+    from profile_loader import load_profile
+    from tests.test_chain_corpus import _runtime_function_lookups
+
+    profile = load_profile(ROOT / "profiles/zephyr_settings_fcb_internal_two_cut_write_site.yaml")
+    profile.driver_functions = ["fcb_flash_write"]
+    profile.fault_sweep.phase2_fault.state_search.strip_driver_functions = strip_driver_functions
+    namespace = _runtime_function_lookups(profile, tmp_path, monkeypatch)
+    contexts = json.loads((ROOT / "tests/fixtures/write_site_fcb_contexts.json").read_text())
+    assert namespace["_write_site_resolve"]([
+        [FCB_HEADER_WRITE_PC, contexts["sector_header"]],
+    ]) == [["fcb_sector_hdr_init", "fcb_append_to_scratch"]]
+
+
+@pytest.mark.parametrize("source", ["missing", "no_functions"])
+def test_write_site_elf_is_refused_at_profile_load(tmp_path, source):
+    import yaml
+    from profile_loader import load_profile, load_profile_raw
+    from tests.test_resolve_symbol import _write_minimal_elf32
+
+    elf = tmp_path / "analysis.elf"
+    if source == "no_functions":
+        _write_minimal_elf32(elf, [])
+    raw = load_profile_raw(ROOT / "profiles/zephyr_settings_fcb_internal_two_cut_write_site.yaml")
+    raw["bootloader"]["elf"] = str(elf)
+    raw["requires_build"] = "scripts/build_example.sh"
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ProfileError) as refused:
+        load_profile(path)
+    assert "state_search.order: write_site" in str(refused.value)
+    assert str(elf) in str(refused.value)
+    assert str(refused.value).endswith("; build required artifacts first: scripts/build_example.sh")
+
+
+def test_profile_prepares_function_data_only_for_write_site(tmp_path):
     import base64
     import yaml
     from profile_loader import load_profile
@@ -776,15 +814,13 @@ def test_profile_passes_the_resolver_command_only_for_write_site(tmp_path):
         variables = load_profile(str(path)).robot_vars(ROOT)
         prefix = "PHASE2_STATE_SEARCH_B64:"
         raw = next(v[len(prefix):] for v in variables if v.startswith(prefix))
-        return json.loads(base64.b64decode(raw))
+        return dict(v.split(":", 1) for v in variables)
 
-    assert "write_site_symbol_command" not in payload(None)
-    assert "write_site_symbol_command" not in payload("best_first")
-    command = payload("write_site")["write_site_symbol_command"]
-    assert command[0] == sys.executable
-    assert Path(command[1]) == ROOT / "scripts/write_sites.py"
-    assert Path(command[2]) == FCB_ELF
-    assert json.loads(command[3]) == []
+    assert "RECOVERY_SYMBOLS_B64" not in payload(None)
+    assert "RECOVERY_SYMBOLS_B64" not in payload("best_first")
+    table = json.loads(base64.b64decode(payload("write_site")["RECOVERY_SYMBOLS_B64"]))
+    assert table["functions"]
+    assert table["dwarf"] is None
 
 
 def test_tracked_two_cut_profiles_differ_only_in_order():

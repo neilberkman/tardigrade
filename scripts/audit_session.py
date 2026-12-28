@@ -55,6 +55,7 @@ from renode_runner import (
     profile_robot_timeout_minutes,
     remaining_deadline_seconds,
     timed_suite_minutes,
+    without_recovery_symbols,
 )
 
 
@@ -66,7 +67,8 @@ _SESSION_BATCH_OVERRIDE_KEYS = frozenset((
     "PHASE2_STATE_SEARCH_B64",
     "PHASE2_STATE_SEARCH_FILE",
     "CHAIN_CORPUS_FILE",
-    "CHAIN_CORPUS_SYMBOL_COMMAND_B64",
+    "RECOVERY_SYMBOLS_B64",
+    "RECOVERY_SYMBOLS_FILE",
     "RECOVERY_COVERAGE_B64",
     "RECOVERY_COVERAGE_FILE",
     "SETUP_ARGS_B64",
@@ -152,6 +154,7 @@ def _extract_var_overrides(
                 "STATE_PROBE_CONFIG_FILE",
                 "TORN_WORD_POINT_MODES_FILE",
                 "ELF_SYMBOLS_FILE",
+                "RECOVERY_SYMBOLS_FILE",
             ):
                 overrides[upper.lower()] = _resolve_path_str(value)
             else:
@@ -230,7 +233,7 @@ def _build_reconfigure_payload(
     elf_keys = {'bootloaderelf': 'BOOTLOADER_ELF', 'symbolself': 'SYMBOLS_ELF',
                 'firmwareelf': 'FIRMWARE_ELF'}
     prepared_vars = attach_peripheral_compile_vars(
-        list(robot_vars), profile, repo_root, work_dir, env=env
+        without_recovery_symbols(robot_vars), profile, repo_root, work_dir, env=env
     )
     prepared_vars = externalize_large_runtime_payloads(prepared_vars, session_dir, input_root=repo_root)
 
@@ -314,6 +317,7 @@ def _build_reconfigure_payload(
         "STATE_PROBE_CONFIG_FILE",
         "TORN_WORD_POINT_MODES_FILE",
         "ELF_SYMBOLS_FILE",
+        "RECOVERY_SYMBOLS_FILE",
         "SUCCESS_CRITERIA_OVERRIDES_FILE",
         "STATE_SEARCH_CHECKPOINT",
         "STATE_SEARCH_RESUME",
@@ -426,6 +430,7 @@ class PersistentAuditSession:
         startup_vars = list(robot_vars)
         if mount_vars:
             startup_vars = merge_robot_vars(startup_vars, list(mount_vars))
+        startup_vars = without_recovery_symbols(startup_vars)
         startup_vars = [
             v for v in startup_vars
             if not v.startswith(("AUDIT_SESSION_DIR:", "TEST_TIMEOUT:", "HOST_LAUNCH_EPOCH_S:"))

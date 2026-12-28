@@ -504,7 +504,7 @@
       "verdict_causes": [
         "coverage_incomplete:stopped:max_new_states"
       ],
-      "observed": "state search stops at its configured max_new_states bound"
+      "observed": "write-site search resolves functions and stops at its configured max_new_states bound"
     },
     "profiles/zephyr_settings_fcb_spi_nor_compaction_sweep.yaml": {
       "mode": "full",
@@ -526,15 +526,6 @@
       "verdict_status": "pass",
       "verdict_causes": [],
       "observed": "passes only without --quick"
-    },
-    "profiles/zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
-      "verdict_causes": [
-        "infrastructure:infrastructure_errors"
-      ],
-      "observed": "some fault points end in an infrastructure error"
     },
     "profiles/zephyr_settings_fcb_spi_nor_ordinary_sweep.yaml": {
       "mode": "full",
@@ -826,7 +817,6 @@
     "profiles/zephyr_settings_fcb_spi_nor_head_compaction_sweep.yaml": 208,
     "profiles/zephyr_settings_fcb_spi_nor_head_ordinary_sweep.yaml": 53,
     "profiles/zephyr_settings_fcb_spi_nor_head_state_search.yaml": 83,
-    "profiles/zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml": 23,
     "profiles/zephyr_settings_fcb_spi_nor_ordinary_sweep.yaml": 57,
     "profiles/zephyr_settings_fcb_spi_nor_state_search.yaml": 83,
     "profiles/zephyr_spi_nor_nvs_broken.yaml": 45,

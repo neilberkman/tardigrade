@@ -106,7 +106,6 @@ from recovery_coverage import (
     SUPPORTED_STATE_SEARCH_ORDERS,
     build_recovery_coverage_scope,
 )
-from chain_corpus_command import build_chain_corpus_symbol_command
 
 try:
     import yaml
@@ -6805,21 +6804,6 @@ class ProfileConfig:
                     or fs.phase2_fault.state_search.shard_partition == "call_context"
                     or key_position_classes
                 ):
-                    state_search_runtime["chain_key_symbol_command"] = (
-                        build_chain_corpus_symbol_command(
-                            sys.executable,
-                            str(
-                                Path(__file__).resolve().with_name(
-                                    "chain_corpus_symbols.py"
-                                )
-                            ),
-                            self.resolve_path(
-                                repo_root,
-                                self.symbols_elf or self.bootloader_elf,
-                            ),
-                            "symbols_elf" if self.symbols_elf else None,
-                        )
-                    )
                     named_ranges = [
                         {
                             "name": str(region.name),
@@ -6854,20 +6838,8 @@ class ProfileConfig:
                         {"start": int(region.start), "end": int(region.end)}
                         for region in self.metadata_fault_regions
                     ]
-                if (
-                    fs.phase2_fault.state_search.order == "write_site"
-                    and (self.symbols_elf or self.bootloader_elf)
-                ):
-                    # Host command that names the function and caller of each
-                    # traced operation; see scripts/write_sites.py.
-                    state_search_runtime["write_site_symbol_command"] = [
-                        sys.executable,
-                        str(Path(__file__).resolve().with_name("write_sites.py")),
-                        self.resolve_path(
-                            repo_root, self.symbols_elf or self.bootloader_elf
-                        ),
-                        json.dumps(list(self.driver_functions or ())),
-                    ]
+                if fs.phase2_fault.state_search.order == "write_site" and self.driver_functions:
+                    state_search_runtime["write_site_driver_functions"] = list(self.driver_functions)
                 if (
                     self.driver_functions
                     and getattr(
@@ -7577,6 +7549,11 @@ class ProfileConfig:
                 "MAX_RESET_VECTOR_OFFSET:0x{:08X}".format(sc.max_reset_vector_offset)
             )
 
+        recovery_symbols = recovery_symbol_table(self, repo_root)
+        if recovery_symbols is not None:
+            vars_list.append("RECOVERY_SYMBOLS_B64:" + base64.b64encode(
+                json.dumps(recovery_symbols, sort_keys=True, separators=(",", ":")).encode()
+            ).decode("ascii"))
         return vars_list
 
     def boundary_followup_robot_vars(self) -> List[str]:
@@ -20000,6 +19977,7 @@ def _load_profile_after_header(
             "success_criteria.bootloader_integrity requires bootloader_region"
         )
 
+    recovery_symbol_table(profile, effective_load_root)
     _validate_runtime_symbol_sources(profile, effective_load_root)
 
     profile.dropped_fault_types = dropped_fault_types
@@ -20008,6 +19986,41 @@ def _load_profile_after_header(
         validate_profile_runtime_inputs(profile, effective_load_root)
 
     return profile
+
+
+def recovery_symbol_table(profile, repo_root, *, corpus_setting=None):
+    """Validate configured recovery naming and prepare its host-only inputs."""
+    from chain_corpus_symbols import prepare_recovery_symbols
+    from elftools.common.exceptions import ELFError
+
+    search = profile.fault_sweep.phase2_fault.state_search
+    if not search.enabled:
+        return None
+    settings = []
+    if search.first_cut_mode == "keys":
+        settings.append("state_search.first_cuts.mode: keys")
+    if search.shard_partition == "call_context":
+        settings.append("state_search.shard_partition: call_context")
+    if _known_finding_key_position_classes(profile.known_findings):
+        settings.append("known_findings.cut_chain")
+    if search.corpus.enabled or corpus_setting:
+        settings.append(corpus_setting or "state_search.corpus")
+    require_dwarf = bool(settings)
+    if search.order == "write_site":
+        settings.append("state_search.order: write_site")
+    if not settings:
+        return None
+    path = profile.symbol_source_path(repo_root)
+    try:
+        if not path:
+            raise ValueError("a symbol ELF is required")
+        return prepare_recovery_symbols(path, require_dwarf=require_dwarf,
+                                        require_sites=search.order == "write_site")
+    except (OSError, ValueError, ELFError) as exc:
+        build_hint = ("; build required artifacts first: {}".format(profile.requires_build)
+                      if profile.requires_build else "")
+        raise ProfileError("{} requires function data from ELF '{}': {}{}".format(
+            ", ".join(settings), path, exc, build_hint)) from exc
 
 
 def _validate_runtime_symbol_sources(profile, repo_root):

@@ -831,6 +831,14 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Changed
 
+- Recovery-search profiles refuse an unreadable function ELF, missing function
+  symbols for `order: write_site`, or missing DWARF function ranges for corpus
+  keys, key-selected cuts, call-context shards and function-based known findings
+  at profile load. Errors name the ELF and the configured setting; `--corpus`
+  performs the same validation during command preparation. The current-head
+  SPI NOR write-site hunt declares its DWARF build step with `requires_build`
+  and is excluded from the tracked-profile sweep.
+
 - The scenario command reports a malformed scenario or replay file as
   `SCENARIO ERROR` and an unreadable or invalid profile as `PROFILE ERROR`.
   It prints one line on stderr and exits 2. It rejects empty, non-numeric
@@ -1695,6 +1703,11 @@ or a `Changelog: none` line in the PR description or commit message).
   pairs, and lists which fault types run against real upstream firmware.
 
 ### Fixed
+
+- Recovery-search chain keys and write sites resolve from function and unwind
+  data prepared on the host, including in the Renode runner image. The emulator
+  starts no symbol helper. Checkpoint resume includes the prepared input;
+  calibration excludes it. Debug launches and reproducer reconstruction carry it.
 
 - Firmware and symbol-input load records use the same path form, retaining
   an absolute path when files are on a different drive (`docs/report-formats.md`).

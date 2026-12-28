@@ -185,6 +185,10 @@ def test_every_tracked_profile_loads_with_default_unknown_key_rejection() -> Non
     profile_files = sorted((ROOT / "profiles").glob("*.yaml"))
     assert profile_files
     for profile_path in profile_files:
+        if profile_path.name == "zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml":
+            with pytest.raises(ProfileError, match="DWARF function information"):
+                load_profile(profile_path, repo_root=ROOT)
+            continue
         profile = load_profile(profile_path, repo_root=ROOT)
         assert profile.name, f"{profile_path} produced empty name"
 
