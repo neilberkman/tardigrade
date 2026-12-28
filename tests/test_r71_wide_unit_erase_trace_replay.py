@@ -23,6 +23,7 @@ RUNTIME = SCRIPTS / "run_runtime_fault_sweep.py"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from test_runtime_fault_sweep_loader import load_runtime_symbols  # noqa: E402
 from recovery_state import (  # noqa: E402
     PersistentState,
     apply_completed_operation,
@@ -41,28 +42,6 @@ def _renode_test_bin() -> str | None:
 
 def _renode_e2e_available() -> bool:
     return bool(_renode_test_bin() and shutil.which("arm-none-eabi-gcc"))
-
-
-def _load_runtime_symbols(names: set[str], extra_globals: Dict[str, Any]) -> Dict[str, Any]:
-    tree = ast.parse(RUNTIME.read_text(encoding="utf-8"), filename=str(RUNTIME))
-    selected = [
-        node
-        for node in tree.body
-        if (
-            (isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names)
-            or (
-                isinstance(node, ast.Assign)
-                and any(isinstance(t, ast.Name) and t.id in names for t in node.targets)
-            )
-        )
-    ]
-    ns = dict(extra_globals)
-    exec(
-        compile(ast.Module(body=selected, type_ignores=[]), str(RUNTIME), "exec"),
-        ns,
-        ns,
-    )
-    return ns
 
 
 def _make_wide_value(width: int, seed_byte: int) -> int:
@@ -120,7 +99,7 @@ def _replay_builder_namespace(
         "_require_mram_uncorrectable_support": lambda: None,
         "_require_torn_word_support": lambda: None,
     }
-    return _load_runtime_symbols(
+    return load_runtime_symbols(
         {
             "_trace_replay_read_value",
             "_trace_replay_write_value",
