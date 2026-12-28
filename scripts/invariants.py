@@ -29,6 +29,7 @@ import sys
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from fault_inject import FaultResult
+from reference_state_predicates import is_predicate_dict, validate_expected_value
 
 
 # ---------------------------------------------------------------------------
@@ -1703,114 +1704,18 @@ def _reference_atomicity_control_record(
     return matches[0]
 
 
-_CONTROL_PREDICATE_KEYS = frozenset({"$any", "$ignore", "$pattern", "$in", "$not_in"})
-
-
-def _reference_atomicity_is_predicate_dict(value: Any) -> bool:
-    return isinstance(value, dict) and any(
-        isinstance(key, str) and key.startswith("$") for key in value
-    )
-
-
-def _reference_atomicity_validate_predicate(value: Dict[str, Any], label: str) -> None:
-    if not value:
-        raise ValueError(
-            "reference_state_atomicity {} predicate must not be empty".format(label)
-        )
-    non_meta = sorted(
-        str(key) for key in value if not (isinstance(key, str) and key.startswith("$"))
-    )
-    if non_meta:
-        raise ValueError(
-            "reference_state_atomicity {} cannot mix predicate keys with field(s): {}".format(
-                label, ", ".join(non_meta)
-            )
-        )
-    unknown = sorted(set(value) - _CONTROL_PREDICATE_KEYS)
-    if unknown:
-        raise ValueError(
-            "reference_state_atomicity {} has unknown predicate key(s): {}".format(
-                label, ", ".join(unknown)
-            )
-        )
-    if "$any" in value:
-        if value["$any"] is not True or len(value) != 1:
-            raise ValueError(
-                "reference_state_atomicity {} predicate '$any' must be True and sole key".format(
-                    label
-                )
-            )
-        return
-    if "$ignore" in value:
-        if value["$ignore"] is not True or len(value) != 1:
-            raise ValueError(
-                "reference_state_atomicity {} predicate '$ignore' must be True and sole key".format(
-                    label
-                )
-            )
-        return
-    if "$pattern" in value:
-        pattern = value["$pattern"]
-        if not isinstance(pattern, str) or not pattern:
-            raise ValueError(
-                "reference_state_atomicity {} predicate '$pattern' must be a non-empty string".format(
-                    label
-                )
-            )
-        try:
-            re.compile(pattern)
-        except re.error as exc:
-            raise ValueError(
-                "reference_state_atomicity {} predicate '$pattern' is invalid: {}".format(
-                    label, exc
-                )
-            )
-    for list_key in ("$in", "$not_in"):
-        if list_key in value:
-            candidates = value[list_key]
-            if not isinstance(candidates, list) or not candidates:
-                raise ValueError(
-                    "reference_state_atomicity {} predicate {!r} must be a non-empty list".format(
-                        label, list_key
-                    )
-                )
-
-
-def _reference_atomicity_validate_expected_value(value: Any, label: str) -> None:
-    if isinstance(value, dict):
-        if _reference_atomicity_is_predicate_dict(value):
-            _reference_atomicity_validate_predicate(value, label)
-            return
-        for key in sorted(value, key=str):
-            _reference_atomicity_validate_expected_value(
-                value[key], "{}.{}".format(label, key)
-            )
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            _reference_atomicity_validate_expected_value(
-                item, "{}[{}]".format(label, index)
-            )
-
-
 def _reference_atomicity_flatten_expected(
     value: Any, label: str, prefix: str = ""
 ) -> Dict[str, Any]:
     """Flatten declared control state mappings, keeping $-predicate dicts as leaves."""
+    if prefix and (not isinstance(value, dict) or is_predicate_dict(value)):
+        validate_expected_value(value, f"control {label} path {prefix!r}")
+        return {prefix: value}
     if not isinstance(value, dict):
-        if not prefix:
-            raise ValueError(
-                "reference_state_atomicity control {} must be a mapping".format(label)
-            )
-        _reference_atomicity_validate_expected_value(
-            value, "control {} path {!r}".format(label, prefix)
+        raise ValueError(
+            "reference_state_atomicity control {} must be a mapping".format(label)
         )
-        return {prefix: value}
-    if prefix and _reference_atomicity_is_predicate_dict(value):
-        _reference_atomicity_validate_predicate(
-            value, "control {} path {!r}".format(label, prefix)
-        )
-        return {prefix: value}
-    if not prefix and _reference_atomicity_is_predicate_dict(value):
+    if not prefix and is_predicate_dict(value):
         raise ValueError(
             "reference_state_atomicity control {} cannot be a bare predicate".format(
                 label
@@ -1826,22 +1731,7 @@ def _reference_atomicity_flatten_expected(
                 )
             )
         path = component if not prefix else prefix + "." + component
-        child = value[key]
-        if isinstance(child, dict):
-            if _reference_atomicity_is_predicate_dict(child):
-                _reference_atomicity_validate_predicate(
-                    child, "control {} path {!r}".format(label, path)
-                )
-                flattened[path] = child
-            else:
-                flattened.update(
-                    _reference_atomicity_flatten_expected(child, label, path)
-                )
-        else:
-            _reference_atomicity_validate_expected_value(
-                child, "control {} path {!r}".format(label, path)
-            )
-            flattened[path] = child
+        flattened.update(_reference_atomicity_flatten_expected(value[key], label, path))
     return flattened
 
 
@@ -1964,7 +1854,7 @@ def _reference_atomicity_match_declared_value(
     path: str,
     ignored_fields: Optional[Sequence[str]] = None,
 ) -> None:
-    if isinstance(expected, dict) and _reference_atomicity_is_predicate_dict(expected):
+    if is_predicate_dict(expected):
         _reference_atomicity_match_predicate(observed, expected, label, path)
         return
     if isinstance(expected, list):
@@ -2013,11 +1903,7 @@ def _reference_atomicity_match_declared_value(
                 continue
             exp_val = expected[key]
             field_path = "{}.{}".format(path, key)
-            if (
-                isinstance(exp_val, dict)
-                and _reference_atomicity_is_predicate_dict(exp_val)
-                and exp_val.get("$ignore") is True
-            ):
+            if is_predicate_dict(exp_val) and exp_val.get("$ignore") is True:
                 continue
             if key not in observed:
                 raise ValueError(
@@ -2067,11 +1953,7 @@ def _reference_atomicity_compare_declared_state(
     for path, value in expected_flat.items():
         if _reference_atomicity_path_ignored_leaf(path, ignore_map):
             continue
-        if (
-            isinstance(value, dict)
-            and _reference_atomicity_is_predicate_dict(value)
-            and value.get("$ignore") is True
-        ):
+        if is_predicate_dict(value) and value.get("$ignore") is True:
             continue
         observed = _lookup_dotted_state_path(
             actual, path, "reference_state_atomicity control " + label

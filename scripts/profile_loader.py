@@ -58,6 +58,7 @@ from platform_repl import (
 from verdicts import EXPECTATION_MODES, expectation_mode
 from input_digests import InputPins, check_pinned_file, read_input_bytes
 from profile_schema import strict_keys as _schema_strict_keys
+from reference_state_predicates import is_predicate_dict, validate_expected_value
 from update_protocol_analyzer import (
     UpdateProtocolError,
     UpdateProtocolModel,
@@ -16453,79 +16454,11 @@ def _reference_atomicity_path_list(raw: Any, context: str) -> List[str]:
     return paths
 
 
-_CONTROL_PREDICATE_KEYS = frozenset({"$any", "$ignore", "$pattern", "$in", "$not_in"})
-
-
-def _reference_atomicity_is_predicate_dict(value: Any) -> bool:
-    return isinstance(value, dict) and any(
-        isinstance(key, str) and key.startswith("$") for key in value
-    )
-
-
 def _validate_reference_atomicity_expected_value(value: Any, context: str) -> None:
-    if isinstance(value, dict):
-        if _reference_atomicity_is_predicate_dict(value):
-            non_meta = sorted(
-                str(key)
-                for key in value
-                if not (isinstance(key, str) and key.startswith("$"))
-            )
-            if non_meta:
-                raise ProfileError(
-                    "{}: cannot mix predicate keys with field(s): {}".format(
-                        context, ", ".join(non_meta)
-                    )
-                )
-            unknown = sorted(set(value) - _CONTROL_PREDICATE_KEYS)
-            if unknown:
-                raise ProfileError(
-                    "{}: unknown predicate key(s): {}".format(
-                        context, ", ".join(unknown)
-                    )
-                )
-            if "$any" in value:
-                if value["$any"] is not True or len(value) != 1:
-                    raise ProfileError(
-                        "{}: predicate '$any' must be True and sole key".format(context)
-                    )
-                return
-            if "$ignore" in value:
-                if value["$ignore"] is not True or len(value) != 1:
-                    raise ProfileError(
-                        "{}: predicate '$ignore' must be True and sole key".format(
-                            context
-                        )
-                    )
-                return
-            if "$pattern" in value:
-                pattern = value["$pattern"]
-                if not isinstance(pattern, str) or not pattern:
-                    raise ProfileError(
-                        "{}.$pattern: expected non-empty regex".format(context)
-                    )
-                try:
-                    re.compile(pattern)
-                except re.error as exc:
-                    raise ProfileError(
-                        "{}.$pattern: invalid regex: {}".format(context, exc)
-                    )
-            for list_key in ("$in", "$not_in"):
-                if list_key in value:
-                    candidates = value[list_key]
-                    if not isinstance(candidates, list) or not candidates:
-                        raise ProfileError(
-                            "{}.{}: expected non-empty list".format(context, list_key)
-                        )
-            return
-        for key, child in value.items():
-            _validate_reference_atomicity_expected_value(
-                child, "{}.{}".format(context, key)
-            )
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            _validate_reference_atomicity_expected_value(
-                item, "{}[{}]".format(context, index)
-            )
+    try:
+        validate_expected_value(value, context, profile=True)
+    except ValueError as exc:
+        raise ProfileError(str(exc)) from exc
 
 
 def _validate_reference_atomicity_control_ignore_fields(
@@ -16568,7 +16501,7 @@ def _reference_atomicity_mapping_has_leaf(value: Any) -> bool:
     """Return whether a declared state mapping contains a leaf or predicate."""
     if not isinstance(value, dict):
         return True
-    if _reference_atomicity_is_predicate_dict(value):
+    if is_predicate_dict(value):
         return True
     return any(
         _reference_atomicity_mapping_has_leaf(child)
@@ -17053,7 +16986,7 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                 )
                 if (
                     not isinstance(item.get("state"), dict)
-                    or _reference_atomicity_is_predicate_dict(item["state"])
+                    or is_predicate_dict(item["state"])
                     or not _reference_atomicity_mapping_has_leaf(item["state"])
                 ):
                     raise ProfileError(
@@ -17108,7 +17041,7 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
                 )
                 if (
                     not isinstance(item.get("state"), dict)
-                    or _reference_atomicity_is_predicate_dict(item["state"])
+                    or is_predicate_dict(item["state"])
                     or not _reference_atomicity_mapping_has_leaf(item["state"])
                 ):
                     raise ProfileError(
@@ -17123,7 +17056,7 @@ def _validate_reference_state_atomicity_config(raw: Any) -> None:
         if clean_state is not None:
             if (
                 not isinstance(clean_state, dict)
-                or _reference_atomicity_is_predicate_dict(clean_state)
+                or is_predicate_dict(clean_state)
                 or not _reference_atomicity_mapping_has_leaf(clean_state)
             ):
                 raise ProfileError(

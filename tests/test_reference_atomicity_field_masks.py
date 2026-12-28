@@ -6,13 +6,14 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 from invariants import InvariantViolation, check_reference_state_atomicity
-from profile_loader import ProfileError, _parse_invariant_config
+from profile_loader import ProfileError, _parse_invariant_config, load_profile, load_profile_raw
 from test_reference_state_atomicity import _control_result, _fault_result
 
 
@@ -405,6 +406,72 @@ def test_item127_at3_cross_cut_comparison_still_catches_raw_mutation() -> None:
             control_cycle_count=2,
         )
     assert "queue_items" in exc_info.value.details.get("rewritten_paths", [])
+
+
+@pytest.mark.parametrize(
+    "predicate,profile_error,invariant_error",
+    [
+        pytest.param({"$pattern": "^ok", "$in": ["ok"]}, None, None, id="valid"),
+        pytest.param(
+            {"$any": True, "id": 1},
+            ": cannot mix predicate keys with field(s): id",
+            "cannot mix predicate keys with field(s): id",
+            id="mixed-fields",
+        ),
+        pytest.param(
+            {"$pattern": "["},
+            ".$pattern: invalid regex: unterminated character set at position 0",
+            "predicate '$pattern' is invalid: unterminated character set at position 0",
+            id="invalid-regex",
+        ),
+        pytest.param(
+            {"$in": []}, ".$in: expected non-empty list",
+            "predicate '$in' must be a non-empty list", id="empty-membership",
+        ),
+    ],
+)
+def test_nested_predicates_in_profile_and_control(
+    tmp_path, predicate, profile_error, invariant_error
+) -> None:
+    raw = load_profile_raw(ROOT / "profiles/naive_bare_copy.yaml")
+    raw["invariants"] = ["reference_state_atomicity"]
+    raw["invariant_config"] = {
+        "reference_state_atomicity": {
+            "repeat": {"queue_items": "append_once"},
+            "control": {"cycle_states": [{
+                "cycle": 0,
+                "state": {"queue_items": [{"id": 1, "payload": predicate}]},
+            }]},
+        },
+    }
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    item = {"id": 1, "payload": "ok"}
+    row = _control_dict_with_queue(
+        baseline_items=[], cycle0_items=[item], cycle1_items=[item, item],
+    )
+    result = _control_result(row["semantic_state"])
+    if profile_error is None:
+        profile = load_profile(path, repo_root=ROOT)
+        check_reference_state_atomicity(
+            result, invariant_config=profile.invariant_config, result_dict=row,
+        )
+        return
+
+    with pytest.raises(ProfileError) as loaded:
+        load_profile(path, repo_root=ROOT)
+    assert str(loaded.value) == (
+        "invariant_config.reference_state_atomicity.control.cycle_states[0].state"
+        ".queue_items[0].payload" + profile_error
+    )
+    with pytest.raises(ValueError) as checked:
+        check_reference_state_atomicity(
+            result, invariant_config=raw["invariant_config"], result_dict=row,
+        )
+    assert str(checked.value) == (
+        "reference_state_atomicity control cycle_states[0] path 'queue_items'[0].payload "
+        + invariant_error
+    )
 
 
 def test_item127_predicate_and_ignore_fields_validation() -> None:
