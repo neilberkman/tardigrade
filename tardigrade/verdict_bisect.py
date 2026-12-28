@@ -172,38 +172,6 @@ def build(config, state, commit, logs):
             return entry / "out", info
 
 
-def _row_matches_point(row, cuts):
-    if not isinstance(row, dict) or row.get("is_control"):
-        return False
-    if len(cuts) == 1:
-        op, idx = cuts[0]
-        return row.get("fault_at") == idx and row.get("fault_type") == op
-    if len(cuts) == 2:
-        (op1, idx1), (op2, idx2) = cuts
-        expected_type = f"p2:{idx1}:{idx2}:{op1}:{op2}"
-        p2 = row.get("phase2_fault")
-        if row.get("fault_at") != idx1 or row.get("fault_type") not in ("p2", expected_type):
-            return False
-        return (
-            isinstance(p2, dict)
-            and p2.get("p1_fault_at") == idx1
-            and p2.get("p2_fault_at") == idx2
-            and p2.get("p1_fault_type") == op1
-            and p2.get("p2_fault_type") == op2
-        )
-    expected_code = "pc:" + ":".join(f"{idx}:{op}" for op, idx in cuts)
-    chain = row.get("phase2_fault_chain")
-    if row.get("fault_at") != cuts[0][1] or row.get("fault_type") not in ("pc", expected_code):
-        return False
-    recorded = chain.get("cuts") if isinstance(chain, dict) else None
-    if not isinstance(recorded, list) or len(recorded) != len(cuts):
-        return False
-    return all(
-        isinstance(item, dict) and item.get("fault_at") == idx and item.get("fault_type") == op
-        for (op, idx), item in zip(cuts, recorded)
-    )
-
-
 def _load_bisect_keys(raw_keys):
     scripts_dir = str(RUNTIME / "scripts")
     if scripts_dir not in sys.path:
@@ -244,64 +212,62 @@ def _default_point_for_keys(keys):
     return ",".join(tokens)
 
 
-def _extract_row_cut_identity(row):
-    if not isinstance(row, dict):
-        return None
-    mfe = row.get("mram_fault_evidence") if isinstance(row.get("mram_fault_evidence"), dict) else {}
-    sigs = row.get("signals") if isinstance(row.get("signals"), dict) else {}
-    identity = {}
-    addr = row.get("fault_address") or mfe.get("fault_address")
-    if addr is not None:
-        identity["fault_address"] = str(addr)
-    pc = row.get("fault_pc") or mfe.get("fault_pc")
-    if pc is not None:
-        identity["fault_pc"] = str(pc)
-    ctx = row.get("fault_call_context") or mfe.get("fault_call_context") or sigs.get("fault_call_context")
-    if ctx is not None:
-        identity["fault_call_context"] = str(ctx)
-    if row.get("function"):
-        identity["function"] = str(row["function"])
-    if isinstance(row.get("call_chain"), list):
-        identity["call_chain"] = [str(f) for f in row["call_chain"]]
-    return identity or None
-
-
-def _extract_report_point_metadata(report_path, point):
-    cuts = [(tok[0], int(tok[1:])) for tok in point.split(",")]
-    data = read_json(report_path)
-    rows = data.get("runtime_sweep_results")
-    if not isinstance(rows, list):
-        raise ValueError(f"--report {report_path} is missing runtime_sweep_results")
-    matches = [r for r in rows if _row_matches_point(r, cuts)]
-    if not matches:
-        raise ValueError(f"--report {report_path} contains no row matching point {point}")
-    row = matches[0]
-    mode = None
-    if len(cuts) == 1:
+def _report_cut_settings(row, depth, identity):
+    # The row address describes the last cut. Compare earlier cuts too.
+    address = (identity or {}).get("fault_address")
+    if depth == 1:
         sigs = row.get("signals") if isinstance(row.get("signals"), dict) else {}
-        raw_mode = (
+        modes = [
             row.get("mram_torn_word")
             or row.get("torn_word")
             or sigs.get("mram_torn_word_mode")
             or sigs.get("torn_word_mode")
-        )
-        mode = str(raw_mode).strip().lower() if raw_mode else None
-    elif len(cuts) == 2:
-        p2 = row.get("phase2_fault") or {}
-        m1 = p2.get("p1_mram_torn_word") or p2.get("p1_torn_word")
-        m2 = p2.get("p2_mram_torn_word") or p2.get("p2_torn_word")
-        if m1 and m2:
-            mode = f"{str(m1).strip().lower()},{str(m2).strip().lower()}"
-    else:
-        chain_cuts = (row.get("phase2_fault_chain") or {}).get("cuts") or []
-        modes = [
-            str(c.get("mram_torn_word") or c.get("torn_word")).strip().lower()
-            for c in chain_cuts
-            if isinstance(c, dict) and (c.get("mram_torn_word") or c.get("torn_word"))
         ]
-        if len(modes) == len(cuts):
-            mode = ",".join(modes)
-    return mode, _extract_row_cut_identity(row)
+        addresses = []
+    elif depth == 2:
+        pair = row["phase2_fault"]
+        modes = [pair.get(f"{p}_mram_torn_word") or pair.get(f"{p}_torn_word") for p in ("p1", "p2")]
+        addresses = [pair.get("p1_fault_address"), pair.get("p2_fault_address")]
+    else:
+        cuts = row["phase2_fault_chain"]["cuts"]
+        modes = [cut.get("mram_torn_word") or cut.get("torn_word") for cut in cuts]
+        addresses = [cut.get("fault_address") for cut in cuts]
+    if not addresses or addresses[-1] != address:
+        addresses.append(address)
+    return (
+        tuple(str(mode).strip().lower() if mode else None for mode in modes),
+        tuple(str(addr).lower() if addr is not None else None for addr in addresses),
+    )
+
+
+def _extract_report_point_metadata(report_path, point):
+    scripts_dir = str(RUNTIME / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from record_recovery_trial import _extract_cut_identity, _parse_point, complete_point_observation
+
+    cuts = _parse_point(point)
+    rows = read_json(report_path).get("runtime_sweep_results")
+    if not isinstance(rows, list):
+        raise ValueError(f"--report {report_path} is missing runtime_sweep_results")
+    settings = None
+    for row in rows:
+        if not complete_point_observation(row, cuts):
+            continue
+        identity = _extract_cut_identity(row)
+        observed = _report_cut_settings(row, len(cuts), identity)
+        if settings is None:
+            settings, recorded_identity = observed, identity
+        elif settings != observed:
+            raise ValueError(
+                f"--report {report_path} has conflicting observations for point {point}: "
+                f"modes {settings[0]}, addresses {settings[1]} and "
+                f"modes {observed[0]}, addresses {observed[1]}"
+            )
+    if settings is None:
+        raise ValueError(f"--report {report_path} contains no complete observation of point {point}")
+    modes, _ = settings
+    return ",".join(modes) if all(modes) else None, recorded_identity
 
 
 def _cut_identities_differ(reference, observed):

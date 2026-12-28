@@ -1,4 +1,5 @@
 """Exercise verdict bisection through a real Git history and subprocesses."""
+from copy import deepcopy
 import errno
 import json
 import os
@@ -169,6 +170,88 @@ def test_resume_preserves_completed_trials(history, tmp_path, monkeypatch):
     assert len(after["runs"]) == 3
     driver.write_text(driver.read_text() + "# changed\n")
     assert "session inputs changed" in invoke(args).stderr
+
+
+@pytest.fixture(scope="module")
+def campaign_rows():
+    from test_phase2_fault_parity import _Phase2Runtime
+
+    runtime = _Phase2Runtime()
+    runtime.ns["mram_torn_word_choices"] = [(0, "programmed"), (1, "untouched"), (2, "programmed")]
+    return {
+        # Single-cut fields copied from _build_fault_result and _record_point_mram_torn_word.
+        "w0": {"fault_at": 0, "fault_requested": 0, "fault_type": "w", "fault_injected": True,
+               "fault_address": "0x00002000", "boot_outcome": "success", "boot_slot": "exec",
+               "fault_class": "recoverable", "actual_writes": 0, "mram_torn_word": "programmed"},
+        "w0,e1": runtime.run(p2_type="e"),
+        "w0,e1,w2": runtime.run_chain([(0, "w"), (1, "e"), (2, "w")]),
+    }
+
+
+def bisect_report(history, tmp_path, point, rows, session="session"):
+    _, commits, driver, args = history
+    driver.write_text(driver.read_text().replace("w1,e2,w0", point))
+    campaign = tmp_path / "campaign.json"
+    campaign.write_text(json.dumps({"runtime_sweep_results": rows}))
+    return invoke([*args, "--good", commits[1], "--bad", commits[2], "--repeat", "1",
+                   "--point", point, "--report", str(campaign), "--state-dir", str(tmp_path / session)])
+
+
+def skipped_cut(row):
+    skipped = deepcopy(row)
+    skipped.update(fault_injected=False, boot_outcome="skipped", fault_address="0x00001000",
+                   mram_torn_word="untouched")
+    if "phase2_fault" in skipped:
+        skipped["phase2_fault"].update(p1_injected=False, p1_mram_torn_word="untouched")
+    if "phase2_fault_chain" in skipped:
+        skipped["phase2_fault_chain"]["cuts"][0].update(injected=False, mram_torn_word="untouched")
+    return skipped
+
+
+@pytest.mark.parametrize("point", ["w0", "w0,e1", "w0,e1,w2"])
+def test_report_pins_observed_cut_in_either_order(history, tmp_path, campaign_rows, point):
+    observed = campaign_rows[point]
+    skipped = skipped_cut(observed)
+    modes = ["programmed", "untouched", "programmed"][:len(point.split(","))]
+    for session, rows in [("observed", [observed, skipped]), ("skipped", [skipped, observed])]:
+        result = bisect_report(history, tmp_path, point, rows, session)
+        assert result.returncode == 0, result.stderr
+        config = json.loads((tmp_path / session / "report.json").read_text())["config"]
+        assert config["torn_word_mode"] == ",".join(modes)
+        assert config["recorded_cut_identity"]["fault_address"] == observed["fault_address"]
+
+
+@pytest.mark.parametrize("point", ["w0", "w0,e1", "w0,e1,w2"])
+def test_report_rejects_skipped_only(history, tmp_path, campaign_rows, point):
+    result = bisect_report(history, tmp_path, point, [skipped_cut(campaign_rows[point])])
+    assert result.returncode == 2
+    assert "no complete observation" in result.stderr and point in result.stderr
+
+
+@pytest.mark.parametrize("outcome", ["skipped", "infra_error", "timeout"])
+def test_report_rejects_inconclusive_injection(history, tmp_path, campaign_rows, outcome):
+    row = dict(campaign_rows["w0"], boot_outcome=outcome)
+    result = bisect_report(history, tmp_path, "w0", [row])
+    assert result.returncode == 2
+    assert "no complete observation" in result.stderr
+
+
+@pytest.mark.parametrize("point", ["w0", "w0,e1", "w0,e1,w2"])
+@pytest.mark.parametrize("field", ["mram_torn_word", "fault_address"])
+def test_report_names_conflicting_cuts(history, tmp_path, campaign_rows, point, field):
+    observed = campaign_rows[point]
+    other = deepcopy(observed)
+    cut, key = other, field
+    if point == "w0,e1":
+        cut = other["phase2_fault"]
+        key = "p1_" + field
+    elif point == "w0,e1,w2":
+        cut = other["phase2_fault_chain"]["cuts"][0]
+    original = cut[key]
+    cut[key] = "corrupted" if field == "mram_torn_word" else "0x00001000"
+    result = bisect_report(history, tmp_path, point, [observed, other])
+    assert result.returncode == 2
+    assert point in result.stderr and original in result.stderr and cut[key] in result.stderr
 
 
 @pytest.mark.parametrize(("outcome", "expected"), [("success", "pass"), ("hard_fault", "fail"),
