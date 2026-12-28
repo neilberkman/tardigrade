@@ -5,6 +5,8 @@ description: >
   downgrade scenario. rc_injection is kept here as a skeptic-stage check:
   the downgrade should still be rejected, and no reportable issue should
   survive validation.
+  Rejection erases staging without programming flash; interrupted_erase
+  covers those operations while the write fault types remain configured.
 
 platform: platforms/cortex_m4_flash_fast.repl
 flash_backend: faultFlash
@@ -15,8 +17,8 @@ memory:
   sram: { start: 0x20000000, end: 0x20040000 }
   write_granularity: 4
   slots:
-    exec: { base: 0x0000C000, size: 0x6E000 }
-    staging: { base: 0x0007A000, size: 0x6E000 }
+    exec: { base: 0x0000C000, size: 0x76000 }
+    staging: { base: 0x00082000, size: 0x76000 }
 images:
   exec: results/oss_validation/assets/zephyr_head_move_nrf52_seccounter_v2.bin
   staging: results/oss_validation/assets/zephyr_head_move_nrf52_seccounter_v1.bin
@@ -30,7 +32,7 @@ success_criteria:
 fault_sweep:
   mode: runtime
   evaluation_mode: execute
-  fault_types: ["rc_injection", "power_loss"]
+  fault_types: ["rc_injection", "power_loss", "interrupted_erase"]
   max_writes: auto
   max_writes_cap: 200000
   run_duration: "60.0"
