@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from report_integrity import report_integrity_reasons
 from report_formats import add_report_options, child_report_args, collect_child_reports, validate_report_paths
 from profile_loader import load_profile_raw
+from audit_exit_codes import EXIT_USAGE_OR_PROFILE_ERROR
 from audit_report import (
     control_exhibits_finding,
     non_ignored_issue_counts,
@@ -495,7 +496,7 @@ def run_audit(
             )
         )
         control_timeout = (
-            proc.returncode >= 2
+            proc.returncode >= EXIT_USAGE_OR_PROFILE_ERROR
             and (not report or pre_record_error_report)
             and "infrastructure failure" in stderr_lower
             and "timeout" in stderr_lower
@@ -530,12 +531,10 @@ def check_verdict(
 
     Returns (passed, reason).
     """
-    # audit_bootloader uses 1 for an assertion/verdict mismatch, which some
-    # known-defect self-test profiles intentionally reinterpret below.  Any
-    # other non-zero status is an infrastructure/process failure and must not
-    # be accepted merely because a partial report happens to contain matching
-    # counters.
-    if exit_code < 0 or exit_code >= 2:
+    # Known-defect profiles can accept an assertion or verdict mismatch.
+    # Any other non-zero status fails the self-test even when counters
+    # in a partial report match.
+    if exit_code < 0 or exit_code >= EXIT_USAGE_OR_PROFILE_ERROR:
         return False, "Audit infrastructure failure (exit code {})".format(
             exit_code
         )
