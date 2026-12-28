@@ -1767,6 +1767,12 @@ or a `Changelog: none` line in the PR description or commit message).
   from a complete observation of the requested point. It refuses a point
   with no complete observation or conflicting modes or addresses.
 
+- `authorization_review_fixed.yaml` and `authorization_review_vulnerable.yaml`
+  receive their matching synthetic observations in the tracked-profile sweep.
+  The manifest's `traces` mapping passes checkout-relative files with `--trace`
+  and preserves those inputs when passing result entries are removed.
+  Inputs naming profiles outside the runnable set are refused before a sweep.
+
 - Exact MRAM program traces now reject address and offset spans beyond
   32 bits on both the host and runtime. Replay and cache validation require
   contiguous records from index one and aligned power-of-two program units.

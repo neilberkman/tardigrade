@@ -49,6 +49,17 @@ does with what is expected of it:
   stating what the run reports. An entry with `unstable_outcomes` records a
   profile whose runs disagree, and each outcome listed there is accepted too.
 
+The manifest's optional `traces` mapping supplies authorization observations:
+each profile path maps to a non-empty list of checkout-relative JSON paths.
+Absolute paths, parent-directory traversal, and empty lists are refused.
+The sweep passes every listed file with `--trace` in both modes. Trace inputs
+are independent of result entries, so a passing profile keeps its observations
+when `--write-manifest` removes its result entry. Trace entries for profiles
+outside the tracked runnable set are refused before a sweep starts;
+`--write-manifest` drops inputs for removed profiles. The audit refuses
+missing or malformed traces and traces supplied to a profile without an
+`authorization_review` declaration.
+
 A shard fails when any profile differs from its expectation: a profile
 without an entry that does not pass, a listed profile that now passes with
 `--quick` (remove its entry), a listed profile whose exit status, verdict

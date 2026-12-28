@@ -626,6 +626,67 @@ def test_audit_subprocess_gets_the_profile_its_report_path_and_quick_only_in_qui
     assert ("--quick" in seen["argv"]) is quick
 
 
+def test_command_supplies_manifest_traces_to_the_audit_subprocess(tmp_path, monkeypatch):
+    repo = _fake_repo(
+        tmp_path,
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "Path('argv.json').write_text(json.dumps(sys.argv[1:]))\n"
+        "raise SystemExit(2)\n",
+    )
+    (repo / "profiles").mkdir()
+    shutil.copyfile(ROOT / "profiles/authorization_review_fixed.yaml", repo / "profiles/a.yaml")
+    metadata = tmp_path / "metadata"
+    subprocess.run([
+        "git", "clone", "--quiet", "--shared", "--no-checkout", str(ROOT), str(metadata),
+    ], check=True)
+    shutil.move(str(metadata / ".git"), repo / ".git")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    traces = ["observations/normal.json", "observations/alternate.json"]
+    manifest_path = repo / "manifest.json"
+    manifest_path.write_text(json.dumps({
+        "version": 1, "traces": {"profiles/a.yaml": traces},
+    }))
+    monkeypatch.setattr(tracked, "REPO_ROOT", repo)
+
+    assert tracked.main([
+        "--manifest", str(manifest_path), "--results-dir", str(repo / "results"),
+    ]) == 1  # The audit subprocess deliberately leaves no report.
+    argv = json.loads((repo / "argv.json").read_text())
+    assert [argv[i + 1] for i, arg in enumerate(argv) if arg == "--trace"] == [
+        str(repo / path) for path in traces
+    ]
+
+
+@pytest.mark.parametrize("paths", [[], "trace.json", [None], [""], ["/trace.json"], ["../trace.json"]])
+def test_command_refuses_invalid_manifest_trace_paths(tmp_path, capsys, paths):
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps({
+        "version": 1, "traces": {"profiles/a.yaml": paths},
+    }))
+    assert tracked.main(["--manifest", str(manifest_path), "--list"]) == 2
+    assert "manifest traces for profiles/a.yaml" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("requires_build", [False, True])
+def test_command_refuses_trace_inputs_for_profiles_outside_the_runnable_set(
+    tmp_path, capsys, requires_build
+):
+    profile = (
+        next(path for path, raw in tracked.tracked_profile_documents(ROOT) if raw.get("requires_build"))
+        if requires_build else "profiles/missing_profile.yaml"
+    )
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps({
+        "version": 1,
+        "traces": {profile: ["examples/authorization_review/fixed_trace.json"]},
+    }))
+    assert tracked.main(["--manifest", str(manifest_path), "--list"]) == 2
+    error = capsys.readouterr().err
+    assert "manifest traces" in error and profile in error
+    assert "tracked runnable profile" in error
+
+
 def test_audit_that_outlives_its_time_limit_is_stopped_and_reported_as_expired(
     tmp_path,
 ) -> None:
@@ -879,6 +940,26 @@ def test_rewritten_manifest_keeps_uncovered_entries_and_drops_passing_and_remove
     assert document["seconds"] == {"profiles/kept.yaml": 55, "profiles/now_passes.yaml": 12}
 
 
+def test_manifest_rewrite_keeps_traces_for_passing_profiles(sweep_runner, tmp_path):
+    profile = "profiles/authorization_review_fixed.yaml"
+    payload = {
+        "version": 1,
+        "traces": {profile: ["observations/normal.json"], "profiles/removed.yaml": ["old.json"]},
+    }
+    manifest = tracked.parse_manifest(payload)
+    measured = sweep_runner({profile: _passes}, manifest)
+    manifest_path, summary_path = tmp_path / "manifest.json", tmp_path / "summary.json"
+    tracked.write_manifest(manifest_path, payload)
+    tracked.write_summary(summary_path, measured)
+    assert tracked.main([
+        "--manifest", str(manifest_path), "--write-manifest", str(summary_path),
+    ]) == 0
+    document = json.loads(manifest_path.read_text())
+    assert document["profiles"] == {}
+    assert document["traces"] == {profile: ["observations/normal.json"]}
+    assert tracked.parse_manifest(document).traces[profile] == ("observations/normal.json",)
+
+
 def test_full_mode_entry_that_stops_passing_needs_a_quick_run_to_be_rewritten(
     sweep_runner,
 ) -> None:
@@ -979,6 +1060,21 @@ def test_repository_manifest_is_valid_and_names_only_profiles_the_sweep_runs() -
             for cause in outcome["verdict_causes"]:
                 assert cause.split(":")[0] in report_enums.VERDICT_CAUSES, (profile, cause)
         assert manifest.entries[profile].listed is True
+
+
+@pytest.mark.parametrize(("name", "verdict"), [("fixed", "PASS"), ("vulnerable", "FAIL")])
+def test_repository_authorization_profiles_supply_matching_trace_evidence(name, verdict):
+    from authorization_review_analyzer import analyze_authorization_review, load_trace
+    from profile_loader import load_profile
+
+    profile_path = "profiles/authorization_review_{}.yaml".format(name)
+    manifest = tracked.load_manifest(MANIFEST_PATH)
+    profile = load_profile(ROOT / profile_path)
+    traces = [load_trace(ROOT / path) for path in manifest.traces[profile_path]]
+    report = analyze_authorization_review(profile.authorization_review, traces)
+    assert report["verdict"] == verdict
+    assert not any(finding["id"] == "AUTHORIZATION_REVIEW_INFRASTRUCTURE_ERROR"
+                   for finding in report["findings"])
 
 
 @pytest.mark.parametrize(

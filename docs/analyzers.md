@@ -91,6 +91,10 @@ The fixed audit exits 0. The vulnerable audit exits 1 with
 the authorization evidence is incomplete and a clean boot control yields
 `INCONCLUSIVE`.
 
+The tracked-profile sweep supplies each fixture's matching JSON through the
+manifest's `traces` mapping. The fixed fixture has a passing audit; the
+vulnerable fixture retains its authorization mismatch result.
+
 To create a starting point for collecting runtime evidence for every expanded
 sequence path, emit incomplete trace templates:
 
