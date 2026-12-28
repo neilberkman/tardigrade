@@ -341,6 +341,10 @@ def test_every_tracked_profile_loads_without_warnings() -> None:
         text = path.read_text(encoding="utf-8")
         if "platform:" not in text and "base_profile:" not in text:
             continue
+        if path == ROOT / "profiles/zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml":
+            with pytest.raises(ProfileError, match="DWARF function information"):
+                load_profile(path, repo_root=ROOT)
+            continue
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             prof = load_profile(path, repo_root=ROOT)

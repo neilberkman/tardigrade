@@ -149,7 +149,7 @@ def test_item_451_boundary_not_found_past_limit_passes_audit_and_reports_protect
     tmp_path: Path,
 ) -> None:
     profile = profile_loader.load_profile(
-        ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml"
+        ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml"
     )
     search = profile.fault_sweep.phase2_fault.state_search
     search.corpus.retain_not_found_runs = 0

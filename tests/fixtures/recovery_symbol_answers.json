@@ -1,0 +1,128 @@
+{
+  "examples/erase_before_program/firmware.elf": {
+    "elf_sha256": "a24b00303fc7425141c8d76db9708858242826c91a1307f24bc7682c6b15d788",
+    "frames_sha256": "ef488608964c85bf73e6511164595ce77bc0e3d39dbfc94b1d8bc02510f63320",
+    "request_sha256": "dcc1f3ad6a5e3e1f730d51ffc199cf79b0c6cb6d384ac8c7b5dcdca380376875",
+    "requests": 29,
+    "sites_sha256": "3569a2e16029d19ea3ea395a0300789a65218aab4369cf12c299a2ff2a31369f"
+  },
+  "examples/firmware_otp_harness/harness.elf": {
+    "elf_sha256": "279369240da97f558953ef1fe08d0db7176beefc4599081ee5d98684d70ff75a",
+    "frames_sha256": "f073670c78672922b8429fb77628ad47b0bdfbfd61110885bd841258a452ff68",
+    "request_sha256": "94e5a58c000cc95ef45153335ecad7b542c1651661043cf10a99af651bc944af",
+    "requests": 108,
+    "sites_sha256": "c7f2c42390d0020f46d402549540b3bd566c49ee74568a1ae3727b4af79cb979"
+  },
+  "examples/heuristic_mram_trace/firmware.elf": {
+    "elf_sha256": "aaee43b3e3836a89835507937fad1542a02fd52ed1d349322749517bdfb7323a",
+    "frames_sha256": "f91d66f47c696a60ca1365991a33d688495969e070e19e4e4f20dce454d97213",
+    "request_sha256": "9400387a90a6fadad3db1c7b35e66ed895682437d9ef3aecd5c0ade50df4bcb5",
+    "requests": 42,
+    "sites_sha256": "047f292e6ab10478872af17dbecd48edf0089380885791640ad0cadbd4a4f9a0"
+  },
+  "examples/log_kv_recovery/firmware.elf": {
+    "elf_sha256": "c85050ff98dfe45673bc7ec748b85f2d84b45ea252639ea166fc993c5c1a6c8d",
+    "frames_sha256": "2059f435ffecaed3b84a6d814ebf5e1e380f492a3ad5eac866a17498c1d7e4d8",
+    "request_sha256": "d7ef191a6bb25acb7067df55c038f2f7ea0c99e4561f03648ad2b0d3d4ad9744",
+    "requests": 180,
+    "sites_sha256": "8ca88bc1201a373499d98f617d59fc6b8069570441a1c89b8fa55aaf334b8065"
+  },
+  "examples/mram_ecc_record_recovery/firmware_handled.elf": {
+    "elf_sha256": "b2ec511e40c236aa629f4db26c7eb1538608f10d5a23a14c578d96c059221ccf",
+    "frames_sha256": "ff1442299977935387c7c1f86f8c1791cc05354f2945d324219e3612cb1fd08d",
+    "request_sha256": "741b29119e6985baa0d663a8f671cb492add989f1583913e2bf016eac505250d",
+    "requests": 95,
+    "sites_sha256": "183bf497fd32a5066fac983502eadee55dcbb22a610bf3c72c710bb7ff9c4ba3"
+  },
+  "examples/mram_ecc_record_recovery/firmware_unhandled.elf": {
+    "elf_sha256": "167a404d5de94d2a045b9771986695735c436bafddd88f3f07b9f5a78d3481ef",
+    "frames_sha256": "3951d944570720e19b59ca1af2c4b72972790fb1809c33a4ccc05eed52752b53",
+    "request_sha256": "cb66271400fc98824707f472ac18b0165c0dc5f63792376994d08bb3037001f6",
+    "requests": 76,
+    "sites_sha256": "2a7f19ced4c4e10e1f4e12bbf309a30a1160bf8415bb5bef290fc49b0ede8903"
+  },
+  "examples/phase2_mram_parity/counter.elf": {
+    "elf_sha256": "6a0257ecf97a7fad8f7a5435216fcc7e049fb5a8ccc390e234093c2c9f9ee81a",
+    "frames_sha256": "6af6c5a24b73112a1698015c976eeacd53dce70c3a3bef5aff5f7444ab054f67",
+    "request_sha256": "9ffd5a60dae89e5a98433a871f39d51b555ab09f08f2545bc6c65d6be1b1b730",
+    "requests": 29,
+    "sites_sha256": "e17553f3a07e7fcd2e144a23e281bdcf4ca9a4a0f8049141b7996f51d1f94655"
+  },
+  "examples/phase2_mram_parity/firmware.elf": {
+    "elf_sha256": "3b6244c1122654bdb6927f298e7e7664744784fdc07b3c0a8a90ed77ba2e965a",
+    "frames_sha256": "1f5b1b4be59e2297341c3bfe504946b1117a18c6dcc4a8a620ee070d4e80e77b",
+    "request_sha256": "2779c136ecc2c67aea1e2c21411cd503b8588321c4a1e3a37e2b95c3bb7f2211",
+    "requests": 43,
+    "sites_sha256": "0c40ae59e38f590d467bfc1a97d83bc420b618149387e546ee63bce35a25ed2b"
+  },
+  "examples/phase2_mram_parity/firmware_deferred.elf": {
+    "elf_sha256": "fdd6f7cdd249efb3a68495a35d5bd02e5eb944884fb4759c6eefe62defb33f4b",
+    "frames_sha256": "041c72b19d40e2f2f22c076adda167630cb50c50f62f039f0601ee8f8fc5f8c5",
+    "request_sha256": "90e9df3b82f49f2a19616b2e959a4a6ac0b25e221a757970038cf92bba250107",
+    "requests": 54,
+    "sites_sha256": "196c664cf22fd522025e1a5d74a0065acef85be7c64fb35e414ddc6bf13e09eb"
+  },
+  "examples/phase2_mram_parity/firmware_deferred_early_success.elf": {
+    "elf_sha256": "4004b7ceb69e12a50929d47138157e0315124b541f13f66603dfcf551081bd7c",
+    "frames_sha256": "041c72b19d40e2f2f22c076adda167630cb50c50f62f039f0601ee8f8fc5f8c5",
+    "request_sha256": "6a7afff950802a05ba43e055637547a03c2e9f217b7be9a7d730bbd1fce3a245",
+    "requests": 54,
+    "sites_sha256": "196c664cf22fd522025e1a5d74a0065acef85be7c64fb35e414ddc6bf13e09eb"
+  },
+  "examples/phase2_mram_parity/firmware_two_unit.elf": {
+    "elf_sha256": "b0cb72e5665220761f770a4dd38969b4c6990be430ceb1eea68d0233f021ef11",
+    "frames_sha256": "1f5b1b4be59e2297341c3bfe504946b1117a18c6dcc4a8a620ee070d4e80e77b",
+    "request_sha256": "b48183f97085f543c3bc43ba1ed7fbb8952bb97d580a65f83dabaf2ad6643f68",
+    "requests": 43,
+    "sites_sha256": "0c40ae59e38f590d467bfc1a97d83bc420b618149387e546ee63bce35a25ed2b"
+  },
+  "examples/recovery_boot_path_parity/firmware.elf": {
+    "elf_sha256": "e2d9b048a916f3663375cc995b509c4dee90a110da8a694f0c587cabbe57f578",
+    "frames_sha256": "39eb5c572b9bd9818bf751f7d32ca08a8851def9aecddc88cb6cf67f2a2e24ff",
+    "request_sha256": "5ab4e75c366681bb59f49adf37bdac149bc5f5885ae561bc1303a409dc41156b",
+    "requests": 88,
+    "sites_sha256": "97262d504b0b12f1e68fdd1bf4499e3d335a1daa24dd9bf06507c9c194fdcdf7"
+  },
+  "examples/recovery_coverage_parity/fault_loop.elf": {
+    "elf_sha256": "f4afcd0baab58865055d07a7585219c709f59105568d6b06607ab878963ef116",
+    "frames_sha256": "39358ac5afd0c909481a9fb1dbc92d6b9ed77c87ad5f1869f8f4c8a51bd53621",
+    "request_sha256": "022a230517fde19de4a5b4c99811c1b13506bad4c1d20a5ecaf23dbbc604aefb",
+    "requests": 89,
+    "sites_sha256": "4a3efcc237da493b4a7338344fdfc20a486131a63de04d1d1c77bdacf4399f44"
+  },
+  "examples/recovery_coverage_parity/firmware.elf": {
+    "elf_sha256": "048e4015c97a6e716c021feaf95431b335d8d59568c5c7e63769287a71f6562b",
+    "frames_sha256": "dea64e89628447b64e5d4a341c7b983735bf0b594885a3978615248e945cca5c",
+    "request_sha256": "350453e91b54aae5e51942b5c7e6bf3a039c0d870ca568e288fb88eae7f0d08c",
+    "requests": 91,
+    "sites_sha256": "f96d2d0fe7572af9474652b77f8d3a78da2785a61a04908f3a4622d101fd0b51"
+  },
+  "examples/recovery_vector_fault/erased_vector.elf": {
+    "elf_sha256": "ccbc7ff3e1d0defd046857fec4453f291c655fe2ed9fc75ab14b6ad6e12a0737",
+    "frames_sha256": "3a4fa786eec2b1d6a580b86f8889c0b5f1e845dab5067cd6a1527ef1f43d0174",
+    "request_sha256": "59a8ad56b1f25e666379268dfcef5eca0d88ac3f65f06a62493f7c3d44e56da1",
+    "requests": 42,
+    "sites_sha256": "2971df2dac654881ce5022010df8d23bb081b2c94303f6c8d8d97bbdc74afeb9"
+  },
+  "examples/recovery_vector_fault/firmware.elf": {
+    "elf_sha256": "2de7865d3def32ecde07e701c0cedf212ca4af24a0bb6eb567adb6d6ebc2446d",
+    "frames_sha256": "fbc08941307c20c882748389b997513f94870b95f05d06ba91776942f2d90333",
+    "request_sha256": "bc302adbfb698a1a8e76983688817f8f85d68533bee7e6224ab83f70befff7de",
+    "requests": 48,
+    "sites_sha256": "ecc89e48fa93c957bea4c4f5e20d98fea654a61dc26309395631fd23b9244feb"
+  },
+  "examples/volatile_marker_recovery/firmware.elf": {
+    "elf_sha256": "3d1c402e170dc28b9f72d548af0c4075c8e27c52db39d23e3b34145aa8013e2e",
+    "frames_sha256": "2845d5571522e8de8aab043be2728a5fbd037af09a856532585e062f39e4b790",
+    "request_sha256": "2bcb221d80ca90746a6caf63296d7710a764ef8d20957ab6caf70cddbff204ea",
+    "requests": 48,
+    "sites_sha256": "210a66035f3018d436f1567f1c88cf07d6a5f6ef672a498d3cdd0b046677d324"
+  },
+  "examples/vulnerable_ota/firmware.elf": {
+    "elf_sha256": "1d1e26405bdc3a8abb636781fef35cb51f8578bad910de33e33de247fb940a87",
+    "frames_sha256": "da0fca8dbc8c1171c1766b240274d21472844c1c5e09ddb334edec632b34a14a",
+    "request_sha256": "35767db59df99622991f6d0f5f66b643af1627cc88c1b75fb83f28dc3951b0cd",
+    "requests": 74,
+    "sites_sha256": "4dcba2ba3a011632298701763c4904e766bdd45fbb7e1c4ade6a932a640d13b8"
+  }
+}

@@ -1295,6 +1295,57 @@ def test_calibration_key_tracks_prepared_symbols_without_transport_paths(tmp_pat
     assert _compute_calibration_cache_key(cache_profile, tmp_path, robot_vars=changed) != _compute_calibration_cache_key(cache_profile, tmp_path, robot_vars=first)
 
 
+@pytest.mark.parametrize("externalized", [False, True])
+def test_calibration_inputs_are_shared_with_write_site_and_corpus(tmp_path, monkeypatch, externalized):
+    import copy
+    import json
+    import renode_runner
+    from profile_loader import load_profile_raw
+
+    raw = load_profile_raw(ROOT / "tests/fixtures/chain_corpus/profile_host.yaml")
+    source = tmp_path / "profile.yaml"
+    delivered = []
+
+    def run_emulator(command, **kwargs):
+        variables = dict(command[index + 1].split(":", 1)
+                         for index, value in enumerate(command) if value == "--variable")
+        # Result contents are immaterial here: the launch path returns the JSON
+        # object verbatim, before calibration-result interpretation.
+        Path(variables["RESULT_FILE"]).write_text("{}")
+        delivered.append(variables)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(renode_runner, "run_renode_subprocess", run_emulator)
+    keys = []
+    for mode in ("plain", "write_site", "corpus"):
+        document = copy.deepcopy(raw)
+        search = document["fault_sweep"]["phase2_fault"]["state_search"]
+        if mode == "write_site":
+            search["order"] = "write_site"
+        elif mode == "corpus":
+            search["corpus"] = {"path": str(tmp_path / "corpus.yaml")}
+        source.write_text(yaml.safe_dump(document))
+        profile = load_profile(source, repo_root=ROOT)
+        variables = profile.robot_vars(ROOT, materialize=False)
+        if externalized:
+            variables = renode_runner.externalize_large_runtime_payloads(variables, tmp_path / mode)
+        keys.append(_compute_calibration_cache_key(profile, ROOT, robot_vars=variables))
+        renode_runner.run_single_point(
+            repo_root=ROOT, renode_test="renode-test", robot_suite=DEFAULT_ROBOT_SUITE,
+            profile=profile, fault_at=0, robot_vars=variables, work_dir=tmp_path / "run",
+            renode_remote_server_dir="", calibration=True,
+        )
+    assert keys[0] == keys[1] == keys[2]
+    # Transport files for ordinary symbols can differ across launches; their
+    # content, rather than their path, is part of calibration identity.
+    for variables in delivered:
+        assert not {"RECOVERY_SYMBOLS_B64", "RECOVERY_SYMBOLS_FILE"} & variables.keys()
+        variables.pop("HOST_LAUNCH_EPOCH_S")
+        envelope = json.loads(Path(variables.pop("ELF_SYMBOLS_FILE")).read_text())
+        variables["ELF_SYMBOLS"] = envelope["payload_b64"]
+    assert delivered[0] == delivered[1] == delivered[2]
+
+
 def _update_profile(cache_profile, tmp_path, *, clean_cycles=2, phase=0, **fields):
     profile_path = Path(cache_profile.profile_path)
     raw = yaml.safe_load(profile_path.read_text())

@@ -223,6 +223,10 @@ def test_tracked_profiles_validate_inputs_or_refuse_compiled_map_mismatch() -> N
             continue
         checked += 1
         req_build = raw.get("requires_build")
+        if rel == "profiles/zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml":
+            with pytest.raises(ab.ProfileError, match="DWARF function information"):
+                ab.check_profile(p, repo_root=ROOT)
+            continue
         try:
             ab.check_profile(p, repo_root=ROOT)
         except ab.AuditPreflightRefusal as exc:

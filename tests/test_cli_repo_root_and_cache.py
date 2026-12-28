@@ -35,7 +35,9 @@ def test_audit_and_corpus_merge_resolve_generated_profile_against_repo_root(
     (repo / "assets").mkdir(parents=True)
     (repo / "corpora").mkdir(parents=True)
     (repo / "assets" / "board.repl").write_text("// board\n", encoding="utf-8")
-    (repo / "assets" / "boot.elf").write_bytes(b"\x7fELF" + b"\x00" * 60)
+    (repo / "assets" / "boot.elf").write_bytes(
+        (REPO_ROOT / "examples/phase2_mram_parity/firmware.elf").read_bytes()
+    )
     (repo / "assets" / "exec.bin").write_bytes(b"\x00\x00\x02\x20\x01\x01\x00\x10" + b"\x11" * 248)
     (repo / "assets" / "staging.bin").write_bytes(b"\x00\x00\x02\x20\x01\x01\x00\x10" + b"\x22" * 248)
 

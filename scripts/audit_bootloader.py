@@ -121,7 +121,6 @@ from chain_corpus import (
     write_delta_atomic,
     write_delta_atomic_if_unchanged,
 )
-from chain_corpus_command import build_chain_corpus_symbol_command
 from result_checks import annotate_result_checks
 from state_fuzz import (
     derive_default_metadata_base,
@@ -2639,7 +2638,6 @@ _FAULT_PHASE_ONLY_CALIBRATION_ROBOT_VARS = frozenset((
     "BOOT_CYCLE_HOOK_SKIP_ON_TERMINAL_FAULT",
     "CALIBRATION_TRACE_REQUIRED",
     "CHAIN_CORPUS_FILE",
-    "CHAIN_CORPUS_SYMBOL_COMMAND_B64",
     "CONFIRM_CYCLE_ASSERTIONS",
     "CONFIRM_CYCLE_ENABLED",
     "CONFIRM_CYCLE_FUNCTION",
@@ -2692,6 +2690,8 @@ _FAULT_PHASE_ONLY_CALIBRATION_ROBOT_VARS = frozenset((
     "READ_FAULT_SEED",
     "RECOVERY_COVERAGE_B64",
     "RECOVERY_COVERAGE_FILE",
+    "RECOVERY_SYMBOLS_B64",
+    "RECOVERY_SYMBOLS_FILE",
     "RECOVERY_TRACKING_START_ADDRESS",
     "SECURITY_ANTI_ROLLBACK",
     "SECURITY_MINIMUM_VERSION",
@@ -3304,9 +3304,7 @@ def _state_search_checkpoint_vars(
     inputs["runtime_options_sha256"] = json_digest({
         "vars": settings,
         "search": {key: value for key, value in config.items()
-                   if key not in ("max_new_states", "max_wall_time_s",
-                                  "write_site_symbol_command",
-                                  "chain_key_symbol_command")},
+                   if key not in ("max_new_states", "max_wall_time_s")},
         "hash_bypass": not args.no_hash_bypass,
         "suite": _sha256_path(repo_root / (args.robot_suite or DEFAULT_ROBOT_SUITE)),
     })
@@ -3361,6 +3359,7 @@ def _cache_robot_var_material(
         "UPDATE_SEQUENCE_FILE",
         "SUCCESS_CRITERIA_OVERRIDES_FILE",
         "ELF_SYMBOLS_FILE",
+        "RECOVERY_SYMBOLS_FILE",
     }
     material: List[Dict[str, str]] = []
     for raw in robot_vars:
@@ -3381,9 +3380,6 @@ def _cache_robot_var_material(
             # are derived from platform/extra_peripherals (already hashed
             # separately) and must not perturb calibration or campaign digests.
             continue
-        if checkout_root is not None and key == "CHAIN_CORPUS_SYMBOL_COMMAND_B64":
-            # The command only resolves write sites during the recovery search.
-            continue
         try:
             candidate = Path(value)
             if checkout_root is not None and not candidate.is_absolute():
@@ -3402,7 +3398,7 @@ def _cache_robot_var_material(
             entry["value"] = _checkout_relative_value(entry["value"], checkout_root)
             if key == "EXTRA_PERIPHERALS":
                 entry["value"] = json_digest(_cache_manifest_material(value.split(","), checkout_root))
-            if key == "ELF_SYMBOLS_FILE" and "file_sha256" in entry:
+            if key in ("ELF_SYMBOLS_FILE", "RECOVERY_SYMBOLS_FILE") and "file_sha256" in entry:
                 envelope = json.loads(candidate.read_bytes())
                 sources = json.loads(base64.b64decode(envelope['payload_b64']))
                 entry['file_sha256'] = json_digest(_cache_manifest_material(sources, checkout_root))
@@ -3410,19 +3406,6 @@ def _cache_robot_var_material(
                 # Keep the manifest and its file references stable across checkouts.
                 manifest = json.loads(candidate.read_bytes())
                 entry["file_sha256"] = json_digest(_cache_manifest_material(manifest, checkout_root))
-            if key == "PHASE2_STATE_SEARCH_B64" and value:
-                search = json.loads(base64.b64decode(value))
-                removed_host_command = False
-                for command_key in (
-                    "write_site_symbol_command", "chain_key_symbol_command"
-                ):
-                    if command_key in search:
-                        # Host commands run after calibration and contain
-                        # checkout-local interpreter/helper/ELF paths.
-                        del search[command_key]
-                        removed_host_command = True
-                if removed_host_command:
-                    entry["value"] = json_digest(search)
         material.append(entry)
     return material
 
@@ -4203,15 +4186,13 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None, *
     }
     if profile.driver_functions and getattr(search, "strip_driver_functions", True):
         envelope["driver_functions"] = list(profile.driver_functions)
-    command = build_chain_corpus_symbol_command(
-        sys.executable,
-        str(Path(__file__).resolve().with_name("chain_corpus_symbols.py")),
-        str(Path(profile.symbol_source_path(repo_root)).resolve()),
-        "symbols_elf" if profile.symbols_elf else None,
-    )
-    encoded_command = base64.b64encode(
-        json.dumps(command, separators=(",", ":")).encode("utf-8")
-    ).decode("ascii")
+    from profile_loader import recovery_symbol_table
+    symbols = recovery_symbol_table(profile, repo_root, corpus_setting=(
+        "--corpus" if args.corpus is not None else "state_search.corpus"
+    ))
+    encoded_symbols = base64.b64encode(json.dumps(
+        symbols, sort_keys=True, separators=(",", ":")
+    ).encode()).decode("ascii")
     context = {
         "path": path, "output_path": output_path, "base": corpus, "config": configured,
         "file_sha256": file_sha256, "input_sha256": input_sha256,
@@ -4258,9 +4239,9 @@ def _chain_corpus_context(args, profile, repo_root, robot_vars, previous=None, *
     ) as stream:
         envelope_path = Path(stream.name)
         json.dump(envelope, stream, sort_keys=True, separators=(",", ":"))
-    robot_vars.extend([
+    robot_vars[:] = merge_robot_vars(robot_vars, [
         "CHAIN_CORPUS_FILE:" + str(envelope_path),
-        "CHAIN_CORPUS_SYMBOL_COMMAND_B64:" + encoded_command,
+        "RECOVERY_SYMBOLS_B64:" + encoded_symbols,
     ])
     if "delta" in context:
         context["delta_path"].parent.mkdir(parents=True, exist_ok=True)

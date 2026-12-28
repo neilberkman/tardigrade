@@ -33,8 +33,10 @@ full workspace bootstrap, so the workflow does not invoke it a second time.
 
 `tracked-profiles-sweep.yml` runs `scripts/run_tracked_profiles.py` weekly in
 four shards. The script audits every tracked profile under `profiles/` and
-`examples/` that is not marked `requires_build`, and compares what each run
-does with what is expected of it:
+`examples/` that is not marked `requires_build`. The current-head SPI NOR
+write-site hunt declares that build requirement for its DWARF-bearing ELF.
+Its scheduled workflow builds the ELF and runs derived shard profiles directly.
+The sweep compares what each run does with what is expected of it:
 
 - A profile without an entry in `scripts/tracked_profile_sweep_manifest.json`
   runs with `--quick` and must exit `0` with a

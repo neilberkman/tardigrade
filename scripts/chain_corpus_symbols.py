@@ -3,7 +3,11 @@
 
 """Resolve operation PCs and unwind contexts from the current executable."""
 
+import base64
+import hashlib
+import io
 import json
+import struct
 import sys
 from bisect import bisect_right
 from collections import defaultdict
@@ -11,7 +15,9 @@ from functools import lru_cache
 from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
+from elftools.common.exceptions import ELFError
 
+from recovery_symbols import RecoverySymbols
 from source_locations import SourceLocations
 
 
@@ -103,33 +109,72 @@ class DwarfFunctions:
         return self.names[index] if index >= 0 else ()
 
 
+def prepare_recovery_symbols(elf_path, *, require_dwarf=False, require_sites=False):
+    """Read and validate an immutable recovery lookup input on the host."""
+    path = Path(elf_path)
+    try:
+        contents = path.read_bytes()
+        # Configured searches refuse unreadable input before any launch.
+        ELFFile(io.BytesIO(contents))
+        table = _prepare_recovery_symbols(
+            str(path.resolve()), hashlib.sha256(contents).hexdigest(), require_dwarf
+        )
+        if require_sites and not table['functions']:
+            raise ValueError("ELF has no function symbols for write sites")
+        return table
+    except (OSError, ELFError, ValueError, TypeError, KeyError, IndexError, struct.error) as exc:
+        raise ValueError("cannot prepare recovery functions from ELF '{}': {}".format(path, exc)) from exc
+
+
+@lru_cache(maxsize=16)
+def _prepare_recovery_symbols(path, digest, require_dwarf):
+    path = Path(path)
+    dwarf = DwarfFunctions(path) if require_dwarf else None
+    locations = SourceLocations(path, path.parent)
+    _, ranges, _, _, functions = locations.index
+    lines = []
+    for start, end, source, line, is_code in ranges:
+        if source.is_relative_to(locations.root):
+            source = source.relative_to(locations.root)
+        elif source.is_absolute():
+            source = Path(source.name)
+        lines.append([start, end, str(source), line, is_code])
+    _, entries, _, exidx, segments, _, units = locations.unwind_index
+    cfi = []
+    for start, end, ra_reg, rows in entries:
+        encoded = []
+        for row in rows:
+            cfa = row.get('cfa')
+            encoded.append({
+                'pc': row['pc'],
+                'cfa': ([getattr(cfa, 'reg', None), getattr(cfa, 'offset', None)]
+                        if cfa is not None else None),
+                'registers': [[reg, getattr(rule, 'type', None), getattr(rule, 'arg', None)]
+                              for reg, rule in row.items() if isinstance(reg, int)],
+            })
+        cfi.append([start, end, ra_reg, encoded])
+    return {
+        'format': 'tardigrade-recovery-symbols-v1', 'elf_sha256': digest,
+        'functions': functions, 'lines': lines, 'cfi': cfi, 'exidx': exidx,
+        'code': [[start, end, base64.b64encode(data).decode('ascii')]
+                 for start, end, data in segments],
+        'cu_ranges': units,
+        'dwarf': {'starts': dwarf.starts, 'names': dwarf.names} if dwarf else None,
+    }
+
+
 class OperationNames:
-    def __init__(self, elf, source_label="bootloader ELF"):
-        self.functions = DwarfFunctions(elf, source_label=source_label)
-        self.locations = SourceLocations(elf, elf.parent)
+    def __init__(self, elf):
+        self.symbols = RecoverySymbols(prepare_recovery_symbols(elf, require_dwarf=True))
 
     @lru_cache(maxsize=16384)
     def resolve(self, pc, context):
-        if pc is None or not self.functions.at(pc):
-            return ()
-        frames, _ = self.locations.resolve_call_chain(pc, context)
-        names = []
-        for frame in frames:
-            names.extend(self.functions.at(frame["pc"]))
-        return names
+        return self.symbols.resolve_names(pc, context)
 
 
 def main():
     try:
-        source = OperationNames(
-            Path(sys.argv[1]),
-            source_label=(sys.argv[2] if len(sys.argv) > 2 else "bootloader ELF"),
-        )
-        print(json.dumps({"ready": True}), flush=True)
-        for line in sys.stdin:
-            operations = json.loads(line)
-            print(json.dumps({"frames": [source.resolve(*operation) for operation in operations]}),
-                  flush=True)
+        prepare_recovery_symbols(Path(sys.argv[1]), require_dwarf=True)
     except Exception as exc:
         print(json.dumps({"error": str(exc)}), flush=True)
         return 1

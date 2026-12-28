@@ -579,6 +579,7 @@ def _materialize_workspace(
             elif child.is_dir():
                 os.symlink(child, dst_child)
 
+    effective_data = profile_data
     referenced = _collect_paths(profile_data)
     # Also scan any inherited base_profile so stub paths in parent profiles are resolved.
     bp_rel = profile_data.get("base_profile")
@@ -587,7 +588,16 @@ def _materialize_workspace(
         if isinstance(bp_raw, dict):
             referenced.update(_collect_paths(bp_raw))
             _collect_symbols(bp_raw, symbols)
-    elf_bytes = _build_minimal_arm_elf(symbols)
+            effective_data = _deep_merge(bp_raw, profile_data)
+    search = effective_data.get("fault_sweep", {}).get("phase2_fault", {}).get("state_search", {})
+    needs_dwarf = (
+        search.get("corpus", {}).get("path")
+        or search.get("first_cuts", {}).get("mode") == "keys"
+        or search.get("shard_partition") == "call_context"
+        or (search.get("enabled") and effective_data.get("known_findings"))
+    )
+    elf_bytes = ((ROOT / "examples/phase2_mram_parity/firmware.elf").read_bytes()
+                 if needs_dwarf else _build_minimal_arm_elf(symbols))
 
     resolved_root = ROOT.resolve()
     for rel in sorted(referenced):

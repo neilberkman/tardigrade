@@ -907,6 +907,10 @@ success_criteria:
         failures = []
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             for path in sorted((ROOT / "profiles").glob("*.yaml")):
+                if path.name == "zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml":
+                    with self.assertRaisesRegex(ProfileError, "DWARF function information"):
+                        load_profile(path)
+                    continue
                 try:
                     load_profile(path)
                 except Exception as exc:  # pragma: no cover - diagnostic payload
@@ -917,6 +921,10 @@ success_criteria:
         failures = []
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             for path in sorted((ROOT / "profiles").glob("*.yaml")):
+                if path.name == "zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml":
+                    with self.assertRaisesRegex(ProfileError, "DWARF function information"):
+                        load_profile(path, strict=True)
+                    continue
                 try:
                     load_profile(path, strict=True)
                 except Exception as exc:  # pragma: no cover - diagnostic payload

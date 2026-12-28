@@ -1,0 +1,4 @@
+base_profile: profile.yaml
+name: chain_corpus_host_fixture
+bootloader:
+  elf: examples/phase2_mram_parity/firmware.elf

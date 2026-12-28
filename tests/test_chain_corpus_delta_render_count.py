@@ -39,7 +39,7 @@ def _sharded_profile(tmp_path, corpus_path, firmware_path, shard_index=0):
     profile_path.write_text(
         "\n".join([
             "base_profile: {}".format(
-                ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml"
+                ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml"
             ),
             "bootloader:",
             "  elf: {}".format(firmware_path),
@@ -123,7 +123,7 @@ def test_passing_sharded_audit_renders_delta_once_per_write_and_bytes_match(
     tmp_path, monkeypatch
 ):
     firmware = tmp_path / "firmware.elf"
-    firmware.write_bytes(b"firmware-bytes")
+    firmware.write_bytes((ROOT / "examples/phase2_mram_parity/firmware.elf").read_bytes())
     corpus_path = tmp_path / "corpus.yaml"
     base = empty_corpus()
     entry = seed_entry("w[0]")
@@ -201,7 +201,7 @@ def test_delta_ownership_still_enforced_when_superseded_between_writes(
     tmp_path, monkeypatch
 ):
     firmware = tmp_path / "firmware.elf"
-    firmware.write_bytes(b"firmware-bytes")
+    firmware.write_bytes((ROOT / "examples/phase2_mram_parity/firmware.elf").read_bytes())
     corpus_path = tmp_path / "corpus.yaml"
     base = empty_corpus()
     entry = seed_entry("w[0]")

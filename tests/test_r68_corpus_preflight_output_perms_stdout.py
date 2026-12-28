@@ -42,6 +42,7 @@ def _write_minimal_runnable_profile(
     data: dict = {
         "schema_version": 1,
         "base_profile": str(ROOT / "profiles/demo_mcuboot_offset_upgrade.yaml"),
+        "symbols_elf": str(ROOT / "examples/phase2_mram_parity/firmware.elf"),
         "name": name,
         "fault_sweep": {
             "evaluation_mode": "execute",

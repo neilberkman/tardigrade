@@ -141,7 +141,7 @@ def test_item309_regression_and_different_failure_refusals_include_entry_ids() -
 
 
 def test_item310_audit_refused_is_always_structured_list(tmp_path: Path) -> None:
-    profile = profile_loader.load_profile(ROOT / "tests/fixtures/chain_corpus/profile_strict.yaml")
+    profile = profile_loader.load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
     search = profile.fault_sweep.phase2_fault.state_search
     search.corpus.max_entries = 1
 

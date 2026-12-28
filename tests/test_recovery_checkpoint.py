@@ -213,6 +213,33 @@ def test_resume_refuses_changed_search_settings_supplied_to_runner(tmp_path):
         _state_search_checkpoint_vars(profile, ROOT, args, variables, checkpoint)
 
 
+def test_resume_refuses_changed_prepared_function_data(tmp_path):
+    from audit_bootloader import _state_search_checkpoint_vars
+    from chain_corpus_symbols import prepare_recovery_symbols
+    from profile_loader import load_profile
+
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host_strict.yaml")
+    args = SimpleNamespace(
+        profile=Path(profile.profile_path), output=tmp_path / "report.json",
+        robot_suite="tests/ota_fault_point.robot", no_hash_bypass=False,
+        resume_state_search=tmp_path / "first.checkpoint.json",
+    )
+    variables = profile.robot_vars(ROOT)
+    configured = _state_search_checkpoint_vars(profile, ROOT, args, variables)
+    config = json.loads(base64.b64decode(next(v.split(":", 1)[1] for v in configured
+                                            if v.startswith("PHASE2_STATE_SEARCH_B64:"))))
+    explorer = model(limit=1)
+    explorer.run()
+    checkpoint = explorer.checkpoint(config["checkpoint_inputs"])
+    args.resume_state_search.write_text(json.dumps(checkpoint))
+    changed = prepare_recovery_symbols(ROOT / "examples/recovery_coverage_parity/firmware.elf",
+                                       require_dwarf=True)
+    override = "RECOVERY_SYMBOLS_B64:" + base64.b64encode(json.dumps(changed).encode()).decode()
+    variables = [override if v.startswith("RECOVERY_SYMBOLS_B64:") else v for v in variables]
+    with pytest.raises(ValueError, match="runtime_options_sha256"):
+        _state_search_checkpoint_vars(profile, ROOT, args, variables, checkpoint)
+
+
 def test_checkpoint_inputs_ignore_corpus_resolver_checkout(tmp_path, monkeypatch):
     from audit_bootloader import _chain_corpus_context, _state_search_checkpoint_vars
     from profile_loader import load_profile

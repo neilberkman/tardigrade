@@ -99,11 +99,24 @@ operations in that kind/function/target group and the occurrence within the
 same call chain. These stability hints and the operation-index hint do not
 contribute to the stable entry ID. Program counters are not stored.
 
-Corpus entries are created only when the bootloader ELF includes DWARF debug
-information (compiled with `-g`). If the ELF is stripped or built without DWARF
-sections, Tardigrade cannot construct call-context keys, drops candidates that
-lack keys, records their count in `summary.chain_corpus.candidates_without_keys`,
-and prints a warning on stderr.
+Chain keys require DWARF function ranges in `symbols_elf`, or in
+`bootloader.elf` when no separate symbol ELF is declared. Compile the ELF with
+`-g`. The profile is refused
+at load when corpus use, `first_cuts.mode: keys`, `shard_partition: call_context`
+or function-based known findings require an unreadable ELF or one without
+DWARF function ranges. The error names the file and the configured setting,
+and includes the profile's `requires_build` command when declared. `--corpus`
+is validated during command preparation.
+
+The host prepares function ranges, inline names, executable code and unwind
+rules as run data. Renode resolves the recorded program counter and call context
+from those tables without starting a helper or requiring a Python interpreter
+where the emulator runs. The prepared data participates in checkpoint identity
+and is excluded from calibration runs and their cache keys. A checkpoint, including its corpus replay progress,
+refuses changed ELF inputs; a fresh campaign can replay portable corpus keys
+against another build. Debugging and reproducer export use the prepared data.
+Individual operations without a recorded PC or outside the DWARF ranges can
+lack keys; their count is `summary.chain_corpus.candidates_without_keys`.
 
 Replay reports one resolution for each cut:
 

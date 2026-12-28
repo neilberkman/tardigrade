@@ -108,7 +108,7 @@ from replay_cross_check import (
     replay_cross_check_selected,
 )
 from stimulus import StimulusAPI
-from chain_corpus_command import validate_chain_corpus_symbol_command
+from recovery_symbols import RecoverySymbols
 from boot_time_breakdown import (
     add_emulator_start_to_breakdown,
     build_boot_time_breakdown,
@@ -3221,23 +3221,11 @@ if chain_corpus_file:
     if not isinstance(chain_corpus.get('entries'), list):
         raise RuntimeError('chain corpus entries must be a list')
 
-chain_corpus_symbol_command_raw = get_optional_var(
-    'chain_corpus_symbol_command_b64', ''
-).strip()
-chain_corpus_symbol_command = None
-if chain_corpus_symbol_command_raw:
-    try:
-        chain_corpus_symbol_command = json.loads(
-            base64.b64decode(chain_corpus_symbol_command_raw).decode('utf-8')
-        )
-    except Exception as exc:
-        raise RuntimeError('chain corpus symbol command is malformed: {}'.format(exc))
-    try:
-        chain_corpus_symbol_command = validate_chain_corpus_symbol_command(
-            chain_corpus_symbol_command
-        )
-    except ValueError as exc:
-        raise RuntimeError(str(exc))
+# Retain run inputs before machine recreation clears monitor variables.
+_recovery_symbol_table = _load_runtime_json_payload(
+    'recovery_symbols_b64', 'recovery_symbols_file', 'recovery symbols'
+)
+_recovery_symbols = None
 recovery_coverage_config = _load_runtime_json_payload(
     'recovery_coverage_b64', 'recovery_coverage_file', 'recovery coverage'
 )
@@ -31234,63 +31222,13 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
 # batch so its verdict cache is shared by first and deeper cuts.
 # ---------------------------------------------------------------------------
 
-_chain_corpus_symbol_process = None
-
-
-def _chain_corpus_quote_argument(value):
-    text = str(value)
-    return '"{}"'.format(text.replace('\\', '\\\\').replace('"', '\\"'))
-
-
-def _chain_corpus_start_symbols():
-    global _chain_corpus_symbol_process
-    if _chain_corpus_symbol_process is not None:
-        return _chain_corpus_symbol_process
-    symbol_command = chain_corpus_symbol_command
-    if not symbol_command and isinstance(phase2_state_search, dict):
-        symbol_command = phase2_state_search.get('chain_key_symbol_command')
-    if not symbol_command:
-        raise RuntimeError(
-            'chain-key resolution requires the host DWARF symbol resolver command'
-        )
-    try:
-        symbol_command = validate_chain_corpus_symbol_command(symbol_command)
-    except ValueError as exc:
-        raise RuntimeError(str(exc))
-    from System.Diagnostics import Process, ProcessStartInfo
-    info = ProcessStartInfo()
-    info.FileName = str(symbol_command[0])
-    info.Arguments = ' '.join(
-        _chain_corpus_quote_argument(item)
-        for item in symbol_command[1:]
-    )
-    info.UseShellExecute = False
-    info.RedirectStandardInput = True
-    info.RedirectStandardOutput = True
-    info.RedirectStandardError = True
-    info.CreateNoWindow = True
-    process = Process()
-    process.StartInfo = info
-    if not process.Start():
-        raise RuntimeError('chain corpus could not start the DWARF symbol resolver')
-    ready_line = str(process.StandardOutput.ReadLine() or '')
-    try:
-        ready = json.loads(ready_line)
-    except Exception:
-        error = str(process.StandardError.ReadToEnd() or '').strip()
-        raise RuntimeError(
-            'chain corpus DWARF symbol resolver did not start: {}'.format(
-                error or ready_line or 'no response'
-            )
-        )
-    if ready.get('ready') is not True:
-        raise RuntimeError(
-            'chain corpus DWARF symbol resolver refused the firmware: {}'.format(
-                ready.get('error') or 'unknown error'
-            )
-        )
-    _chain_corpus_symbol_process = process
-    return process
+def _recovery_symbol_resolver():
+    global _recovery_symbols
+    if _recovery_symbols is None:
+        if not _recovery_symbol_table:
+            raise RuntimeError('recovery function lookup requires a host-prepared symbol table')
+        _recovery_symbols = RecoverySymbols(_recovery_symbol_table)
+    return _recovery_symbols
 
 
 def _chain_corpus_enrich_operations(operations, flash_base):
@@ -31317,31 +31255,9 @@ def _chain_corpus_enrich_operations(operations, flash_base):
     ):
         return operations
     from chain_keys import cut_keys
-    process = _chain_corpus_start_symbols()
-    request = [
-        [operation.get('pc'), operation.get('call_context')]
-        for operation in operations
-    ]
-    process.StandardInput.WriteLine(json.dumps(request, separators=(',', ':')))
-    process.StandardInput.Flush()
-    response_line = str(process.StandardOutput.ReadLine() or '')
-    try:
-        response = json.loads(response_line)
-    except Exception:
-        raise RuntimeError(
-            'chain corpus DWARF symbol resolver returned malformed output'
-        )
-    if response.get('error'):
-        raise RuntimeError(
-            'chain corpus DWARF symbol resolution failed: {}'.format(
-                response['error']
-            )
-        )
-    frames = response.get('frames')
-    if not isinstance(frames, list) or len(frames) != len(operations):
-        raise RuntimeError(
-            'chain corpus DWARF symbol resolver returned the wrong operation count'
-        )
+    resolver = _recovery_symbol_resolver()
+    frames = [resolver.resolve_names(operation.get('pc'), operation.get('call_context'))
+              for operation in operations]
     ranges = []
     named_ranges = (
         (chain_corpus or {}).get('named_ranges')
@@ -31367,7 +31283,6 @@ def _chain_corpus_enrich_operations(operations, flash_base):
     return enriched
 
 
-_write_site_process = None
 _write_site_cache = {}
 _write_site_status = {'resolver': 'not_started'}
 
@@ -31380,59 +31295,24 @@ def _write_site_order_active():
 
 
 def _write_site_resolve(requests):
-    """Resolve [pc, call_context] pairs to [function, caller] on the host."""
-    global _write_site_process
-    if _write_site_process is None:
-        command = phase2_state_search.get('write_site_symbol_command')
-        if not isinstance(command, list) or len(command) < 3:
-            raise RuntimeError('no symbol resolver command was provided')
-        from System.Diagnostics import Process, ProcessStartInfo
-        info = ProcessStartInfo()
-        info.FileName = str(command[0])
-        info.Arguments = ' '.join(
-            _chain_corpus_quote_argument(item) for item in command[1:]
-        )
-        info.UseShellExecute = False
-        info.RedirectStandardInput = True
-        info.RedirectStandardOutput = True
-        info.RedirectStandardError = True
-        info.CreateNoWindow = True
-        process = Process()
-        process.StartInfo = info
-        if not process.Start():
-            raise RuntimeError('the symbol resolver did not start')
-        ready_line = str(process.StandardOutput.ReadLine() or '')
-        try:
-            ready = json.loads(ready_line)
-        except Exception:
-            error = str(process.StandardError.ReadToEnd() or '').strip()
-            raise RuntimeError(error or ready_line or 'the symbol resolver gave no response')
-        if ready.get('ready') is not True:
-            raise RuntimeError(str(ready.get('error') or 'the symbol resolver refused the ELF'))
-        _write_site_process = process
-    process = _write_site_process
-    process.StandardInput.WriteLine(json.dumps(requests, separators=(',', ':')))
-    process.StandardInput.Flush()
-    response = json.loads(str(process.StandardOutput.ReadLine() or ''))
-    if response.get('error'):
-        raise RuntimeError(str(response['error']))
-    sites = response.get('sites')
-    if not isinstance(sites, list) or len(sites) != len(requests):
-        raise RuntimeError('the symbol resolver returned the wrong operation count')
-    return sites
+    """Resolve [pc, call_context] pairs using the run's prepared function data."""
+    resolver = _recovery_symbol_resolver()
+    drivers = (phase2_state_search or {}).get('write_site_driver_functions') or ()
+    return [resolver.resolve_site(pc, context, drivers) for pc, context in requests]
 
 
 def _write_site_enrich_operations(operations):
     """Attach [function, caller] to each traced operation for order write_site.
 
     An operation the resolver cannot name keeps only its PC and call context;
-    the search then ranks it by its (PC, link register) pair. A resolver that
-    cannot start leaves every operation in that state for the whole search.
+    the search then ranks it by its (PC, link register) pair.
     """
     if not _write_site_order_active():
         return operations
     if _write_site_status['resolver'] == 'unavailable':
-        return operations
+        raise RuntimeError('write-site function lookup is unavailable: {}'.format(
+            _write_site_status.get('reason', 'missing prepared data')
+        ))
     known = {}
     pending = []
     for operation in operations:
@@ -31453,7 +31333,7 @@ def _write_site_enrich_operations(operations):
         except Exception as exc:
             _write_site_status['resolver'] = 'unavailable'
             _write_site_status['reason'] = str(exc)
-            return operations
+            raise RuntimeError('write-site function lookup failed: {}'.format(exc))
         _write_site_status['resolver'] = 'symbol_table'
         if len(_write_site_cache) + len(pending) > 200000:
             # Contexts embed stack bytes, so long traces rarely repeat them.
@@ -39209,7 +39089,8 @@ def _apply_audit_session_request(cmd, req):
     global trace_replay_engine, trace_replay_engine_attempted
     global _native_writeback_replay_eligibility, tracking_base_state_loaded
     global phase2_state_search, chain_corpus_file, chain_corpus
-    global chain_corpus_symbol_command, recovery_coverage_config
+    global _recovery_symbol_table, _recovery_symbols, recovery_coverage_config
+    global _write_site_cache, _write_site_status
     global setup_args, declarative_stimulus_frames, state_probe_config
     global heuristic_trace_required, calibration_trace_required
     global torn_word_point_modes, trace_replay_cross_check_every
@@ -39275,14 +39156,17 @@ def _apply_audit_session_request(cmd, req):
                 raise RuntimeError('chain corpus configuration is malformed')
         else:
             chain_corpus = None
-    if 'chain_corpus_symbol_command_b64' in _SESSION_VAR_OVERRIDES:
-        _cc_sym_raw = get_optional_var('chain_corpus_symbol_command_b64', '').strip()
-        if _cc_sym_raw:
-            chain_corpus_symbol_command = validate_chain_corpus_symbol_command(
-                json.loads(base64.b64decode(_cc_sym_raw).decode('utf-8'))
-            )
-        else:
-            chain_corpus_symbol_command = None
+    if 'recovery_symbols_file' in _SESSION_VAR_OVERRIDES and 'recovery_symbols_b64' not in _SESSION_VAR_OVERRIDES:
+        _SESSION_VAR_OVERRIDES['recovery_symbols_b64'] = ''
+    elif 'recovery_symbols_b64' in _SESSION_VAR_OVERRIDES and 'recovery_symbols_file' not in _SESSION_VAR_OVERRIDES:
+        _SESSION_VAR_OVERRIDES['recovery_symbols_file'] = ''
+    if 'recovery_symbols_b64' in _SESSION_VAR_OVERRIDES or 'recovery_symbols_file' in _SESSION_VAR_OVERRIDES:
+        _recovery_symbol_table = _load_runtime_json_payload(
+            'recovery_symbols_b64', 'recovery_symbols_file', 'recovery symbols'
+        )
+        _recovery_symbols = None
+        _write_site_cache = {}
+        _write_site_status = {'resolver': 'not_started'}
     if 'recovery_coverage_file' in _SESSION_VAR_OVERRIDES and 'recovery_coverage_b64' not in _SESSION_VAR_OVERRIDES:
         _SESSION_VAR_OVERRIDES['recovery_coverage_b64'] = ''
     elif 'recovery_coverage_b64' in _SESSION_VAR_OVERRIDES and 'recovery_coverage_file' not in _SESSION_VAR_OVERRIDES:

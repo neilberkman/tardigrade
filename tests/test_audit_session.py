@@ -118,24 +118,43 @@ while True:
     )
 
     def fake_prepare(_renode_test, base_cmd, _cwd, _env):
+        assert not any(value.startswith(("RECOVERY_SYMBOLS_B64:", "RECOVERY_SYMBOLS_FILE:"))
+                       for value in base_cmd)
         session_dir = next(
             arg.split(":", 1)[1] for arg in base_cmd if arg.startswith("AUDIT_SESSION_DIR:")
         )
         return [sys.executable, str(mock_worker), session_dir]
 
     monkeypatch.setattr(audit_session_mod, "prepare_renode_command", fake_prepare)
-    profile = _dummy_profile()
+    from profile_loader import load_profile
+    from renode_runner import externalize_large_runtime_payloads
+
+    profile = load_profile(ROOT / "tests/fixtures/chain_corpus/profile_host.yaml")
+    profile.fault_sweep.phase2_fault.state_search.order = "write_site"
+    recovery_vars = [value for value in profile.robot_vars(ROOT, materialize=False)
+                     if value.startswith("RECOVERY_SYMBOLS_B64:")]
+    assert recovery_vars
     work_dir = tmp_path / "work"
     work_dir.mkdir()
+    recovery_files = externalize_large_runtime_payloads(recovery_vars, tmp_path / "symbols")
 
     with PersistentAuditSession(
         repo_root=ROOT,
         renode_test="renode-test",
         robot_suite="tests/ota_fault_point.robot",
         profile=profile,
-        robot_vars=[],
+        robot_vars=recovery_vars + recovery_files,
         work_dir=work_dir,
     ) as session:
+        payload, prepared = audit_session_mod._build_reconfigure_payload(
+            profile=profile, robot_vars=recovery_vars + recovery_files, repo_root=ROOT,
+            robot_suite=ROOT / "tests/ota_fault_point.robot", session_dir=session.session_dir,
+            result_file=session.result_file, work_dir=work_dir, env=session._env,
+        )
+        assert not any(value.startswith(("RECOVERY_SYMBOLS_B64:", "RECOVERY_SYMBOLS_FILE:"))
+                       for value in prepared)
+        assert not payload["monitor_vars"]["recovery_symbols_file"]
+        assert not payload["monitor_vars"]["recovery_symbols_b64"]
         cal = session.run_calibration(profile=profile)
         assert cal.total_writes == 12
         assert cal.total_erases == 1
@@ -151,12 +170,13 @@ while True:
         rows = session.run_batch(
             fault_points=[0],
             fault_types=["rs"],
-            robot_vars=["STATE_SEARCH_CHECKPOINT:{}".format(ckpt_file)],
+            robot_vars=["STATE_SEARCH_CHECKPOINT:{}".format(ckpt_file)] + recovery_files,
             trace_file=cal.trace_file,
             hash_bypass=True,
         )
         assert len(rows) == 1
         assert rows[0]["hash_bypass_seen"] is True
+        assert rows[0]["overrides_seen"]["recovery_symbols_file"] == recovery_files[0].split(":", 1)[1]
         assert rows[0]["overrides_seen"]["state_search_checkpoint"] == str(ckpt_file.resolve())
         assert rows[0]["trace_seen"] == str(Path(cal.trace_file).resolve())
         assert rows[0]["read_fault_summary"]["requested"] is False

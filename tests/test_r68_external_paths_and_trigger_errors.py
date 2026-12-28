@@ -54,7 +54,7 @@ def _make_fake_checkout_and_campaign(tmp_path: Path):
         encoding="utf-8",
     )
     elf_path = checkout / "examples" / "log_kv_recovery" / "firmware.elf"
-    elf_path.write_bytes(b"\x7fELF" + b"\x00" * 60)
+    elf_path.write_bytes((ROOT / "examples/phase2_mram_parity/firmware.elf").read_bytes())
     exec_bin = checkout / "examples" / "log_kv_recovery" / "exec.bin"
     exec_bin.write_bytes(b"\x00\x00\x02\x20\x01\x01\x00\x10" + b"\xAA" * 120)
     staging_bin = checkout / "examples" / "log_kv_recovery" / "staging.bin"

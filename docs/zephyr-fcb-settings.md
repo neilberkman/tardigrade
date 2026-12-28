@@ -108,6 +108,16 @@ Zephyr revision (weekly `main` by default) and runs
 `zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml`. The workflow records
 the resolved Zephyr SHA in both the profile overlay and the audit report.
 
+The hunt profile declares `requires_build` because the tracked current-head
+ELF has its DWARF data stripped. Build a function-bearing ELF with:
+
+```sh
+ZEPHYR_FCB_BUILD_SCOPE=head-only ZEPHYR_FCB_RETAIN_DWARF=1 targets/zephyr_fcb_settings/build_public_targets.sh
+```
+
+The tracked-profile sweep excludes this profile. The scheduled hunt builds
+with DWARF retained and runs derived shard profiles directly.
+
 The search covers all calibrated program and erase operations in `write_site`
 order with four call-context shards. Each shard runs on its own GitHub runner,
 so all four explore concurrently with independent memory and search budgets.

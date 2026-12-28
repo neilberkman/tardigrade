@@ -14,6 +14,9 @@ import hashlib
 import json
 import struct
 import sys
+import tempfile
+
+import yaml
 import unittest
 from pathlib import Path
 
@@ -25,7 +28,7 @@ if str(SCRIPTS) not in sys.path:
 from audit_report import summarize_known_findings  # noqa: E402
 from fault_inject import FaultResult  # noqa: E402
 from invariants import resolve_invariants, run_invariants  # noqa: E402
-from profile_loader import load_profile  # noqa: E402
+from profile_loader import ProfileError, load_profile, load_profile_raw  # noqa: E402
 from result_checks import annotate_result_checks  # noqa: E402
 from zephyr_fcb_oracle import (  # noqa: E402
     FCB_EXPECTED_POST_MASK,
@@ -295,7 +298,12 @@ class TestZephyrFcbSettingsProfilesAndOracle(unittest.TestCase):
             expected_citations,
         ) in self.EXPECTED_PROFILES.items():
             with self.subTest(profile=filename):
-                cfg = load_profile(ROOT / "profiles" / filename, strict=True)
+                if filename == "zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml":
+                    with self.assertRaisesRegex(ProfileError, "DWARF function information"):
+                        load_profile(ROOT / "profiles" / filename, strict=True)
+                    cfg = self._hunt_with_function_data()
+                else:
+                    cfg = load_profile(ROOT / "profiles" / filename, strict=True)
                 self.assertEqual(cfg.flash_backend, expected_backend)
                 self.assertIsNotNone(cfg.target_source)
                 self.assertEqual(cfg.target_source.revision, expected_commit)
@@ -313,11 +321,35 @@ class TestZephyrFcbSettingsProfilesAndOracle(unittest.TestCase):
                         )
                         self.assertEqual(parse_ack_boundary(val)[0], "program")
 
+    def _hunt_with_function_data(self):
+        directory = tempfile.TemporaryDirectory(prefix="fcb_profile_")
+        self.addCleanup(directory.cleanup)
+        raw = load_profile_raw(ROOT / "profiles/zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml")
+        raw["symbols_elf"] = "examples/recovery_coverage_parity/firmware.elf"
+        path = Path(directory.name) / "profile.yaml"
+        path.write_text(yaml.safe_dump(raw))
+        return load_profile(path, strict=True)
+
+    def test_derived_head_hunt_prepares_functions_with_a_built_elf(self) -> None:
+        import base64
+
+        with tempfile.TemporaryDirectory(prefix="fcb_profile_") as directory:
+            path = Path(directory) / "shard.yaml"
+            path.write_text(yaml.safe_dump({
+                "base_profile": str(ROOT / "profiles/zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml"),
+                "bootloader": {"elf": "examples/recovery_coverage_parity/firmware.elf"},
+                "fault_sweep": {"phase2_fault": {"state_search": {"shard_count": 4, "shard_index": 1}}},
+            }))
+            profile = load_profile(path)
+            self.assertIn("ZEPHYR_FCB_RETAIN_DWARF=1", profile.requires_build)
+            variables = dict(value.split(":", 1) for value in profile.robot_vars(ROOT, materialize=False))
+            table = json.loads(base64.b64decode(variables["RECOVERY_SYMBOLS_B64"]))
+            self.assertTrue(table["dwarf"]["names"])
+            self.assertTrue(table["functions"])
+            self.assertEqual(profile.fault_sweep.phase2_fault.state_search.shard_index, 1)
+
     def test_head_write_site_hunt_classifies_known_issues_and_leaves_novel_findings(self) -> None:
-        profile = load_profile(
-            ROOT / "profiles/zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml",
-            strict=True,
-        )
+        profile = self._hunt_with_function_data()
         search = profile.fault_sweep.phase2_fault.state_search
         self.assertEqual(profile.expect.mode, "exploratory")
         self.assertFalse(profile.expect.should_find_issues)
@@ -516,10 +548,7 @@ class TestZephyrFcbSettingsProfilesAndOracle(unittest.TestCase):
         self.assertIn("require-bounded-state-search-report", workflow)
         self.assertIn("--max-new-states 192", workflow)
         self.assertIn("--corpus-replay-max-entries 32", workflow)
-        search = load_profile(
-            ROOT / "profiles/zephyr_settings_fcb_spi_nor_head_write_site_hunt.yaml",
-            strict=True,
-        ).fault_sweep.phase2_fault.state_search
+        search = self._hunt_with_function_data().fault_sweep.phase2_fault.state_search
         self.assertEqual(search.corpus.replay_max_entries, 32)
         self.assertIn("max-parallel: 4", workflow)
         self.assertIn("shard: [0, 1, 2, 3]", workflow)
