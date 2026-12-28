@@ -1479,6 +1479,8 @@ class UpdateSequenceSchemaTest(unittest.TestCase):
             "_after_machine_reset",
             "annotate_boot_span_result",
             "run_trace_replay_fault_native",
+            "_trace_replay_recovery_decision",
+            "_evaluate_trace_replay_recovery",
             "run_trace_replay_fault",
         }
         selected = [

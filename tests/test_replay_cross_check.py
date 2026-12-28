@@ -987,6 +987,139 @@ def _execute_fault_cross_check_harness():
     }
 
 
+def _run_replay_entry(tmp_path, mode, scenario):
+    """Replay the same cut with a live cross-check and two distinct VTOR writes."""
+    from types import SimpleNamespace
+
+    from boot_cycle_analysis import analyze_boot_cycles
+    from test_runtime_fault_sweep_loader import load_runtime_symbols
+    from writeback_reconstruction import write_trace_csv_header
+
+    harness = _execute_fault_cross_check_harness()
+    live = harness["ns"]
+    flash = harness["fake_flash"]
+    flash.PageSize = len(harness["flash_bytes"])
+    flash.EraseFill = 0xFF
+    storage = bytearray(harness["flash_bytes"])
+    flash.Flash.ReadBytes = lambda offset, length: storage[offset:offset + length]
+    flash.Flash.WriteBytes = lambda offset, data: storage.__setitem__(slice(offset, offset + len(data)), data)
+    flash.FaultFlashSnapshot = harness["flash_bytes"]
+    writes, erases = live["_replay_cross_check_expected_traces"]()
+    csv_path = tmp_path / "writes.csv"
+    csv_path.write_text(
+        write_trace_csv_header(has_width=True) + "\n"
+        + "".join(",".join(map(str, row)) + "\n" for row in writes)
+    )
+    binary = tmp_path / "writes.bin"
+    binary.write_bytes(b"".join(struct.pack("<III", *row[:3]) for row in writes))
+    engine = SimpleNamespace(
+        LastFaultEncountered=True, LastFaultAddress=live["get_last_write_address"](),
+        Replay=lambda path, stop_at: stop_at - 1,
+    )
+    harness["state"].update(
+        injected=scenario != "budget",
+        advance_s=2 if scenario == "budget" else 0,
+        live_trace={"writes": writes, "erases": erases},
+    )
+    if scenario == "mismatch":
+        index, offset, value, width = writes[0]
+        harness["state"]["live_trace"]["writes"] = [(index, offset, value ^ 1, width)]
+
+    boots = []
+
+    def run_boot(cpu, label, **kwargs):
+        boots.append(label)
+        slot = "staging" if kwargs.get("followup_cycle") else "exec"
+        ns["on_vtor_write"](ns["slot_ranges"][slot][0])
+        return {"reason": "vtor_captured", "iters": 1}
+
+    ns = load_runtime_symbols({
+        "run_trace_replay_fault_native", "run_trace_replay_fault",
+        "_trace_replay_recovery_decision", "_evaluate_trace_replay_recovery",
+        "_native_write_trace_is_safe", "_validate_native_write_trace_binary",
+        "load_trace_data", "_build_trace_replay_power_loss_snapshot",
+        "_trace_replay_read_value", "_trace_replay_erase_region",
+        "_validated_writeback_trace", "_writeback_legacy_trace_width", "_writeback_flash_size",
+        "arm_vtor_watchpoint", "disarm_vtor_watchpoint", "on_vtor_write",
+        "evaluate_boot_outcome", "recovery_failure_outcome", "classify_fault_result",
+        "normalize_signal_token", "merge_stop_status_signals", "_build_fault_result",
+        "build_cycle_record", "run_followup_boot_cycles", "_continue_followup_boot_cycles",
+        "_boot_followup_cycle", "analyze_boot_cycles", "set_multiboot_cycles_run",
+    }, live)
+    ns.update(_runtime_helper_imports("boot_outcomes", "writeback_reconstruction"))
+    ns.update(
+        struct=struct, to_clr_bytes=bytes,
+        trace_file_path=str(csv_path), trace_file_bin_path=str(binary) if mode == "native" else "",
+        erase_trace_file_path="", erase_trace_file_bin_path="", erase_trace_loaded=[],
+        trace_data_loaded=None, torn_word_explicit=False, durability_model="direct",
+        _TRACE_REPLAY_SUPPORTED_FAULT_TYPES={"w"}, _TRACE_REPLAY_WRITE_FAULT_TYPES=set(),
+        ensure_trace_replay_engine=lambda: engine, reload_images_cached=lambda: None,
+        _mram_uncorrectable_target=lambda: None,
+        _hash_bypass_active=False, phase2_wall_timeout_s=5, phase2_time_slice="0.01",
+        _last_recovery_setup_detail=None, reset_nvmc_for_recovery=lambda: None,
+        restore_flash_and_boot=lambda data: boots.append("restore"), run_until_done=run_boot,
+        postmortem_dump_no_boot=False, resume_trace_no_boot=False,
+        boot_cycles=2, run_boot_cycle_hook=lambda *args: None, expected_rollback_at_cycle=None,
+        _load_boot_cycle_analysis=lambda: analyze_boot_cycles,
+        slot_ranges={"exec": (0x1000, 0x2000), "staging": (0x2000, 0x3000)},
+        sticky_vtor={}, sticky_pc={}, success_vtor_slot="any", success_pc_slot="",
+        success_image_hash=False, success_image_hash_slot="", allowed_image_hashes=[],
+        success_otadata_expect=None, success_otadata_expect_scope="control",
+        security_anti_rollback=False, max_reset_vector_offset=None,
+        evaluate_structured_success_checks=lambda: {}, capture_boot_registers=lambda: {},
+        collect_recovery_execution_evidence=lambda *args: {},
+        collect_semantic_state=lambda ctx: None, merge_verification_probe_signals=lambda s: None,
+        analyze_fault_snapshot=lambda *args, **kwargs: {},
+        _apply_rc_injection_result_contract=lambda *args, **kwargs: None,
+    )
+    ns["arm_vtor_watchpoint"]()
+    entry = "run_trace_replay_fault_native" if mode == "native" else "run_trace_replay_fault"
+    live["_start_point_budget"](1.0)
+    try:
+        return ns[entry](0, "w"), boots
+    finally:
+        live["_clear_point_budget"]()
+
+
+@pytest.mark.parametrize("mode", ["native", "python"])
+def test_replay_budget_stop_skips_recovery(tmp_path, mode):
+    row, boots = _run_replay_entry(tmp_path, mode, "budget")
+    assert boots == []
+    assert row["trace_replay_cross_check"]["checked"] is False
+    assert row["signals"]["trace_replay_mode"] == mode
+    assert row["boot_outcome"] == "timeout"
+    assert row["recovery_skipped_reason"] == "point_budget_exceeded"
+    assert row["signals"]["p2_iters"] == row["recovery_writes"] == 0
+    assert len(row["boot_cycles"]) == 1
+
+
+@pytest.mark.parametrize("mode", ["native", "python"])
+def test_replay_evaluates_first_vtor_before_followup(tmp_path, mode):
+    row, boots = _run_replay_entry(tmp_path, mode, "success")
+    assert row["trace_replay_cross_check"]["matched"] is True
+    assert row["signals"]["trace_replay_mode"] == mode
+    assert row["boot_outcome"] == "success"
+    assert row["boot_slot"] == "exec"
+    assert row["signals"]["vtor_sticky"] is True
+    assert row["recovery_writes"] == 1
+    assert [cycle["boot_slot"] for cycle in row["boot_cycles"]] == ["exec", "staging"]
+    label = "fp0_native_replay_p2" if mode == "native" else "fp0_replay_p2"
+    assert boots == ["restore", label, "restore", f"fp0_{mode}_followup_1"]
+
+
+def test_replay_cross_check_failure_agrees_across_backends(tmp_path):
+    rows = []
+    for mode in ("native", "python"):
+        row, boots = _run_replay_entry(tmp_path, mode, "mismatch")
+        assert boots == []
+        assert row["error_kind"] == "trace_replay_cross_check_mismatch"
+        assert row["infrastructure_error"] is True
+        assert row["signals"].pop("trace_replay_mode") == mode
+        assert row["trace_replay_cross_check"].pop("replay_mode") == mode
+        rows.append(row)
+    assert rows[0] == rows[1]
+
+
 def test_cross_check_cut_point_budget_exceeded_vs_real_divergence():
     """Item 188 AT1 & AT2: over-budget cross-check cut reports point_budget_exceeded (not cross-check error); real divergence still fails closed."""
     harness = _execute_fault_cross_check_harness()
