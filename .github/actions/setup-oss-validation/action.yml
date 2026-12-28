@@ -11,7 +11,9 @@ inputs:
     required: false
     default: "false"
   install-renode:
-    description: Install the pinned Renode Linux archive and its Python dependencies
+    description: >-
+      Install the verified portable archive and its Python dependencies (true),
+      restore just the archive cache (cache-only), or skip Renode (false)
     required: false
     default: "true"
   python-requirements:
@@ -38,6 +40,14 @@ inputs:
     description: SHA-256 for the pinned Renode Linux portable archive
     required: false
     default: ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c
+
+outputs:
+  renode-url:
+    description: Archive URL for jobs that install Renode after restoring the cache
+    value: ${{ inputs.renode-url }}
+  renode-sha256:
+    description: Archive SHA-256 used for the cache path and key
+    value: ${{ inputs.renode-sha256 }}
 
 runs:
   using: composite
@@ -95,7 +105,7 @@ runs:
         "$HOME/tools/gcc-arm-none-eabi-8-2018-q4-major/bin/arm-none-eabi-gcc" --version
 
     - name: Cache pinned Renode
-      if: inputs.install-renode == 'true'
+      if: inputs.install-renode == 'true' || inputs.install-renode == 'cache-only'
       uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
       with:
         path: ~/.cache/tardigrade-ci/renode-${{ inputs.renode-sha256 }}
@@ -118,19 +128,7 @@ runs:
         RENODE_SHA256: ${{ inputs.renode-sha256 }}
       run: |
         set -euxo pipefail
-        cache_dir="$HOME/.cache/tardigrade-ci/renode-${RENODE_SHA256}"
-        if [ ! -x "${cache_dir}/renode-test" ]; then
-          tarball="${RUNNER_TEMP}/renode.tar.gz"
-          python3 scripts/action_helpers.py download-renode \
-            --url "${RENODE_URL}" --sha256 "${RENODE_SHA256}" --output "${tarball}"
-          rm -rf "${cache_dir}"
-          mkdir -p "${cache_dir}"
-          tar -xzf "${tarball}" -C "${cache_dir}" --strip-components=1
-        fi
-        ln -sfn "${cache_dir}" "${RUNNER_TEMP}/renode"
-        python3 -m pip install --user \
-          -c requirements-renode-constraints.txt \
-          -r "${RUNNER_TEMP}/renode/tests/requirements.txt"
+        bash .github/actions/setup-oss-validation/install-renode.sh
         echo "${RUNNER_TEMP}/renode" >> "${GITHUB_PATH}"
         "${RUNNER_TEMP}/renode/renode-test" --help >/dev/null
 

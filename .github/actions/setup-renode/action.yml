@@ -1,0 +1,39 @@
+name: Set up Renode
+description: Install .NET, the verified Renode Linux archive and Python dependencies
+
+inputs:
+  renode-url:
+    description: Renode Linux archive URL
+    required: true
+  renode-sha256:
+    description: SHA-256 of the Renode Linux archive
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install .NET for Renode
+      uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+      with:
+        dotnet-version: '10.0.x'
+
+    - name: Install Renode
+      shell: bash
+      env:
+        RENODE_URL: ${{ inputs.renode-url }}
+        RENODE_SHA256: ${{ inputs.renode-sha256 }}
+      run: |
+        set -euxo pipefail
+        tarball="${RUNNER_TEMP}/renode.tar.gz"
+        python3 scripts/action_helpers.py download-renode \
+          --url "${RENODE_URL}" --sha256 "${RENODE_SHA256}" --output "${tarball}"
+        mkdir -p "${RUNNER_TEMP}/renode"
+        tar -xzf "${tarball}" -C "${RUNNER_TEMP}/renode" --strip-components=1
+        python3 -m pip install --user \
+          -c requirements-renode-constraints.txt \
+          -r "${RUNNER_TEMP}/renode/tests/requirements.txt"
+        echo "${RUNNER_TEMP}/renode" >> "${GITHUB_PATH}"
+
+    - name: Install Python dependencies
+      shell: bash
+      run: python3 -m pip install --user -r requirements.txt

@@ -140,26 +140,11 @@ jobs:
             --fault-max-writes auto \
             --campaign "${NXBOOT_CAMPAIGN}"
 
-      - name: Install .NET for Renode
-        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+      - name: Set up Renode
+        uses: ./.github/actions/setup-renode
         with:
-          dotnet-version: '10.0.x'
-
-      - name: Install Renode
-        run: |
-          set -euxo pipefail
-          tarball="${RUNNER_TEMP}/renode.tar.gz"
-          python3 scripts/action_helpers.py download-renode \
-            --url "${RENODE_URL}" --sha256 "${RENODE_SHA256}" --output "${tarball}"
-          mkdir -p "${RUNNER_TEMP}/renode"
-          tar -xzf "${tarball}" -C "${RUNNER_TEMP}/renode" --strip-components=1
-          python3 -m pip install --user \
-            -c requirements-renode-constraints.txt \
-            -r "${RUNNER_TEMP}/renode/tests/requirements.txt"
-          echo "${RUNNER_TEMP}/renode" >> "${GITHUB_PATH}"
-
-      - name: Install Python dependencies
-        run: python3 -m pip install --user -r requirements.txt
+          renode-url: ${{ env.RENODE_URL }}
+          renode-sha256: ${{ env.RENODE_SHA256 }}
 
       - name: Run exploratory audit
         env:

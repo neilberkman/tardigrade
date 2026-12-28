@@ -47,18 +47,16 @@ jobs:
   installed-cli:
     runs-on: ubuntu-22.04
     timeout-minutes: 25
-    env:
-      RENODE_URL: https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux-portable.tar.gz
-      RENODE_SHA256: ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
       - name: Cache pinned portable Renode
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        id: renode
+        uses: ./.github/actions/setup-oss-validation
         with:
-          path: ~/.cache/tardigrade-ci/renode-${{ env.RENODE_SHA256 }}
-          key: renode-portable-${{ runner.os }}-${{ env.RENODE_SHA256 }}
+          install-renode: cache-only
+          python-requirements: ''
       - name: Cache pip packages
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
@@ -67,17 +65,12 @@ jobs:
           restore-keys: |
             pip-cli-${{ runner.os }}-
       - name: Install the checkout and pinned Renode
+        env:
+          RENODE_URL: ${{ steps.renode.outputs.renode-url }}
+          RENODE_SHA256: ${{ steps.renode.outputs.renode-sha256 }}
         run: |
           set -euxo pipefail
-          cache_dir="$HOME/.cache/tardigrade-ci/renode-${RENODE_SHA256}"
-          if [ ! -x "${cache_dir}/renode-test" ]; then
-            python3 scripts/action_helpers.py download-renode \
-              --url "$RENODE_URL" --sha256 "$RENODE_SHA256" --output "$RUNNER_TEMP/renode.tar.gz"
-            rm -rf "${cache_dir}"
-            mkdir -p "${cache_dir}"
-            tar -xzf "$RUNNER_TEMP/renode.tar.gz" -C "${cache_dir}" --strip-components=1
-          fi
-          ln -sfn "${cache_dir}" "$RUNNER_TEMP/renode"
+          bash .github/actions/setup-oss-validation/install-renode.sh --archive-only
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install .
           "$RUNNER_TEMP/venv/bin/pip" check
@@ -316,8 +309,6 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5]
     env:
-      RENODE_URL: https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux-portable.tar.gz
-      RENODE_SHA256: ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c
       PYTHONUNBUFFERED: "1"
 
     steps:
@@ -325,11 +316,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Cache pinned Renode
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      - name: Cache pinned portable Renode
+        id: renode
+        uses: ./.github/actions/setup-oss-validation
         with:
-          path: ~/.cache/tardigrade-ci/renode-${{ env.RENODE_SHA256 }}
-          key: renode-portable-${{ runner.os }}-${{ env.RENODE_SHA256 }}
+          install-renode: cache-only
+          python-requirements: ''
 
       - name: Cache pip packages
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
@@ -340,21 +332,12 @@ jobs:
             pip-selftest-${{ runner.os }}-
 
       - name: Install Renode
+        env:
+          RENODE_URL: ${{ steps.renode.outputs.renode-url }}
+          RENODE_SHA256: ${{ steps.renode.outputs.renode-sha256 }}
         run: |
           set -euxo pipefail
-          cache_dir="$HOME/.cache/tardigrade-ci/renode-${RENODE_SHA256}"
-          if [ ! -x "${cache_dir}/renode-test" ]; then
-            tarball="${RUNNER_TEMP}/renode.tar.gz"
-            python3 scripts/action_helpers.py download-renode \
-              --url "${RENODE_URL}" --sha256 "${RENODE_SHA256}" --output "${tarball}"
-            rm -rf "${cache_dir}"
-            mkdir -p "${cache_dir}"
-            tar -xzf "${tarball}" -C "${cache_dir}" --strip-components=1
-          fi
-          ln -sfn "${cache_dir}" "${RUNNER_TEMP}/renode"
-          python3 -m pip install --user \
-            -c requirements-renode-constraints.txt \
-            -r "${RUNNER_TEMP}/renode/tests/requirements.txt"
+          bash .github/actions/setup-oss-validation/install-renode.sh
           echo "${RUNNER_TEMP}/renode" >> "${GITHUB_PATH}"
           "${RUNNER_TEMP}/renode/renode-test" --help >/dev/null
 
@@ -496,9 +479,6 @@ jobs:
       TOOLCHAIN_VERSION: 13.2.1-1.1
       TOOLCHAIN_URL: https://github.com/xpack-dev-tools/arm-none-eabi-gcc-xpack/releases/download/v13.2.1-1.1/xpack-arm-none-eabi-gcc-13.2.1-1.1-linux-x64.tar.gz
       TOOLCHAIN_SHA256: 1252a8cafe9237de27a765376697230368eec21db44dc3f1edeb8d838dabd530
-      # Cortex-M SYSRESETREQ support is required by this reset-gated fixture.
-      RENODE_URL: https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux-portable.tar.gz
-      RENODE_SHA256: ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c
       PYTHONUNBUFFERED: "1"
 
     steps:
@@ -512,11 +492,13 @@ jobs:
           path: ~/.cache/tardigrade-ci/arm-toolchain-${{ env.TOOLCHAIN_SHA256 }}
           key: arm-toolchain-${{ runner.os }}-${{ env.TOOLCHAIN_SHA256 }}
 
+      # Cortex-M SYSRESETREQ support is required by this reset-gated fixture.
       - name: Cache pinned portable Renode
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        id: renode
+        uses: ./.github/actions/setup-oss-validation
         with:
-          path: ~/.cache/tardigrade-ci/renode-${{ env.RENODE_SHA256 }}
-          key: renode-portable-${{ runner.os }}-${{ env.RENODE_SHA256 }}
+          install-renode: cache-only
+          python-requirements: ''
 
       - name: Cache pip packages
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
@@ -543,21 +525,12 @@ jobs:
           echo "${cache_dir}/xpack-arm-none-eabi-gcc-${TOOLCHAIN_VERSION}/bin" >> "${GITHUB_PATH}"
 
       - name: Install pinned Renode and Python dependencies
+        env:
+          RENODE_URL: ${{ steps.renode.outputs.renode-url }}
+          RENODE_SHA256: ${{ steps.renode.outputs.renode-sha256 }}
         run: |
           set -euxo pipefail
-          cache_dir="$HOME/.cache/tardigrade-ci/renode-${RENODE_SHA256}"
-          if [ ! -x "${cache_dir}/renode-test" ]; then
-            tarball="${RUNNER_TEMP}/renode.tar.gz"
-            python3 scripts/action_helpers.py download-renode \
-              --url "${RENODE_URL}" --sha256 "${RENODE_SHA256}" --output "${tarball}"
-            rm -rf "${cache_dir}"
-            mkdir -p "${cache_dir}"
-            tar -xzf "${tarball}" -C "${cache_dir}" --strip-components=1
-          fi
-          ln -sfn "${cache_dir}" "${RUNNER_TEMP}/renode"
-          python3 -m pip install --user \
-            -c requirements-renode-constraints.txt \
-            -r "${RUNNER_TEMP}/renode/tests/requirements.txt"
+          bash .github/actions/setup-oss-validation/install-renode.sh
           python3 -m pip install --user -r requirements-test.txt
           echo "${RUNNER_TEMP}/renode" >> "${GITHUB_PATH}"
 
