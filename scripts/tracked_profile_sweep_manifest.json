@@ -121,12 +121,12 @@
     },
     "profiles/fault_residual_image_naive.yaml": {
       "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
+      "exit_status": 1,
+      "verdict_status": "fail",
       "verdict_causes": [
-        "clean_control"
+        "control_checks"
       ],
-      "observed": "clean control ends in success where wrong_image is expected"
+      "observed": "clean control fails its checks"
     },
     "profiles/mcuboot_head_move_nrf52_revert_best_first.yaml": {
       "mode": "quick",

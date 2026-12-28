@@ -716,6 +716,14 @@ success_criteria:
 
 After boot, tardigrade reads the reset vector (word at VTOR+4) and computes its offset from the slot base. If the offset exceeds `max_reset_vector_offset`, the boot is flagged as `wrong_image` -- the CPU would execute unauthenticated stale code.
 
+State evaluation applies the same bound to the vectors in the copied exec
+slot, without running the CPU. The runtime receives the prior-image path,
+optional tail fill and reset-vector bound for every audit. The
+`fault_residual_image_naive.yaml` fixture directs the staging reset vector to
+offset `0x400` in the retained prior-image tail; its expected `wrong_image`
+control demonstrates the boundary violation. The
+`fault_residual_image_erased.yaml` counterpart retains an in-bounds reset vector.
+
 ### Example: naive vs erased
 
 A naive bootloader that does not erase the slot before writing:

@@ -67,6 +67,7 @@ def _state_runner():
         "backend": {"kind": "fast"},
         "bus": bus,
         "success_vector_offset": 0,
+        "max_reset_vector_offset": None,
         "sram_start": 0x20000000,
         "sram_end": 0x20020000,
         "slot_exec_size": 0x100,
