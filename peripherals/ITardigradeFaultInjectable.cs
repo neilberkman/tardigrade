@@ -170,6 +170,41 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private readonly List<Unit> worn = new List<Unit>();
     }
 
+    public static class MramFaults
+    {
+        public static void ApplyCorruptedTornWord(byte[] wordBytes, ulong writeIndex,
+            long wordOffset, uint seedValue)
+        {
+            // Bit positions must fit in an Int32. The seed arithmetic wraps at 32 bits.
+            var totalBits = checked(wordBytes.Length * 8);
+            if(totalBits == 0)
+            {
+                return;
+            }
+            var seed = seedValue != 0 ? seedValue : 0x5A3C96A5u;
+            seed ^= unchecked((uint)writeIndex * 2654435761u);
+            seed ^= unchecked((uint)wordOffset * 2246822519u);
+            if(seed == 0)
+            {
+                seed = 0x9E3779B9u;
+            }
+            seed = unchecked(seed * 1103515245u + 12345u);
+            var flipCount = Math.Min(totalBits, 3 + (int)(seed % 3u));
+            var flipped = new bool[totalBits];
+            for(var i = 0; i < flipCount; i++)
+            {
+                seed = unchecked(seed * 1103515245u + 12345u);
+                var bitPos = (int)(seed % (uint)totalBits);
+                while(flipped[bitPos])
+                {
+                    bitPos = (bitPos + 1) % totalBits;
+                }
+                flipped[bitPos] = true;
+                wordBytes[bitPos / 8] ^= (byte)(1 << (bitPos % 8));
+            }
+        }
+    }
+
     // Opt-in wear of one program unit by its number of completed programs:
     // past CorrectableAfter programs a read of the unit is ECC-corrected, past
     // UncorrectableAfter the unit reads uncorrectable. The counts are campaign

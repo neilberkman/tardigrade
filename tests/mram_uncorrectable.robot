@@ -176,15 +176,20 @@ MappedMRAMTracker Uncorrectable Cut Marks Word Raises Bus Error On CPU Read And 
     ${res_ok}=         Execute Command    sysbus ReadDoubleWord 0x20000100
     Should Be Equal As Numbers    ${res_ok}    1
 
-MRAM Corrupted Mode Matches Deterministically Across NVMemory And MappedMRAMTracker
+MRAM Corrupted Mode Stores The Computed Word On All Three Backends
     Load MRAM Peripherals
+    Execute Command    include "${ROOT}/peripherals/CustomMemoryFaultTracker.cs"
+    Execute Command    include "${CURDIR}/fixtures/custom_memory_tracker/MinimalCustomMemory.cs"
+    ${seed}=           Set Variable    305419896
+    ${expected}=       Execute Command    python "import sys; sys.path.insert(0, r'${ROOT}/scripts'); from recovery_state import _corrupt_torn_bytes; sys.path.pop(0); word=_corrupt_torn_bytes(bytearray([0xA5]*16), 1, 0, ${seed}); print(''.join('%02x' % b for b in bytearray(word)))"
+
     # 1. NVMemory corrupted mode with 16-byte word and explicit seed.
     Execute Command    mach create "nvm_corrupt"
     Execute Command    machine LoadPlatformDescription @${ROOT}/platforms/cortex_m0_mram.repl
     Execute Command    mram WordSize 16
     Execute Command    mram ProgramAddressBase 0x10100000
     Execute Command    mram MramTornWordMode "corrupted"
-    Execute Command    mram MramTornWordSeed 305419896
+    Execute Command    mram MramTornWordSeed ${seed}
     Execute Command    mram WriteFaultMode 0
     Execute Command    mram TotalWordWrites 0
     Execute Command    mram FaultAtWordWrite 1
@@ -192,7 +197,9 @@ MRAM Corrupted Mode Matches Deterministically Across NVMemory And MappedMRAMTrac
     ${nvm_hex}=        Execute Command    python "m=monitor.Machine['sysbus.mram']; print(''.join('%02x' % b for b in m.LastFaultPostFaultBytes))"
     ${nvm_uncorr}=     Execute Command    mram UncorrectableWordCount
     Should Be Equal As Numbers    ${nvm_uncorr}    0
-    Should Not Be Equal As Strings    ${nvm_hex}    a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+    ${stored}=         Execute Command    python "m=monitor.Machine['sysbus.mram']; print(''.join('%02x' % b for b in m.ReadBytes(0, 16)))"
+    Should Be Equal As Strings    ${stored}    ${expected}
+    Should Be Equal As Strings    ${nvm_hex}    ${expected}
 
     # 2. MappedMRAMTracker corrupted mode with identical 16-byte word and seed.
     Execute Command    mach create "mapped_corrupt"
@@ -202,7 +209,7 @@ MRAM Corrupted Mode Matches Deterministically Across NVMemory And MappedMRAMTrac
     Execute Command    sysbus WriteDoubleWord 0x10100000 0xA5A5A5A5
     Execute Command    mramTracker InvalidateShadow
     Execute Command    mramTracker MramTornWordMode "corrupted"
-    Execute Command    mramTracker MramTornWordSeed 305419896
+    Execute Command    mramTracker MramTornWordSeed ${seed}
     Execute Command    mramTracker WriteFaultMode 0
     Execute Command    mramTracker TotalWordWrites 0
     Execute Command    mramTracker FaultAtWordWrite 1
@@ -214,7 +221,21 @@ MRAM Corrupted Mode Matches Deterministically Across NVMemory And MappedMRAMTrac
     ${mapped_hex}=     Execute Command    python "m=monitor.Machine['sysbus.mramTracker']; print(''.join('%02x' % b for b in m.LastFaultPostFaultBytes))"
     ${mapped_uncorr}=    Execute Command    mramTracker UncorrectableWordCount
     Should Be Equal As Numbers    ${mapped_uncorr}    0
-    Should Be Equal As Strings    ${mapped_hex}    ${nvm_hex}
+    ${stored}=         Execute Command    python "m=monitor.Machine['sysbus.mramStorage']; print(''.join('%02x' % b for b in m.ReadBytes(0, 16)))"
+    Should Be Equal As Strings    ${stored}    ${expected}
+    Should Be Equal As Strings    ${mapped_hex}    ${expected}
+
+    # 3. Program the same unit through the custom memory's tracking hook.
+    Execute Command    mach create "custom_corrupt"
+    Execute Command    machine LoadPlatformDescriptionFromString 'customMem: Memory.MinimalCustomMemory @ sysbus 0x10100000 { size: 0x2000 }; tracker: Miscellaneous.CustomMemoryFaultTracker @ sysbus 0x40000000 { TargetPeripheral: customMem; FlashBaseAddress: 0x10100000; FlashSize: 0x2000; ProgramUnitSize: 16 }'
+    Execute Command    tracker MramTornWordMode "corrupted"
+    Execute Command    tracker MramTornWordSeed ${seed}
+    Execute Command    tracker WriteFaultMode 0
+    Execute Command    tracker TotalWordWrites 0
+    Execute Command    tracker FaultAtWordWrite 1
+    Execute Command    python "from System import Array,Byte; m=monitor.Machine['sysbus.customMem']; m.WriteBytes(0, Array[Byte]([0xA5]*16), 0, 16, m)"
+    ${stored}=         Execute Command    python "m=monitor.Machine['sysbus.customMem']; print(''.join('%02x' % b for b in m.RawReadBytes(0, 16)))"
+    Should Be Equal As Strings    ${stored}    ${expected}
 
 NVMemory Cortex-M4 Routes Uncorrectable CPU Read To BusFault When Enabled
     Load MRAM Peripherals
