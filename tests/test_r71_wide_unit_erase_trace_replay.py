@@ -104,11 +104,8 @@ def _replay_builder_namespace(
             "_trace_replay_read_value",
             "_trace_replay_write_value",
             "_trace_replay_erase_region",
-            "_corrupt_mram_torn_bytes",
             "_trace_replay_mram_torn_value",
             "_trace_replay_keep_one_to_zero_transitions",
-            "_trace_replay_next_lcg",
-            "_flash_torn_partial_value",
             "_trace_replay_flash_torn_value",
             "_trace_replay_build_seed",
             "_trace_replay_apply_write_fault",
@@ -129,6 +126,44 @@ def _replay_builder_namespace(
 # ---------------------------------------------------------------------------
 # Proof Test 1: 16- and 32-byte program events interleaved with sector erases
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "width,seed,offset,program_hex,erase_hex",
+    [
+        (4, 17, 8, "2313f333", "efdf3fff"),
+        (16, 0, 16, "37333b33333333333371323333333333", "fbfff7ffffffffffffbdfeffffffffff"),
+    ],
+)
+def test_corrupted_mram_matches_fixed_program_and_erase_vectors(
+    width, seed, offset, program_hex, erase_hex
+):
+    initial = b"\x55" * (offset + width)
+    value = int.from_bytes(b"\x33" * width, "little")
+    write, erase = merge_operation_traces(
+        [dict(write_index=1, offset=offset, width=width, value=value)],
+        [dict(erase_index=1, offset=offset, erase_size=width, writes_at_this_point=1)],
+    )
+    storage = bytearray(initial)
+    replay = _replay_builder_namespace(
+        storage=storage, write_trace=[(1, offset, value, width)],
+        erase_trace=[(offset, 1, width)], program_unit=width, torn_mode="corrupted",
+    )
+    replay["mram_torn_word_seed"] = seed
+    state = PersistentState.from_bytes(initial, name="nvm")
+    for op, code, builder, expected_hex in [
+        (write, "w", "_build_trace_replay_power_loss_snapshot", program_hex),
+        (erase, "e", "_build_trace_replay_erase_snapshot", erase_hex),
+    ]:
+        storage[:] = initial
+        replay[builder](0, code, 0x10000000, len(initial), width, 0xFF)
+        assert storage[offset:].hex() == expected_hex
+        computed = apply_interrupted_operation(
+            state, op, backend_kind="mram", torn_word_mode="corrupted",
+            program_unit=width, corruption_seed=seed, erase_fill=0xFF,
+        )
+        assert computed.read("nvm", offset, width).hex() == expected_hex
+        state = apply_completed_operation(state, op)
 
 
 @pytest.mark.parametrize("unit_width", [16, 32])

@@ -252,7 +252,7 @@ def test_mram_torn_word_replay_modes_across_widths(
 ) -> None:
     runtime_path = ROOT / "scripts" / "run_runtime_fault_sweep.py"
     tree = ast.parse(runtime_path.read_text(encoding="utf-8"))
-    wanted = {"_corrupt_mram_torn_bytes", "_trace_replay_mram_torn_value"}
+    wanted = {"_trace_replay_mram_torn_value"}
     functions = [
         node
         for node in tree.body

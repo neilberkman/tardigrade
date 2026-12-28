@@ -96,9 +96,7 @@ def _resolve_kind(flash_backend, peripheral):
 
 
 def _replay_functions():
-    return _runtime_functions(
-        ("_trace_replay_mram_torn_value", "_corrupt_mram_torn_bytes"), {}
-    )
+    return _runtime_functions(("_trace_replay_mram_torn_value",), {})
 
 
 def test_tracker_kind_does_not_depend_on_its_sysbus_name():

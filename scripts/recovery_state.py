@@ -661,19 +661,24 @@ def _fault_seed(offset, write_index, total_erases, corruption_seed):
     return seed & 0xFFFFFFFF
 
 
-def _corrupt_torn_bytes(intended, operation_index, offset, seed):
-    result = bytearray(intended)
-    total_bits = len(result) * 8
-    if total_bits <= 0:
-        return bytes(result)
+def _torn_word_seed(seed, operation_index, offset, domain=0):
     state = int(seed) & 0xFFFFFFFF
     if state == 0:
         state = 0x5A3C96A5
     state ^= ((int(operation_index) & 0xFFFFFFFF) * 2654435761) & 0xFFFFFFFF
     state ^= ((int(offset) & 0xFFFFFFFF) * 2246822519) & 0xFFFFFFFF
+    state ^= int(domain) & 0xFFFFFFFF
     state &= 0xFFFFFFFF
-    if state == 0:
-        state = 0x9E3779B9
+    return state or 0x9E3779B9
+
+
+def _corrupt_torn_bytes(intended, operation_index, offset, seed):
+    """Flip three to five distinct bits of the intended MRAM word."""
+    result = bytearray(intended)
+    total_bits = len(result) * 8
+    if total_bits <= 0:
+        return bytes(result)
+    state = _torn_word_seed(seed, operation_index, offset)
     state = _next_lcg(state)
     flip_count = min(total_bits, 3 + (state % 3))
     flipped = set()
@@ -698,15 +703,7 @@ def _partial_bit_value(previous_value, target_value, width, seed,
     ]
     if not changed:
         return previous_value
-    state = int(seed) & 0xFFFFFFFF
-    if state == 0:
-        state = 0x5A3C96A5
-    state ^= ((int(operation_index) & 0xFFFFFFFF) * 2654435761) & 0xFFFFFFFF
-    state ^= ((int(offset) & 0xFFFFFFFF) * 2246822519) & 0xFFFFFFFF
-    state ^= int(domain) & 0xFFFFFFFF
-    state &= 0xFFFFFFFF
-    if state == 0:
-        state = 0x9E3779B9
+    state = _torn_word_seed(seed, operation_index, offset, domain)
     state = _next_lcg(state)
     selected_count = 1 if len(changed) == 1 else 1 + state % (len(changed) - 1)
     result = previous_value

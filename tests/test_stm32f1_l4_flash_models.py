@@ -32,8 +32,6 @@ from writeback_reconstruction import (  # noqa: E402
 
 def _runtime_helpers() -> dict[str, object]:
     names = {
-        "_trace_replay_next_lcg",
-        "_flash_torn_partial_value",
         "_trace_replay_flash_torn_value",
         "_trace_replay_flash_torn_erase",
         "_mram_torn_word_for_point",
