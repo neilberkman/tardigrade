@@ -2719,6 +2719,15 @@
         "runtime_sweep": {
           "$ref": "#/definitions/runtime_sweep_summary"
         },
+        "secondary_stage_bounds": {
+          "type": "array",
+          "description": "Measured secondary-stage ranges: stage prefix, operation, measured count, configured cap, and planned_range before sampling.",
+          "x-stability": "diagnostic",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
         "multi_fault_runtime_sweep": {
           "$ref": "#/definitions/runtime_sweep_summary"
         },

@@ -20,6 +20,10 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__)) if '__file__' in global
 if _SCRIPT_DIR and _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+from stage_measurements import (
+    completed_stage_measurement, reusable_stage_measurement, stage_measurement_context,
+)
+
 from script_notices import NoticeRecorder, merge_notices, read_notices
 
 from thumb_instructions import build_instruction_skip_patch_plan
@@ -16914,7 +16918,7 @@ def _phase2_state_skip_result(
 
 
 def run_phase2_state_fault(
-        p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type='w'):
+        p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type='w', measure_only=False):
     """Apply two interrupted copies with the same model as ``run_state_fault``.
 
     A state-mode point does not boot the CPU. Recovery is represented by
@@ -16950,6 +16954,11 @@ def run_phase2_state_fault(
         return result
 
     phase2_started = _time.time()
+    if measure_only:
+        completed = run_state_fault(-1)
+        return {'stage_measurement': {
+            'program': int(completed['actual_writes']), 'erase': 0,
+        }}
     phase2 = run_state_fault(p2_fault_at)
     phase2_ms = int((_time.time() - phase2_started) * 1000)
     if not phase2.get('fault_injected'):
@@ -26666,9 +26675,31 @@ def _phase2_chain_evaluated_result(
     return result
 
 
-def run_phase2_fault_chain(cuts, cross_check_expected=None, diagnostic=None):
+def _secondary_stage_measurement(status):
+    if not isinstance(status, dict) or status.get('infrastructure_error'):
+        raise RuntimeError('secondary-stage measurement did not complete: {}'.format(status))
+    terminal_fault = (
+        isinstance(status.get('terminal_self_branch_observation'), dict)
+        or (status.get('fault_handler_early_stop') or {}).get('detected') is True
+    )
+    if not terminal_fault and status.get('reason') not in (
+        'vtor_captured', 'pc_captured', 'success_terminal',
+        'success_terminal_after_reset', 'stimulus_complete',
+        'calibration_stop_success_criteria', 'cpu_lockup',
+        'lockup_erased_vector', 'vtor_captured_hardfault',
+    ):
+        raise RuntimeError('secondary-stage measurement did not complete: {}'.format(status.get('reason')))
+    return {'stage_measurement': {
+        'program': int(get_total_writes()),
+        'erase': int(get_total_erases()),
+    }}
+
+
+def run_phase2_fault_chain(cuts, cross_check_expected=None, diagnostic=None, measure_only=False):
     """Run two through eight live write/erase cuts, then the final boot."""
     cuts = [(int(item[0]), str(item[1])) for item in cuts]
+    if measure_only:
+        cuts.append((0, 'w'))
     if not 2 <= len(cuts) <= 8:
         raise RuntimeError('phase2 fault chain requires two through eight cuts')
     for cut_index, (cut_at, cut_type) in enumerate(cuts):
@@ -26743,6 +26774,20 @@ def run_phase2_fault_chain(cuts, cross_check_expected=None, diagnostic=None):
         if carried_offsets:
             _restore_mram_uncorrectable_offsets(carried_offsets)
         _clear_mram_uncorrectable_read_log()
+
+        if measure_only and cut_index == len(cuts) - 1:
+            disarm_fault()
+            arm_vtor_watchpoint()
+            try:
+                status = run_until_done(
+                    cpu_ref, label='secondary_chain_measurement',
+                    stop_on_fault=False, expect_writes=False,
+                    zero_writes_is_brick=False, time_slice=phase2_time_slice,
+                    wall_timeout=60,
+                )
+            finally:
+                disarm_vtor_watchpoint()
+            return _secondary_stage_measurement(status)
 
         observation = None
         if diagnostic is not None and cut_index > 0:
@@ -27031,7 +27076,7 @@ def run_phase2_fault_chain(cuts, cross_check_expected=None, diagnostic=None):
 
 
 def run_phase2_fault(p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type='w',
-                     cross_check_expected=None, diagnostic=None):
+                     cross_check_expected=None, diagnostic=None, measure_only=False):
     if p1_fault_type in ('e', 'a'):
         capability_check = globals().get('_erase_fault_capability_error')
         capability_error = (
@@ -27324,6 +27369,19 @@ def run_phase2_fault(p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type=
     if p1_uncorrectable_offsets:
         _restore_mram_uncorrectable_offsets(p1_uncorrectable_offsets)
     _clear_mram_uncorrectable_read_log()
+    if measure_only:
+        disarm_fault()
+        arm_vtor_watchpoint()
+        try:
+            status = run_until_done(
+                cpu_ref, label='secondary_phase2_measurement',
+                stop_on_fault=False, expect_writes=False,
+                zero_writes_is_brick=False, time_slice=phase2_time_slice,
+                wall_timeout=60,
+            )
+        finally:
+            disarm_vtor_watchpoint()
+        return _secondary_stage_measurement(status)
     try:
         p2_torn_word = _select_point_mram_torn_word(p2_fault_at, p2_fault_type)
     except TypeError:
@@ -35556,6 +35614,26 @@ def _dispatch_fault_point(fp, ft, default_run_fn):
     _recovery_marker_precondition = None
     _recovery_marker_reset_evidence = None
     parts = None  # IronPython requires pre-declaration for locals used in multiple if-branches
+    if ft.startswith('measure:'):
+        parts = ft.split(':')[1:]
+        if parts[0] == 'p2':
+            if evaluation_mode == 'state' and backend.get('kind') == 'slow':
+                result = run_phase2_state_fault(int(parts[1]), 0, parts[2], 'w', measure_only=True)
+            else:
+                result = run_phase2_fault(int(parts[1]), 0, parts[2], 'w', measure_only=True)
+        elif parts[0] == 'pc':
+            cuts = [(int(parts[i]), parts[i + 1]) for i in range(1, len(parts), 2)]
+            result = run_phase2_fault_chain(cuts, measure_only=True)
+        else:
+            raise RuntimeError('unsupported secondary-stage measurement {}'.format(ft))
+        if 'stage_measurement' not in result:
+            raise RuntimeError('secondary-stage measurement could not inject its prefix: {}'.format(ft))
+        result.update({
+            'fault_at': fp, 'fault_requested': fp, 'fault_type': ft,
+            'fault_injected': False, 'boot_outcome': 'success',
+            'boot_slot': None, 'fault_class': 'recoverable', 'signals': {},
+        })
+        return result
     # A writeback control has no fault provenance to replay.  Route it through
     # normal execute mode and never let writeback validation turn it into a
     # synthetic write-fault result.  Non-writeback controls must retain their

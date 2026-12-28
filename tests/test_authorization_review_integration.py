@@ -217,7 +217,7 @@ def cheap_audit(monkeypatch):
     monkeypatch.setattr(
         audit_bootloader,
         "build_fault_plan",
-        lambda **kwargs: SimpleNamespace(
+        lambda **kwargs: audit_bootloader.FaultPlan(
             fault_points=[0],
             fault_types_list=["w"],
             heuristic_summary={},

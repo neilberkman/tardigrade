@@ -19,10 +19,19 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from fault_plan import CalibrationInputs, build_fault_plan  # noqa: E402
 from fault_types import _OTP_WIRE_CODE_TO_BLOW_MODE  # noqa: E402
 from profile_loader import load_profile  # noqa: E402
+from profile_loader import ProfileError  # noqa: E402
 from recovery_state import completed_writes_before_cut  # noqa: E402
 
 
 def _load_phase2_fault(namespace: dict) -> None:
+    from stage_measurements import (
+        completed_stage_measurement, reusable_stage_measurement, stage_measurement_context,
+    )
+    namespace.update(
+        completed_stage_measurement=completed_stage_measurement,
+        reusable_stage_measurement=reusable_stage_measurement,
+        stage_measurement_context=stage_measurement_context,
+    )
     tree = ast.parse(RUNNER.read_text(encoding="utf-8"))
     namespace["_OTP_WIRE_CODE_TO_BLOW_MODE"] = _OTP_WIRE_CODE_TO_BLOW_MODE
     mapping = next(
@@ -45,8 +54,17 @@ def _load_phase2_fault(namespace: dict) -> None:
 
 
 def _load_phase2_fault_chain(namespace: dict) -> None:
+    from stage_measurements import (
+        completed_stage_measurement, reusable_stage_measurement, stage_measurement_context,
+    )
+    namespace.update(
+        completed_stage_measurement=completed_stage_measurement,
+        reusable_stage_measurement=reusable_stage_measurement,
+        stage_measurement_context=stage_measurement_context,
+    )
     tree = ast.parse(RUNNER.read_text(encoding="utf-8"))
     names = {
+        "_secondary_stage_measurement",
         "_phase2_chain_snapshot",
         "_capture_fault_flash",
         "_snapshot_current_flash",
@@ -213,6 +231,8 @@ class _Phase2Runtime:
         self.missed_chain_cut: int | None = None
         self.miss_pair_second = False
         self.miss_reason = "hard_fault"
+        self.measurement_writes = 2
+        self.measurement_erases = 1
         self.flash_choices: dict[int, str] = {}
         self.sweep_tracking_gates: list[object] = []
         self.ns = {
@@ -313,6 +333,10 @@ class _Phase2Runtime:
             self.last_injected = True
             self._apply_cut(self.current_cut * 8)
             return {"reason": "fault_fired", "emulated_s": 0.01}
+        if label.startswith("secondary_"):
+            self.nvm.TotalWordWrites = self.measurement_writes
+            self.nvm.TotalPageErases = self.measurement_erases
+            return {"reason": "vtor_captured", "emulated_s": 0.03}
         if label.startswith("pchain_cut_"):
             ordinal = int(label.split("_")[2])
             if ordinal == self.missed_chain_cut:
@@ -1326,6 +1350,103 @@ def test_state_search_refuses_incomplete_mram_program_provenance(
 
     with pytest.raises(RuntimeError, match=message):
         namespace["_state_search_preflight"]()
+
+
+@pytest.mark.parametrize("measured,cap", [(2, 5), (9, 5), (0, 5)])
+@pytest.mark.parametrize("quick", [False, True])
+@pytest.mark.parametrize("code", ["w", "e"])
+def test_phase2_grid_uses_measured_range_before_sampling(measured, cap, quick, code):
+    profile = load_profile(ROOT / "profiles/esp_idf_ota_rollback_phase2fault.yaml")
+    profile.fault_sweep.phase2_fault.max_points = cap
+    profile.fault_sweep.phase2_fault.fault_types = [
+        "power_loss" if code == "w" else "interrupted_erase"
+    ]
+
+    def measure(request):
+        _, first, first_code = request.split(":")
+        runtime = _Phase2Runtime()
+        runtime.measurement_writes = measured
+        runtime.measurement_erases = measured
+        return runtime.ns["run_phase2_fault"](
+            int(first), 0, first_code, measure_only=True,
+        )["stage_measurement"]
+
+    plan = build_fault_plan(
+        profile, CalibrationInputs(max_writes=8, total_erases=2),
+        quick=quick, measure_stage=measure,
+    )
+    points = [int(wire.split(":")[2]) for wire in plan.fault_types_list
+              if wire.startswith("p2:")]
+    assert all(0 <= point < min(measured, cap) for point in points)
+    assert set(points) == (set() if measured == 0 else
+                           {0, min(measured, cap) // 2, min(measured, cap) - 1}
+                           if quick else set(range(min(measured, cap))))
+    assert plan.secondary_stage_bounds
+    assert all(bound["measured"] == measured and bound["cap"] == cap
+               and bound["planned_range"] == min(measured, cap)
+               for bound in plan.secondary_stage_bounds)
+
+
+@pytest.mark.parametrize("selection", ["pairs", "chains"])
+def test_explicit_phase2_indices_are_refused_after_measurement(selection):
+    profile = load_profile(ROOT / "profiles/esp_idf_ota_rollback_phase2fault.yaml")
+    config = profile.fault_sweep.phase2_fault
+    config.pairs = [(0, 2)] if selection == "pairs" else []
+    config.chains = [[(0, "power_loss"), (2, "power_loss")]] if selection == "chains" else []
+
+    def measure(request):
+        runtime = _Phase2Runtime()
+        if selection == "pairs":
+            return runtime.ns["run_phase2_fault"](0, 0, measure_only=True)["stage_measurement"]
+        return runtime.ns["run_phase2_fault_chain"]([(0, "w")], measure_only=True)["stage_measurement"]
+
+    with pytest.raises(ProfileError, match="index 2 is outside measured count 2"):
+        build_fault_plan(profile, CalibrationInputs(max_writes=8), measure_stage=measure)
+    if selection == "pairs":
+        config.pairs = [(0, 1)]
+    else:
+        config.chains = [[(0, "power_loss"), (1, "power_loss")]]
+    plan = build_fault_plan(profile, CalibrationInputs(max_writes=8), measure_stage=measure)
+    assert any(wire.startswith(("p2:", "pc:")) for wire in plan.fault_types_list)
+
+
+def test_phase2_grid_measures_each_first_cut_separately():
+    profile = load_profile(ROOT / "profiles/esp_idf_ota_rollback_phase2fault.yaml")
+    profile.fault_sweep.phase2_fault.first_fault_types = ["power_loss"]
+    profile.fault_sweep.phase2_fault.max_points = 5
+    calls = []
+
+    def measure(request):
+        calls.append(request)
+        _, first, code = request.split(":")
+        runtime = _Phase2Runtime()
+        runtime.measurement_writes = int(first) + 1
+        return runtime.ns["run_phase2_fault"](
+            int(first), 0, code, measure_only=True,
+        )["stage_measurement"]
+
+    plan = build_fault_plan(profile, CalibrationInputs(max_writes=8), measure_stage=measure)
+    assert calls == ["p2:0:w", "p2:4:w", "p2:7:w"]
+    assert [bound["measured"] for bound in plan.secondary_stage_bounds] == [1, 5, 8]
+    assert all(int(wire.split(":")[2]) < min(int(wire.split(":")[1]) + 1, 5)
+               for wire in plan.fault_types_list if wire.startswith("p2:"))
+
+
+def test_secondary_measurement_refuses_an_unfinished_boot():
+    runtime = _Phase2Runtime()
+    with pytest.raises(RuntimeError, match="measurement did not complete"):
+        runtime.ns["_secondary_stage_measurement"]({"reason": "budget"})
+
+
+@pytest.mark.parametrize("evidence", [
+    {"terminal_self_branch_observation": {"rule": "fault_handler_self_branch"}},
+    {"fault_handler_early_stop": {"detected": True}},
+])
+def test_secondary_measurement_accepts_a_proven_terminal_recovery(evidence):
+    runtime = _Phase2Runtime()
+    row = runtime.ns["_secondary_stage_measurement"]({"reason": "budget", **evidence})
+    assert row["stage_measurement"]["program"] == runtime.nvm.TotalWordWrites
+    assert row["stage_measurement"]["erase"] == runtime.nvm.TotalPageErases
 
 
 def test_controller_state_mode_plans_nine_two_cut_points(tmp_path: Path) -> None:

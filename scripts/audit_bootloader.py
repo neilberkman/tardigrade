@@ -192,6 +192,7 @@ from sweep import (
     run_multi_fault_phase,
     run_partial_staging_sweep,
     run_runtime_sweep,
+    secondary_stage_measurer,
     validate_runtime_fault_mode_compat,
 )
 
@@ -6248,6 +6249,20 @@ def _main_single(
             backend_name=profile.flash_backend,
             writeback_capacity=cal.writeback_capacity if cal is not None else None,
         )
+        prefix_mode_plan = None
+        if (profile.fault_sweep.phase2_fault.enabled
+                and not profile.fault_sweep.phase2_fault.state_search.enabled
+                and (profile.fault_sweep.torn_word_choices or profile.fault_sweep.mram_torn_word_choices)):
+            prefix_mode_plan = build_fault_plan(
+                profile, calibration_inputs, quick=args.quick,
+                fault_step=args.fault_step, fault_start=fault_start,
+                fault_end=fault_end, max_cuts=args.max_cuts, repo_root=repo_root,
+            )
+        stage_measurements = {}
+        if cal is not None:
+            stage_measurements["mf"] = {
+                "program": int(cal.total_writes), "erase": int(cal.total_erases),
+            }
         plan = build_fault_plan(
             profile=profile,
             calibration=calibration_inputs,
@@ -6257,6 +6272,21 @@ def _main_single(
             fault_end=fault_end,
             max_cuts=args.max_cuts,
             repo_root=repo_root,
+            reuse_plan=prefix_mode_plan,
+            measure_stage=secondary_stage_measurer(
+                planned_fault_plan=prefix_mode_plan,
+                cache=stage_measurements,
+                session_factory=_ensure_audit_session if _use_persistent_session else None,
+                repo_root=repo_root, renode_test=renode_test, robot_suite=robot_suite,
+                profile=profile, robot_vars=robot_vars,
+                evaluation_mode=eval_mode,
+                work_dir=work_dir / "secondary_calibration",
+                renode_remote_server_dir=args.renode_remote_server_dir,
+                no_hash_bypass=effective_no_hash_bypass,
+                keep_run_artifacts=args.keep_run_artifacts,
+                profile_initial_state_name=args.initial_state or None,
+                profile_strict=args.strict_profile, profile_strict_root=strict_root,
+            ),
         )
         unbounded_point_ids: Optional[set[str]] = None
         request_narrowed = bool(
@@ -7331,6 +7361,8 @@ def _main_single(
             "summary": {
                 "verdict_causes": verdict_causes,
                 "runtime_sweep": sweep_summary,
+                **({"secondary_stage_bounds": plan.secondary_stage_bounds}
+                   if plan.secondary_stage_bounds else {}),
                 **({"chain_corpus": chain_corpus_report} if chain_corpus_report else {}),
             },
             "expect": {

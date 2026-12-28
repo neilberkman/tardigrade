@@ -701,7 +701,7 @@ def run_stubbed_audit(monkeypatch, tmp_path):
         monkeypatch.setattr(
             audit_bootloader,
             "build_fault_plan",
-            lambda **k: SimpleNamespace(
+            lambda **k: audit_bootloader.FaultPlan(
                 fault_points=[row["fault_at"] for row in fault_rows],
                 fault_types_list=[row["fault_type"] for row in fault_rows],
                 heuristic_summary={},

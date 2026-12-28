@@ -1204,6 +1204,7 @@ def build_audit_report_schema() -> Dict[str, Any]:
                     "has_warnings": _prop("boolean", "True when timeouts, read-fault warnings, or verdict warnings occurred.", stability="stable"),
                     "unclassified_findings": _nonneg_int("Total findings not matched by configured known_findings.", stability="stable"),
                     "runtime_sweep": {"$ref": "#/definitions/runtime_sweep_summary"},
+                    "secondary_stage_bounds": _prop("array", "Measured secondary-stage ranges: stage prefix, operation, measured count, configured cap, and planned_range before sampling.", stability="diagnostic", items={"type": "object", "additionalProperties": True}),
                     "multi_fault_runtime_sweep": {"$ref": "#/definitions/runtime_sweep_summary"},
                     "terminal_error_campaign": _prop("object", "Summary for terminal-error-path campaign.", stability="diagnostic", additionalProperties=True),
                     "combined": _prop("object", "Combined summary for multi-component profiles.", stability="stable", additionalProperties=True),

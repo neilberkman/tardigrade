@@ -65,15 +65,6 @@
       ],
       "observed": "campaign executes no fault points"
     },
-    "profiles/esp_idf_ota_rollback_phase2fault.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "fail",
-      "verdict_causes": [
-        "coverage_incomplete:not_injected"
-      ],
-      "observed": "some requested faults do not fire"
-    },
     "profiles/esp_idf_ota_upgrade_confirm_cycle.yaml": {
       "mode": "quick",
       "exit_status": 3,
@@ -129,15 +120,6 @@
       ],
       "observed": "state search stops at its configured max_new_states bound; findings where the profile expects none"
     },
-    "profiles/mcuboot_head_move_nrf52_revert_phase2fault.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "fail",
-      "verdict_causes": [
-        "coverage_incomplete:not_injected"
-      ],
-      "observed": "some requested faults do not fire"
-    },
     "profiles/mcuboot_head_move_nrf52_revert_state_search.yaml": {
       "mode": "quick",
       "exit_status": 3,
@@ -146,24 +128,6 @@
         "coverage_incomplete:stopped:max_new_states"
       ],
       "observed": "state search stops at its configured max_new_states bound"
-    },
-    "profiles/mcuboot_head_move_nrf52_upgrade_phase2fault.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "fail",
-      "verdict_causes": [
-        "coverage_incomplete:not_injected"
-      ],
-      "observed": "some requested faults do not fire"
-    },
-    "profiles/mcuboot_head_move_nrf52_upgrade_seccounter_phase2fault.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "fail",
-      "verdict_causes": [
-        "coverage_incomplete:not_injected"
-      ],
-      "observed": "some requested faults do not fire"
     },
     "profiles/mcuboot_head_move_nrf52_upgrade_state_search.yaml": {
       "mode": "quick",
@@ -220,15 +184,6 @@
       ],
       "observed": "state search stops at its configured max_new_states bound; findings where the profile expects none"
     },
-    "profiles/mcuboot_head_offset_nrf52_revert_phase2fault.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "fail",
-      "verdict_causes": [
-        "coverage_incomplete:not_injected"
-      ],
-      "observed": "some requested faults do not fire"
-    },
     "profiles/mcuboot_head_offset_nrf52_revert_state_search.yaml": {
       "mode": "quick",
       "exit_status": 3,
@@ -237,15 +192,6 @@
         "coverage_incomplete:stopped:max_new_states"
       ],
       "observed": "state search stops at its configured max_new_states bound"
-    },
-    "profiles/mcuboot_head_offset_nrf52_upgrade_phase2fault.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "fail",
-      "verdict_causes": [
-        "coverage_incomplete:not_injected"
-      ],
-      "observed": "some requested faults do not fire"
     },
     "profiles/mcuboot_head_offset_nrf52_upgrade_state_search.yaml": {
       "mode": "quick",
@@ -319,15 +265,6 @@
       ],
       "observed": "state search stops at its configured max_new_states bound"
     },
-    "profiles/mcuboot_head_scratch_nrf52_revert_phase2fault.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "fail",
-      "verdict_causes": [
-        "coverage_incomplete:not_injected"
-      ],
-      "observed": "some requested faults do not fire"
-    },
     "profiles/mcuboot_head_scratch_nrf52_revert_state_search.yaml": {
       "mode": "quick",
       "exit_status": 3,
@@ -336,15 +273,6 @@
         "coverage_incomplete:stopped:max_new_states"
       ],
       "observed": "state search stops at its configured max_new_states bound"
-    },
-    "profiles/mcuboot_head_scratch_nrf52_upgrade_phase2fault.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "fail",
-      "verdict_causes": [
-        "coverage_incomplete:not_injected"
-      ],
-      "observed": "some requested faults do not fire"
     },
     "profiles/mcuboot_head_scratch_nrf52_upgrade_state_search.yaml": {
       "mode": "quick",

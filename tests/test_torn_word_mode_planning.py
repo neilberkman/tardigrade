@@ -144,6 +144,125 @@ def test_profile_parses_kind_qualified_mode_overrides(tmp_path: Path) -> None:
     }
 
 
+@pytest.mark.parametrize("supply_plan", [False, True])
+def test_secondary_measurements_receive_the_prefix_modes(tmp_path, monkeypatch, supply_plan):
+    from sweep import secondary_stage_measurer
+    from test_phase2_fault_parity import _Phase2Runtime
+    profile = load_profile(_write_profile(tmp_path))
+    candidate = build_fault_plan(profile, CalibrationInputs(max_writes=12, total_erases=6))
+    captured = []
+
+    def run_emulator(**kwargs):
+        assert kwargs["profile_component_name"] == "storage"
+        assert kwargs["profile_strict"] is True
+        captured.extend(kwargs["robot_vars"])
+        runtime = _Phase2Runtime()
+        return [runtime.ns["run_phase2_fault"](0, 0, measure_only=True)]
+
+    monkeypatch.setattr("sweep.run_runtime_sweep", run_emulator)
+    measure = secondary_stage_measurer(
+        planned_fault_plan=candidate if supply_plan else None, profile=profile,
+        robot_vars=[_torn_word_point_modes_robot_var(_planned_torn_word_point_modes(
+            candidate.fault_points, candidate.fault_types_list, candidate.torn_word_modes,
+        ))], work_dir=tmp_path, profile_component_name="storage", profile_strict=True,
+    )
+    assert measure("p2:0:w")["program"] == 2
+    encoded = next(value.split(":", 1)[1] for value in captured
+                   if value.startswith("TORN_WORD_POINT_MODES_B64:"))
+    modes = json.loads(base64.b64decode(encoded))
+    assert modes["program:7"] == "half"
+    assert modes["erase:0"] == "untouched"
+    assert modes["program:0"] == candidate.torn_word_modes[0]
+
+
+def test_secondary_measurement_reuses_only_completed_probes_in_the_same_context(tmp_path, monkeypatch):
+    from sweep import secondary_stage_measurer
+    from test_phase2_fault_parity import _Phase2Runtime
+    cache = {}
+    session = object()
+    profile = load_profile(_write_profile(tmp_path))
+    calls = []
+    starts = []
+    def session_factory():
+        starts.append(True)
+        return session
+    def emulator(**kwargs):
+        assert kwargs["audit_session"] is session
+        request = kwargs["fault_types_list"][0][8:]
+        calls.append(request)
+        return [_Phase2Runtime().ns["run_phase2_fault"](1, 0, measure_only=True)]
+    monkeypatch.setattr("sweep.run_runtime_sweep", emulator)
+    for _ in range(2):
+        measure = secondary_stage_measurer(
+            cache=cache, robot_vars=[], profile=profile,
+            work_dir=tmp_path, session_factory=session_factory,
+        )
+        for prefix in ("p2:0:w", "p2:1:w"):
+            assert measure(prefix) == {"program": 2, "erase": 1}
+    assert calls == ["p2:0:w", "p2:1:w"]
+    assert starts == [True, True]
+
+
+@pytest.mark.parametrize("changed", [
+    "source", "completed", "bounded", "prefix", "evaluation_mode", "phase", "baseline", "outcomes",
+])
+def test_secondary_measurement_rejects_a_probe_with_different_provenance(tmp_path, monkeypatch, changed):
+    from sweep import secondary_stage_measurer
+    from test_phase2_fault_parity import _Phase2Runtime
+    calls = []
+    def emulator(**kwargs):
+        calls.append(kwargs["fault_types_list"])
+        return [_Phase2Runtime().ns["run_phase2_fault"](0, 0, measure_only=True)]
+    monkeypatch.setattr("sweep.run_runtime_sweep", emulator)
+    cache = {}
+    measure = secondary_stage_measurer(
+        cache=cache, robot_vars=[], profile=load_profile(_write_profile(tmp_path)), work_dir=tmp_path,
+    )
+    assert measure("p2:0:w")["program"] == 2
+    entry = cache["p2:0:w"]
+    if changed in ("source", "completed", "bounded"):
+        entry[changed] = "different"
+    else:
+        entry["context"][changed] = "different"
+    assert measure("p2:0:w")["program"] == 2
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("absent", [None, [None], []])
+def test_absent_secondary_measurement_is_refused_with_its_prefix(tmp_path, monkeypatch, absent):
+    from profile_loader import ProfileError
+    from sweep import secondary_stage_measurer
+    monkeypatch.setattr("sweep.run_runtime_sweep", lambda **kwargs: absent)
+    measure = secondary_stage_measurer(
+        robot_vars=[], profile=load_profile(_write_profile(tmp_path)), work_dir=tmp_path,
+    )
+    with pytest.raises(ProfileError, match="mf:0@w: secondary-stage measurement is missing"):
+        measure("mf:0@w")
+
+
+def test_measured_recovery_ranges_preserve_the_prefix_mode_assignment(tmp_path):
+    from test_phase2_fault_parity import _Phase2Runtime
+    profile = load_profile(_write_profile(tmp_path))
+    profile.fault_sweep.mram_torn_word_overrides = {}
+    config = profile.fault_sweep.phase2_fault
+    config.enabled = True
+    config.first_fault_types = ["interrupted_erase"]
+    config.max_points = 5
+    calibration = CalibrationInputs(max_writes=4, total_erases=8)
+    candidate = build_fault_plan(profile, calibration)
+
+    def measure(request):
+        runtime = _Phase2Runtime()
+        runtime.measurement_writes = 0
+        return runtime.ns["run_phase2_fault"](int(request.split(":")[1]), 0, "e", measure_only=True)["stage_measurement"]
+
+    bounded = build_fault_plan(profile, calibration, measure_stage=measure, reuse_plan=candidate)
+    before = _planned_torn_word_point_modes(candidate.fault_points, candidate.fault_types_list, candidate.torn_word_modes)
+    after = _planned_torn_word_point_modes(bounded.fault_points, bounded.fault_types_list, bounded.torn_word_modes)
+    assert after
+    assert all(mode == before[key] for key, mode in after.items())
+
+
 def test_build_plan_keeps_interior_mode_override_with_max_cuts(
     tmp_path: Path,
 ) -> None:

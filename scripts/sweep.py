@@ -2201,6 +2201,69 @@ def _run_batches_in_audit_session(
 _run_persistent_session_batches = _run_batches_in_audit_session
 
 
+def secondary_stage_measurer(planned_fault_plan=None, *, cache=None, session_factory=None, **sweep_kwargs):
+    """Measure each distinct cut prefix once, outside campaign fault results."""
+    from stage_measurements import (
+        completed_stage_measurement, reusable_stage_measurement, stage_measurement_context,
+    )
+    cache = {} if cache is None else cache
+    point_modes = {}
+    for variable in sweep_kwargs["robot_vars"]:
+        if variable.startswith("TORN_WORD_POINT_MODES_B64:"):
+            point_modes.update(json.loads(base64.b64decode(variable.split(":", 1)[1])))
+    if planned_fault_plan is not None and planned_fault_plan.torn_word_modes:
+        point_modes.update(_planned_torn_word_point_modes(
+            planned_fault_plan.fault_points,
+            planned_fault_plan.fault_types_list or ["w"] * len(planned_fault_plan.fault_points),
+            planned_fault_plan.torn_word_modes,
+        ))
+    point_modes.update(_configured_torn_word_point_modes(sweep_kwargs["profile"]))
+    if point_modes:
+        sweep_kwargs["robot_vars"] = merge_robot_vars(
+            sweep_kwargs["robot_vars"], [_torn_word_point_modes_robot_var(point_modes)],
+        )
+
+    def measure(request):
+        family = request.split(":", 1)[0]
+        phase = "initial" if request == "mf" else (family if family in ("h", "cc") else "recovery")
+        # Profiles and their rendered baseline inputs are fixed within an audit.
+        # The request includes every preceding index and fault type.
+        context = stage_measurement_context(
+            request, sweep_kwargs.get("evaluation_mode", "execute"), phase,
+            (id(sweep_kwargs["profile"]),
+             sweep_kwargs.get("profile_component_name"),
+             sweep_kwargs.get("profile_initial_state_name"), sweep_kwargs.get("no_hash_bypass"),
+             tuple(sorted(sweep_kwargs["robot_vars"]))),
+            tuple(sorted(point_modes.items())),
+        )
+        if not reusable_stage_measurement(cache.get(request), context):
+            kwargs = dict(sweep_kwargs)
+            kwargs.update(
+                fault_points=[0], fault_types_list=["measure:" + request],
+                include_control=False, num_workers=1,
+                evaluation_mode=sweep_kwargs.get("evaluation_mode", "execute"),
+                work_dir=sweep_kwargs["work_dir"] / ("stage_{}".format(len(cache))),
+            )
+            if session_factory is not None:
+                kwargs["audit_session"] = session_factory()
+            rows = run_runtime_sweep(**kwargs)
+            if (not isinstance(rows, list) or len(rows) != 1
+                    or not isinstance(rows[0], dict)
+                    or not isinstance(rows[0].get("stage_measurement"), dict)):
+                raise ProfileError("{}: secondary-stage measurement is missing".format(request))
+            counts = rows[0]["stage_measurement"]
+            unsupported_hook = request == "h" and counts.get("unsupported_fast_path_required") is True
+            if any(type(counts.get(kind)) is not int or counts[kind] < 0
+                   for kind in ("program", "erase")):
+                raise ProfileError("{}: invalid secondary-stage measurement".format(request))
+            cache[request] = completed_stage_measurement(context, counts)
+            if unsupported_hook:
+                return counts
+        return cache[request]["counts"]
+
+    return measure
+
+
 def run_runtime_sweep(
     repo_root: Path,
     renode_test: str,
@@ -3517,6 +3580,15 @@ def run_multi_component_sweep(
                 "cut rotation is not supported for a multi-component profile; "
                 "rotate each component's own profile"
             )
+        prefix_mode_plan = None
+        if (comp_profile.fault_sweep.phase2_fault.enabled
+                and not comp_profile.fault_sweep.phase2_fault.state_search.enabled
+                and (comp_profile.fault_sweep.torn_word_choices or comp_profile.fault_sweep.mram_torn_word_choices)):
+            prefix_mode_plan = build_fault_plan(
+                comp_profile, component_calibration, quick=quick,
+                fault_step=max(1, fault_step), fault_start=fault_start,
+                fault_end=fault_end, max_cuts=max_cuts, repo_root=repo_root,
+            )
         component_plan = build_fault_plan(
             comp_profile,
             component_calibration,
@@ -3526,6 +3598,20 @@ def run_multi_component_sweep(
             fault_end=fault_end,
             max_cuts=max_cuts,
             repo_root=repo_root,
+            reuse_plan=prefix_mode_plan,
+            measure_stage=secondary_stage_measurer(
+                planned_fault_plan=prefix_mode_plan,
+                repo_root=repo_root, renode_test=renode_test, robot_suite=robot_suite,
+                profile=comp_profile, robot_vars=comp_robot_vars,
+                evaluation_mode=comp_eval_mode,
+                work_dir=comp_dir / "secondary_calibration",
+                renode_remote_server_dir=renode_remote_server_dir,
+                no_hash_bypass=no_hash_bypass,
+                keep_run_artifacts=keep_run_artifacts,
+                profile_component_name=comp_name,
+                profile_strict=profile_strict,
+                profile_strict_root=profile_strict_root,
+            ),
         )
         component_not_requested_expected_points = list(
             not_requested_expected_points or ()
@@ -3711,6 +3797,8 @@ def run_multi_component_sweep(
             comp_summary.get("memory"),
             comp_memory.snapshot(),
         )
+        if component_plan.secondary_stage_bounds:
+            comp_summary["secondary_stage_bounds"] = component_plan.secondary_stage_bounds
         per_component_data[comp_name] = {
             "calibrated_writes": comp_max_writes,
             "fault_points_tested": len(fault_points),

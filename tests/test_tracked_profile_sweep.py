@@ -1038,6 +1038,15 @@ def test_toctou_manifest_expects_a_completed_passing_campaign(profile) -> None:
     assert expected.outcomes == (tracked.PASS_OUTCOME,)
 
 
+@pytest.mark.parametrize("profile", ['esp_idf_ota_rollback_phase2fault', 'mcuboot_head_move_nrf52_revert_phase2fault', 'mcuboot_head_move_nrf52_upgrade_phase2fault', 'mcuboot_head_move_nrf52_upgrade_seccounter_phase2fault', 'mcuboot_head_offset_nrf52_revert_phase2fault', 'mcuboot_head_offset_nrf52_upgrade_phase2fault', 'mcuboot_head_scratch_nrf52_revert_phase2fault', 'mcuboot_head_scratch_nrf52_upgrade_phase2fault'])
+def test_phase2_manifest_expects_a_complete_quick_campaign(profile):
+    manifest = tracked.load_manifest(MANIFEST_PATH)
+    expectation = tracked.expectation_for(manifest, "profiles/" + profile + ".yaml")
+    assert expectation.mode == "quick"
+    assert not expectation.listed
+    assert expectation.outcomes == (tracked.PASS_OUTCOME,)
+
+
 def test_repository_manifest_is_valid_and_names_only_profiles_the_sweep_runs() -> None:
     raw = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     manifest = tracked.load_manifest(MANIFEST_PATH)

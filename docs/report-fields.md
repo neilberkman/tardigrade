@@ -132,6 +132,7 @@ Structured verdict status and per-campaign summary sections.
 | `has_warnings` | boolean | `stable` | no | — | True when timeouts, read-fault warnings, or verdict warnings occurred. |
 | `unclassified_findings` | integer | `stable` | no | — | Total findings not matched by configured known_findings. |
 | `runtime_sweep` | object | `stable` | no | — | Aggregated counts, integrity checks, control baseline, and diagnostics for a runtime fault sweep. |
+| `secondary_stage_bounds` | array | `diagnostic` | no | — | Measured secondary-stage ranges: stage prefix, operation, measured count, configured cap, and planned_range before sampling. |
 | `multi_fault_runtime_sweep` | object | `stable` | no | — | Aggregated counts, integrity checks, control baseline, and diagnostics for a runtime fault sweep. |
 | `terminal_error_campaign` | object | `diagnostic` | no | — | Summary for terminal-error-path campaign. |
 | `combined` | object | `stable` | no | — | Combined summary for multi-component profiles. |
