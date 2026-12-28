@@ -889,6 +889,152 @@ def test_runtime_sweep_debug_helpers():
     assert is_reset("nv:0") is False
 
 
+@pytest.mark.parametrize("consumer", ["debug", "export"])
+@pytest.mark.parametrize("source", ["row", "chain", "wire", "block", "sarif_point"])
+def test_explicit_two_cut_chain_retains_its_campaign(tmp_path, monkeypatch, consumer, source):
+    import export_repro
+    from point_counts import classify_point_kind
+    from report_points import reproduction
+    from test_phase2_fault_parity import _Phase2Runtime
+
+    row = _Phase2Runtime().run_chain([(0, "w"), (1, "w")])
+    profile = ROOT / "examples/phase2_mram_parity/profile_uncorrectable.yaml"
+    selected = []
+    if consumer == "debug":
+        def launch(target, **kwargs):
+            selected.append(target)
+        monkeypatch.setattr(debug_point, "run_debug", launch)
+        main = debug_point.main
+    else:
+        def export(**kwargs):
+            selected.append(kwargs["target"])
+            return tmp_path / "bundle"
+        monkeypatch.setattr(export_repro, "_export_resolved_reproducer", export)
+        main = export_repro.main
+    args = ["--profile", str(profile), "--renode-test", "missing-replay-runner"]
+    if consumer == "export":
+        args += ["--output", str(tmp_path / "bundle")]
+    if source == "row":
+        report = tmp_path / "batch.json"
+        report.write_text(json.dumps([row]))
+        args += ["--report", str(report), "--point", "#1"]
+    else:
+        if source == "chain":
+            block = {"fault_sweep": {"phase2_fault": {
+                "chains": [[[0, "power_loss"], [1, "power_loss"]]],
+            }}}
+        elif source == "wire":
+            block = {"FAULT_POINTS_CSV": "0", "FAULT_TYPE_CSV": "pc:0:w:1:w"}
+        elif source == "block":
+            block = reproduction(row)
+        else:
+            block = {"name": "chain", "kind": classify_point_kind(row),
+                     "reproduction": reproduction(row)}
+        args += ["--reproduction", json.dumps(block)]
+    assert main(args) == 0
+    assert len(selected) == 1
+    assert selected[0].cuts == ((0, "w"), (1, "w"))
+    assert selected[0].fault_type_code == "pc:0:w:1:w"
+
+
+@pytest.mark.parametrize("command", ["debug_point.py", "export_repro.py"])
+@pytest.mark.parametrize("wire_code, label, profile", [
+    ("mf:0@b:1@w", "bit_corruption", ERASE_BEFORE_PROGRAM_PROFILE),
+    ("mf:0@w:1@f", "read_bit_flip", ERASE_BEFORE_PROGRAM_PROFILE),
+    ("p2:0:1:w:t", "reset_at_time", ERASE_BEFORE_PROGRAM_PROFILE),
+    ("mf:0@w:1@w", "MRAM", ROOT / "examples/phase2_mram_parity/profile_uncorrectable.yaml"),
+    ("mf:0@w:1@w", "otp_peripheral", ROOT / "profiles/firmware_otp_blow_nop_harness.yaml"),
+])
+def test_multicut_refusal_precedes_runner_discovery(tmp_path, command, wire_code, label, profile):
+    import subprocess
+
+    repro = {"FAULT_POINTS_CSV": "0", "FAULT_TYPE_CSV": wire_code}
+    args = [sys.executable, str(SCRIPTS_DIR / command), "--reproduction", json.dumps(repro),
+            "--profile", str(profile), "--renode-test", "missing-replay-runner"]
+    if command == "export_repro.py":
+        args += ["--output", str(tmp_path / "bundle")]
+    result = subprocess.run(args, cwd=ROOT, text=True, capture_output=True)
+    assert result.returncode == 2
+    assert "multi-cut point" in result.stderr or "multi-fault point" in result.stderr
+    assert label in result.stderr
+    assert "missing-replay-runner" not in result.stderr
+
+
+@pytest.mark.parametrize("command", ["debug_point.py", "export_repro.py"])
+def test_retargeted_multifault_refusal_precedes_runner_discovery(tmp_path, command):
+    import subprocess
+    from test_multi_fault_stage_types import _FakeRuntime
+
+    runtime = _FakeRuntime(kind="fast")
+
+    def arm(arm_at, write_fault_mode=0):
+        runtime.fired["write"] = arm_at <= 80
+
+    runtime.ns["arm_fault"] = arm
+    runtime.ns["run_until_done"] = lambda *args, **kwargs: {
+        "reason": "fault_fired" if runtime.fired["write"] else "vtor_captured",
+        "emulated_s": 0.01,
+    }
+    row = runtime.run("mf:3:100")
+    assert row["fault_injected"] is True
+    assert row["per_fault_states"][1]["retargeted"] is True
+    report = tmp_path / "batch.json"
+    report.write_text(json.dumps([row]))
+    args = [sys.executable, str(SCRIPTS_DIR / command), "--report", str(report),
+            "--point", "#1", "--profile", str(ERASE_BEFORE_PROGRAM_PROFILE),
+            "--renode-test", "missing-replay-runner"]
+    if command == "export_repro.py":
+        args += ["--output", str(tmp_path / "bundle")]
+    result = subprocess.run(args, cwd=ROOT, text=True, capture_output=True)
+    assert result.returncode == 2
+    assert "retargeted multi-fault point" in result.stderr
+    assert "missing-replay-runner" not in result.stderr
+
+
+@pytest.mark.parametrize("command", ["debug_point.py", "export_repro.py"])
+def test_unreached_chain_refusal_precedes_runner_discovery(tmp_path, command):
+    import subprocess
+    from test_phase2_fault_parity import _Phase2Runtime
+
+    runtime = _Phase2Runtime()
+    runtime.missed_chain_cut = 3
+    row = runtime.run_chain([(0, "w"), (1, "w"), (2, "w")])
+    assert row["phase2_fault_chain"]["first_unreached_cut"] == 3
+    report = tmp_path / "batch.json"
+    report.write_text(json.dumps([row]))
+    args = [sys.executable, str(SCRIPTS_DIR / command), "--report", str(report),
+            "--point", "#1", "--profile", str(ERASE_BEFORE_PROGRAM_PROFILE),
+            "--renode-test", "missing-replay-runner"]
+    if command == "export_repro.py":
+        args += ["--output", str(tmp_path / "bundle")]
+    result = subprocess.run(args, cwd=ROOT, text=True, capture_output=True)
+    assert result.returncode == 2
+    assert "explicit chain point" in result.stderr
+    assert "unreached cut 3" in result.stderr
+    assert "missing-replay-runner" not in result.stderr
+
+
+@pytest.mark.parametrize("wire_code", ["mf:0@w:1@e", "c:0:1"])
+def test_multifault_replay_counts_recovery_operations_from_reset(tmp_path, wire_code):
+    raw = yaml.safe_load(ERASE_BEFORE_PROGRAM_PROFILE.read_text())
+    raw["fault_sweep"]["recovery_tracking_start_address"] = 0x100
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(yaml.safe_dump(raw))
+    target = resolve_debug_target(
+        reproduction=json.dumps({"FAULT_POINTS_CSV": "0", "FAULT_TYPE_CSV": wire_code}),
+        profile=profile_path, repo_root=ROOT,
+    )
+    robot_vars, generated = build_debug_robot_vars(
+        target, stop_at="recovery-reset", port=3333,
+        ready_file=tmp_path / "ready.json", timeout_s=1, repo_root=ROOT,
+    )
+    try:
+        rendered = dict(item.split(":", 1) for item in robot_vars)
+        assert rendered["RECOVERY_TRACKING_START_ADDRESS"] == "0"
+    finally:
+        debug_point._cleanup_generated_robot_vars(generated)
+
+
 def test_resolve_from_state_search_checkpoint_and_verify_rebuilt_state(tmp_path):
     from recovery_checkpoint import SnapshotWriter
     from recovery_state import PersistentState

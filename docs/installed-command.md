@@ -271,6 +271,26 @@ state restored for the next boot. The same boundary applies to single cuts,
 state-search points and explicit chains. Flash-controller live pairs use
 that controller's fault snapshot.
 
+Reports from live `mram` pairs that captured memory after the cut can contain
+later guest writes. Run the audit again to obtain a state at the power-loss
+boundary before debugging or exporting those points.
+
+Two-cut explicit chains retain their recorded chain semantics, whether selected
+from a row, a reproduction block or a wire code. Multi-fault and cascade points
+count recovery operations from reset, as their campaigns do.
+
+Debug and export refuse these multi-cut points before starting Renode:
+
+- A cut other than `power_loss`, `interrupted_erase` or
+  `multi_sector_atomicity`.
+- An explicit chain with an unreached cut: its recorded outcome belongs to
+  the injected prefix.
+- A retargeted multi-fault sequence whose requested indices differ from its
+  injected stages.
+- A multi-fault sequence on `mram` or `mramTracker`, or with a separate
+  `otp_peripheral`: those campaign rows omit the ECC marks or separate
+  persistent values needed to rebuild each boundary.
+
 ### GDB port
 
 `--port` accepts integers from 0 through 65535. For a native runner,
@@ -504,6 +524,11 @@ version metadata in the bundle. Pass `--allow-renode-version <version>` when
 explicitly exporting a finding captured on another validated Renode release;
 otherwise run a fresh audit before exporting a finding recorded with an earlier
 release. Use `--archive` or an archive output name to export an archive.
+
+For multi-cut points, export uses the same cut snapshots, chain semantics and
+early refusals as [debug replay](#open-a-failing-point-in-gdb). When a recorded
+snapshot is absent, it replays each cut to reconstruct the final boundary
+before writing the bundle.
 
 Each bundle contains:
 

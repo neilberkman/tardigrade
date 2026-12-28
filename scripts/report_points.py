@@ -66,7 +66,7 @@ def reproduction(row):
     cuts = point_cuts(row)
     if len(cuts) >= 2:
         phase2 = {"enabled": True}
-        if len(cuts) == 2:
+        if len(cuts) == 2 and not row.get("phase2_fault_chain"):
             phase2.update(first_fault_types=[cuts[0][1]], fault_types=[cuts[1][1]],
                           pairs=[[cuts[0][0], cuts[1][0]]])
         else:

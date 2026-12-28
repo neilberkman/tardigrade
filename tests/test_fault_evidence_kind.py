@@ -686,7 +686,7 @@ def test_explicit_point_syntax_roundtrips_through_profile_and_debug(tmp_path: Pa
         {"fault_sweep": {"phase2_fault": {"chains": [[[0, "interrupted_erase"], [2, "power_loss"]]]}}}
     )
     assert repro_chain_2["fault_at"] == 0
-    assert repro_chain_2["fault_type_code"] == "p2:0:2:e:w"
+    assert repro_chain_2["fault_type_code"] == "pc:0:e:2:w"
     assert repro_chain_2["cuts"] == ((0, "e"), (2, "w"))
 
     # 2. Profile explicit points, typed pairs, 2-cut chains, and typed multi-fault sequences.
