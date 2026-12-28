@@ -43,9 +43,11 @@ fault_sweep:
   max_writes: auto
   max_writes_cap: 200000
   run_duration: "2.0"
+  # Observe ten settled slices after the metadata write without a handoff.
+  calibration_time_slice: "0.02"
   max_step_limit: 0x180000
   fault_types: [power_loss, interrupted_erase]
 expect:
-  should_find_issues: false
+  should_find_issues: true
   control_outcome: no_boot
 

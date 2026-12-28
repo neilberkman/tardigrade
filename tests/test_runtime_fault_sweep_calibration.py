@@ -288,6 +288,8 @@ class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
         *,
         on_run_phase,
         calibration_time_slice_explicit: bool = False,
+        stop_reason: str = "pc_captured",
+        backend_kind: str = "mram",
     ):
         from script_notices import merge_notices
         import json
@@ -380,7 +382,7 @@ class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
                         "{}:{}:{}:4096:0x10000200".format(idx, (idx - 1) * 4096, idx)
                     )
             return {
-                "reason": "pc_captured",
+                "reason": stop_reason,
                 "emulated_time_s": 0.05,
                 "emulated_s": 0.05,
                 "elapsed_s": 0.01,
@@ -427,7 +429,7 @@ class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
                 "_CALIBRATION_TRACE_COMPLETION_REASONS": frozenset(
                     ("vtor_captured", "pc_captured")
                 ),
-                "backend": {"kind": "mram", "data": tracker, "bus_base": 0x10100000},
+                "backend": {"kind": backend_kind, "data": tracker, "bus_base": 0x10100000},
                 "bus": fake_bus,
                 "monitor": SimpleNamespace(Machine={"sysbus.cpu": fake_cpu}),
                 "as_int": int,
@@ -487,6 +489,18 @@ class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
             )
             namespace["_execute_main_dispatch"]()
             return json.loads(result_path.read_text(encoding="utf-8")), state
+
+    def test_settled_no_boot_calibration_captures_program_trace_for_cross_checks(self) -> None:
+        result, state = self._run_dispatch_calibration_update_sequence(
+            on_run_phase=lambda _baseline_ok, _label: (3, 1),
+            calibration_time_slice_explicit=True,
+            stop_reason="no_boot_settled_writes",
+            backend_kind="fast",
+        )
+        self.assertEqual(state["run_labels"], ["calibration_p1", "calibration_p2"])
+        self.assertIn("trace_file", result)
+        self.assertEqual(result["total_writes"], 3)
+        self.assertEqual(result["total_erases"], 1)
 
     def test_command_triggered_update_sequence_calibration_phase2_restores_baseline(
         self,

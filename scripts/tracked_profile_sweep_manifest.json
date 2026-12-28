@@ -49,10 +49,12 @@
     },
     "profiles/esp_idf_fault_no_fallback_fallback_guard.yaml": {
       "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
-      "verdict_causes": [],
-      "observed": "verdict \"ERROR — Calibration did not complete cleanly (reason='budget', writes=3, erases=1). Refusing to run a partial sweep.\" with no recorded causes"
+      "exit_status": 1,
+      "verdict_status": "fail",
+      "verdict_causes": [
+        "control_checks"
+      ],
+      "observed": "clean control fails its checks"
     },
     "profiles/esp_idf_fault_single_sector_ss_guard.yaml": {
       "mode": "quick",

@@ -1700,6 +1700,12 @@ or a `Changelog: none` line in the PR description or commit message).
   state-probe assertions. They avoid instruction fetches from non-executable
   storage and an OTA fixture that never programs OTP.
 
+- `profiles/esp_idf_fault_no_fallback_fallback_guard.yaml` now observes settled
+  metadata writes during calibration within its configured emulation period.
+  Terminal no-boot calibrations capture the requested program trace so replay
+  cross-checks run and the fallback guard reports firmware findings.
+  The profile expects findings for its described bricked target.
+
 - `profiles/esp_idf_fault_crc_covers_state_crc_schema_guard.yaml`,
   `profiles/esp_idf_fault_no_crc_crc_guard.yaml`, and
   `profiles/esp_idf_fault_single_sector_ss_guard.yaml` now declare their

@@ -432,6 +432,38 @@ def test_esp_idf_defect_guards_expect_wrong_image_with_baseline_checks(defect, g
     assert faulty.fault_sweep.fault_types == baseline.fault_sweep.fault_types
 
 
+def test_esp_idf_no_fallback_calibration_observes_settled_no_boot() -> None:
+    from test_approved_image_running import _build_runtime_harness
+
+    profile = load_profile(
+        ROOT / "profiles/esp_idf_fault_no_fallback_fallback_guard.yaml", repo_root=ROOT,
+    )
+
+    def metadata_then_idle(state, *_args):
+        state["writes"] = 3
+        state["erases"] = 1
+
+    runtime, _state, _machine, cpu, *_ = _build_runtime_harness(
+        step_fn=metadata_then_idle, initial_vtor=0, initial_pc=0x540,
+    )
+    runtime.update(
+        calibration_mode=True,
+        expect_control_outcome=profile.expect.control_outcome,
+        no_boot_zero_write_slices=10,
+        no_boot_min_emulated_s=0.1,
+    )
+    # Calibration uses one-second slices unless the profile supplies an interval.
+    interval = float(profile.fault_sweep.calibration_time_slice or 1.0)
+    budget = float(profile.fault_sweep.run_duration)
+    status = runtime["run_until_done"](
+        cpu, label="calibration_p1", time_slice=str(interval),
+        max_iters=max(3, int(budget / interval) + 1),
+    )
+    assert status["reason"] == "no_boot_settled_writes"
+    assert profile.expect.should_find_issues is True
+    assert profile.fault_sweep.fault_types == ["power_loss", "interrupted_erase"]
+
+
 @pytest.fixture
 def copy_guard_boot():
     profile = load_profile(

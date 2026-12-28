@@ -7484,6 +7484,15 @@ baseline success criteria remain the oracle for both the control and fault
 points; an expected defective control permits the sweep to run and its failed
 checks produce a firmware `FAIL` verdict.
 
+`esp_idf_fault_no_fallback_fallback_guard.yaml` expects a `no_boot` control
+after selecting invalid staging vectors. Its explicit
+`calibration_time_slice: "0.02"` lets calibration observe settled metadata writes within the emulation
+period. Calibration captures the program trace of this terminal no-boot state
+for replay and the selected live cross-checks. The fallback guard continues to
+require an exec-slot boot, so the defect produces a firmware finding.
+`expect.should_find_issues: true` declares that finding for the described
+bricked target.
+
 ## Examples to study
 
 | Profile                                                      | Quick smoke flags | What it demonstrates                                                                      |
