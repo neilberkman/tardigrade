@@ -10,7 +10,7 @@ python3 scripts/audit_bootloader.py --profile profiles/mcuboot_head_move_small_u
 
 The same options work on `self_test.py`, `run_scenario.py` and `merge_runtime_sweep_reports.py`. Self-test HTML shows the profile assertions. Its XML and SARIF include the underlying audit runs. For an initial-state matrix, request the formats during the audit so that the writers can read the child observations before the runner removes them.
 
-To export existing runtime audit JSON, use `tardigrade report` with `--junit FILE`, `--sarif FILE`, and/or `--html FILE` (or `python3 scripts/report_formats.py` in a checkout). Supply positional report paths or repeat `--input` for each run, and add `--clause-map FILE` to apply a custom clause mapping to HTML output. For raw Renode batches, `--profile` supplies the profile location for SARIF, and `--elf` supplies a relocated copy of the firmware ELF with debug information. Default HTML rendering (`tardigrade report --input results/audit.json --output results/audit.html`) refuses `.xml`, `.sarif`, and `.json` suffixes on `--output` so non-HTML paths are never overwritten with HTML.
+To export existing runtime audit JSON, choose one or more formats from the [report options](cli-reference.md#tardigrade-report). Supply positional report paths or repeat `--input` for each run, and add `--clause-map FILE` to apply a custom clause mapping to HTML output. For raw Renode batches, `--profile` supplies the profile location for SARIF, and `--elf` supplies a relocated copy of the firmware ELF with debug information. Default HTML rendering (`tardigrade report --input results/audit.json --output results/audit.html`) refuses `.xml`, `.sarif`, and `.json` suffixes on `--output` so non-HTML paths are never overwritten with HTML.
 
 ```sh
 tardigrade report --input results/audit.json \
@@ -156,8 +156,7 @@ tardigrade report --rejudge \
 ```
 
 `--rejudge` re-applies the profile's `success_criteria`, `invariants` and
-`invariant_config`, finding policies (including `--fail-on-unclassified-findings`,
-`--require-complete-state-search`, and `--require-expected-points`), and
+`invariant_config`, [finding policies](cli-reference.md#tardigrade-report), and
 `known_findings` classification to the saved `runtime_sweep_results` (and
 `multi_fault_results`, when present) for both execute-mode and state-mode
 reports. For state-mode reports, `vtor_in_slot` and `pc_in_slot` are evaluated

@@ -130,6 +130,25 @@ def test_generated_cli_reference_is_up_to_date_and_env_independent() -> None:
     assert "cli-reference.md" in (ROOT / "docs" / "index.md").read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize(
+    ("guide", "command"),
+    [
+        ("installed-command.md", "check"),
+        ("installed-command.md", "audit"),
+        ("installed-command.md", "report"),
+        ("installed-command.md", "debug"),
+        ("installed-command.md", "corpus publish-shard"),
+        ("report-formats.md", "report"),
+        ("writing-profiles.md", "audit"),
+    ],
+)
+def test_guides_link_to_generated_command_options(guide: str, command: str) -> None:
+    text = (ROOT / "docs" / guide).read_text(encoding="utf-8")
+    anchor = generate_cli_reference._anchor(f"tardigrade {command}")
+    assert f"](cli-reference.md#{anchor})" in text
+    assert f"## `tardigrade {command}`" in generate_cli_reference.render_cli_reference()
+
+
 def test_every_tardigrade_parser_has_help_no_abbrev_and_tardigrade_prog() -> None:
     parsers = generate_cli_reference.collect_tardigrade_parsers()
     assert len(parsers) >= 20
