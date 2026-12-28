@@ -19,6 +19,7 @@ from boundary_snapshot import (
     MAGIC as _BOUNDARY_SNAPSHOT_MAGIC,
     read_snapshot as _read_boundary_snapshot,
 )
+from torn_word import draw_weighted_mode
 from recovery_state import (
     PersistentState,
     apply_completed_operation,
@@ -46,28 +47,13 @@ def draw_torn_word_for_point(fault_at, choices, seed=0, operation_kind=None):
     fault_at)`` used by the Renode runtime harness so host planning and device
     execution always draw identical per-point outcomes.
     """
-    if not choices:
-        raise ValueError("choices must be non-empty")
-    mask64 = 0xFFFFFFFFFFFFFFFF
-    x = (((int(seed) & 0xFFFFFFFF) << 32) | (int(fault_at) & 0xFFFFFFFF)) & mask64
     normalized_kind = str(operation_kind or "").strip().lower()
+    domain = 0
     if normalized_kind in ("erase", "e"):
-        x = x ^ 0xD6E8FEB86659FD93
+        domain = 0xD6E8FEB86659FD93
     elif normalized_kind in ("program", "write", "w"):
-        x = x ^ 0xA0761D6478BD642F
-    x = (x + 0x9E3779B97F4A7C15) & mask64
-    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & mask64
-    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & mask64
-    x = x ^ (x >> 31)
-    total = sum(int(weight) for _, weight in choices)
-    if total <= 0:
-        raise ValueError("choices total weight must be positive")
-    pick = x % total
-    for mode, weight in choices:
-        if pick < int(weight):
-            return str(mode)
-        pick -= int(weight)
-    return str(choices[-1][0])
+        domain = 0xA0761D6478BD642F
+    return draw_weighted_mode(fault_at, choices, seed, domain)
 
 
 def resolve_operation_torn_word(

@@ -101,6 +101,7 @@ from recovery_search import (
 from recovery_trace_comparison import RecoveryTraceMismatch, compare_recovery_traces
 from recovery_coverage import resolve_executed_probe_pcs
 from first_cut_states import compute_first_cut_states
+from torn_word import VALID_MRAM_TORN_WORD_MODES, VALID_TORN_WORD_MODES, mode_names
 from replay_cross_check import (
     first_pre_cut_trace_difference,
     format_replay_cross_check_error,
@@ -1605,18 +1606,10 @@ def _recovery_tracking_start(inherit_first_gate=True):
 mram_torn_word = get_optional_var('mram_torn_word', 'half').strip().lower()
 if not mram_torn_word:
     mram_torn_word = 'half'
-if mram_torn_word not in (
-    'half',
-    'half_retain',
-    'untouched',
-    'erased',
-    'programmed',
-    'uncorrectable',
-    'corrupted',
-):
+if mram_torn_word not in VALID_MRAM_TORN_WORD_MODES:
     raise Exception(
-        'mram_torn_word must be half, half_retain, untouched, erased, programmed, uncorrectable, or corrupted, got {}'.format(
-            mram_torn_word
+        'mram_torn_word must be {}, got {}'.format(
+            mode_names(VALID_MRAM_TORN_WORD_MODES), mram_torn_word
         )
     )
 mram_torn_word_seed = get_optional_int_var('mram_torn_word_seed', 0) & 0xFFFFFFFF
@@ -1631,72 +1624,13 @@ _adjacent_torn_word_record = None
 
 
 def _parse_mram_torn_word_choices(text):
-    """Parse ``mode:weight,mode:weight`` into a list of (mode, weight) pairs.
-
-    An empty string means a single-mode run and returns an empty list.
-    """
-    valid = (
-        'half',
-        'half_retain',
-        'untouched',
-        'erased',
-        'programmed',
-        'uncorrectable',
-        'corrupted',
-    )
-    choices = []
-    seen = set()
-    for item in str(text or '').split(','):
-        item = item.strip().lower()
-        if not item:
-            continue
-        mode, _, weight_text = item.partition(':')
-        mode = mode.strip()
-        weight_text = weight_text.strip() or '1'
-        if mode not in valid:
-            raise Exception(
-                'mram_torn_word_choices: unknown mode {!r}; valid: {}'.format(
-                    mode, ', '.join(valid)
-                )
-            )
-        if mode in seen:
-            raise Exception('mram_torn_word_choices: duplicate mode {!r}'.format(mode))
-        if not weight_text.isdigit() or int(weight_text) <= 0:
-            raise Exception(
-                'mram_torn_word_choices: weight for {!r} must be a positive integer, '
-                'got {!r}'.format(mode, weight_text)
-            )
-        seen.add(mode)
-        choices.append((mode, int(weight_text)))
-    return choices
+    from torn_word import VALID_MRAM_TORN_WORD_MODES, parse_wire_choices
+    return parse_wire_choices(text, 'mram_torn_word_choices', VALID_MRAM_TORN_WORD_MODES)
 
 
 def _mram_torn_word_for_point(fault_at, choices, seed, operation_kind=None):
-    """Draw the torn-word mode for one fault point.
-
-    The draw depends only on (seed, operation kind, fault_at), so any point can be replayed
-    alone with the same seed, and a run's outcomes do not depend on which
-    points it contains or their order.  SplitMix64 finalizer over the packed
-    pair; the same arithmetic in IronPython and CPython.
-    """
-    mask64 = 0xFFFFFFFFFFFFFFFF
-    x = (((int(seed) & 0xFFFFFFFF) << 32) | (int(fault_at) & 0xFFFFFFFF)) & mask64
-    normalized_kind = str(operation_kind or '').strip().lower()
-    if normalized_kind in ('erase', 'e'):
-        x = x ^ 0xD6E8FEB86659FD93
-    elif normalized_kind in ('program', 'write', 'w'):
-        x = x ^ 0xA0761D6478BD642F
-    x = (x + 0x9E3779B97F4A7C15) & mask64
-    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & mask64
-    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & mask64
-    x = x ^ (x >> 31)
-    total = sum(weight for _, weight in choices)
-    pick = x % total
-    for mode, weight in choices:
-        if pick < weight:
-            return mode
-        pick -= weight
-    return choices[-1][0]
+    from first_cut_states import draw_torn_word_for_point
+    return draw_torn_word_for_point(fault_at, choices, seed, operation_kind)
 
 
 def _state_search_torn_word_mode(
@@ -1766,11 +1700,9 @@ torn_word_point_modes = _parse_torn_word_point_modes(
     get_optional_var('torn_word_point_modes_b64', '')
 )
 torn_word = get_optional_var('torn_word', 'fixed').strip().lower() or 'fixed'
-if torn_word not in ('fixed', 'untouched', 'programmed', 'partial_bits', 'uncorrectable'):
+if torn_word not in VALID_TORN_WORD_MODES:
     raise Exception(
-        'torn_word must be fixed, untouched, programmed, partial_bits, or uncorrectable, got {}'.format(
-            torn_word
-        )
+        'torn_word must be {}, got {}'.format(mode_names(VALID_TORN_WORD_MODES), torn_word)
     )
 torn_word_seed = get_optional_int_var('torn_word_seed', 0) & 0xFFFFFFFF
 torn_word_explicit = (
@@ -1780,32 +1712,8 @@ torn_word_explicit = (
 
 
 def _parse_torn_word_choices(text):
-    valid = ('fixed', 'untouched', 'programmed', 'partial_bits', 'uncorrectable')
-    choices = []
-    seen = set()
-    for item in str(text or '').split(','):
-        item = item.strip().lower()
-        if not item:
-            continue
-        mode, _, weight_text = item.partition(':')
-        mode = mode.strip()
-        weight_text = weight_text.strip() or '1'
-        if mode not in valid:
-            raise Exception(
-                'torn_word_choices: unknown mode {!r}; valid: {}'.format(
-                    mode, ', '.join(valid)
-                )
-            )
-        if mode in seen:
-            raise Exception('torn_word_choices: duplicate mode {!r}'.format(mode))
-        if not weight_text.isdigit() or int(weight_text) <= 0:
-            raise Exception(
-                'torn_word_choices: weight for {!r} must be a positive integer, '
-                'got {!r}'.format(mode, weight_text)
-            )
-        seen.add(mode)
-        choices.append((mode, int(weight_text)))
-    return choices
+    from torn_word import VALID_TORN_WORD_MODES, parse_wire_choices
+    return parse_wire_choices(text, 'torn_word_choices', VALID_TORN_WORD_MODES)
 
 
 torn_word_choices = _parse_torn_word_choices(
@@ -29669,17 +29577,10 @@ def _trace_replay_mram_torn_value(
             'MRAM torn replay requires a positive, bounded program width'
         )
     normalized_mode = str(mode or 'half').strip().lower()
-    if normalized_mode not in (
-        'half',
-        'half_retain',
-        'untouched',
-        'erased',
-        'programmed',
-        'uncorrectable',
-        'corrupted',
-    ):
+    from torn_word import VALID_MRAM_TORN_WORD_MODES, mode_names
+    if normalized_mode not in VALID_MRAM_TORN_WORD_MODES:
         raise ValueError(
-            'MRAM torn replay mode must be half, half_retain, untouched, erased, programmed, uncorrectable, or corrupted'
+            'MRAM torn replay mode must be {}'.format(mode_names(VALID_MRAM_TORN_WORD_MODES))
         )
     fill = int(erase_fill) & 0xFF
     mask = (1 << (8 * width)) - 1
@@ -29783,7 +29684,8 @@ def _trace_replay_flash_torn_value(previous_value, requested_value, width,
     if width <= 0 or width > (1 << 20) or (width & (width - 1)) != 0:
         raise ValueError('unsupported trace write width {}'.format(width))
     normalized = str(mode or 'fixed').strip().lower()
-    if normalized not in ('fixed', 'untouched', 'programmed', 'partial_bits', 'uncorrectable'):
+    from torn_word import VALID_TORN_WORD_MODES
+    if normalized not in VALID_TORN_WORD_MODES:
         raise ValueError('unknown flash torn-word mode {!r}'.format(normalized))
     value_mask = (1 << (8 * width)) - 1
     previous = int(previous_value) & value_mask

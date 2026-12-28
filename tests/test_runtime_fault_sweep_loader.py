@@ -32,6 +32,7 @@ IRONPYTHON_HELPERS = (
     ROOT / "scripts" / "recovery_coverage.py",
     ROOT / "scripts" / "recovery_search.py",
     ROOT / "scripts" / "first_cut_states.py",
+    ROOT / "scripts" / "torn_word.py",
     ROOT / "scripts" / "replay_cross_check.py",
 )
 

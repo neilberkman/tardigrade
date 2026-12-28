@@ -9,6 +9,7 @@ import csv
 from collections import deque
 
 from recovery_state import completed_writes_before_cut
+from torn_word import VALID_TORN_WORD_MODES
 
 
 class AmbiguousWriteEvent(ValueError):
@@ -426,7 +427,7 @@ def flash_torn_program_bytes(previous, requested, erase_fill, mode, seed,
     if len(previous) != len(requested) or len(previous) not in SUPPORTED_WRITE_WIDTHS:
         raise ValueError("flash torn program values have an unsupported width")
     normalized = str(mode or "fixed").strip().lower()
-    if normalized not in ("fixed", "untouched", "programmed", "partial_bits", "uncorrectable"):
+    if normalized not in VALID_TORN_WORD_MODES:
         raise ValueError("unknown flash torn-word mode {!r}".format(normalized))
     if normalized in ("fixed", "untouched", "uncorrectable"):
         return bytes(previous)
