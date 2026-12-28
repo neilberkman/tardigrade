@@ -26,6 +26,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from fault_types import TRACE_REPLAY_FAULT_TYPES, TRACE_REPLAY_WIRE_CODES  # noqa: E402
+from test_runtime_fault_sweep_loader import load_runtime_symbols  # noqa: E402
 from recovery_state import (  # noqa: E402
     PersistentState,
     apply_completed_operation,
@@ -48,28 +49,6 @@ def _renode_e2e_available() -> bool:
     return bool(_renode_test_bin() and shutil.which("arm-none-eabi-gcc"))
 
 
-def _load_runtime_symbols(names: set[str], extra_globals: Dict[str, Any]) -> Dict[str, Any]:
-    tree = ast.parse(RUNTIME.read_text(encoding="utf-8"), filename=str(RUNTIME))
-    selected = [
-        node
-        for node in tree.body
-        if (
-            (isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names)
-            or (
-                isinstance(node, ast.Assign)
-                and any(isinstance(t, ast.Name) and t.id in names for t in node.targets)
-            )
-        )
-    ]
-    ns = dict(extra_globals)
-    exec(
-        compile(ast.Module(body=selected, type_ignores=[]), str(RUNTIME), "exec"),
-        ns,
-        ns,
-    )
-    return ns
-
-
 # ---------------------------------------------------------------------------
 # Unit tests
 # ---------------------------------------------------------------------------
@@ -78,7 +57,7 @@ def _load_runtime_symbols(names: set[str], extra_globals: Dict[str, Any]) -> Dic
 def test_interrupted_erase_registered_for_trace_replay() -> None:
     assert "interrupted_erase" in TRACE_REPLAY_FAULT_TYPES
     assert "e" in TRACE_REPLAY_WIRE_CODES
-    ns = _load_runtime_symbols({"_TRACE_REPLAY_SUPPORTED_FAULT_TYPES"}, {})
+    ns = load_runtime_symbols({"_TRACE_REPLAY_SUPPORTED_FAULT_TYPES"}, {})
     assert "e" in ns["_TRACE_REPLAY_SUPPORTED_FAULT_TYPES"]
 
     # Both batch detectors accept mixed write+erase batches that have a write trace.
@@ -153,7 +132,7 @@ def test_load_erase_trace_bin_data_decodes_triples(tmp_path: Path) -> None:
     bin_path.write_bytes(
         struct.pack("<III", 0, 0x1000, 0x1000) + struct.pack("<III", 4, 0x2000, 0x1000)
     )
-    ns = _load_runtime_symbols({"_load_erase_trace_bin_data"}, {})
+    ns = load_runtime_symbols({"_load_erase_trace_bin_data"}, {})
     entries = ns["_load_erase_trace_bin_data"](str(bin_path))
     assert entries == [(0x1000, 0, 0x1000), (0x2000, 4, 0x1000)]
 
@@ -230,7 +209,7 @@ def test_build_trace_replay_erase_snapshot_matches_recovery_state_oracle(
         "_get_calibration_op_call_context": lambda ft, idx: "erase_fn+0x4" if ft == "e" else None,
         "_snapshot_mram_uncorrectable_offsets": lambda: [],
     }
-    ns = _load_runtime_symbols(
+    ns = load_runtime_symbols(
         {
             "_trace_replay_erase_region",
             "_trace_replay_write_value",
@@ -359,7 +338,7 @@ def test_erase_only_trace_and_native_fallback() -> None:
             slice(off, off + len(data)), data
         ),
     }
-    ns = _load_runtime_symbols(
+    ns = load_runtime_symbols(
         {
             "_trace_replay_erase_region",
             "_trace_replay_write_value",
@@ -439,7 +418,7 @@ def _erase_cut_states(
         "_require_mram_uncorrectable_support": lambda: None,
         "_require_torn_word_support": lambda: None,
     }
-    ns = _load_runtime_symbols(
+    ns = load_runtime_symbols(
         {
             "_trace_replay_erase_region",
             "_trace_replay_write_value",
@@ -573,7 +552,7 @@ def test_recovery_model_helpers_describe_the_backend_once_for_every_caller() -> 
             "mram_torn_word_seed": 5,
         }
         env.update(overrides)
-        return _load_runtime_symbols(
+        return load_runtime_symbols(
             {
                 "_recovery_model_backend_kind",
                 "_recovery_model_program_unit",
@@ -667,7 +646,7 @@ def _coverage_builder(write_trace: List[tuple]) -> Dict[str, Any]:
         ),
         "_snapshot_mram_uncorrectable_offsets": lambda: [],
     }
-    return _load_runtime_symbols(
+    return load_runtime_symbols(
         {
             "_trace_replay_erase_region",
             "_trace_replay_write_value",
@@ -729,7 +708,7 @@ def _trace_replay_fault_namespace(tmp_path: Path, write_trace: List[tuple]) -> t
         write_trace_csv_header,
     )
 
-    writer = _load_runtime_symbols(
+    writer = load_runtime_symbols(
         {"_write_calibration_erase_trace_artifacts"},
         {
             "erase_trace_csv_header": erase_trace_csv_header,
@@ -792,7 +771,7 @@ def _trace_replay_fault_namespace(tmp_path: Path, write_trace: List[tuple]) -> t
         "monitor": type("Monitor", (), {"Machine": {"sysbus.cpu": object()}})(),
         "_time": __import__("time"),
     }
-    ns = _load_runtime_symbols(
+    ns = load_runtime_symbols(
         {
             "EraseCutWriteTraceError",
             "_erase_cut_write_trace_shortfall",
@@ -862,7 +841,7 @@ def test_computed_erase_cross_check_runs_the_cut_live_without_a_covering_write_t
         class NRF52NVMC:
             ProgramUnitSize = 4
 
-        return _load_runtime_symbols(
+        return load_runtime_symbols(
             {
                 "_recovery_model_backend_kind",
                 "_recovery_model_program_unit",

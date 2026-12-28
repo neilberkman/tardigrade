@@ -36,6 +36,29 @@ IRONPYTHON_HELPERS = (
 )
 
 
+def load_runtime_symbols(names: set[str], extra_globals: dict) -> dict:
+    """Load selected definitions without starting the Renode sweep."""
+    tree = ast.parse(PY_PATH.read_text(encoding="utf-8"), filename=str(PY_PATH))
+    selected = [
+        node
+        for node in tree.body
+        if (
+            (isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names)
+            or (
+                isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id in names for t in node.targets)
+            )
+        )
+    ]
+    ns = dict(extra_globals)
+    exec(
+        compile(ast.Module(body=selected, type_ignores=[]), str(PY_PATH), "exec"),
+        ns,
+        ns,
+    )
+    return ns
+
+
 class RuntimeFaultSweepLoaderTests(unittest.TestCase):
     def test_exact_mram_program_csv_preserves_all_16_bytes(self) -> None:
         tree = ast.parse(PY_PATH.read_text(encoding="utf-8"))

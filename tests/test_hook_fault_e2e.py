@@ -11,8 +11,6 @@ Validates:
 from __future__ import annotations
 
 import sys
-import textwrap
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -21,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
+from test_runtime_fault_sweep_loader import load_runtime_symbols  # noqa: E402
 from profile_loader import load_profile  # noqa: E402
 from fault_plan import build_fault_plan, CalibrationInputs  # noqa: E402
 from fault_types import FAULT_TYPE_NAME_TO_CODE  # noqa: E402
@@ -31,60 +30,16 @@ HOOK_FAULT_PROFILE = ROOT / "profiles" / "esp_idf_ota_upgrade_hook_fault.yaml"
 class FaultInjectingHookBusCommandDropTest(unittest.TestCase):
     """Test that command_drop ('k') silently drops writes in the hook bus."""
 
+    @classmethod
+    def setUpClass(cls):
+        runtime = load_runtime_symbols(
+            {"as_int", "_HookFaultStop", "_FaultInjectingHookBus"}, {}
+        )
+        cls._HookFaultStop = runtime["_HookFaultStop"]
+        cls._HookBus = runtime["_FaultInjectingHookBus"]
+
     def _make_hook_bus(self, fault_at, fault_type):
-        """Build a _FaultInjectingHookBus from the .resc source."""
-        # We can't import from .resc directly, so we re-implement the
-        # minimal class under test with the same logic as the .resc file.
-        resc_path = ROOT / "scripts" / "run_runtime_fault_sweep.py"
-        source = resc_path.read_text(encoding="utf-8")
-
-        # Extract just the class definitions we need.
-        # Use exec to get the actual classes from the .resc Python blocks.
-        # Instead, we test the logic structurally.
-        class _HookFaultStop(Exception):
-            pass
-
-        def as_int(v):
-            return int(v) & 0xFFFFFFFF
-
-        class _FaultInjectingHookBus(object):
-            def __init__(self, real_bus, hook_fault_at, hook_fault_type):
-                self._bus = real_bus
-                self._fault_at = int(hook_fault_at)
-                self._fault_type = str(hook_fault_type or 'w')
-                self.ops = 0
-                self.fired = False
-                self.fault_address = 0
-
-            def _mutate_u32(self, value):
-                value = as_int(value)
-                return (value & 0xFFFF0000) | ((value ^ 0xA5A5) & 0x0000FFFF)
-
-            def _handle_write(self, addr, value, writer):
-                addr = as_int(addr)
-                value = as_int(value)
-                current_idx = self.ops
-                self.ops += 1
-                if self.fired:
-                    writer(addr, value)
-                    return
-                if current_idx != self._fault_at:
-                    writer(addr, value)
-                    return
-                self.fired = True
-                self.fault_address = addr
-                if self._fault_type == 'k':
-                    return
-                if self._fault_type == 'b':
-                    writer(addr, self._mutate_u32(value))
-                    return
-                raise _HookFaultStop()
-
-            def WriteDoubleWord(self, addr, value):
-                self._handle_write(addr, value, self._bus.WriteDoubleWord)
-
-        self._HookFaultStop = _HookFaultStop
-        return _FaultInjectingHookBus(mock.MagicMock(), fault_at, fault_type)
+        return self._HookBus(mock.MagicMock(), fault_at, fault_type)
 
     def test_command_drop_suppresses_write(self):
         """command_drop should NOT call the real bus write."""
@@ -95,6 +50,23 @@ class FaultInjectingHookBusCommandDropTest(unittest.TestCase):
         bus._bus.WriteDoubleWord.assert_not_called()
         self.assertTrue(bus.fired)
         self.assertEqual(bus.fault_address, 0x1000)
+
+    def test_command_drop_accepts_hex_address(self):
+        bus = self._make_hook_bus(fault_at=0, fault_type="k")
+        bus.WriteDoubleWord("0x1000", 0xAA)
+        bus._bus.WriteDoubleWord.assert_not_called()
+        self.assertTrue(bus.fired)
+        self.assertEqual(bus.fault_address, 0x1000)
+
+    def test_command_drop_counts_byte_and_word_writes_together(self):
+        bus = self._make_hook_bus(fault_at=1, fault_type="k")
+        bus.WriteDoubleWord(0x1000, 0x11)
+        bus.WriteByte(0x1004, 0x22)
+        bus.WriteByte(0x1005, 0x33)
+        bus._bus.WriteDoubleWord.assert_called_once_with(0x1000, 0x11)
+        bus._bus.WriteByte.assert_called_once_with(0x1005, 0x33)
+        self.assertEqual(bus.fault_address, 0x1004)
+        self.assertEqual(bus.ops, 3)
 
     def test_command_drop_does_not_stop_execution(self):
         """command_drop should NOT raise _HookFaultStop."""
@@ -240,36 +212,6 @@ class HookFaultPlanGenerationTest(unittest.TestCase):
         # max_points=15, 3 fault types => up to 15*3=45 hook points
         # Each fault index 0..14 gets 3 type variants
         self.assertEqual(len(hook_points), 15 * 3)
-
-
-class HookFaultRescCommandDropWiringTest(unittest.TestCase):
-    """Verify the .resc file has command_drop wired in _FaultInjectingHookBus."""
-
-    def test_resc_has_command_drop_handler(self):
-        """The .resc _handle_write must handle fault_type == 'k'."""
-        resc_path = ROOT / "scripts" / "run_runtime_fault_sweep.py"
-        source = resc_path.read_text(encoding="utf-8")
-        # Find the _handle_write method and check for 'k' handler
-        self.assertIn(
-            "self._fault_type == 'k'",
-            source,
-            "command_drop handler missing from _FaultInjectingHookBus._handle_write",
-        )
-
-    def test_command_drop_returns_without_writer_call(self):
-        """The 'k' branch must return (not raise) to let the hook continue."""
-        resc_path = ROOT / "scripts" / "run_runtime_fault_sweep.py"
-        source = resc_path.read_text(encoding="utf-8")
-
-        # Find the section between 'k' check and 'b' check
-        k_idx = source.index("self._fault_type == 'k'")
-        b_idx = source.index("self._fault_type == 'b'", k_idx)
-        k_block = source[k_idx:b_idx]
-
-        # The 'k' block should have a bare return (no writer call, no raise)
-        self.assertIn("return", k_block)
-        self.assertNotIn("writer(", k_block)
-        self.assertNotIn("raise", k_block)
 
 
 if __name__ == "__main__":
