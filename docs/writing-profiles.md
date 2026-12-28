@@ -7476,6 +7476,14 @@ The model supports compile-time defect injection via `-DESP_DEFECT=N`. Each defe
 
 Guard profiles (e.g., `esp_idf_ota_crc_guard.yaml`) test that the correct implementation handles the defect scenario properly.
 
+The defect counterparts `esp_idf_fault_crc_covers_state_crc_schema_guard.yaml`,
+`esp_idf_fault_no_crc_crc_guard.yaml`, and
+`esp_idf_fault_single_sector_ss_guard.yaml` expect `control_outcome: wrong_image`.
+Their clean boots demonstrate the CRC-schema or slot-selection defect. The
+baseline success criteria remain the oracle for both the control and fault
+points; an expected defective control permits the sweep to run and its failed
+checks produce a firmware `FAIL` verdict.
+
 ## Examples to study
 
 | Profile                                                      | Quick smoke flags | What it demonstrates                                                                      |

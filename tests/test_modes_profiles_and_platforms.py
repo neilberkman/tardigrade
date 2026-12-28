@@ -411,6 +411,27 @@ def test_nxboot_phase2_profile_plans_two_cuts_for_executed_recovery() -> None:
     assert "p2:0:0:w:w" in plan.fault_types_list
 
 
+@pytest.mark.parametrize(
+    ("defect", "guard"),
+    [
+        ("crc_covers_state", "crc_schema_guard"),
+        ("no_crc", "crc_guard"),
+        ("single_sector", "ss_guard"),
+    ],
+)
+def test_esp_idf_defect_guards_expect_wrong_image_with_baseline_checks(defect, guard):
+    profiles = ROOT / "profiles"
+    baseline = load_profile(profiles / f"esp_idf_ota_{guard}.yaml", repo_root=ROOT)
+    faulty = load_profile(profiles / f"esp_idf_fault_{defect}_{guard}.yaml", repo_root=ROOT)
+    assert baseline.expect.control_outcome == "success"
+    assert faulty.expect.control_outcome == "wrong_image"
+    assert faulty.expect.should_find_issues
+    assert faulty.success_criteria.vtor_in_slot == baseline.success_criteria.vtor_in_slot
+    assert faulty.success_criteria.otadata_expect == baseline.success_criteria.otadata_expect
+    assert faulty.success_criteria.otadata_expect_scope == baseline.success_criteria.otadata_expect_scope
+    assert faulty.fault_sweep.fault_types == baseline.fault_sweep.fault_types
+
+
 @pytest.fixture
 def copy_guard_boot():
     profile = load_profile(

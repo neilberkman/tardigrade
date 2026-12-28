@@ -931,6 +931,18 @@ def test_write_manifest_command_writes_the_manifest_from_summary_files(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("profile", [
+    "esp_idf_fault_crc_covers_state_crc_schema_guard",
+    "esp_idf_fault_no_crc_crc_guard",
+    "esp_idf_fault_single_sector_ss_guard",
+])
+def test_defect_guard_manifest_records_firmware_findings(profile) -> None:
+    manifest = tracked.load_manifest(MANIFEST_PATH)
+    expected = tracked.expectation_for(manifest, "profiles/" + profile + ".yaml")
+    assert expected.mode == "quick"
+    assert expected.outcomes == (tracked.Outcome(1, "fail", ("control_checks",)),)
+
+
 def test_repository_manifest_is_valid_and_names_only_profiles_the_sweep_runs() -> None:
     raw = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     manifest = tracked.load_manifest(MANIFEST_PATH)
