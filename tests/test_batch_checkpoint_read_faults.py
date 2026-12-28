@@ -8,8 +8,8 @@ import os
 import subprocess
 import sys
 import time
+from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Dict, List
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,44 +23,13 @@ import audit_session as audit_session_mod
 import renode_runner
 import sweep as sweep_mod
 from audit_session import PersistentAuditSession
+from audit_session_helpers import dummy_profile
 from read_fault_translation import ReadFaultStats
 
 
-def _dummy_profile():
-    return SimpleNamespace(
-        name="r61-item196-test",
-        expect=SimpleNamespace(
-            control_outcome="success",
-            control_slot=None,
-            control_image=None,
-        ),
-        fault_sweep=SimpleNamespace(
-            max_writes_cap=100000,
-            calibration_stop=SimpleNamespace(address=None, success_criteria=False),
-            sweep_hash_bypass_symbols=[],
-            run_duration="1.0",
-            boot_cycles=1,
-            phase2_fault=SimpleNamespace(
-                enabled=False,
-                state_search=SimpleNamespace(
-                    enabled=False,
-                    plan_only=False,
-                    replay_only=False,
-                    shard_count=1,
-                    workers=1,
-                ),
-            ),
-        ),
-        success_criteria=SimpleNamespace(
-            vtor_in_slot=None,
-            image_hash=False,
-            marker=None,
-            otadata_expect=None,
-            allowed_images=(),
-            approved_image_running=None,
-        ),
-        has_update_sequence=False,
-    )
+_dummy_profile = partial(
+    dummy_profile, name="r61-item196-test", state_search_enabled=False
+)
 
 
 def _load_runtime_checkpoint_helpers() -> Dict[str, Any]:

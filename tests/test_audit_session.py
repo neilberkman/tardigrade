@@ -3,6 +3,7 @@
 
 import json
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,45 +19,28 @@ if str(SCRIPTS) not in sys.path:
 import audit_bootloader  # noqa: E402
 import audit_session as audit_session_mod  # noqa: E402
 from audit_session import PersistentAuditSession  # noqa: E402
+from audit_session_helpers import dummy_profile  # noqa: E402
 from renode_runner import RenodeTimeoutError  # noqa: E402
 import sweep as sweep_mod  # noqa: E402
 
 
-def _dummy_profile(control_outcome="success", state_search_enabled=True, plan_only=False, replay_only=False):
-    return SimpleNamespace(
-        name="session_fixture",
-        expect=SimpleNamespace(
-            control_outcome=control_outcome,
-            control_slot=None,
-            control_image=None,
-        ),
-        fault_sweep=SimpleNamespace(
-            max_writes_cap=100000,
-            calibration_stop=SimpleNamespace(address=None, success_criteria=False),
-            sweep_hash_bypass_symbols=[],
-            run_duration="1.0",
-            boot_cycles=1,
-            phase2_fault=SimpleNamespace(
-                enabled=state_search_enabled,
-                state_search=SimpleNamespace(
-                    enabled=state_search_enabled,
-                    plan_only=plan_only,
-                    replay_only=replay_only,
-                    shard_count=1,
-                    workers=1,
-                ),
-            ),
-        ),
-        success_criteria=SimpleNamespace(
-            vtor_in_slot=None,
-            image_hash=False,
-            marker=None,
-            otadata_expect=None,
-            allowed_images=(),
-            approved_image_running=None,
-        ),
-        has_update_sequence=False,
-    )
+_dummy_profile = partial(
+    dummy_profile, name="session_fixture", state_search_enabled=True
+)
+
+
+def test_dummy_profiles_have_independent_nested_state():
+    first = _dummy_profile()
+    second = _dummy_profile()
+    first.expect.control_slot = "exec"
+    first.fault_sweep.sweep_hash_bypass_symbols.append("verify")
+    first.fault_sweep.phase2_fault.state_search.enabled = False
+    first.success_criteria.image_hash = True
+
+    assert second.expect.control_slot is None
+    assert second.fault_sweep.sweep_hash_bypass_symbols == []
+    assert second.fault_sweep.phase2_fault.state_search.enabled is True
+    assert second.success_criteria.image_hash is False
 
 
 def test_persistent_audit_session_runs_calibrate_control_batch_and_shutdown(tmp_path, monkeypatch):
