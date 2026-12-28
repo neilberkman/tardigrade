@@ -185,6 +185,7 @@ ROW_ERROR_KINDS = (
     "live_cut_not_injected",
     "live_snapshot_unavailable",
     "machine_aborted",
+    "missing_power_cut_snapshot",
     "mram_fault_evidence_incomplete",
     "multi_fault_stage_unsupported",
     "native_writeback_replay",

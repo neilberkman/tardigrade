@@ -46,7 +46,9 @@ def _runtime_functions(*names, namespace=None):
         for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names
     ]
-    assert {node.name for node in functions} == set(names)
+    assert set(names) - {"_capture_fault_flash", "_snapshot_current_flash"} <= {
+        node.name for node in functions
+    }
     namespace = {} if namespace is None else namespace
     exec(
         compile(ast.Module(body=functions, type_ignores=[]), str(RUNTIME_PATH), "exec"),
@@ -822,6 +824,10 @@ def _execute_fault_cross_check_harness():
         "_replay_cross_check_failure_result",
         "_run_replay_cross_check_live_cut",
         "run_execute_fault",
+        "collect_mram_fault_evidence",
+        "collect_mram_erase_fault_evidence",
+        "_capture_fault_flash",
+        "_snapshot_current_flash",
     )
 
     clock = [100.0]
@@ -934,7 +940,7 @@ def _execute_fault_cross_check_harness():
             "_base_fault_type_code": lambda v: v,
             "_I2C_WIRE_CODE_TO_FAULT_TYPE": {},
             "_OTP_WIRE_CODES": (),
-            "_WRITE_FAULT_MODE": {"w": 0},
+            "_WRITE_FAULT_MODE": {"w": 0, "b": 1},
             "backend": {"kind": "fast", "data": fake_flash},
             "monitor": fake_monitor,
             "bus": fake_bus,
@@ -985,6 +991,84 @@ def _execute_fault_cross_check_harness():
         "flash_bytes": flash_bytes,
         "cal_erases": cal_erases,
     }
+
+
+@pytest.mark.parametrize("kind", ["mram", "fast", "slow"])
+@pytest.mark.parametrize("code", ["w", "e", "a"])
+def test_single_cut_rejects_a_missing_frozen_snapshot(kind, code):
+    harness = _execute_fault_cross_check_harness()
+    ns, model = harness["ns"], harness["fake_flash"]
+    model.Nvm = model
+    model.Size = model.FlashSize
+    model.ReadBytes = model.Flash.ReadBytes
+    ns["backend"]["kind"] = kind
+    harness["state"]["injected"] = True
+    result = ns["run_execute_fault"](2, code)
+    assert result.get("infrastructure_error") is True
+    assert result["error_kind"] == "missing_power_cut_snapshot"
+    assert kind in result["error"]
+    assert "single" in result["error"] and "at 2" in result["error"]
+
+
+def test_live_replay_cross_check_keeps_the_missing_cut_snapshot_error():
+    harness = _execute_fault_cross_check_harness()
+    harness["state"]["injected"] = True
+    status = harness["ns"]["_run_replay_cross_check_live_cut"](
+        2, "w", harness["fake_flash"].Flash.ReadBytes(0, harness["fake_flash"].FlashSize),
+        (), "python",
+    )
+    assert status["matched"] is False
+    assert status["error_kind"] == "live_check_error"
+    assert "backend fast single program cut at 2" in status["error"]
+    assert "missing frozen power-cut snapshot" in status["error"]
+
+
+@pytest.mark.parametrize("code,injected", [("w", False), ("b", True)])
+def test_single_non_cut_uses_current_memory_without_a_frozen_snapshot(code, injected):
+    harness = _execute_fault_cross_check_harness()
+    harness["state"]["injected"] = injected
+    ns = harness["ns"]
+    ns["trace_data_loaded"] = []
+    result = ns["run_execute_fault"](2, code)
+    assert not result.get("infrastructure_error")
+    assert result["fault_injected"] is injected
+    harness["state"]["injected"] = True
+    assert ns["run_execute_fault"](2, "w").get("error_kind") == "missing_power_cut_snapshot"
+
+
+@pytest.mark.parametrize("stop_reason", ["fault_fired", "vtor_captured"])
+def test_slow_program_recovery_restores_the_frozen_image_after_provisioning(stop_reason):
+    harness = _execute_fault_cross_check_harness()
+    ns, model, state = harness["ns"], harness["fake_flash"], harness["state"]
+    frozen = model.Flash.ReadBytes(0, model.FlashSize)
+    model.FaultFlashSnapshot = frozen
+    model.Nvm = model
+    model.Size = model.FlashSize
+    model.RestoreSnapshotRaw = lambda image: state.update(live_snapshot=bytes(image))
+    ns["backend"]["kind"] = "slow"
+    ns["monitor"].Parse = lambda command: None
+    state.update(injected=True, p1_status={"reason": stop_reason})
+    observed = []
+    ns.update({
+        "include_erase_fault_points": False,
+        "_capture_recovery_marker_precondition": lambda: None,
+        "_machine_reset": lambda **kwargs: None,
+        "_clear_volatile_memory": lambda: None,
+        "_verify_recovery_marker_cleared": lambda: None,
+        "_bus_load_elf": lambda path: state.update(live_snapshot=bytes(model.Size)),
+        "bootloader_elf": "boot.elf", "image_exec_path": "", "image_staging_path": "",
+        "prime_bootloader_entry": lambda: None,
+        "collect_semantic_state": lambda context: None,
+        "reset_nvmc_for_recovery": lambda: None,
+        "_run_recovery_boot_until_done": lambda *args, **kwargs: (
+            observed.append(state["live_snapshot"]) or {"reason": "vtor_captured"}
+        ),
+        "phase2_wall_timeout_s": 1, "phase2_time_slice": "0.01",
+        "_hash_bypass_active": False,
+    })
+    result = ns["run_execute_fault"](2, "w")
+    assert observed == [frozen]
+    assert result["fault_injected"] is True
 
 
 def _run_replay_entry(tmp_path, mode, scenario):

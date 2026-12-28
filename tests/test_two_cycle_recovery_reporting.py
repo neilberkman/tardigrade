@@ -818,6 +818,7 @@ class RecoveryWriteTrackingGateTests(unittest.TestCase):
                 self.FaultAtWordWrite = 0x7FFFFFFF
                 self.LastFaultInjected = False
                 self.FaultEverFired = False
+                self.FaultMemorySnapshot = None
                 self.WriteFaultMode = 0
                 self.DriverErrorFired = False
                 self.PreserveCountersAcrossReset = False
@@ -843,6 +844,7 @@ class RecoveryWriteTrackingGateTests(unittest.TestCase):
                 if self.TotalWordWrites == self.FaultAtWordWrite:
                     self.LastFaultInjected = True
                     self.FaultEverFired = True
+                    self.FaultMemorySnapshot = self.ReadBytes(0, self.Size)
                     return True
                 return False
 
@@ -1007,6 +1009,9 @@ class RecoveryWriteTrackingGateTests(unittest.TestCase):
             "_continue_followup_boot_cycles",
             "run_followup_boot_cycles",
             "run_execute_fault",
+            "_capture_fault_flash",
+            "_snapshot_current_flash",
+            "to_py_bytes",
             extra_ns={
                 "backend": {
                     "kind": "mram",

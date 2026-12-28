@@ -6,8 +6,10 @@ import os
 from System import Array, Byte
 
 
-def probe_capture(kind, output, unit=8):
+def probe_capture(kind, output, root, unit=8):
     records = []
+    recovery = {'monitor': monitor}
+    execfile(root + '/tests/fixtures/power_cut_capture/recovery.py', recovery)
     modes = ('half', 'half_retain', 'untouched', 'erased', 'programmed', 'corrupted', 'uncorrectable') if kind != 'faultFlash' else ('fixed', 'untouched', 'programmed', 'partial_bits')
     bus = monitor.Machine.SystemBus
     cpu = monitor.Machine['sysbus.cpu']
@@ -121,6 +123,8 @@ def probe_capture(kind, output, unit=8):
                 assert record['fault_uncorrectable_words'] == record['post_uncorrectable_words']
             else:
                 assert record['later_units_changed'], 'mapped flash probe must expose post-cut stores'
+                record['recovery_first_reads'] = recovery['restore_and_read_cut'](
+                    root, model, 'sysbus.' + kind, boot, frozen)
             records.append(record)
             # The next segment starts from the frozen cut state, as a live pair must.
             raw = frozen

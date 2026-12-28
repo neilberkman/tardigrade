@@ -231,6 +231,56 @@ def test_rejudge_own_report_with_own_profile_reproduces_verdict_and_counts(tmp_p
     assert rejudged["summary"]["unclassified_findings"] == original["summary"]["unclassified_findings"] == 1
 
 
+def _build_missing_cut_snapshot_report(profile_path: Path) -> dict:
+    from test_replay_cross_check import _execute_fault_cross_check_harness
+
+    harness = _execute_fault_cross_check_harness()
+    harness["ns"]["backend"]["backend_sysbus_name"] = "sysbus.flash"
+    harness["state"]["injected"] = True
+    row = harness["ns"]["run_execute_fault"](0, "w")
+    control = _build_saved_audit_report(profile_path)["runtime_sweep_results"][0]
+    return _build_saved_audit_report(profile_path, rows=[control, row])
+
+
+def test_rejudge_and_render_missing_power_cut_snapshot_as_infrastructure(tmp_path: Path):
+    import xml.etree.ElementTree as ET
+    from check_report_formats import validate_audit_report_schema
+    from recovery_explanation import explain_recovery_failures
+
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(yaml.safe_dump(_base_profile_dict(), sort_keys=False))
+    report = _build_missing_cut_snapshot_report(profile_path)
+    assert report["runtime_sweep_results"][1].get("error_kind") == "missing_power_cut_snapshot"
+    validate_audit_report_schema(report)
+    saved = tmp_path / "missing-snapshot.json"
+    saved.write_text(json.dumps(report))
+    output = tmp_path / "rejudged.json"
+    assert cli.main([
+        "report", "--rejudge", str(saved), "--profile", str(profile_path),
+        "--repo-root", str(ROOT), "--output", str(output),
+    ]) == 1
+    rejudged = json.loads(output.read_text())
+    validate_audit_report_schema(rejudged)
+    row = rejudged["runtime_sweep_results"][1]
+    assert row["error_kind"] == "missing_power_cut_snapshot"
+    assert row["status"] == "infrastructure_failure"
+    assert rejudged["summary"]["verdict_status"] == "error"
+    assert row["error"] == report["runtime_sweep_results"][1]["error"]
+    explain_recovery_failures(rejudged["runtime_sweep_results"], "success", None, ROOT)
+    assert "failure_explanation" not in row
+    junit, sarif, html = (tmp_path / name for name in ("report.xml", "report.sarif", "report.html"))
+    assert cli.main([
+        "report", str(output), "--profile", str(profile_path), "--repo-root", str(ROOT),
+        "--junit", str(junit), "--sarif", str(sarif), "--html", str(html),
+    ]) == 0
+    errors = ET.parse(junit).findall(".//error")
+    assert len(errors) == 1
+    assert row["error"] in errors[0].get("message")
+    invocation = json.loads(sarif.read_text())["runs"][0]["invocations"][0]
+    assert invocation["executionSuccessful"] is False
+    assert row["error"] in html.read_text()
+
+
 def test_rejudge_exit_checks_the_complete_regenerated_verdict(tmp_path):
     from verdicts import is_pass_verdict
 

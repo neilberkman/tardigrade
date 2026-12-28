@@ -545,6 +545,7 @@ def test_restore_clears_stimulus_deferral_when_recovery_setup_raises() -> None:
         globals_dict={
             "_time": type("Clock", (), {"time": staticmethod(lambda: 0.0)}),
             "_capture_recovery_marker_precondition": lambda: None,
+            "backend": {"kind": "fast", "data": object(), "otp": None},
             "enable_machine_snapshots": False,
             "prepare_recovery_shell_state": lambda: (_ for _ in ()).throw(
                 RuntimeError("setup failed")

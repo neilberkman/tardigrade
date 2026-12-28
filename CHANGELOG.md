@@ -1732,6 +1732,13 @@ or a `Changelog: none` line in the PR description or commit message).
   three state samples fall outside the window in which the status write is
   still buffered.
 
+- Power-cut capture and recovery use the storage model's frozen snapshot for
+  single cuts, live pairs, chains, cascades and multi-fault stages. A fired
+  program or erase cut without that snapshot is an infrastructure error;
+  later mapped stores cannot supply the cut state. Empty frozen ECC tables
+  remain authoritative. SPI NOR and I2C EEPROM inspection windows discard
+  CPU writes while permitting monitor and runner provisioning.
+
 - The STM32H743 fast platform connects RCC to the NVIC so clearing reset
   flags through RCC_RSR completes without a null reference.
 

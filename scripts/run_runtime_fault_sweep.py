@@ -2332,12 +2332,18 @@ def _snapshot_mram_fault_uncorrectable_entries():
     if target is None:
         return []
     bus_base = int(backend.get('bus_base') or 0)
-    if hasattr(target, 'FaultUncorrectableWordsToString'):
-        entries = _parse_uncorrectable_words_table(
-            target.FaultUncorrectableWordsToString(), bus_base=bus_base
-        )
-        if entries:
-            return entries
+    power_cut_fired = bool(getattr(target, 'EraseFaultFired', False)) or (
+        bool(getattr(target, 'FaultEverFired', False) or getattr(target, 'FaultFired', False))
+        and int(getattr(target, 'WriteFaultMode', 0)) == 0
+    )
+    if power_cut_fired:
+        # An empty frozen table is authoritative too: later stores can change
+        # the current marks before the runner observes a power cut.
+        if hasattr(target, 'FaultUncorrectableWordsToString'):
+            return _parse_uncorrectable_words_table(
+                target.FaultUncorrectableWordsToString(), bus_base=bus_base
+            )
+        return []
     if hasattr(target, 'UncorrectableWordsToString'):
         return _parse_uncorrectable_words_table(
             target.UncorrectableWordsToString(), bus_base=bus_base
@@ -9445,6 +9451,52 @@ def _snapshot_current_flash():
     return None
 
 
+def _capture_fault_flash(fault_at, fault_type, cut, injected):
+    """Return cut bytes or a point infrastructure error, without a live fallback."""
+    # These are the program/erase modes armed to stop immediately. Fired is
+    # supplied from the model's sticky flag, independently of its snapshot.
+    if not injected or fault_type not in ('w', 'e', 'a'):
+        return _snapshot_current_flash(), None
+    data = backend['data']
+    target = data.Nvm if backend['kind'] == 'slow' else data
+    for owner in (target, data):
+        for name in ('FaultMemorySnapshot', 'FaultFlashSnapshot'):
+            snapshot = getattr(owner, name, None)
+            if snapshot is not None:
+                if not hasattr(target, 'UncorrectableWordsToString') or hasattr(
+                        target, 'FaultUncorrectableWordsToString'):
+                    return snapshot, None
+                break
+        if snapshot is not None:
+            break
+    missing = (
+        'frozen uncorrectable-word snapshot (FaultUncorrectableWordsToString)'
+        if snapshot is not None
+        else 'frozen power-cut snapshot (FaultMemorySnapshot/FaultFlashSnapshot)'
+    )
+    message = (
+        'backend {} {} {} cut at {}: missing {}'
+    ).format(
+        backend.get('backend_sysbus_name', backend['kind']), cut,
+        'erase' if fault_type in ('e', 'a') else 'program', fault_at, missing,
+    )
+    return None, {
+        'fault_at': int(fault_at),
+        'fault_requested': int(fault_at),
+        'fault_type': str(fault_type),
+        'fault_injected': True,
+        'fault_address': '0x00000000',
+        'actual_writes': 0,
+        'boot_outcome': 'infra_error',
+        'boot_slot': None,
+        'fault_class': 'infrastructure_error',
+        'infrastructure_error': True,
+        'error_kind': 'missing_power_cut_snapshot',
+        'error': message,
+        'signals': {},
+    }
+
+
 def _boundary_snapshot_components():
     """Capture every supported persistent array needed by a follow-up."""
     flash = _snapshot_current_flash()
@@ -13571,6 +13623,9 @@ def _restore_flash_and_boot_contents(saved_flash):
     # repeated full reset/ELF reload work on every point.
     global _cached_recovery_snapshot_path, _last_recovery_setup_detail
     _restore_started = _time.time()
+    otp = backend.get('otp')
+    if otp is not None and globals().get('_pending_recovery_otp_snapshot') is None:
+        globals()['_pending_recovery_otp_snapshot'] = otp.TestSnapshot()
     _capture_recovery_marker_precondition()
     if not enable_machine_snapshots:
         prepare_recovery_shell_state()
@@ -24271,6 +24326,8 @@ def _run_replay_cross_check_live_cut(
         )
         status = check_result.get('trace_replay_cross_check')
         if not isinstance(status, dict):
+            if check_result.get('infrastructure_error'):
+                raise RuntimeError(check_result['error'])
             raise RuntimeError('live cut returned no cross-check status')
     except Exception as exc:
         fault_base = _base_fault_type_code(fault_type)
@@ -25394,6 +25451,13 @@ def run_execute_fault(
     fault_pc = 0 if (is_command_fault or not callable(_fault_pc_fn)) else _fault_pc_fn()
     _fault_ctx_fn = globals().get('get_last_fault_call_context')
     fault_call_context = None if (is_command_fault or not callable(_fault_ctx_fn)) else _fault_ctx_fn()
+    if fault_injected and is_power_loss_fault:
+        saved_flash, capture_error = _capture_fault_flash(
+            fault_at, fault_base, 'single', fault_injected
+        )
+        if capture_error is not None:
+            return capture_error
+        fault_snapshot_bytes = to_py_bytes(saved_flash)
     if (
         (
             backend['kind'] == 'mram'
@@ -25437,6 +25501,7 @@ def run_execute_fault(
         if mram_fault_evidence.get('fault_call_context') and not fault_call_context:
             fault_call_context = str(mram_fault_evidence['fault_call_context'])
     if fault_injected and is_power_loss_fault:
+        fault_snapshot_bytes = to_py_bytes(saved_flash)
         fault_uncorrectable_offsets = _snapshot_mram_fault_uncorrectable_offsets()
         fault_uncorrectable_addresses = _snapshot_mram_fault_uncorrectable_addresses()
     if is_erase_fault:
@@ -25510,31 +25575,10 @@ def run_execute_fault(
     if _p1_budget_exceeded:
         pass
     elif backend['kind'] != 'slow' and fault_injected:
-        # Snapshot the faulted NVM state.
-        if backend['kind'] == 'mram':
-            if mram_fault_snapshot_raw is not None:
-                saved_flash = mram_fault_snapshot_raw
-            elif is_erase_fault:
-                saved_flash = getattr(backend['data'], 'FaultMemorySnapshot', None)
-                if saved_flash is None:
-                    saved_flash = getattr(backend['data'], 'FaultFlashSnapshot', None)
-                if saved_flash is None:
-                    mram_size = int(backend['data'].Size)
-                    saved_flash = backend['data'].ReadBytes(0, mram_size)
-                fault_snapshot_bytes = to_py_bytes(saved_flash)
-            else:
-                # Recovery can proceed for diagnostics, but the result is
-                # failed closed below because this is not an immediate,
-                # backend-attested snapshot.
-                mram_size = int(backend['data'].Size)
-                saved_flash = backend['data'].ReadBytes(0, mram_size)
-        else:
-            flash_ref = backend['data'].Flash
-            flash_size = int(backend['data'].FlashSize)
-            saved_flash = backend['data'].FaultFlashSnapshot
-            if saved_flash is None:
-                log('fp={} WARNING: no snapshot, falling back to current flash'.format(fault_at))
-                saved_flash = flash_ref.ReadBytes(0, flash_size)
+        if not is_power_loss_fault:
+            saved_flash, capture_error = _capture_fault_flash(
+                fault_at, fault_base, 'single', fault_injected
+            )
             fault_snapshot_bytes = to_py_bytes(saved_flash)
 
         # Writeback durability: strip uncommitted writes from the snapshot.
@@ -25655,7 +25699,7 @@ def run_execute_fault(
                 )
             replay_cross_check_status = check_status
 
-        if phase1_stopped_on_fault and is_power_loss_fault:
+        if is_power_loss_fault:
             _p2_pb_already_exceeded = bool(
                 callable(globals().get('_point_budget_is_exceeded'))
                 and globals()['_point_budget_is_exceeded']()
@@ -25793,6 +25837,7 @@ def run_execute_fault(
                 backend['data'].WriteBytes(0, saved_flash, 0, len(saved_flash))
                 backend['data'].LastFaultInjected = False
             else:
+                flash_ref = backend['data'].Flash
                 flash_ref.WriteBytes(0, saved_flash)
                 backend['data'].FaultFired = False
                 backend['data'].EraseFaultFired = False
@@ -25809,18 +25854,10 @@ def run_execute_fault(
             )
             disarm_vtor_watchpoint()
             phase2_ms = int((_time.time() - phase2_t0) * 1000)
-    elif backend['kind'] == 'slow' and fault_injected and is_power_loss_fault and phase1_stopped_on_fault:
-        # Slow path power-loss: NVMemory is non-volatile and retains the
-        # faulted state across machine Reset.  For erase faults, capture the
-        # backend snapshot before reset and restore it after ELF/image loading
-        # so an interrupted erase overlapping the bootloader/slot region is
-        # preserved verbatim for Phase 2 recovery.
-        if is_erase_fault:
-            saved_flash = getattr(backend['data'], 'FaultFlashSnapshot', None)
-            if saved_flash is None:
-                saved_flash = getattr(backend['data'].Nvm, 'FaultMemorySnapshot', None)
-            if saved_flash is not None:
-                fault_snapshot_bytes = to_py_bytes(saved_flash)
+    elif backend['kind'] == 'slow' and fault_injected and is_power_loss_fault:
+        # NVMemory suppresses post-cut programs and erases. Restore the frozen
+        # image after ELF/image loading too, so provisioning cannot overwrite
+        # the interrupted operation before recovery.
         phase2_t0 = _time.time()
         _begin_tree_fn = globals().get('_begin_boot_tree')
         if callable(_begin_tree_fn):
@@ -25861,10 +25898,12 @@ def run_execute_fault(
             _bus_load_binary(image_exec_path, slot_load_addresses.get('exec', slot_exec_base), 'exec')
         if image_staging_path:
             _bus_load_binary(image_staging_path, slot_load_addresses.get('staging', slot_staging_base), 'staging')
-        if is_erase_fault and saved_flash is not None:
+        if saved_flash is not None:
             restore_raw = getattr(backend['data'].Nvm, 'RestoreSnapshotRaw', None)
             if restore_raw is not None:
                 restore_raw(saved_flash)
+            else:
+                backend['data'].Nvm.WriteBytes(0, saved_flash, 0, len(saved_flash))
         if fault_uncorrectable_offsets:
             _restore_mram_uncorrectable_offsets(fault_uncorrectable_offsets)
         if globals().get('setup_script') and not globals().get('update_sequence_enabled', False):
@@ -26143,11 +26182,16 @@ def run_cascading_fault(write_fault_at, erase_fault_at):
         }
 
     # --- Phase 2: recovery boot with erase fault armed ---
-    flash_ref = backend['data'].Flash
-    flash_size = int(backend['data'].FlashSize)
-    saved_flash = backend['data'].FaultFlashSnapshot
-    if saved_flash is None:
-        saved_flash = flash_ref.ReadBytes(0, flash_size)
+    saved_flash, capture_error = _capture_fault_flash(
+        write_fault_at, 'w', 'cascade cut 1', p1_injected
+    )
+    if capture_error is not None:
+        capture_error.update({
+            'fault_at': write_fault_at, 'fault_requested': write_fault_at,
+            'fault_type': 'cascade',
+            'cascade': {'write_fault_at': write_fault_at, 'erase_fault_at': erase_fault_at},
+        })
+        return capture_error
 
     _begin_tree_fn = globals().get('_begin_boot_tree')
     if callable(_begin_tree_fn):
@@ -26170,10 +26214,13 @@ def run_cascading_fault(write_fault_at, erase_fault_at):
             reset_kind='power_loss',
             cycle=0,
         )
+    cut_offsets = _snapshot_mram_fault_uncorrectable_offsets()
+    globals()['_pending_recovery_uncorrectable_offsets'] = list(cut_offsets)
     restore_flash_and_boot(saved_flash)
 
     # Reset counters and arm erase fault for recovery boot.
     reset_nvmc_for_sweep(tracking_start=0)
+    _restore_mram_uncorrectable_offsets(cut_offsets)
     disarm_write_fault()
     arm_erase_fault(erase_fault_at + 1)  # 0-indexed → 1-indexed
 
@@ -26198,9 +26245,16 @@ def run_cascading_fault(write_fault_at, erase_fault_at):
         pass
     else:
         # --- Phase 3: boot from double-faulted state ---
-        saved_flash2 = backend['data'].FaultFlashSnapshot
-        if saved_flash2 is None:
-            saved_flash2 = flash_ref.ReadBytes(0, flash_size)
+        saved_flash2, capture_error = _capture_fault_flash(
+            erase_fault_at, 'e', 'cascade cut 2', p2_injected
+        )
+        if capture_error is not None:
+            capture_error.update({
+                'fault_at': write_fault_at, 'fault_requested': write_fault_at,
+                'fault_type': 'cascade',
+                'cascade': {'write_fault_at': write_fault_at, 'erase_fault_at': erase_fault_at},
+            })
+            return capture_error
 
         _begin_tree_fn = globals().get('_begin_boot_tree')
         if callable(_begin_tree_fn):
@@ -26222,8 +26276,11 @@ def run_cascading_fault(write_fault_at, erase_fault_at):
                 reset_kind='power_loss',
                 cycle=0,
             )
+        cut_offsets = _snapshot_mram_fault_uncorrectable_offsets()
+        globals()['_pending_recovery_uncorrectable_offsets'] = list(cut_offsets)
         restore_flash_and_boot(saved_flash2)
         reset_nvmc_for_recovery()
+        _restore_mram_uncorrectable_offsets(cut_offsets)
 
         log('cascade w={} e={} phase3_step'.format(write_fault_at, erase_fault_at))
         arm_vtor_watchpoint()
@@ -26297,39 +26354,12 @@ def run_cascading_fault(write_fault_at, erase_fault_at):
 # Phase 2: recovery boot with fault injection armed at p2_fault_at
 # Phase 3: boot from double-faulted state, validate recovery
 # ---------------------------------------------------------------------------
-def _phase2_chain_snapshot():
+def _phase2_chain_snapshot(fault_at, fault_type, cut, injected):
     """Capture persistent state after one explicit chain cut."""
     b = backend
-    if b['kind'] == 'otp':
-        size = int(b['data'].Size)
-        flash = b['data'].ReadBytes(0, size)
-    elif b['kind'] == 'mram':
-        size = int(b['data'].Size)
-        flash = getattr(b['data'], 'FaultFlashSnapshot', None)
-        if flash is None:
-            flash = b['data'].ReadBytes(0, size)
-    else:
-        flash = getattr(b['data'], 'FaultFlashSnapshot', None)
-        if flash is None and b['kind'] == 'slow':
-            flash = getattr(b['data'].Nvm, 'FaultFlashSnapshot', None)
-        if flash is None:
-            flash_ref = (
-                b['data'].Nvm
-                if b['kind'] == 'slow'
-                else b['data'].Flash
-            )
-            size = int(
-                getattr(
-                    flash_ref,
-                    'Size',
-                    getattr(b['data'], 'FlashSize', 0),
-                )
-            )
-            if size <= 0:
-                raise RuntimeError(
-                    'phase2 fault chain cannot determine backend snapshot size'
-                )
-            flash = flash_ref.ReadBytes(0, size)
+    flash, capture_error = _capture_fault_flash(fault_at, fault_type, cut, injected)
+    if capture_error is not None:
+        return {'capture_error': capture_error}
     snapshot = {
         'flash': flash,
         'uncorrectable_offsets': _snapshot_mram_fault_uncorrectable_offsets(),
@@ -26893,7 +26923,25 @@ def run_phase2_fault_chain(cuts, cross_check_expected=None, diagnostic=None):
                 result['error'] = cross_check_status['error']
             return result
         records.append(record)
-        previous_snapshot = _phase2_chain_snapshot()
+        previous_snapshot = _phase2_chain_snapshot(
+            cut_at, cut_type, 'chain cut {}'.format(ordinal), injected
+        )
+        if previous_snapshot.get('capture_error') is not None:
+            result = previous_snapshot['capture_error']
+            for item in records:
+                item.pop('_applied_mram_torn_word', None)
+            result.update({
+                'fault_at': cuts[0][0], 'fault_requested': cuts[0][0],
+                'fault_type': 'pc',
+                'phase2_fault_chain': {
+                    'cuts': records,
+                    'requested_cuts': [
+                        {'fault_at': at, 'fault_type': code} for at, code in cuts
+                    ],
+                    'cut_count': len(cuts),
+                },
+            })
+            return result
 
     cross_check_status = _phase2_chain_cross_check(
         previous_snapshot, cross_check_expected, diagnostic
@@ -27209,17 +27257,19 @@ def run_phase2_fault(p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type=
         }
 
     # Snapshot faulted NVM from Phase 1.
-    if backend['kind'] == 'mram':
-        mram_size = int(backend['data'].Size)
-        saved_flash_p1 = getattr(backend['data'], 'FaultFlashSnapshot', None)
-        if saved_flash_p1 is None:
-            saved_flash_p1 = backend['data'].ReadBytes(0, mram_size)
-    else:
-        saved_flash_p1 = backend['data'].FaultFlashSnapshot
-        if saved_flash_p1 is None:
-            flash_ref = backend['data'].Flash
-            flash_size = int(backend['data'].FlashSize)
-            saved_flash_p1 = flash_ref.ReadBytes(0, flash_size)
+    saved_flash_p1, capture_error = _capture_fault_flash(
+        p1_fault_at, p1_fault_type, 'live pair cut 1', p1_injected
+    )
+    if capture_error is not None:
+        capture_error.update({
+            'fault_at': p1_fault_at, 'fault_requested': p1_fault_at,
+            'fault_type': 'p2',
+            'phase2_fault': {
+                'p1_fault_at': p1_fault_at, 'p2_fault_at': p2_fault_at,
+                'p1_fault_type': p1_fault_type, 'p2_fault_type': p2_fault_type,
+            },
+        })
+        return capture_error
 
     # --- Phase 2: recovery boot with fault armed ---
     phase2_t0 = _time.time()
@@ -27473,22 +27523,22 @@ def run_phase2_fault(p1_fault_at, p2_fault_at, p1_fault_type='w', p2_fault_type=
     phase3_ms = 0
     p3_status = None
     if p2_injected:
-        if backend['kind'] == 'mram':
-            saved_flash_p2 = (
-                getattr(backend['data'], 'FaultFlashSnapshot', None)
-                if p2_fault_type in ('w', 'e', 'a') else None
-            )
-            if saved_flash_p2 is None:
-                saved_flash_p2 = backend['data'].ReadBytes(0, mram_size)
-        else:
-            saved_flash_p2 = backend['data'].FaultFlashSnapshot
-            if saved_flash_p2 is None:
-                flash_ref = backend['data'].Flash
-                flash_size = int(backend['data'].FlashSize)
-                saved_flash_p2 = flash_ref.ReadBytes(0, flash_size)
+        saved_flash_p2, capture_error = _capture_fault_flash(
+            p2_fault_at, p2_fault_type, 'live pair cut 2', p2_injected
+        )
+        if capture_error is not None:
+            capture_error.update({
+                'fault_at': p1_fault_at, 'fault_requested': p1_fault_at,
+                'fault_type': 'p2',
+                'phase2_fault': {
+                    'p1_fault_at': p1_fault_at, 'p2_fault_at': p2_fault_at,
+                    'p1_fault_type': p1_fault_type, 'p2_fault_type': p2_fault_type,
+                },
+            })
+            return capture_error
 
         if cross_check_expected is not None:
-            snapshot = {'flash': saved_flash_p2, 'uncorrectable_offsets': _snapshot_mram_uncorrectable_offsets()}
+            snapshot = {'flash': saved_flash_p2, 'uncorrectable_offsets': list(p2_uncorrectable_offsets)}
             cross_check_persistent_state = _phase2_chain_cross_check(snapshot, cross_check_expected, diagnostic)
             if cross_check_persistent_state.get('first_difference'):
                 if observation is not None and 'live' not in diagnostic:
@@ -27940,6 +27990,7 @@ def run_multi_fault_sequence(fault_sequence, stage_codes=None):
     per_fault_states = []
     saved_flash = None
     sequence_injected = True
+    saved_uncorrectable_offsets = []
 
     for idx, code in enumerate(stage_codes):
         reason = _multi_fault_stage_unsupported_reason(code)
@@ -27952,6 +28003,7 @@ def run_multi_fault_sequence(fault_sequence, stage_codes=None):
         stage_t0 = _time.time()
         stage_label = 'mf{}_{}'.format(idx + 1, fault_at)
         stage_input_flash = saved_flash
+        stage_input_uncorrectable_offsets = list(saved_uncorrectable_offsets)
         if idx == 0:
             log('mf seq={} phase1_setup'.format(seq))
             restore_phase1_baseline()
@@ -27981,10 +28033,12 @@ def run_multi_fault_sequence(fault_sequence, stage_codes=None):
                     reset_kind=stage_reset_kind,
                     cycle=0,
                 )
+            globals()['_pending_recovery_uncorrectable_offsets'] = stage_input_uncorrectable_offsets
             restore_flash_and_boot(stage_input_flash)
             if _hash_bypass_active:
                 apply_hash_bypass()
         reset_nvmc_for_sweep(tracking_start=None if idx == 0 else 0)
+        _restore_mram_uncorrectable_offsets(stage_input_uncorrectable_offsets)
 
         log('mf seq={} stage={} type={} arm fault_at={}'.format(
             seq, idx + 1, _FAULT_CODE_TO_NAME.get(code, code), fault_at))
@@ -28044,10 +28098,12 @@ def run_multi_fault_sequence(fault_sequence, stage_codes=None):
                     reset_kind=stage_reset_kind,
                     cycle=0,
                 )
+            globals()['_pending_recovery_uncorrectable_offsets'] = stage_input_uncorrectable_offsets
             restore_flash_and_boot(stage_input_flash)
             if _hash_bypass_active:
                 apply_hash_bypass()
             reset_nvmc_for_sweep(tracking_start=0)
+            _restore_mram_uncorrectable_offsets(stage_input_uncorrectable_offsets)
             _arm_multi_fault_stage(code, fault_at)
             arm_vtor_watchpoint()
             status = run_until_done(
@@ -28095,20 +28151,22 @@ def run_multi_fault_sequence(fault_sequence, stage_codes=None):
             per_fault_states.append(stage_state)
             break
 
-        if backend['kind'] == 'mram':
-            mram_size = int(backend['data'].Size)
-            saved_flash = backend['data'].ReadBytes(0, mram_size)
-        else:
-            # A halting fault leaves the persisted state in the fault-time
-            # snapshot; a non-halting fault's stage boot ran to completion,
-            # so the next stage starts from the flash it left behind.
-            saved_flash = None
-            if code in _MF_STAGE_HALTING_CODES:
-                saved_flash = backend['data'].FaultFlashSnapshot
-            if saved_flash is None:
-                flash_ref = backend['data'].Flash
-                flash_size = int(backend['data'].FlashSize)
-                saved_flash = flash_ref.ReadBytes(0, flash_size)
+        saved_flash, capture_error = _capture_fault_flash(
+            fault_at, code, 'multi-fault stage {}'.format(idx + 1), injected
+        )
+        if capture_error is not None:
+            capture_error['fault_at'] = seq[0]
+            capture_error['fault_requested'] = seq[0]
+            capture_error['fault_type'] = 'mf'
+            capture_error['fault_sequence'] = seq
+            capture_error['fault_stage_codes'] = list(stage_codes)
+            capture_error['per_fault_states'] = per_fault_states + [stage_state]
+            return capture_error
+        saved_uncorrectable_offsets = (
+            _snapshot_mram_fault_uncorrectable_offsets()
+            if code in _MF_STAGE_HALTING_CODES
+            else _snapshot_mram_uncorrectable_offsets()
+        )
 
         per_fault_states.append(stage_state)
 
@@ -28165,10 +28223,12 @@ def run_multi_fault_sequence(fault_sequence, stage_codes=None):
             reset_kind=final_reset_kind,
             cycle=0,
         )
+    globals()['_pending_recovery_uncorrectable_offsets'] = saved_uncorrectable_offsets
     restore_flash_and_boot(saved_flash)
     if _hash_bypass_active:
         apply_hash_bypass()
     reset_nvmc_for_recovery()
+    _restore_mram_uncorrectable_offsets(saved_uncorrectable_offsets)
 
     log('mf seq={} final_recovery_step'.format(seq))
     arm_vtor_watchpoint()
@@ -33805,6 +33865,8 @@ def _state_search_live_cross_check(
     finally:
         if 'active_trace' in diagnostic:
             _state_search_end_live_trace(diagnostic)
+    if not isinstance(status, dict) and live_result.get('infrastructure_error'):
+        raise RuntimeError(live_result['error'])
     if isinstance(status, dict) and not status.get('matched') and diagnostic.get('live') is not None:
         ordinal = diagnostic['ordinal']
         live_start, live, live_base = diagnostic['live']
@@ -36460,6 +36522,8 @@ def _debug_run_cut_segment(*args, **kwargs):
     """
     snapshot, arm_meta = _debug_run_cut_segment_live(*args, **kwargs)
     cut_at, cut_code = args[1], args[2]
+    if snapshot.get('capture_error') is not None:
+        raise RuntimeError(snapshot['capture_error']['error'])
     if (
         globals().get('mram_torn_word_adjacent', False)
         and backend['kind'] == 'mram'
@@ -36504,7 +36568,9 @@ def _debug_run_cut_segment_live(
     )
     code = str(cut_code or 'w').strip()
     if arm_meta.get('pre_boot'):
-        return _phase2_chain_snapshot(), arm_meta
+        return _phase2_chain_snapshot(
+            cut_at, code, 'debug cut {}'.format(cut_index + 1), True
+        ), arm_meta
 
     if code == 't':
         trigger_s = float(arm_meta['trigger_s'])
@@ -36518,7 +36584,9 @@ def _debug_run_cut_segment_live(
             raise RuntimeError(
                 'timed reset cut failed: {}'.format(err.get('message'))
             )
-        return _phase2_chain_snapshot(), arm_meta
+        return _phase2_chain_snapshot(
+            cut_at, code, 'debug cut {}'.format(cut_index + 1), True
+        ), arm_meta
 
     wb_trace_ctx = None
     if (
@@ -36561,7 +36629,11 @@ def _debug_run_cut_segment_live(
                     cut_index + 1, code, cut_at
                 )
             )
-        snapshot = _phase2_chain_snapshot()
+        snapshot = _phase2_chain_snapshot(
+            cut_at, code, 'debug cut {}'.format(cut_index + 1), True
+        )
+        if snapshot.get('capture_error') is not None:
+            raise RuntimeError(snapshot['capture_error']['error'])
         if wb_live_trace is not None and snapshot.get('flash') is not None:
             wb_base, _ = flash_geometry()
             wb_ps = effective_page_size()
@@ -36633,7 +36705,11 @@ def _debug_run_cut_segment_live(
     disarm_fault()
     if code in _OTP_WIRE_CODES and backend.get('otp') is not None:
         disarm_otp_fault()
-    snapshot = _phase2_chain_snapshot()
+    snapshot = _phase2_chain_snapshot(
+        cut_at, code, 'debug cut {}'.format(cut_index + 1), True
+    )
+    if snapshot.get('capture_error') is not None:
+        raise RuntimeError(snapshot['capture_error']['error'])
     if wb_live_trace is not None and snapshot.get('flash') is not None:
         wb_base, _ = flash_geometry()
         wb_ps = effective_page_size()
@@ -37242,7 +37318,7 @@ def run_debug_session(fault_at, fault_type='w'):
                     tracking_start=tracking_start_address_config
                 )
                 disarm_fault()
-            previous_snapshot = _phase2_chain_snapshot()
+            previous_snapshot = _phase2_chain_snapshot(fault_at, 'control', 'debug observation', False)
             actual_state_id = _debug_persistent_state_from_snapshot(
                 previous_snapshot
             ).identity_hex().lower()
@@ -37348,7 +37424,7 @@ def run_debug_session(fault_at, fault_type='w'):
                         single_boot_meta_box=meta_box,
                     )
                     last_arm_meta = meta_box[0] or {}
-                    previous_snapshot = _phase2_chain_snapshot()
+                    previous_snapshot = _phase2_chain_snapshot(fault_at, 'control', 'debug observation', False)
                     actual_state_id = _debug_persistent_state_from_snapshot(
                         previous_snapshot
                     ).identity_hex().lower()

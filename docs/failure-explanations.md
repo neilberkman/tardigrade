@@ -17,6 +17,13 @@ available, and where the recovery boot ended. See
 | Fault types whose operation kind is neither program nor erase (such as `instruction_skip`, `reset_at_time`, `read_bit_flip`, `timed_bit_corruption`, `nvs_corruption`, or I2C bus faults) | no |
 | Boots that reach the expected outcome and fail only a criterion outside `invariant`, `semantic_assertion`, and `metadata_delta` (such as content, anti-rollback, configuration, success-address, confirm-cycle, or stimulus checks) | no |
 
+A row with `error_kind: missing_power_cut_snapshot` is an infrastructure
+failure: a program or erase power cut fired without the storage model's
+frozen bytes or required frozen uncorrectable-word table. Its `error` names
+the backend and cut. It contributes to an error verdict and is excluded
+from firmware findings and their `failure_explanation` entries. Saved reports
+preserve this diagnostic through `report --rejudge` and report rendering.
+
 The second row is a boot that reaches the expected image and then fails the
 profile's checks, for example a record the interrupted operation never touched
 is missing after recovery.
