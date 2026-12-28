@@ -57,7 +57,7 @@ class TestLoadRegionMap:
                 address: 0x10038000
                 size: 32
         """))
-        regions = ftp._load_region_map(str(m))
+        regions = ftp.load_region_map(str(m))
         assert len(regions) == 2
         assert regions[0]["name"] == "metadata"
         assert regions[0]["address"] == 0x10070000
@@ -67,14 +67,14 @@ class TestLoadRegionMap:
         assert regions[1]["size"] == 32
 
     def test_no_map(self):
-        assert ftp._load_region_map(None) == []
-        assert ftp._load_region_map("") == []
+        assert ftp.load_region_map(None) == []
+        assert ftp.load_region_map("") == []
 
     def test_missing_regions_key(self, tmp_path):
         m = tmp_path / "map.yaml"
         m.write_text("foo: bar\n")
-        with pytest.raises(RuntimeError, match="regions"):
-            ftp._load_region_map(str(m))
+        with pytest.raises(ValueError, match="regions"):
+            ftp.load_region_map(str(m))
 
     def test_missing_address(self, tmp_path):
         m = tmp_path / "map.yaml"
@@ -83,8 +83,8 @@ class TestLoadRegionMap:
               - name: bad
                 size: 16
         """))
-        with pytest.raises(RuntimeError, match="address.*size.*required"):
-            ftp._load_region_map(str(m))
+        with pytest.raises(ValueError, match="address.*size.*required"):
+            ftp.load_region_map(str(m))
 
 
 # ---------------------------------------------------------------------------
@@ -95,7 +95,7 @@ class TestCrashBytesToWritesWithRegions:
     def test_single_region(self):
         data = struct.pack("<II", 0xDEADBEEF, 0xCAFEBABE)  # 8 bytes
         regions = [{"name": "meta", "address": 0x1000, "size": 8}]
-        writes = ftp._crash_bytes_to_writes_with_regions(data, regions)
+        writes = ftp.pack_metadata(data, regions)
         assert len(writes) == 2
         assert writes[0] == {"address": "0x00001000", "u32": "0xDEADBEEF"}
         assert writes[1] == {"address": "0x00001004", "u32": "0xCAFEBABE"}
@@ -106,7 +106,7 @@ class TestCrashBytesToWritesWithRegions:
             {"name": "a", "address": 0x1000, "size": 4},
             {"name": "b", "address": 0x2000, "size": 4},
         ]
-        writes = ftp._crash_bytes_to_writes_with_regions(data, regions)
+        writes = ftp.pack_metadata(data, regions)
         assert len(writes) == 2
         assert writes[0]["address"] == "0x00001000"
         assert writes[1]["address"] == "0x00002000"
@@ -114,14 +114,14 @@ class TestCrashBytesToWritesWithRegions:
     def test_excess_data_ignored(self):
         data = b"\x01\x02\x03\x04" + b"\xFF" * 100
         regions = [{"name": "a", "address": 0x1000, "size": 4}]
-        writes = ftp._crash_bytes_to_writes_with_regions(data, regions)
+        writes = ftp.pack_metadata(data, regions)
         assert len(writes) == 1
 
     def test_short_data(self):
         # Data shorter than region size -- only available bytes are used
         data = b"\xAA\xBB"
         regions = [{"name": "a", "address": 0x1000, "size": 8}]
-        writes = ftp._crash_bytes_to_writes_with_regions(data, regions)
+        writes = ftp.pack_metadata(data, regions)
         assert len(writes) == 1  # only 1 word (2 bytes padded to 4)
         assert writes[0]["u32"] == "0x0000BBAA"
 
@@ -133,19 +133,19 @@ class TestCrashBytesToWritesWithRegions:
 class TestCrashBytesToWritesFlat:
     def test_basic(self):
         data = struct.pack("<I", 0xDEADBEEF)
-        writes = ftp._crash_bytes_to_writes_flat(data, 0x10070000)
+        writes = ftp.pack_metadata(data, base_address=0x10070000)
         assert len(writes) == 1
         assert writes[0] == {"address": "0x10070000", "u32": "0xDEADBEEF"}
 
     def test_multiple_words(self):
         data = struct.pack("<III", 1, 2, 3)
-        writes = ftp._crash_bytes_to_writes_flat(data, 0x0)
+        writes = ftp.pack_metadata(data, base_address=0x0)
         assert len(writes) == 3
         assert writes[2]["u32"] == "0x00000003"
 
     def test_non_aligned_data(self):
         data = b"\xAA\xBB\xCC"  # 3 bytes -> 1 word
-        writes = ftp._crash_bytes_to_writes_flat(data, 0x0)
+        writes = ftp.pack_metadata(data, base_address=0x0)
         assert len(writes) == 1
         assert writes[0]["u32"] == "0x00CCBBAA"
 

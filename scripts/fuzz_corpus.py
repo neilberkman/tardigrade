@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
 import fuzz_crash_to_profile as fcp
+from metadata_writes import derive_meta_base, load_region_map, pack_metadata, parse_number
 
 
 def _crash_sha256(data: bytes) -> str:
@@ -26,17 +27,13 @@ def _load_base_template(path: Path) -> Dict[str, Any]:
     return raw
 
 
-def _load_regions(address_map: Optional[str]) -> List[Dict[str, Any]]:
-    return fcp.load_region_map(address_map or None)
-
-
 def _write_signature(
     crash_data: bytes,
     regions: List[Dict[str, Any]],
     meta_base: Optional[int],
 ) -> Tuple[Tuple[str, str], ...]:
-    base = int(meta_base) if meta_base is not None else 0
-    writes = fcp.crash_bytes_to_writes(crash_data, regions, base_address=base)
+    base = parse_number(meta_base) if meta_base is not None else 0
+    writes = pack_metadata(crash_data, regions, base_address=base)
     return tuple((entry["address"], entry["u32"]) for entry in writes)
 
 
@@ -68,7 +65,7 @@ def minimize_corpus(
     crash_files = fcp.find_crash_files(crash_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    regions = _load_regions(address_map)
+    regions = load_region_map(address_map)
     seen_sha: Dict[str, Path] = {}
     seen_write_sigs: Dict[Tuple[Tuple[str, str], ...], Path] = {}
     kept: List[Dict[str, Any]] = []
@@ -169,7 +166,9 @@ def convert_corpus(
     crash_files = fcp.find_crash_files(crash_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     template = _load_base_template(base_profile)
-    regions = _load_regions(address_map)
+    regions = load_region_map(address_map)
+    if mode == "pre_boot_state" and not regions:
+        meta_base = derive_meta_base(template, meta_base)
     existing = _profile_hashes(output_dir) if skip_existing else {}
 
     generated: List[Dict[str, Any]] = []
@@ -253,7 +252,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     minimize.add_argument("--crash-dir", required=True)
     minimize.add_argument("--output", required=True)
     minimize.add_argument("--address-map", default=None)
-    minimize.add_argument("--meta-base", type=lambda v: int(v, 0), default=None)
+    minimize.add_argument("--meta-base", type=parse_number, default=None)
     minimize.add_argument("--json", action="store_true")
 
     status = sub.add_parser("status", help="Show crash/profile coverage.")
@@ -266,7 +265,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     convert.add_argument("--base-profile", required=True)
     convert.add_argument("--output-dir", required=True)
     convert.add_argument("--address-map", default=None)
-    convert.add_argument("--meta-base", type=lambda v: int(v, 0), default=None)
+    convert.add_argument("--meta-base", type=parse_number, default=None)
     convert.add_argument(
         "--mode",
         choices=["pre_boot_state", "staging_image"],
@@ -333,4 +332,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc

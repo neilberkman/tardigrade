@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import struct
+import subprocess
 import textwrap
 from pathlib import Path
 from typing import Any, Dict
@@ -173,19 +174,19 @@ class TestExtractByteAssignments:
 
 
 # ---------------------------------------------------------------------------
-# Tests: _bytes_to_pre_boot_state
+# Tests: sparse pre_boot_state writes
 # ---------------------------------------------------------------------------
 
 class TestBytesToPreBootState:
     def test_single_word(self):
-        writes = ctp._bytes_to_pre_boot_state(0x10070000, {0: 0x4D, 1: 0x41, 2: 0x54, 3: 0x4F})
+        writes = ctp.pack_metadata({0: 0x4D, 1: 0x41, 2: 0x54, 3: 0x4F}, base_address=0x10070000)
         assert len(writes) == 1
         assert writes[0]["address"] == "0x10070000"
         assert writes[0]["u32"] == "0x4F54414D"
 
     def test_two_words(self):
         bmap = {0: 1, 1: 0, 2: 0, 3: 0, 4: 2, 5: 0, 6: 0, 7: 0}
-        writes = ctp._bytes_to_pre_boot_state(0x1000, bmap)
+        writes = ctp.pack_metadata(bmap, base_address=0x1000)
         assert len(writes) == 2
         assert writes[0]["address"] == "0x00001000"
         assert writes[0]["u32"] == "0x00000001"
@@ -194,7 +195,7 @@ class TestBytesToPreBootState:
 
     def test_sparse_bytes(self):
         # Only byte 0 and byte 5 are set -- should produce 2 words
-        writes = ctp._bytes_to_pre_boot_state(0x0, {0: 0xAA, 5: 0xBB})
+        writes = ctp.pack_metadata({0: 0xAA, 5: 0xBB}, base_address=0x0)
         assert len(writes) == 2
         assert writes[0]["u32"] == "0x000000AA"
         assert writes[1]["u32"] == "0x0000BB00"
@@ -334,6 +335,96 @@ class TestAddressMap:
 
         profile = yaml.safe_load(output_file.read_text())
         assert profile["pre_boot_state"][0]["address"] == "0xDEAD0000"
+
+
+def run_metadata_converters(tmp_path, *, slots=None, address_map=None, override=None, assigned=None):
+    root = Path(__file__).resolve().parents[1]
+    template = yaml.safe_load((root / "examples/cbmc_bridge/template.yaml").read_text())
+    template["memory"]["slots"] = slots or {}
+    template_path = tmp_path / "template.yaml"
+    template_path.write_text(yaml.safe_dump(template))
+    crash = tmp_path / "crash.bin"
+    crash.write_bytes(b"abcd")
+    trace = tmp_path / "trace.json"
+    trace.write_text(_make_json_trace(assigned or dict(enumerate(crash.read_bytes()))))
+    options = []
+    if address_map is not None:
+        mapping = tmp_path / "map.yaml"
+        mapping.write_text(yaml.safe_dump(address_map))
+        options += ["--address-map", str(mapping)]
+    if override is not None:
+        options += ["--meta-base", override]
+    replay = tmp_path / "replay.yaml"
+    converters = {
+        "fuzz_crash_to_profile": ["--crash-input", crash, "--base-profile", template_path],
+        "fuzz_to_profile": ["--crash-input", crash, "--template", template_path],
+        "cbmc_to_profile": ["--cbmc-output", trace, "--template", template_path, "--replay-output", replay],
+    }
+    for tool, inputs in converters.items():
+        output = tmp_path / (tool + ".yaml")
+        result = subprocess.run(
+            [sys.executable, root / "scripts" / (tool + ".py"), *inputs, "--output", output, *options],
+            text=True, capture_output=True,
+        )
+        yield result, output
+        if tool == "cbmc_to_profile" and result.returncode == 0:
+            spec = yaml.safe_load(replay.read_text())
+            assert spec["profile_overrides"]["pre_boot_state"] == yaml.safe_load(output.read_text())["pre_boot_state"]
+            if address_map and "regions" in address_map:
+                assert "meta_base" not in spec["source"]
+
+
+def test_metadata_converters_use_mixed_slot_numbers(tmp_path):
+    slots = {"exec": {"base": "0x1000", "size": 256}, "staging": {"base": 0, "size": "0x100"}}
+    for result, output in run_metadata_converters(tmp_path, slots=slots):
+        assert result.returncode == 0, result.stderr
+        assert yaml.safe_load(output.read_text())["pre_boot_state"] == [
+            {"address": "0x00001100", "u32": "0x64636261"}]
+
+
+def test_metadata_converters_require_a_base_and_honor_zero_override(tmp_path):
+    refusals = list(run_metadata_converters(tmp_path))
+    for result, output in refusals:
+        assert result.returncode != 0 and not output.exists()
+        assert "--meta-base" in result.stderr and "--address-map" in result.stderr
+    assert len({result.stderr for result, _ in refusals}) == 1
+    for result, output in run_metadata_converters(tmp_path, override="0x0"):
+        assert result.returncode == 0, result.stderr
+        assert yaml.safe_load(output.read_text())["pre_boot_state"] == [
+            {"address": "0x00000000", "u32": "0x64636261"}]
+
+
+def test_metadata_converters_pad_each_split_region_separately(tmp_path):
+    mapping = {"regions": [{"address": "0x2000", "size": 3}, {"address": 4096, "size": "0x1"}]}
+    for result, output in run_metadata_converters(tmp_path, address_map=mapping):
+        assert result.returncode == 0, result.stderr
+        assert yaml.safe_load(output.read_text())["pre_boot_state"] == [
+            {"address": "0x00002000", "u32": "0x00636261"},
+            {"address": "0x00001000", "u32": "0x00000064"}]
+
+
+def test_metadata_converters_report_missing_region_address(tmp_path):
+    mapping = {"regions": [{"name": "header", "size": 4}]}
+    for result, output in run_metadata_converters(tmp_path, address_map=mapping):
+        assert result.returncode != 0 and not output.exists()
+        assert result.stderr.strip() == "regions[0] ('header'): 'address' and 'size' are required."
+
+
+def test_cbmc_split_regions_require_a_mapped_assignment(tmp_path):
+    mapping = {"regions": [{"address": 4096, "size": 1}]}
+    result, output = list(run_metadata_converters(tmp_path, address_map=mapping, assigned={2: 1}))[-1]
+    assert result.returncode != 0 and not output.exists()
+    assert "no byte assignments inside --address-map regions" in result.stderr
+
+
+def test_cbmc_rejects_split_region_map_with_another_destination(tmp_path):
+    mapping = {"regions": [{"address": 4096, "size": 4}]}
+    for extra, override, name in [({}, "0x0", "--meta-base"), ({"meta_bytes": 0}, None, "variable")]:
+        result, output = list(run_metadata_converters(
+            tmp_path, address_map={**mapping, **extra}, override=override,
+        ))[-1]
+        assert result.returncode != 0 and not output.exists()
+        assert name in result.stderr and "regions" in result.stderr
 
 
 # ---------------------------------------------------------------------------

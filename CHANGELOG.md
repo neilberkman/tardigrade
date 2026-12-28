@@ -1727,6 +1727,11 @@ or a `Changelog: none` line in the PR description or commit message).
   described `wrong_image` clean controls. The sweeps run fault points and
   report firmware guard findings instead of aborting with a control error.
 
+- Fuzzer and CBMC converters place metadata at the same addresses for
+  mixed numeric slot values and ordered region maps. Flat conversions
+  without a usable slot or mapped address require `--meta-base`.
+  CBMC checks its variable map before inferring an address from slots.
+
 - Failure explanations identify corrupt saved pre-recovery evidence with
   `state_comparison.status: corrupt_pre_recovery_state` and retain the boot
   outcome. Debugging, reproducer export and explanations use the same checks

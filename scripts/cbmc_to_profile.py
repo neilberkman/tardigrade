@@ -13,8 +13,6 @@ import argparse
 import copy
 import json
 import re
-import struct
-import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from xml.etree import ElementTree
@@ -26,6 +24,8 @@ except ImportError as exc:  # pragma: no cover - runtime dependency check
         "PyYAML is required for cbmc_to_profile.py (pip install pyyaml)."
     ) from exc
 
+from metadata_writes import derive_meta_base, pack_metadata, parse_number, parse_regions
+
 
 DEFAULT_META_SIZE = 512
 ARRAY_CANDIDATES = ("meta_bytes", "nvm")
@@ -35,7 +35,7 @@ ARRAY_CANDIDATES = ("meta_bytes", "nvm")
 # Address-map helpers
 # ---------------------------------------------------------------------------
 
-def load_address_map(path: Optional[str]) -> Dict[str, int]:
+def load_address_map(path: Optional[str]) -> Dict[str, int] | List[Dict[str, Any]]:
     """Load a variable-name -> flash-address mapping from a YAML or JSON file.
 
     Expected format (YAML)::
@@ -48,7 +48,7 @@ def load_address_map(path: Optional[str]) -> Dict[str, int]:
 
         {"meta_bytes": "0x10070000", "header": "0x10038000"}
 
-    Returns a dict of ``{name: int_address}``.
+    A regions list instead partitions one array across successive destinations.
     """
     if not path:
         return {}
@@ -60,16 +60,17 @@ def load_address_map(path: Optional[str]) -> Dict[str, int]:
         raw = json.loads(text)
     if not isinstance(raw, dict):
         raise RuntimeError("Address map must be a JSON/YAML object mapping names to addresses.")
+    if isinstance(raw.get("regions"), list):
+        if len(raw) != 1:
+            raise ValueError("--address-map cannot combine regions with CBMC variable addresses.")
+        return parse_regions(raw)
     result: Dict[str, int] = {}
     for name, addr in raw.items():
-        if isinstance(addr, int):
-            result[str(name)] = addr
-        elif isinstance(addr, str):
-            result[str(name)] = int(addr, 0)
-        else:
+        if not isinstance(addr, (int, str)):
             raise RuntimeError(
                 "Address map entry '{}' has unsupported type: {}".format(name, type(addr).__name__)
             )
+        result[str(name)] = parse_number(addr)
     return result
 
 
@@ -95,7 +96,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--address-map",
         default="",
-        help="Optional YAML/JSON file mapping CBMC variable names to flash addresses.",
+        help="YAML/JSON file mapping CBMC variables to flash addresses or listing ordered regions.",
     )
     parser.add_argument(
         "--meta-size",
@@ -105,7 +106,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--meta-base",
-        type=lambda v: int(v, 0),
+        type=parse_number,
         default=None,
         help="Optional absolute metadata base address override (e.g. 0x10070000).",
     )
@@ -424,44 +425,6 @@ def _extract_byte_assignments(
 # Address / metadata helpers
 # ---------------------------------------------------------------------------
 
-def _derive_meta_base(
-    template: Dict[str, Any],
-    override: Optional[int],
-    addr_map: Dict[str, int],
-    array_name: str,
-) -> int:
-    """Determine the metadata base address.
-
-    Priority order:
-    1. Explicit ``--meta-base`` CLI override.
-    2. Address-map entry for the matched *array_name*.
-    3. Inferred from template slot layout (end of last slot).
-    4. Hardcoded fallback ``0x10070000``.
-    """
-    if override is not None:
-        return override
-    if array_name and array_name in addr_map:
-        return addr_map[array_name]
-    slots = (
-        template.get("memory", {}).get("slots", {})
-        if isinstance(template.get("memory"), dict)
-        else {}
-    )
-    slot_ends: List[int] = []
-    if isinstance(slots, dict):
-        for entry in slots.values():
-            if not isinstance(entry, dict):
-                continue
-            base = entry.get("base")
-            size = entry.get("size")
-            if base is None or size is None:
-                continue
-            slot_ends.append(int(base, 0) + int(size, 0) if isinstance(base, str) else int(base) + (int(size, 0) if isinstance(size, str) else int(size)))
-    if slot_ends:
-        return max(slot_ends)
-    return 0x10070000
-
-
 def _normalize_metadata_indices(
     byte_map: Dict[int, int], meta_size: int
 ) -> Dict[int, int]:
@@ -482,25 +445,6 @@ def _normalize_metadata_indices(
         if 0 <= rel < meta_size:
             normalized[rel] = value
     return normalized
-
-
-def _bytes_to_pre_boot_state(meta_base: int, bytes_map: Dict[int, int]) -> List[Dict[str, str]]:
-    word_indices = sorted({idx // 4 for idx in bytes_map.keys()})
-    writes: List[Dict[str, str]] = []
-    for word_idx in word_indices:
-        byte_offset = word_idx * 4
-        b0 = bytes_map.get(byte_offset + 0, 0)
-        b1 = bytes_map.get(byte_offset + 1, 0)
-        b2 = bytes_map.get(byte_offset + 2, 0)
-        b3 = bytes_map.get(byte_offset + 3, 0)
-        word = (b0 << 0) | (b1 << 8) | (b2 << 16) | (b3 << 24)
-        writes.append(
-            {
-                "address": "0x{:08X}".format(meta_base + byte_offset),
-                "u32": "0x{:08X}".format(word),
-            }
-        )
-    return writes
 
 
 # ---------------------------------------------------------------------------
@@ -527,7 +471,7 @@ def _build_replay_spec(
     index: int,
     normalized: Dict[int, int],
     array_name: str,
-    meta_base: int,
+    meta_base: Optional[int],
 ) -> Dict[str, Any]:
     return {
         "schema_version": 1,
@@ -538,11 +482,11 @@ def _build_replay_spec(
             "type": "cbmc",
             "property": _property_name(failure, index),
             "array": array_name,
-            "meta_base": "0x{:08X}".format(meta_base),
+            **({"meta_base": f"0x{meta_base:08X}"} if meta_base is not None else {}),
             "byte_count": len(normalized),
         },
         "profile_overrides": {
-            "pre_boot_state": _bytes_to_pre_boot_state(meta_base, normalized),
+            "pre_boot_state": profile["pre_boot_state"],
             "expect": {
                 "should_find_issues": True,
             },
@@ -574,7 +518,11 @@ def main() -> int:
     output_path = Path(args.output)
     replay_output_path = Path(args.replay_output).resolve() if args.replay_output else None
     dry_run = args.dry_run
-    addr_map = load_address_map(args.address_map or None)
+    mapping = load_address_map(args.address_map)
+    regions = mapping if isinstance(mapping, list) else []
+    addr_map = mapping if isinstance(mapping, dict) else {}
+    if regions and args.meta_base is not None:
+        raise ValueError("--meta-base cannot be combined with --address-map regions.")
 
     # --- Validate inputs early ---
     _validate_cbmc_path(cbmc_path)
@@ -643,7 +591,9 @@ def main() -> int:
                 )
             )
 
-        meta_base = _derive_meta_base(template_data, args.meta_base, addr_map, array_name)
+        meta_base = None if regions else derive_meta_base(
+            template_data, args.meta_base, addr_map.get(array_name)
+        )
 
         profile = copy.deepcopy(template_data)
         base_name = str(profile.get("name") or "cbmc_finding")
@@ -654,7 +604,10 @@ def main() -> int:
                 _property_name(failure, idx),
             )
         )
-        profile["pre_boot_state"] = _bytes_to_pre_boot_state(meta_base, normalized)
+        writes = pack_metadata(normalized, regions, meta_base)
+        if not writes:
+            raise ValueError(f"Counterexample {idx} has no byte assignments inside --address-map regions.")
+        profile["pre_boot_state"] = writes
         expect = profile.setdefault("expect", {})
         if isinstance(expect, dict):
             expect["should_find_issues"] = True
@@ -720,4 +673,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
