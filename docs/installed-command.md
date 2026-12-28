@@ -2,7 +2,7 @@
 
 Python 3.10 or later can install the command from a local checkout or a Git URL
 (on Debian/Ubuntu, install `python3-venv` first). For the generated complete list
-of all 12 subcommands, options, forwarded audit flags, environment variables, and
+of subcommands, options, forwarded audit flags, environment variables, and
 exit statuses, see the [command-line reference](cli-reference.md). Activate a
 virtual environment and choose one installation command.
 
@@ -83,12 +83,11 @@ tardigrade report --input audit/control.json --output audit/control.html
 tardigrade demo --output-dir results/demo
 ```
 
-`check` validates one or more profile YAML files (repeatable `--profile`,
-optional `--strict-profile`, `--allow-unknown-keys`, `--repo-root`,
-`--require-complete-state-search`, and `--allow-empty-corpus`) using
-the exact loader, pre-Renode runtime-input, `.repl`, slot, evaluation-mode,
-and audit-start chain-corpus preflight checks that `tardigrade audit` runs before
-calibration, without requiring Renode or modifying any files. In particular,
+[`check`](cli-reference.md#tardigrade-check) validates one or more profile YAML
+files. Repeat `--profile` for each file. The command checks the profile, runtime
+inputs, `.repl`, slots, evaluation mode and chain corpus just as `tardigrade audit`
+does before calibration, without requiring Renode or modifying any files.
+In particular,
 `check` enforces every audit-start corpus refusal with the same message as
 `tardigrade audit`: an empty corpus (no active entries and no `seed_chains`)
 when `state_search.replay_only: true`, an empty corpus when
@@ -145,28 +144,16 @@ unauthenticated cache. Emulator-derived checks, including trigger discovery,
 timing probes, observed controls and calibration-derived fault plans, require
 a real audit.
 
-`audit` runs the profile-driven audit runtime (`scripts/audit_bootloader.py`,
-`scripts/run_runtime_fault_sweep.py`, `tests/ota_fault_point.robot` and the
-packaged platforms, peripherals and target probes/invariants). It accepts the
-same flags as `scripts/audit_bootloader.py` — including `--quick`,
-`--workers N` (or `--workers=profile` / `--workers=auto` to defer to the
-profile's configured workers), `--point-budget-s` (per-point wall-clock limit
-enforced inside batch runners), `--progress-stall-timeout-s` (no-progress
-timeout in seconds, `<= 0` to disable), `--fault-start` / `--fault-end`,
-`--torn-word-mode`, `--shard-count` / `--shard-index`, `--replay-only`,
-`--plan-only`, `--explain-multi-fault-plan`, `--no-control`,
-`--no-assert-control-boots`, `--corpus`, `--corpus-output`, `--robot-suite`,
-`--renode-remote-server-dir`, and `--repo-root` — plus an
-optional `--timeout` total audit wall-clock timeout in seconds (separate from
-`--point-budget-s`, which bounds each individual fault point). Run
-`tardigrade audit --help` to see all forwarded options with descriptions.
-`--repo-root` is supported across `audit`, `check`, `corpus merge`,
-`corpus publish-shard`, `debug`, `export-repro`, `report --rejudge`, and
-`report --junit/--sarif/--html`. Paths on the command line are relative to the
-current directory. Project root resolution uses `--repo-root` if given;
-otherwise, for report-consuming commands (`export-repro`, `debug`, and
-`report`), the `project_root` recorded in the report (and `profile_path` when
-`--profile` is omitted); otherwise the project root inferred from `--profile`
+[`audit`](cli-reference.md#tardigrade-audit) runs the sweep defined by the
+profile. See the linked reference or run `tardigrade audit --help` for all
+options, including forwarded options. Use `--timeout` to limit the entire audit
+and `--point-budget-s` to limit each fault point across all its boot cycles.
+
+Paths on the command line are relative to the current directory.
+Pass `--repo-root` to set the project root explicitly. Otherwise,
+`export-repro`, `debug` and `report` use the report's `project_root` (and
+`profile_path` when `--profile` is omitted). If neither supplies a root,
+Tardigrade infers it from `--profile`
 (the nearest enclosing checkout containing `.git`, `platforms/`, or
 `scripts/audit_bootloader.py`, or the profile's own directory for a standalone
 profile outside any checkout, or the current working directory for a profile
@@ -201,17 +188,15 @@ positional report paths or repeatable `--input` paths:
 
 - `--rejudge [--profile FILE] --output FILE`: re-evaluates one saved audit
   report without booting Renode, using the report's recorded `profile_path` and
-  `project_root` when `--profile` or `--repo-root` is omitted (also accepts
-  `--fail-on-unclassified-findings`, `--require-complete-state-search`,
-  `--allow-empty-corpus`, and `--require-expected-points`).
-- `--markdown-summary` (with optional `--output FILE` and `--fail-on-error`):
-  renders a Markdown summary table across one or more reports or directories.
-- `--junit FILE`, `--sarif FILE`, and/or `--html FILE` (forwarding to
-  `scripts/report_formats.py`, also accepting `--profile`, `--repo-root`,
-  `--elf`, and `--clause-map`): writes the requested machine-readable and HTML
-  report formats and automatically resolves `symbols_elf` / `firmware_elf`.
-- Default HTML mode (`--output FILE`, with optional `--clause-map`): renders an
-  HTML report identical to `--html FILE`. Passing `--output` with a `.xml`,
+  `project_root` when `--profile` or `--repo-root` is omitted. See the
+  [report options](cli-reference.md#tardigrade-report) for rejudge policies.
+- `--markdown-summary` renders a Markdown summary table across one or more
+  reports or directories.
+- `--junit FILE`, `--sarif FILE`, and `--html FILE` can be combined to write
+  multiple formats. Tardigrade resolves `symbols_elf` or `firmware_elf`
+  automatically.
+- Default HTML mode (`--output FILE`) renders an HTML report identical to
+  `--html FILE`. Passing `--output` with a `.xml`,
   `.sarif`, or `.json` suffix is refused with exit status `2` and a hint to use
   `--junit`, `--sarif`, `--html`, or `--rejudge --output`.
 
@@ -252,9 +237,9 @@ usage/profile refusals and infrastructure or incomplete-evidence errors:
 Recovery state searches can replay and update a persistent chain corpus with
 `--corpus` (and `--corpus-output` to write updated corpora or shard deltas
 without mutating a read-only base file). See [Recovery chain corpus](chain-corpus.md)
-for profile policy, shard publication (`tardigrade corpus publish-shard`,
-supporting `--exploration-only` and `--ignore-replay-policy`), entry
-classifications, and nightly operation.
+for profile policy, entry classifications and nightly operation. See
+[`tardigrade corpus publish-shard`](cli-reference.md#tardigrade-corpus-publish-shard)
+for publication options.
 
 `demo` runs the broken-versus-recovering power-loss demo directly from the
 installed package without requiring a checkout. The existing `./demo --docker`
@@ -358,8 +343,8 @@ Without the selected trigger the bootloader finds no pending update, performs
 no write, and the replay ends with `cut 1 (w[N]) was not injected during
 replay`.
 
-Choose where execution pauses before GDB attaches with `--stop-at` (aliases
-`--at`, `--stop`):
+Use [`--stop-at`](cli-reference.md#tardigrade-debug) to choose where execution
+pauses before GDB attaches.
 
 - `recovery-reset` (default): replay every cut in the point or chain, restore
   the resulting persistent state, and stop at the recovery reset vector before

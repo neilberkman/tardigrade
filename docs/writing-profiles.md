@@ -6846,18 +6846,11 @@ commit order on `state_search`). Pass `--workers=profile` (or omit `--workers`)
 to defer to `state_search.workers` / `fault_sweep.workers`, or pass
 `--workers=auto` for memory-aware worker sizing (see
 [Memory per worker and `workers: auto`](performance-tuning.md#memory-per-worker-and-workers-auto)).
-Common CLI overrides for scripted and CI runs include:
 
-- `--point-budget-s <seconds>` — enforces a per-point wall-clock budget inside
-  batch runners (recording a verified `wall_timeout` on slow/hung points without
-  stalling the rest of the batch).
-- `--torn-word-mode <mode[,mode...]>` — overrides the profile's torn-word mode.
-- `--shard-count N --shard-index K` — overrides `state_search` sharding without
-  editing YAML.
-- `--replay-only` / `--plan-only` — switches a `state_search` profile to
-  corpus-only replay or dry-run planning.
-- `--corpus <path>` / `--corpus-output <path>` — supplies a chain corpus and
-  optional non-mutating output path.
+See the [audit options](cli-reference.md#tardigrade-audit) for campaign
+overrides. For example, the following run gives each fault point a wall-clock
+budget across all its boot cycles. A point that exceeds its budget records
+`wall_timeout` so the batch can continue.
 
 ```bash
 python3 scripts/audit_bootloader.py \
