@@ -229,6 +229,41 @@ class BootstrapMcubootMatrixAssetsScriptTests(unittest.TestCase):
             text,
         )
 
+    def test_matrix_scripts_copy_the_shared_nrf52_scratch_overlay(self) -> None:
+        import tempfile
+
+        source = SCRIPTS / "mcuboot_nrf52_scratch.dts"
+        bootstrap = SCRIPT.read_text(encoding="utf-8")
+        head = HEAD_MATRIX_SCRIPT.read_text(encoding="utf-8")
+        start = head.index("# --- DTS overlays ---")
+        end = head.index("# nrf52840dk small-slot move overlay", start)
+        steps = "\n".join((
+            self._extract_bash_function(bootstrap, "write_nrf52_pr2214_overlay"),
+            self._extract_bash_function(bootstrap, "write_nrf52_pr_differential_overlays"),
+            "write_nrf52_pr_differential_overlays",
+            head[start:end],
+        ))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # An identical inline copy would also pass the first comparison.
+            edited = root / source.name
+            edited.write_bytes(source.read_bytes() + b"\n")
+            for overlay in (source, edited):
+                with self.subTest(source=overlay):
+                    subprocess.run(
+                        ["bash", "-euo", "pipefail", "-c", steps],
+                        cwd=root,
+                        env={
+                            **os.environ,
+                            "SCRIPT_DIR": str(overlay.parent),
+                            "GENERATED_DIR": tmp,
+                            "OVERLAY_DIR": tmp,
+                        },
+                        check=True,
+                    )
+                    for name in ("scratch_with_code_partition.dts", "nrf52_scratch.dts"):
+                        self.assertEqual((root / name).read_bytes(), overlay.read_bytes(), name)
+
     def test_head_matrix_stm32f4_scratch_layout_is_mirrored_and_sector_aligned(self) -> None:
         text = HEAD_MATRIX_SCRIPT.read_text(encoding="utf-8")
         expected_dts = (

@@ -203,44 +203,7 @@ fi
 # --- DTS overlays ---
 
 # nrf52840dk scratch overlay: redefine partitions with scratch + code-partition
-cat > "${OVERLAY_DIR}/nrf52_scratch.dts" <<'DTS'
-&flash0 {
-    /delete-node/ partitions;
-
-    partitions {
-        compatible = "fixed-partitions";
-        #address-cells = <1>;
-        #size-cells = <1>;
-
-        boot_partition: partition@0 {
-            label = "mcuboot";
-            reg = <0x0 0xc000>;
-        };
-        slot0_partition: partition@c000 {
-            label = "image-0";
-            reg = <0xc000 0x6e000>;
-        };
-        slot1_partition: partition@7a000 {
-            label = "image-1";
-            reg = <0x7a000 0x6e000>;
-        };
-        scratch_partition: partition@e8000 {
-            label = "image-scratch";
-            reg = <0xe8000 0x10000>;
-        };
-        storage_partition: partition@f8000 {
-            label = "storage";
-            reg = <0xf8000 0x8000>;
-        };
-    };
-};
-
-/ {
-    chosen {
-        zephyr,code-partition = &boot_partition;
-    };
-};
-DTS
+cp "${SCRIPT_DIR}/mcuboot_nrf52_scratch.dts" "${OVERLAY_DIR}/nrf52_scratch.dts"
 
 # nrf52840dk small-slot move overlay: 128KB slots
 cat > "${OVERLAY_DIR}/nrf52_small_move.dts" <<'DTS'

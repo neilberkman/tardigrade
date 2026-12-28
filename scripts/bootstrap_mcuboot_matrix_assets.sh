@@ -374,44 +374,7 @@ EOF
 
 write_nrf52_pr_differential_overlays() {
     mkdir -p "${GENERATED_DIR}"
-    cat > "${GENERATED_DIR}/scratch_with_code_partition.dts" <<'EOF'
-&flash0 {
-    /delete-node/ partitions;
-
-    partitions {
-        compatible = "fixed-partitions";
-        #address-cells = <1>;
-        #size-cells = <1>;
-
-        boot_partition: partition@0 {
-            label = "mcuboot";
-            reg = <0x0 0xc000>;
-        };
-        slot0_partition: partition@c000 {
-            label = "image-0";
-            reg = <0xc000 0x6e000>;
-        };
-        slot1_partition: partition@7a000 {
-            label = "image-1";
-            reg = <0x7a000 0x6e000>;
-        };
-        scratch_partition: partition@e8000 {
-            label = "image-scratch";
-            reg = <0xe8000 0x10000>;
-        };
-        storage_partition: partition@f8000 {
-            label = "storage";
-            reg = <0xf8000 0x8000>;
-        };
-    };
-};
-
-/ {
-    chosen {
-        zephyr,code-partition = &boot_partition;
-    };
-};
-EOF
+    cp "${SCRIPT_DIR}/mcuboot_nrf52_scratch.dts" "${GENERATED_DIR}/scratch_with_code_partition.dts"
     cat > "${GENERATED_DIR}/scratch_with_geom_partition.dts" <<'EOF'
 &flash0 {
     /delete-node/ partitions;
