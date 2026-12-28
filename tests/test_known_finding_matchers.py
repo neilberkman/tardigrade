@@ -30,6 +30,7 @@ from finding_validator import (  # noqa: E402
 )
 from profile_loader import (  # noqa: E402
     ProfileError,
+    _known_finding_string_list,
     _parse_known_findings,
     load_profile,
 )
@@ -176,6 +177,45 @@ def test_parser_accepts_positional_disjoint_cut_ranges_and_stable_ids() -> None:
 def test_parser_rejects_ambiguous_or_invalid_precise_matchers(matcher: dict) -> None:
     with pytest.raises(ProfileError):
         _parse_known_findings({"invalid": matcher})
+
+
+@pytest.mark.parametrize(
+    ("key", "alias", "canonical"),
+    [
+        ("exact", "failed_memory_checks_exact", "exactly_failed_memory_checks"),
+        ("exactly", "exact_failed_memory_checks", "exactly_failed_memory_checks"),
+        ("none", "excluded_failed_memory_checks", "none_failed_memory_checks"),
+    ],
+)
+def test_failed_memory_matchers_normalize_once_and_reject_duplicate_forms(
+    key, alias, canonical,
+):
+    labels = [" header ", "header"]
+    structured = {"failed_memory_checks": {"any": "counter", key: labels}}
+    flat = {"failed_memory_checks": "counter", alias: labels}
+    with pytest.raises(ProfileError) as exc:
+        _parse_known_findings({"record_loss": {**structured, alias: labels}})
+    assert str(exc.value) == f"known_findings[0]: duplicate {canonical} matcher"
+
+    # Observe the real normalizer without replacing it or the parser.
+    calls = []
+
+    def observe(frame, event, arg):
+        if event == "call" and frame.f_code is _known_finding_string_list.__code__:
+            calls.append(frame.f_locals["context"])
+
+    previous = sys.getprofile()
+    try:
+        sys.setprofile(observe)
+        parsed = _parse_known_findings({"structured": structured, "flat": flat})
+    finally:
+        sys.setprofile(previous)
+
+    for index, finding in enumerate(parsed):
+        assert finding["failed_memory_checks"] == ["counter"]
+        assert finding[canonical] == ["header"]
+        for field in ("failed_memory_checks", canonical):
+            assert calls.count(f"known_findings[{index}].{field}") == 1
 
 
 def test_parser_combines_positional_cut_ranges_with_chain_metadata() -> None:

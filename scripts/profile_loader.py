@@ -14664,47 +14664,6 @@ def _parse_known_findings(raw: Any) -> List[Dict[str, Any]]:
                 matchers[canonical] = _known_finding_string_list(
                     supplied[0], context + "." + canonical
                 )
-        failed_memory_checks_value = entry.get("failed_memory_checks")
-        structured_failed_memory_checks: Dict[str, Any] = {}
-        if isinstance(failed_memory_checks_value, dict):
-            mem_unknown = sorted(
-                set(failed_memory_checks_value) - {"any", "exact", "exactly", "none"}
-            )
-            if mem_unknown:
-                raise ProfileError(
-                    context + ".failed_memory_checks: unknown field(s): "
-                    + ", ".join(mem_unknown)
-                )
-            structured_failed_memory_checks = failed_memory_checks_value
-            failed_memory_checks_value = structured_failed_memory_checks.get("any")
-        matchers["failed_memory_checks"] = _known_finding_string_list(
-            failed_memory_checks_value, context + ".failed_memory_checks"
-        )
-        for canonical, aliases in (
-            ("exactly_failed_memory_checks", (
-                "exactly_failed_memory_checks", "exact_failed_memory_checks",
-                "failed_memory_checks_exact", "failed_memory_checks_exactly",
-            )),
-            ("none_failed_memory_checks", (
-                "none_failed_memory_checks", "excluded_failed_memory_checks",
-                "failed_memory_checks_none",
-            )),
-        ):
-            structured_keys = (
-                ("exact", "exactly")
-                if canonical == "exactly_failed_memory_checks" else ("none",)
-            )
-            supplied = [entry[key] for key in aliases if key in entry]
-            supplied.extend(
-                structured_failed_memory_checks[key]
-                for key in structured_keys if key in structured_failed_memory_checks
-            )
-            if len(supplied) > 1:
-                raise ProfileError(context + ": duplicate " + canonical + " matcher")
-            if supplied:
-                matchers[canonical] = _known_finding_string_list(
-                    supplied[0], context + "." + canonical
-                )
         range_keys = [
             key for key in (
                 "cut_index_ranges", "cut_index_range", "cut_ranges", "cut_indices"
