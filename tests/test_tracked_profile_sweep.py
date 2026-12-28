@@ -936,6 +936,7 @@ def test_write_manifest_command_writes_the_manifest_from_summary_files(
     "esp_idf_fault_no_crc_crc_guard",
     "esp_idf_fault_single_sector_ss_guard",
     "esp_idf_fault_no_fallback_fallback_guard",
+    "fault_residual_image_naive",
 ])
 def test_defect_guard_manifest_records_firmware_findings(profile) -> None:
     manifest = tracked.load_manifest(MANIFEST_PATH)

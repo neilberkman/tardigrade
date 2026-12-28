@@ -1700,6 +1700,12 @@ or a `Changelog: none` line in the PR description or commit message).
   state-probe assertions. They avoid instruction fetches from non-executable
   storage and an OTA fixture that never programs OTP.
 
+- `profiles/fault_residual_image_naive.yaml` now directs its reset vector into
+  retained prior-image bytes. Runtime audits receive the residual-image settings
+  and reset-vector bound, and state evaluation enforces that bound instead of
+  accepting the copied vectors alone. The erased counterpart retains its
+  in-bounds control.
+
 - `profiles/esp_idf_fault_no_fallback_fallback_guard.yaml` now observes settled
   metadata writes during calibration within its configured emulation period.
   Terminal no-boot calibrations capture the requested program trace so replay

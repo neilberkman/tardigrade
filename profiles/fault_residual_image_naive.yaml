@@ -1,11 +1,13 @@
 schema_version: 1
 name: fault_residual_image_naive
 description: >-
-  Direct-XIP bootloader that does NOT erase the full slot before writing a
-  new (smaller) image.  Stale bytes from the prior (larger) image remain in
+  State-mode model of a direct-XIP bootloader that does NOT erase the full
+  slot before writing a new (smaller) image.  Stale bytes from the prior (larger) image remain in
   the slot tail.  The bootloader only hashes image_size bytes, so the tail
   is executable but unauthenticated.  The max_reset_vector_offset criterion
-  flags if the reset vector points beyond the authenticated boundary.
+  flags the reset vector explicitly directed into the stale tail beyond the
+  authenticated boundary. State evaluation checks the copied vectors without
+  executing the CPU.
 
 platform: platforms/cortex_m0_nvm.repl
 flash_backend: nvm_ctrl
@@ -26,6 +28,10 @@ images:
 residual_image:
   slot: staging
   prior_image: examples/test_image.bin
+
+pre_boot_state:
+  # The new image's vector targets prior-image bytes beyond its own end.
+  - { address: 0x10038004, u32: 0x10000401 }
 
 success_criteria:
   vtor_in_slot: exec

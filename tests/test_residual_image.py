@@ -4,7 +4,10 @@ success criterion."""
 
 from __future__ import annotations
 
+import ast
 import os
+import re
+import struct
 import sys
 import textwrap
 import unittest
@@ -236,6 +239,20 @@ class TestResidualImageProfileLoading(unittest.TestCase):
         self.assertIsNone(profile.residual_image.fill_pattern)
         self.assertEqual(profile.success_criteria.max_reset_vector_offset, 248)
 
+    def test_naive_profile_targets_retained_tail_and_is_judged_wrong_image(self):
+        profile, run_state, bus = _residual_state_runner("fault_residual_image_naive.yaml")
+        result = run_state(-1)
+        new_size = Path(profile.resolve_path(ROOT, profile.images["staging"])).stat().st_size
+        prior = Path(profile.resolve_path(ROOT, profile.residual_image.prior_image)).read_bytes()
+        offset = result["signals"]["reset_vector_offset"] & ~1
+        self.assertGreater(offset, new_size)
+        self.assertEqual(
+            bus.read(profile.memory.slots["exec"].base + offset, 4), prior[offset:offset + 4],
+        )
+        self.assertEqual(result["boot_outcome"], "wrong_image")
+        self.assertFalse(result["signals"]["reset_vector_offset_ok"])
+        self.assertEqual(profile.expect.control_outcome, "wrong_image")
+
     def test_load_erased_profile(self):
         profile_path = ROOT / "profiles" / "fault_residual_image_erased.yaml"
         if not profile_path.exists():
@@ -255,6 +272,85 @@ class TestResidualImageProfileLoading(unittest.TestCase):
         self.assertTrue(profile.images["staging"].endswith("erased_slot_0x76000.bin"))
 
 
+class _ImageBus:
+    def __init__(self, base, size):
+        self.base = base
+        self.data = bytearray(b"\xff" * size)
+
+    def read(self, address, size):
+        offset = address - self.base
+        return self.data[offset:offset + size]
+
+    def load(self, address, data):
+        offset = address - self.base
+        self.data[offset:offset + len(data)] = data
+
+    def ReadDoubleWord(self, address):
+        return struct.unpack("<I", self.read(address, 4))[0]
+
+    def ReadQuadWord(self, address):
+        return struct.unpack("<Q", self.read(address, 8))[0]
+
+    def WriteDoubleWord(self, address, value):
+        self.load(address, struct.pack("<I", value))
+
+    def WriteQuadWord(self, address, value):
+        self.load(address, struct.pack("<Q", value))
+
+
+def _residual_state_runner(name):
+    from test_state_completion_marker import _state_runner
+
+    profile = load_profile(ROOT / "profiles" / name, repo_root=ROOT)
+    run_state, _ = _state_runner()
+    namespace = run_state.__globals__
+    slots = profile.memory.slots
+    bus = _ImageBus(
+        slots["exec"].base, slots["staging"].base + slots["staging"].size - slots["exec"].base,
+    )
+    paths = {name: profile.resolve_path(ROOT, path) for name, path in profile.images.items()}
+    namespace.update(
+        os=os, bus=bus, total_copy_writes=slots["exec"].size // profile.memory.write_granularity,
+        slot_staging_base=slots["staging"].base, slot_exec_base=slots["exec"].base,
+        slot_exec_size=slots["exec"].size, write_granularity=profile.memory.write_granularity,
+        slot_ranges={name: (slot.base, slot.base + slot.size) for name, slot in slots.items()},
+        success_marker_addr=0, max_reset_vector_offset=profile.success_criteria.max_reset_vector_offset,
+        residual_image_enabled=True, residual_image_slot=profile.residual_image.slot,
+        residual_image_prior=profile.resolve_path(ROOT, profile.residual_image.prior_image),
+        residual_image_fill=profile.residual_image.fill_pattern,
+        slot_load_addresses={name: slot.base for name, slot in slots.items()},
+        image_exec_path=paths.get("exec", ""), image_staging_path=paths.get("staging", ""),
+        image_tertiary_path="", image_recovery_path="", log=lambda _message: None,
+        _bus_load_binary=lambda path, address, _slot: bus.load(address, Path(path).read_bytes()),
+        _fill_slot_region=lambda address, size, fill: bus.load(address, bytes([fill]) * size),
+    )
+    tree = ast.parse((SCRIPTS / "run_runtime_fault_sweep.py").read_text())
+    function = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_apply_residual_image"
+    )
+    exec(compile(ast.Module(body=[function], type_ignores=[]), "runtime", "exec"), namespace)
+    namespace["_apply_residual_image"]()
+    for write in profile.pre_boot_state:
+        bus.WriteDoubleWord(write.address, write.u32)
+    return profile, run_state, bus
+
+
+class TestStateResetVectorBoundary(unittest.TestCase):
+    def test_state_copy_enforces_reset_vector_bound(self):
+        _profile, run_state, _bus = _residual_state_runner("fault_residual_image_erased.yaml")
+        run_state.__globals__["max_reset_vector_offset"] = 0
+        result = run_state(-1)
+        self.assertEqual(result["boot_outcome"], "wrong_image")
+        self.assertTrue(result["signals"]["reset_vector_offset_exceeded"])
+
+    def test_state_copy_records_reset_vector_within_bound(self):
+        _profile, run_state, _bus = _residual_state_runner("fault_residual_image_erased.yaml")
+        result = run_state(-1)
+        self.assertEqual(result["boot_outcome"], "success")
+        self.assertTrue(result["signals"]["reset_vector_offset_ok"])
+
+
 # ---------------------------------------------------------------------------
 # robot_vars emission
 # ---------------------------------------------------------------------------
@@ -263,12 +359,54 @@ class TestResidualImageProfileLoading(unittest.TestCase):
 class TestResidualImageRobotVars(unittest.TestCase):
     """Test that residual_image config produces correct robot variables."""
 
+    def _robot_vars(self, profile):
+        variables = profile.robot_vars(ROOT)
+        for item in variables:
+            name, _, value = item.partition(":")
+            if name == "PRE_BOOT_STATE_BIN":
+                self.addCleanup(Path(value).unlink, missing_ok=True)
+        return variables
+
+    def _check_robot_inputs(self, name):
+        profile = load_profile(ROOT / "profiles" / name, repo_root=ROOT)
+        emitted = {
+            variable.partition(":")[0] for variable in self._robot_vars(profile)
+            if variable.startswith("RESIDUAL_IMAGE_") or variable.startswith("MAX_RESET_VECTOR_OFFSET:")
+        }
+        self.assertIn("RESIDUAL_IMAGE_SLOT", emitted)
+        self.assertIn("MAX_RESET_VECTOR_OFFSET", emitted)
+        suite = (ROOT / "tests" / "ota_fault_point.robot").read_text()
+        declarations = suite.split("*** Variables ***\n", 1)[1].split("***", 1)[0]
+        keyword = re.search(r"(?m)^Run Runtime Fault Point\n((?:[ \t].*\n|\n)*)", suite)
+        self.assertIsNotNone(keyword)
+        commands = [re.split(r"\s{2,}|\t+", line.strip()) for line in keyword.group(1).splitlines()]
+        runtime = ast.parse((SCRIPTS / "run_runtime_fault_sweep.py").read_text())
+        monitor_inputs = {
+            call.args[0].value for call in ast.walk(runtime)
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+            and call.func.id == "get_optional_var" and call.args
+            and isinstance(call.args[0], ast.Constant)
+        }
+        for variable in sorted(emitted):
+            self.assertRegex(declarations, r"(?m)^\$\{" + re.escape(variable) + r"\}(?:[ \t]{2,}|\t)\S")
+            monitor_variable = variable.lower()
+            self.assertIn(monitor_variable, monitor_inputs)
+            self.assertIn(
+                ["Execute Command", f'${monitor_variable}="${{{variable}}}"'], commands,
+            )
+
+    def test_robot_suite_delivers_residual_inputs_for_naive_profile(self):
+        self._check_robot_inputs("fault_residual_image_naive.yaml")
+
+    def test_robot_suite_delivers_residual_inputs_for_erased_profile(self):
+        self._check_robot_inputs("fault_residual_image_erased.yaml")
+
     def test_residual_vars_emitted(self):
         profile_path = ROOT / "profiles" / "fault_residual_image_naive.yaml"
         if not profile_path.exists():
             self.skipTest("Profile not found")
         profile = load_profile(profile_path)
-        vars_list = profile.robot_vars(ROOT)
+        vars_list = self._robot_vars(profile)
         var_dict = {}
         for v in vars_list:
             k, _, val = v.partition(":")
@@ -283,7 +421,7 @@ class TestResidualImageRobotVars(unittest.TestCase):
         if not profile_path.exists():
             self.skipTest("Profile not found")
         profile = load_profile(profile_path)
-        vars_list = profile.robot_vars(ROOT)
+        vars_list = self._robot_vars(profile)
         var_dict = {}
         for v in vars_list:
             k, _, val = v.partition(":")
@@ -297,7 +435,7 @@ class TestResidualImageRobotVars(unittest.TestCase):
         if not profile_path.exists():
             self.skipTest("Profile not found")
         profile = load_profile(profile_path)
-        vars_list = profile.robot_vars(ROOT)
+        vars_list = self._robot_vars(profile)
         var_dict = {}
         for v in vars_list:
             k, _, val = v.partition(":")
@@ -311,7 +449,7 @@ class TestResidualImageRobotVars(unittest.TestCase):
         if not profile_path.exists():
             self.skipTest("Profile not found")
         profile = load_profile(profile_path)
-        vars_list = profile.robot_vars(ROOT)
+        vars_list = self._robot_vars(profile)
         var_keys = [v.partition(":")[0] for v in vars_list]
         self.assertNotIn("RESIDUAL_IMAGE_SLOT", var_keys)
         self.assertNotIn("RESIDUAL_IMAGE_PRIOR", var_keys)

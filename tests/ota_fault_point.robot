@@ -52,6 +52,10 @@ ${SUCCESS_VECTOR_OFFSET}       0
 ${SUCCESS_PC_SLOT}             ${EMPTY}
 ${SUCCESS_MARKER_ADDR}         0
 ${SUCCESS_MARKER_VALUE}        0
+${MAX_RESET_VECTOR_OFFSET}     ${EMPTY}
+${RESIDUAL_IMAGE_SLOT}         ${EMPTY}
+${RESIDUAL_IMAGE_PRIOR}        ${EMPTY}
+${RESIDUAL_IMAGE_FILL}         ${EMPTY}
 ${FAULT_POINTS_CSV}            ${EMPTY}
 ${IMAGE_STAGING_PATH}          ${EMPTY}
 ${IMAGE_EXEC_PATH}             ${EMPTY}
@@ -382,6 +386,10 @@ Run Runtime Fault Point
     Execute Command    $success_pc_slot="${SUCCESS_PC_SLOT}"
     Execute Command    $success_marker_addr=${SUCCESS_MARKER_ADDR}
     Execute Command    $success_marker_value=${SUCCESS_MARKER_VALUE}
+    Execute Command    $max_reset_vector_offset="${MAX_RESET_VECTOR_OFFSET}"
+    Execute Command    $residual_image_slot="${RESIDUAL_IMAGE_SLOT}"
+    Execute Command    $residual_image_prior="${RESIDUAL_IMAGE_PRIOR}"
+    Execute Command    $residual_image_fill="${RESIDUAL_IMAGE_FILL}"
     Execute Command    $fault_points_csv="${FAULT_POINTS_CSV}"
     Execute Command    $image_staging_path="${IMAGE_STAGING_PATH}"
     Execute Command    $image_exec_path="${IMAGE_EXEC_PATH}"

@@ -17006,6 +17006,17 @@ def run_state_fault(fault_at):
         signals['marker_actual'] = fmt_u32(marker_actual)
         signals['marker_ok'] = bool(marker_ok)
         signals['marker_is_slot_content'] = bool(marker_is_slot_content)
+    if max_reset_vector_offset is not None and boot_slot in slot_ranges:
+        rv_offset = reset_vector - slot_ranges[boot_slot][0]
+        reset_vector_offset_ok = 0 <= rv_offset <= max_reset_vector_offset
+        signals['reset_vector_addr'] = fmt_u32(reset_vector)
+        signals['reset_vector_offset'] = rv_offset
+        signals['reset_vector_offset_ok'] = reset_vector_offset_ok
+        if not reset_vector_offset_ok:
+            signals['reset_vector_offset_exceeded'] = True
+            if boot_outcome == 'success':
+                boot_outcome = 'wrong_image'
+                signals['previous_image_evidence'] = 'unavailable'
     structured_observations = evaluate_structured_success_checks()
     if structured_observations.get('requested'):
         signals['success_checks'] = structured_observations
