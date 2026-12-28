@@ -47,3 +47,4 @@ fault_sweep:
   fault_types: [power_loss, interrupted_erase]
 expect:
   should_find_issues: true
+  control_outcome: wrong_image

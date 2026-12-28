@@ -1700,6 +1700,12 @@ or a `Changelog: none` line in the PR description or commit message).
   state-probe assertions. They avoid instruction fetches from non-executable
   storage and an OTA fixture that never programs OTP.
 
+- `profiles/esp_idf_fault_crc_covers_state_crc_schema_guard.yaml`,
+  `profiles/esp_idf_fault_no_crc_crc_guard.yaml`, and
+  `profiles/esp_idf_fault_single_sector_ss_guard.yaml` now declare their
+  described `wrong_image` clean controls. The sweeps run fault points and
+  report firmware guard findings instead of aborting with a control error.
+
 - Exact MRAM program traces now reject address and offset spans beyond
   32 bits on both the host and runtime. Replay and cache validation require
   contiguous records from index one and aligned power-of-two program units.

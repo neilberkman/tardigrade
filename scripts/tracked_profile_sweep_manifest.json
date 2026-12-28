@@ -22,12 +22,12 @@
     },
     "profiles/esp_idf_fault_crc_covers_state_crc_schema_guard.yaml": {
       "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
+      "exit_status": 1,
+      "verdict_status": "fail",
       "verdict_causes": [
-        "clean_control"
+        "control_checks"
       ],
-      "observed": "clean control ends in wrong_image where success is expected"
+      "observed": "clean control fails its checks"
     },
     "profiles/esp_idf_fault_no_abort_rollback_guard.yaml": {
       "mode": "quick",
@@ -40,12 +40,12 @@
     },
     "profiles/esp_idf_fault_no_crc_crc_guard.yaml": {
       "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
+      "exit_status": 1,
+      "verdict_status": "fail",
       "verdict_causes": [
-        "clean_control"
+        "control_checks"
       ],
-      "observed": "clean control ends in wrong_image where success is expected"
+      "observed": "clean control fails its checks"
     },
     "profiles/esp_idf_fault_no_fallback_fallback_guard.yaml": {
       "mode": "quick",
@@ -56,12 +56,12 @@
     },
     "profiles/esp_idf_fault_single_sector_ss_guard.yaml": {
       "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "error",
+      "exit_status": 1,
+      "verdict_status": "fail",
       "verdict_causes": [
-        "clean_control"
+        "control_checks"
       ],
-      "observed": "clean control ends in wrong_image where success is expected"
+      "observed": "clean control fails its checks"
     },
     "profiles/esp_idf_ota_no_rollback.yaml": {
       "mode": "quick",
