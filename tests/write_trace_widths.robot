@@ -450,6 +450,54 @@ STM32H7 Fast PG Trace Includes Every Changed Aligned Word
     Should Contain    ${trace}    2:4:2289526357:4
     Should Not Contain    ${trace}    3:
 
+STM32H7 Fast Calibration And Live Counts Include Every Word In A Window
+    Create STM32H7 Fast Machine
+    Execute Command    sysbus WriteDoubleWord 0x52002004 0x45670123
+    Execute Command    sysbus WriteDoubleWord 0x52002004 0xCDEF89AB
+    Execute Command    sysbus WriteDoubleWord 0x5200200C 2
+    Execute Command    sysbus WriteDoubleWord 0x08000000 0x44332211
+    Execute Command    sysbus WriteDoubleWord 0x08000004 0x88776655
+    Execute Command    sysbus WriteDoubleWord 0x5200200C 0
+    ${live}=    Execute Command    faultFlash TotalWordWrites
+    Execute Command    faultFlash TotalWordWrites 0
+    Execute Command    faultFlash WriteTraceEnabled true
+    Execute Command    sysbus WriteDoubleWord 0x5200200C 2
+    Execute Command    sysbus WriteDoubleWord 0x08000000 0x11223344
+    Execute Command    sysbus WriteDoubleWord 0x08000004 0x55667788
+    Execute Command    sysbus WriteDoubleWord 0x5200200C 0
+    ${calibrated}=    Execute Command    faultFlash TotalWordWrites
+    ${trace_count}=    Execute Command    faultFlash WriteTraceCount
+    Log To Console    STM32H7 fast: calibrated=${calibrated}, live=${live}, trace=${trace_count}
+    Should Be Equal As Integers    ${calibrated}    ${live}
+    Should Be Equal As Integers    ${calibrated}    2
+    Should Be Equal As Integers    ${trace_count}    2
+
+STM32H7 Fast Counts Many CPU Words Without Tracing Or An Armed Fault
+    Create STM32H7 Fast Machine
+    Execute Command    faultFlash WriteTraceEnabled false
+    Execute Command    sysbus WriteDoubleWord 0x52002004 0x45670123
+    Execute Command    sysbus WriteDoubleWord 0x52002004 0xCDEF89AB
+    # Each of 64 PG windows programs eight different aligned words.
+    Execute Command    sysbus WriteDoubleWord 0x20000000 0x60022202
+    Execute Command    sysbus WriteDoubleWord 0x20000004 0x600C2308
+    Execute Command    sysbus WriteDoubleWord 0x20000008 0x3B013104
+    Execute Command    sysbus WriteDoubleWord 0x2000000C 0x2200D1FB
+    Execute Command    sysbus WriteDoubleWord 0x20000010 0x3D016002
+    Execute Command    sysbus WriteDoubleWord 0x20000014 0xE7FED1F4
+    Execute Command    cpu SetRegister 0 0x5200200C
+    Execute Command    cpu SetRegister 1 0x08000000
+    Execute Command    cpu SetRegister 4 0x11223344
+    Execute Command    cpu SetRegister 5 64
+    Execute Command    cpu SetRegister 13 0x24010000
+    Execute Command    cpu PC 0x20000001
+    Execute Command    emulation RunFor "1ms"
+    ${count}=    Execute Command    faultFlash TotalWordWrites
+    ${trace_count}=    Execute Command    faultFlash WriteTraceCount
+    ${fault}=    Execute Command    faultFlash FaultFired
+    Should Be Equal As Integers    ${count}    512
+    Should Be Equal As Integers    ${trace_count}    0
+    Should Be Equal    ${fault.strip()}    False
+
 NRF52 Trace Carries Reconstructed Word Width
     Create NRF52 Fast Machine
     Execute Command    faultFlash WriteTraceEnabled true
