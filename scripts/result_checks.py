@@ -1440,6 +1440,8 @@ def check_write_order_constraints(
         then_max: Optional[int] = None
 
         for entry in trace:
+            if entry.get("kind") == "store":
+                continue
             addr = entry.get("flash_offset", 0)
             idx = entry.get("write_index", 0)
             if first_start <= addr < first_end:

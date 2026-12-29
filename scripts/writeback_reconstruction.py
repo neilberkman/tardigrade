@@ -14,6 +14,42 @@ from recovery_state import (
 from torn_word import VALID_TORN_WORD_MODES
 
 
+class PersistentStore(tuple):
+    """A store after N programs and M erases, in source order.
+
+    The negative tuple tag cannot be mistaken for a program cut index.
+    CSV carries the completed program count and an explicit kind instead.
+    """
+    def __new__(cls, writes_at, offset, value, width, erases_at=0, pc=0):
+        if int(writes_at) < 0 or int(erases_at) < 0 or int(offset) < 0 or int(width) not in (1, 2, 4, 8):
+            raise ValueError('invalid persistent store boundary or span')
+        if int(value) < 0 or int(value) >= (1 << (8 * int(width))):
+            raise ValueError('persistent store value exceeds width')
+        obj = tuple.__new__(cls, (-int(writes_at) - 1, int(offset), int(value), int(width)))
+        obj.erases_at = int(erases_at)
+        obj.pc = int(pc or 0)
+        return obj
+
+    def __getnewargs__(self):
+        return (-self[0]-1, self[1], self[2], self[3], self.erases_at, self.pc)
+
+
+def trace_event_operation(event):
+    if isinstance(event, PersistentStore):
+        return dict(kind='store', writes_at_this_point=-event[0]-1,
+                    erases_at=event.erases_at, offset=event[1],
+                    value=event[2], width=event[3], pc=event.pc)
+    return dict(kind='write', write_index=event[0], offset=event[1],
+                value=event[2], width=event[3])
+
+
+def write_trace_event(row):
+    if row.get('kind') == 'store':
+        return PersistentStore(row['write_index'], row['flash_offset'],
+                               row['value'], row['width'], row['erases_at'], row.get('pc', 0))
+    return (row['write_index'], row['flash_offset'], row['value'], row.get('width', 4))
+
+
 class AmbiguousWriteEvent(ValueError):
     """Raised when an event does not carry a supported program width."""
 
@@ -38,17 +74,19 @@ EXACT_PROGRAM_TRACE_BASE_FIELDS = (
 )
 
 
-def write_trace_csv_fields(has_width=False, has_pc=False):
+def write_trace_csv_fields(has_width=False, has_pc=False, has_stores=False):
     fields = WRITE_TRACE_BASE_FIELDS
     if has_width:
         fields = fields + ("width",)
     if has_pc:
         fields = fields + ("pc",)
+    if has_stores:
+        fields += ("kind", "erases_at")
     return fields
 
 
-def write_trace_csv_header(has_width=False, has_pc=False):
-    return ",".join(write_trace_csv_fields(has_width=has_width, has_pc=has_pc))
+def write_trace_csv_header(has_width=False, has_pc=False, has_stores=False):
+    return ",".join(write_trace_csv_fields(has_width=has_width, has_pc=has_pc, has_stores=has_stores))
 
 
 def erase_trace_csv_fields(has_pc=False):
@@ -76,6 +114,7 @@ WRITE_TRACE_CSV_HEADERS = (
     write_trace_csv_fields(has_width=True, has_pc=False),
     write_trace_csv_fields(has_width=False, has_pc=True),
     write_trace_csv_fields(has_width=True, has_pc=True),
+    write_trace_csv_fields(True, True, True),
 )
 ERASE_TRACE_CSV_HEADERS = (
     erase_trace_csv_fields(has_pc=False),
@@ -174,11 +213,17 @@ def _flash_rows(records, fields, kind, require_contiguous, allow_zero_index):
             index = _trace_number(row[index_field], label + " " + index_field)
         if not 0 <= index <= 0xFFFFFFFF:
             raise ValueError("{} index exceeds uint32 range".format(label))
-        if not allow_zero_index and index == 0:
+        store = kind == "write" and row.get("kind") == "store"
+        if row.get("kind", "write") not in ("write", "store"):
+            raise ValueError("unknown write trace kind")
+        if store:
+            if index != max(0, previous_index):
+                raise ValueError("store must follow its completed program count")
+        if not allow_zero_index and index == 0 and not store:
             raise ValueError("{} index must be positive".format(label))
-        if index <= previous_index:
+        if not store and index <= previous_index:
             raise ValueError("{} indices must be strictly increasing".format(name))
-        if require_contiguous and index != position:
+        if require_contiguous and not store and index != previous_index + 1:
             raise ValueError("{} indices must be contiguous from one".format(name))
         previous_index = index
         offset = _trace_number(row["flash_offset"], label + " flash_offset")
@@ -187,6 +232,11 @@ def _flash_rows(records, fields, kind, require_contiguous, allow_zero_index):
         if offset > 0xFFFFFFFF:
             raise ValueError("{} offset exceeds uint32 range".format(label))
         entry = {index_field: index, "flash_offset": offset}
+        if store:
+            entry["kind"] = "store"
+            entry["erases_at"] = _trace_number(row["erases_at"], label + " erases_at")
+            if entry["erases_at"] < 0:
+                raise ValueError("store erase count is negative")
         if row.get("pc"):
             entry["pc"] = _trace_pc(row["pc"], label)
         if row.get("call_context"):
@@ -201,7 +251,7 @@ def decode_write_trace_rows(stream, allow_width_aliases=False,
     """Yield validated write records, keeping an omitted width unspecified."""
     records = _trace_records(stream, "write trace")
     required = WRITE_TRACE_BASE_FIELDS + (("width",) if require_width else ())
-    allowed = write_trace_csv_fields(True, True)
+    allowed = write_trace_csv_fields(True, True, True)
     if allow_call_context:
         allowed += ("call_context",)
     aliases = [("width", ("write_width", "length"), "width")] if allow_width_aliases else []
@@ -215,6 +265,8 @@ def decode_write_trace_rows(stream, allow_width_aliases=False,
         records, fields, "write", require_contiguous, allow_zero_index
     ):
         value = _trace_number(row["value"], label + " value")
+        if entry.get("kind") == "store" and "width" not in row:
+            raise ValueError("persistent store requires an explicit width")
         if "width" in row:
             width = _trace_number(row["width"], label + " width")
             if not is_supported_write_trace_width(width):
@@ -503,35 +555,33 @@ def parse_write_trace_record(line):
     text = str(line).strip()
     if not text:
         return None
-    delimiter = ':' if ':' in text else ','
-    parts = [part.strip() for part in text.split(delimiter)]
-    if len(parts) < 2:
-        raise AmbiguousWriteEvent(
-            "write trace record has fewer than two fields: {!r}".format(text)
-        )
-    if len(parts) > 5:
-        raise AmbiguousWriteEvent(
-            "write trace record has more than four fields: {!r}".format(text)
-        )
-    values = [_parse_trace_int(parts[index]) for index in range(min(3, len(parts)))]
-    if len(values) == 2:
-        # Preserve the old two-column exporter convention, which represented
-        # an unvalued operation as a zero-valued word.
-        values.append(0)
-    if len(parts) >= 4 and parts[3] != '':
-        values.append(_parse_trace_int(parts[3]))
-    if len(parts) == 5 and parts[4] != '':
-        if len(values) < 4:
-            raise AmbiguousWriteEvent(
-                "write trace record has PC without width: {!r}".format(text)
-            )
-        try:
-            values.append(_parse_trace_int(parts[4]))
-        except ValueError:
-            raise AmbiguousWriteEvent(
-                "write trace record has more than four fields: {!r}".format(text)
-            )
-    return tuple(values)
+    try:
+        if text.startswith('store:'):
+            parts = text.split(':')
+            if len(parts) != 7 or any(not part for part in parts):
+                raise ValueError('persistent store requires seven fields')
+            event = PersistentStore(*[_parse_trace_int(part) for part in
+                (parts[1], parts[3], parts[4], parts[5], parts[2], parts[6])])
+            if not 0 <= event.pc <= 0xFFFFFFFFFFFFFFFF:
+                raise ValueError('persistent store PC is out of range')
+            return event
+        delimiter = ':' if ':' in text else ','
+        parts = text.split(delimiter)
+        if len(parts) not in (3, 4, 5) or any(not part.strip() for part in parts):
+            raise ValueError('expected index, offset, value, optional width and PC')
+        if len(parts) == 5 and (delimiter != ':' or not parts[4].startswith('0x')):
+            raise ValueError('PC requires a colon record and hexadecimal address')
+        values = tuple(_parse_trace_int(part) for part in parts)
+        if values[0] <= 0 or values[1] < 0 or values[2] < 0:
+            raise ValueError('invalid program index, offset or value')
+        width = values[3] if len(values) >= 4 else 4
+        if not is_supported_write_trace_width(width) or values[2] >= (1 << (8 * min(width, 8))):
+            raise ValueError('invalid program width or value')
+        if len(values) == 5 and not 0 < values[4] <= 0xFFFFFFFFFFFFFFFF:
+            raise ValueError('program PC is out of range')
+        return values
+    except (ValueError, TypeError) as exc:
+        raise AmbiguousWriteEvent('invalid write trace record {!r}: {}'.format(text, exc))
 
 
 def normalise_write_event(event):
@@ -550,7 +600,7 @@ def normalise_write_event(event):
         flash_offset = int(event[1])
     except (TypeError, ValueError, IndexError):
         raise AmbiguousWriteEvent("write event index/offset is not an integer")
-    if write_index < 0:
+    if write_index < 0 and not isinstance(event, PersistentStore):
         raise AmbiguousWriteEvent("write event index is negative")
     if flash_offset < 0:
         raise AmbiguousWriteEvent("write event offset is negative")
@@ -558,6 +608,8 @@ def normalise_write_event(event):
     if width not in SUPPORTED_WRITE_WIDTHS:
         raise AmbiguousWriteEvent("unsupported or ambiguous write width {!r}".format(width))
     value_mask = (1 << (8 * width)) - 1
+    if isinstance(event, PersistentStore):
+        return event
     return write_index, flash_offset, int(event[2]) & value_mask, width
 
 
@@ -595,13 +647,17 @@ def validate_write_trace_width(trace_data, legacy_width=None, flash_size=None,
             event = tuple(event[:3]) + (int(legacy_width),)
         normalized_event = normalise_write_event(event)
         write_index, flash_offset, _value, width = normalized_event
-        if previous_index is not None and write_index <= previous_index:
+        if isinstance(normalized_event, PersistentStore):
+            if -write_index - 1 != (previous_index or 0):
+                raise ValueError("store program position disagrees with trace")
+        elif previous_index is not None and write_index <= previous_index:
             raise ValueError(
                 "write trace indices must be strictly increasing: {} after {}".format(
                     write_index, previous_index
                 )
             )
-        previous_index = write_index
+        if not isinstance(normalized_event, PersistentStore):
+            previous_index = write_index
         for name, capacity in capacities:
             if flash_offset > capacity or width > capacity - flash_offset:
                 raise ValueError(
@@ -735,6 +791,8 @@ class CommittedStateReplay(object):
                     if self.on_flush is not None:
                         self.on_flush('capacity', oldest['write_index'],
                                       self.flash_base_addr + int(oldest['offset']), 1)
+        elif operation['kind'] == 'store':
+            self._commit(operation)
         elif operation['kind'] == 'erase':
             if self.erase_flushes_domain:
                 self._flush('erase_flush', operation['writes_at_this_point'], address)
@@ -758,8 +816,7 @@ def iter_committed_prefix(trace_data, erase_trace, fault_at, page_size):
     """
     if int(fault_at) < 0:
         return
-    writes = (dict(write_index=index, offset=offset, value=value, width=width)
-              for index, offset, value, width in trace_data)
+    writes = (trace_event_operation(event) for event in trace_data)
     erases = (dict(erase_index=index, offset=offset,
                    writes_at_this_point=writes_at, erase_size=size or page_size)
               for index, (offset, writes_at, size) in enumerate(erase_trace, 1))
@@ -813,8 +870,8 @@ def reconstruct_committed_snapshot(
     image = bytearray(initial_snapshot)
     def apply_operation(state, operation):
         offset = int(operation['offset'])
-        if operation['kind'] == 'write':
-            _apply_write(state, offset, operation['completed_value'], operation['width'])
+        if operation['kind'] in ('write', 'store'):
+            _apply_write(state, offset, operation.get('completed_value', operation['value']), operation['width'])
         else:
             # Integer indexing also works under IronPython 2.
             for index in range(offset, offset + int(operation['erase_size'])):
@@ -852,3 +909,45 @@ def reconstruct_committed_snapshot(
     # bytearray is usable from both CPython and IronPython and preserves
     # integer indexing for the CLR conversion performed by the runner.
     return bytearray(image), len(replay.pending)
+
+
+def export_write_trace(stream, events):
+    """Write the calibration representation, retaining non-program stores."""
+    events = list(events)
+    stores = any(isinstance(event, PersistentStore) for event in events)
+    has_width = stores or any(len(event) >= 4 and event[3] is not None for event in events)
+    has_pc = stores or any(len(event) >= 5 and event[4] for event in events)
+    stream.write(write_trace_csv_header(has_width, has_pc, stores) + '\n')
+    for event in events:
+        store = isinstance(event, PersistentStore)
+        index, offset, value = event[:3]
+        width = event[3] if len(event) >= 4 else None
+        pc = event.pc if store else (event[4] if len(event) >= 5 else None)
+        fields = [str(-index-1 if store else index), str(offset), str(value)]
+        if has_width:
+            fields.append('' if width is None else str(width))
+        if has_pc:
+            fields.append('0x{:08X}'.format(pc) if pc else '')
+        if stores:
+            fields.extend(('store' if store else 'write', str(event.erases_at) if store else ''))
+        stream.write(','.join(fields) + '\n')
+
+
+def apply_persistent_store_prefix(image, event, erases, cursor, page_size, fill):
+    if not isinstance(event, PersistentStore):
+        raise ValueError('invalid persistent store')
+    if event.erases_at < cursor:
+        raise ValueError('persistent store precedes an already applied erase')
+    while cursor < event.erases_at:
+        if cursor >= len(erases):
+            raise ValueError('persistent store references an unavailable erase')
+        # Runtime erase tuples may be (offset, writes_at, size), or reordered
+        # (writes_at, offset, size). Callers pass the canonical order here.
+        offset, writes_at, size = erases[cursor]
+        size = size or page_size
+        if offset < 0 or offset + size > len(image):
+            raise ValueError('erase outside replay image')
+        image[offset:offset+size] = bytearray([fill] * size)
+        cursor += 1
+    _apply_write(image, event[1], event[2], event[3])
+    return cursor

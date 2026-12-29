@@ -253,6 +253,20 @@ class Mps2An521PlatformTest(unittest.TestCase):
         self.assertIn("traceValue = (ulong)newWord;", self.nvm)
         self.assertIn("traceWidth = 4;", self.nvm)
 
+    def test_mapped_flash_records_unprogrammed_cpu_stores(self):
+        for name in ('NRF52NVMC', 'STM32F4FastFlash', 'STM32F4FlashController',
+                     'STM32H7FastFlash', 'STM32H7FlashController'):
+            with self.subTest(model=name):
+                source = (ROOT / ('peripherals/' + name + '.cs')).read_text()
+                self.assertIn('tracker.RecordPersistentStore(', source)
+                self.assertIn('public int PersistentStoreCount => tracker.PersistentStoreCount;', source)
+        wrapper = (ROOT / 'peripherals/STM32F4FlashInterceptor.cs').read_text()
+        self.assertEqual(wrapper.count('Controller?.CheckUnprogrammedCpuStore(offset);'), 5)
+        controller = (ROOT / 'peripherals/STM32F4FlashController.cs').read_text()
+        self.assertIn('Cannot trace STM32F4FlashInterceptor store outside PG at', controller)
+        cfi = (ROOT / 'peripherals/CFIFlash.cs').read_text()
+        self.assertIn('"store:{0}:{1}:{2}:{3}:{4}:{5}"', cfi)
+
     def test_nrf_wen_trace_rows_are_explicit_aligned_words(self):
         nrf = (ROOT / "peripherals/NRF52NVMC.cs").read_text(encoding="utf-8")
         self.assertIn("public bool WriteTraceWidthExplicit => true;", nrf)

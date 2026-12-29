@@ -254,7 +254,7 @@ def segment_trace_phases(
                     "region": region,
                     "start_sequence": seq,
                     "end_sequence": seq,
-                    "operation_count": 1,
+                    "operation_count": int(operation.get("kind") != "store"),
                     "candidate_cuts": 0,
                     "distinct_states": 0,
                     "selected_states": 0,
@@ -266,7 +266,7 @@ def segment_trace_phases(
             )
         else:
             phases[-1]["end_sequence"] = seq
-            phases[-1]["operation_count"] += 1
+            phases[-1]["operation_count"] += int(operation.get("kind") != "store")
         operation_phase_map[seq] = phases[-1]["phase_index"]
 
     return phases, operation_phase_map
@@ -486,6 +486,13 @@ def compute_first_cut_states(
     for position, operation in enumerate(ops):
         prefix_before = prefix
         kind = str(operation.get("kind") or "")
+        if kind == "store":
+            prefix = apply_completed_operation(prefix, operation, erase_fill=erase_fill)
+            visible_prefix = apply_completed_operation(visible_prefix, operation, erase_fill=erase_fill)
+            if replay is not None:
+                replay.complete(operation)
+                prefix = replay.state
+            continue
         if kind not in ("write", "erase"):
             raise ValueError("unsupported operation kind {!r}".format(kind))
         op_index = int(operation["operation_index"])
@@ -1127,6 +1134,11 @@ def load_calibration_operations_for_profile(
                     handle, require_width=True, require_contiguous=True,
                     allow_call_context=True,
                 ):
+                    if row.get('kind') == 'store':
+                        writes.append(dict(kind='store', offset=row['flash_offset'],
+                            value=row['value'], width=row['width'],
+                            writes_at_this_point=row['write_index'], erases_at=row['erases_at']))
+                        continue
                     writes.append({
                         "write_index": row["write_index"],
                         "offset": row["flash_offset"],
@@ -1426,7 +1438,7 @@ def build_initial_state_for_profile(
         if kind == "erase":
             span = int(op.get("erase_size", 0))
             touched_ranges.append((off, off + span))
-        elif kind == "write":
+        elif kind in ("write", "store"):
             width = int(op.get("width", 4))
             if "pre_program_value" in op and not _range_touched(off, off + width):
                 if 0 <= off and off + width <= len(buf):

@@ -321,6 +321,68 @@ class TestSaveLoadCalibration(unittest.TestCase):
         self.assertEqual(loaded.executed_instructions, 123456)
         self.assertEqual(loaded.wall_time_breakdown, cal.wall_time_breakdown)
 
+    def test_cache_preserves_nonprogram_stores_without_inflating_totals(self):
+        from test_runtime_fault_sweep_calibration import RuntimeFaultSweepCalibrationTests
+        from profile_loader import load_profile
+        from renode_runner import build_calibration_result
+        raw, state = RuntimeFaultSweepCalibrationTests()._run_dispatch_calibration_update_sequence(
+            on_run_phase=lambda *_: (1, 0), backend_kind='fast', max_writes_cap=4,
+            trace_records=['store:0:0:4:268435475:4:0', '1:4:268435477:4:0x20000012'])
+        trace_path = Path(self.td) / 'store_trace.csv'
+        trace_path.write_text(state['write_trace_csv'])
+        raw['trace_file'] = str(trace_path)
+        profile = load_profile(SCRIPTS_DIR.parent / 'examples/recovery_vector_fault/profile.yaml')
+        cal = build_calibration_result(profile, raw)
+        save_calibration(self.cache_path, cal, 'persistent-store')
+        loaded = load_calibration(self.cache_path, 'persistent-store', self.work_dir, allow_unsigned=True)
+        self.assertEqual(loaded.total_writes, 1)
+        self.assertEqual(Path(loaded.trace_file).read_text(), state['write_trace_csv'])
+        self.assertIsNone(loaded.trace_file_bin)
+        from record_recovery_trial import _load_operations_from_calibration_cache
+        operations = _load_operations_from_calibration_cache(Path(self.cache_path), 'write')
+        self.assertEqual(len(operations), 1)
+        self.assertEqual(operations[0]['operation_index'], 0)
+        self.assertEqual(operations[0]['offset'], 4)
+
+    def test_cache_without_cap_evidence_requires_regeneration(self):
+        save_calibration(self.cache_path, self._make_cal(), "old-schema")
+        payload = json.loads(Path(self.cache_path).read_text())
+        payload["version"] = 9
+        payload.pop("calibration_capped", None)
+        Path(self.cache_path).write_text(json.dumps(payload))
+        with self.assertRaisesRegex(ValueError, r"unsupported calibration cache version 9.*regenerate"):
+            load_calibration(self.cache_path, "old-schema", self.work_dir, allow_unsigned=True)
+
+    def test_cache_preserves_completed_and_capped_calibrations(self):
+        from profile_loader import load_profile
+        from renode_runner import build_calibration_result
+        from trigger_discovery import _calibration_from_raw_data
+        from test_runtime_fault_sweep_calibration import RuntimeFaultSweepCalibrationTests
+
+        profile = load_profile(SCRIPTS_DIR.parent / "examples/recovery_vector_fault/profile.yaml")
+        for writes in (4, 8):
+            with self.subTest(writes=writes):
+                raw, _ = RuntimeFaultSweepCalibrationTests()._run_dispatch_calibration_update_sequence(
+                    on_run_phase=lambda *_: (writes, 0), backend_kind="fast",
+                    trace_write_indices=(), max_writes_cap=16,
+                )
+                profile.fault_sweep.max_writes = 4
+                calibration = _calibration_from_raw_data(profile, raw)
+                save_calibration(self.cache_path, calibration, "cap-distinction")
+                loaded = load_calibration(
+                    self.cache_path, "cap-distinction", self.work_dir, allow_unsigned=True
+                )
+                self.assertEqual(loaded.total_writes, 4)
+                self.assertIs(loaded.calibration_capped, writes > 4)
+                profile.fault_sweep.max_writes = "auto"
+                from renode_runner import validate_calibration_bound
+                if writes == 4:
+                    validate_calibration_bound(profile, loaded.calibration_capped)
+                    self.assertEqual(build_calibration_result(profile, raw).total_writes, 4)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, r"max_writes_cap=4"):
+                        validate_calibration_bound(profile, loaded.calibration_capped)
+
     def test_writeback_capacity_survives_cache_round_trip(self):
         cal = self._make_cal(total_writes=42)
         cal.writeback_capacity = 2
@@ -744,14 +806,15 @@ class TestSaveLoadCalibration(unittest.TestCase):
             tuple(
                 tuple(
                     writeback_reconstruction.write_trace_csv_header(
-                        has_width=has_width, has_pc=has_pc
+                        has_width=has_width, has_pc=has_pc, has_stores=has_stores
                     ).split(",")
                 )
-                for has_width, has_pc in (
-                    (False, False),
-                    (True, False),
-                    (False, True),
-                    (True, True),
+                for has_width, has_pc, has_stores in (
+                    (False, False, False),
+                    (True, False, False),
+                    (False, True, False),
+                    (True, True, False),
+                    (True, True, True),
                 )
             ),
         )
@@ -786,9 +849,10 @@ class TestSaveLoadCalibration(unittest.TestCase):
             for node in ast.walk(tree)
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
         }
+        self.assertIn("write_trace_csv_header", writeback_reconstruction.export_write_trace.__code__.co_names)
         self.assertTrue(
             {
-                "write_trace_csv_header",
+                "export_write_trace",
                 "erase_trace_csv_header",
                 "exact_program_trace_csv_header",
             }.issubset(called_functions)
@@ -931,7 +995,7 @@ class TestSaveLoadCalibration(unittest.TestCase):
             payload = json.load(f)
 
         self.assertEqual(payload["cache_key"], "k")
-        self.assertEqual(payload["version"], 9)
+        self.assertEqual(payload["version"], 10)
         self.assertEqual(payload["total_writes"], 100)
 
     def test_rejects_malformed_barrier_audit(self):

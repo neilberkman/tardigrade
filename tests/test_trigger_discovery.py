@@ -8,6 +8,8 @@ import hashlib
 import tempfile
 import textwrap
 import unittest
+
+import pytest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -77,6 +79,24 @@ def test_trigger_calibration_retains_observed_writeback_capacity():
         erase_trace_file_bin=None, writeback_capacity=2))
     calibration = _calibration_from_raw_data(profile, raw)
     assert calibration.writeback_capacity == 2
+
+
+def test_auto_trigger_refuses_a_calibration_count_truncated_at_the_cap():
+    from test_runtime_fault_sweep_calibration import RuntimeFaultSweepCalibrationTests
+    from trigger_discovery import _calibration_from_raw_data
+
+    raw, _ = RuntimeFaultSweepCalibrationTests()._run_dispatch_calibration_update_sequence(
+        on_run_phase=lambda *_: (8, 0), backend_kind="fast", max_writes_cap=16,
+        trace_write_indices=(),
+    )
+    profile = load_profile(ROOT / "examples/recovery_vector_fault/profile.yaml", repo_root=ROOT)
+    profile.fault_sweep.max_writes = 4
+    capped = _calibration_from_raw_data(profile, raw)
+    assert capped.total_writes == 4
+    assert capped.calibration_capped is True
+    profile.fault_sweep.max_writes = "auto"
+    with pytest.raises(RuntimeError, match=r"max_writes: auto.*max_writes_cap=4"):
+        _calibration_from_raw_data(profile, raw)
 
 
 class TriggerDiscoveryTests(unittest.TestCase):

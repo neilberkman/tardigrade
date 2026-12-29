@@ -21,6 +21,25 @@ python3 scripts/report_formats.py --input results/audit.json \
 
 ## Audit stdout and exit status
 
+`summary.runtime_sweep.point_counts.calibration.program` and `.erase` record
+the calibrated operation totals for the clean boot that receives the first
+cut. Their `cut_ranges` and `not_cut_ranges` are
+sorted, disjoint half-open ranges `[start, end)` of zero-based cut indices.
+The former includes each first-cut index where a fault fired; the latter is its
+complement over `[0, calibrated)`. Indices represented by quick or heuristic
+sampling belong to `not_cut_ranges` unless they were also cut directly.
+Recovery cuts use separate index domains. Combined campaigns retain the
+first campaign’s calibrated domain.
+`summary.runtime_sweep.writes_cap` identifies an enumeration ceiling applied
+to an explicit integer bound or a geometry-derived state-mode count in a
+single-profile audit. Its `calibrated` member contains that pre-cap bound,
+which need not be a measured calibration total. The verdict warning names
+the uncut requested tail's first and last cut indices. Execute-mode automatic
+calibration above the cap or truncated by it is refused instead of producing
+this field.
+Multi-component sweeps retain their pre-cap counts per component and log the
+reduction without this single-profile field.
+
 By default, `tardigrade audit` (and `scripts/audit_bootloader.py`) prints `Verdict: <verdict>` and `Report: <path>` on stdout after writing `--output`. Pass `--summary-json` to print the structured summary JSON block on stdout instead, and `--debug` to include Python tracebacks on profile or infrastructure errors.
 
 | Command | `0` | `1` | `2` | `3` / Other |
@@ -33,6 +52,19 @@ By default, `tardigrade audit` (and `scripts/audit_bootloader.py`) prints `Verdi
 | `tardigrade corpus` (`merge`, `publish-shard`, `supersede`, `ids`) | Published / validated / printed | Refused (writes `--summary` JSON when requested, including `invalid_delta` for unreadable/missing deltas on `merge`/`publish-shard`) | Usage error, invalid CLI/profile arguments, or missing input on `ids` | — |
 
 See [Exit status](installed-command.md#exit-status) for the full table covering every subcommand and `./demo`.
+
+
+A clean flash timeline can contain `kind: store` entries for CPU changes
+outside a programming window. `fault_window.before` and `fault_window.after`
+can describe these entries; `fault_window.at` selects a program or erase.
+Their timeline sequence positions include stores, while program and erase
+indices count only their respective operations. In
+`summary.runtime_sweep.clean_trace`, `writes` and `operations` exclude stores;
+`persistent_stores` gives their separate count. Calibration coverage and
+planned and cut ranges exclude them. A replay cross-check failure row retains
+the selected cut's `fault_address`, including when its first differing byte
+lies elsewhere.
+
 
 ## Recognizing a passing verdict
 

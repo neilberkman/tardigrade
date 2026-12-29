@@ -205,7 +205,7 @@ def load_clean_write_trace(
         if "pc" in entry:
             entry["pc"] = _fmt_u32(entry["pc"])
         idx = entry["write_index"]
-        if idx in ctx_map and "call_context" not in entry:
+        if entry.get("kind") != "store" and idx in ctx_map and "call_context" not in entry:
             entry["call_context"] = ctx_map[idx]
     return entries
 
@@ -232,7 +232,7 @@ def load_normalized_write_spans(
             ),
             int(entry.get("width", default_width)),
         )
-        for entry in load_clean_write_trace(trace_file)
+        for entry in load_clean_write_trace(trace_file) if entry.get("kind") != "store"
     ]
 
 
@@ -524,7 +524,7 @@ def summarize_calibration_coverage(
             counts["outside_slot_{}".format(suffix)] += 1
 
     if has_write_trace:
-        authoritative_write_entries: List[Dict[str, Any]] = write_entries
+        authoritative_write_entries: List[Dict[str, Any]] = [entry for entry in write_entries if entry.get("kind") != "store"]
         write_trace_source = "legacy_write_trace"
         for entry in authoritative_write_entries:
             categories, metadata_names = _classify_trace_span_regions(
@@ -636,6 +636,21 @@ def build_clean_operation_trace(
     trace_address_map: Optional[List[Dict[str, int]]] = None,
 ) -> List[Dict[str, Any]]:
     """Interleave clean-run write+erase operations into a single timeline."""
+    if any(entry.get('kind') == 'store' for entry in write_entries):
+        from recovery_state import merge_operation_traces
+        writes = [dict(entry, offset=entry['flash_offset'],
+                       writes_at_this_point=entry['write_index'])
+                  if entry.get('kind') == 'store' else dict(entry, offset=entry['flash_offset'])
+                  for entry in write_entries]
+        merged = merge_operation_traces(writes, [dict(e, offset=e['flash_offset']) for e in erase_entries])
+        result = []
+        for sequence, operation in enumerate(merged, 1):
+            op = dict(operation, sequence=sequence, flash_offset=operation['offset'])
+            op['address'] = _fmt_u32(_trace_absolute_address(op['offset'], flash_base, trace_address_map))
+            if op['kind'] in ('write', 'store'):
+                op['value'] = '0x{:0{}X}'.format(op['value'], max(8, op['width'] * 2))
+            result.append(op)
+        return result
     ops: List[Dict[str, Any]] = []
     max_write_index = 0
     for w in write_entries:
@@ -709,6 +724,9 @@ def _compact_operation(op: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]
         "address": op.get("address"),
         "flash_offset": int(op.get("flash_offset", 0)),
     }
+    if op.get("kind") == "store":
+        base["value"] = op.get("value")
+        base["width"] = op.get("width")
     if op.get("kind") == "write":
         base["write_index"] = int(op.get("write_index", 0))
         base["value"] = op.get("value")
@@ -837,10 +855,11 @@ def annotate_clean_trace(
     return {
         "trace_file": trace_file,
         "erase_trace_file": erase_trace_file,
-        "writes": len(clean_write_trace),
+        "writes": sum(entry.get("kind") != "store" for entry in clean_write_trace),
         "erases": len(clean_erase_trace),
         "erases_missing_writes_at": erase_missing_writes_at,
-        "operations": len(clean_ops),
+        "operations": sum(op.get("kind") != "store" for op in clean_ops),
+        "persistent_stores": sum(op.get("kind") == "store" for op in clean_ops),
         "fault_windows_annotated": window_stats["annotated"],
         "fault_windows_skipped_unknown_interleaving": window_stats[
             "skipped_unknown_interleaving"

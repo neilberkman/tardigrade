@@ -198,6 +198,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
         }
         public int WriteTraceCount => tracker.WriteTraceCount;
+        public int PersistentStoreCount => tracker.PersistentStoreCount;
         public string WriteTraceToString() => tracker.WriteTraceToString();
         public IEnumerable<Tuple<ulong, int, ulong, int, ulong, string>> DrainWriteTraceContexts()
             => tracker.DrainWriteTraceContexts();
@@ -536,6 +537,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 {
                     traceShadow = null;
                     cpuStoresObserved = false;
+                    tracker.RecordPersistentStore(checked((int)offset), value, checked((int)width), pc, (ulong)(FlashBaseAddress + offset));
                     return;
                 }
                 cpuStoresObserved = true;

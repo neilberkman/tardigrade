@@ -453,8 +453,8 @@ def _normalize_operation(raw, kind=None, sequence=None):
         raise RecoveryStateError("trace operation must be a mapping")
     operation = dict(raw)
     op_kind = str(kind or operation.get("kind") or operation.get("op") or "").lower()
-    if op_kind not in ("write", "erase"):
-        raise RecoveryStateError("trace operation kind must be write or erase")
+    if op_kind not in ("write", "erase", "store"):
+        raise RecoveryStateError("trace operation kind must be write, erase or store")
     region = str(operation.get("region", "nvm"))
     offset = int(operation.get("offset", operation.get("flash_offset", -1)))
     if offset < 0:
@@ -466,7 +466,16 @@ def _normalize_operation(raw, kind=None, sequence=None):
     }
     if sequence is not None:
         normalized["sequence"] = int(sequence)
-    if op_kind == "write":
+    if op_kind == "store":
+        width = int(operation['width'])
+        writes_at = int(operation['writes_at_this_point'])
+        erases_at = int(operation['erases_at'])
+        if width not in (1, 2, 4, 8) or writes_at < 0 or erases_at < 0:
+            raise RecoveryStateError('invalid persistent store')
+        normalized.update(operation_index=-1, width=width, value=_coerce_integer(operation['value']),
+                          completed_value=_coerce_integer(operation['value']),
+                          writes_at_this_point=writes_at, erases_at=erases_at)
+    elif op_kind == "write":
         write_index = int(operation.get("write_index", operation.get("index", 0)))
         width = int(operation.get("width", operation.get("write_width", 0)))
         if write_index <= 0:
@@ -572,6 +581,24 @@ def iter_merged_operation_traces(write_trace, erase_trace):
     sequence = 0
     previous_index = 0
     for raw in write_trace:
+        if raw.get('kind') == 'store':
+            store = _normalize_operation(raw)
+            if store['writes_at_this_point'] != previous_index:
+                raise RecoveryStateError('persistent store program boundary disagrees')
+            while erase_cursor < len(erases) and erases[erase_cursor]['erase_index'] <= store['erases_at']:
+                erase = erases[erase_cursor]
+                if erase['writes_at_this_point'] > previous_index:
+                    raise RecoveryStateError('persistent store erase boundary disagrees')
+                erase['sequence'] = sequence
+                yield erase
+                erase_cursor += 1
+                sequence += 1
+            if store['erases_at'] != erase_cursor:
+                raise RecoveryStateError('persistent store erase count is unavailable')
+            store['sequence'] = sequence
+            yield store
+            sequence += 1
+            continue
         write = _normalize_operation(raw, kind="write")
         write_index = write["write_index"]
         if write_index <= previous_index:
@@ -638,11 +665,11 @@ def apply_completed_operation(state, operation, erase_fill=0xFF):
     operation = _normalize_operation(operation, sequence=operation.get("sequence"))
     region_name = operation["region"]
     offset = operation["offset"]
-    if operation["kind"] == "write":
+    if operation["kind"] in ("write", "store"):
         data = _little_endian_bytes(
             operation["completed_value"], operation["width"]
         )
-        return state.write(region_name, offset, data, clear_uncorrectable=True)
+        return state.write(region_name, offset, data, clear_uncorrectable=operation["kind"] == "write")
     size = operation["erase_size"]
     fill = bytes(bytearray((int(erase_fill) & 0xFF,) * size))
     return state.write(region_name, offset, fill, clear_uncorrectable=True)
@@ -1294,6 +1321,9 @@ class RecoveryStateComputer(object):
         prefix = self.initial_state
         completed_erases = 0
         for operation in self.operations:
+            if operation['kind'] == 'store':
+                prefix = apply_completed_operation(prefix, operation, erase_fill=self.erase_fill)
+                continue
             candidate = apply_interrupted_operation(
                 prefix,
                 operation,

@@ -1002,7 +1002,7 @@ def _cut_rotation_operation_digests(
         writes = load_clean_write_trace(write_trace) if write_trace else None
         programs = load_exact_program_trace(program_trace) if program_trace else None
         digests["program"] = digest({"writes": writes, "programs": programs})
-        counts["program"] = max(len(writes or ()), len(programs or ()))
+        counts["program"] = max(sum(row.get("kind") != "store" for row in (writes or ())), len(programs or ()))
     elif int(getattr(calibration, "max_writes", 0) or 0) == 0:
         digests["program"] = digest({"writes": [], "programs": None})
     erase_positions: List[Optional[int]] = []
@@ -1934,7 +1934,7 @@ def build_fault_plan(
         # points and only annotates their wire label with the semantic phase;
         # the runtime therefore uses the existing reboot path.
         if include_security_state_erase and not explicit_points:
-            security_write_entries = load_clean_write_trace(trace_file)
+            security_write_entries = [row for row in load_clean_write_trace(trace_file) if row.get("kind") != "store"]
             security_erase_entries = load_clean_erase_trace(erase_trace_file)
             try:
                 security_cutpoints, security_state_erase_summary = (
@@ -1962,7 +1962,7 @@ def build_fault_plan(
                 )
 
         if include_swap_progress and not explicit_points:
-            swap_entries = load_clean_write_trace(trace_file)
+            swap_entries = [row for row in load_clean_write_trace(trace_file) if row.get("kind") != "store"]
             erase_entries = load_clean_erase_trace(erase_trace_file)
             if swap_entries:
                 flash_base = flash_base_for_profile(profile)

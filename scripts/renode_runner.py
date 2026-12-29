@@ -1902,6 +1902,7 @@ class CalibrationResult:
     peak_rss_bytes: Optional[int] = None
     notices: Optional[Dict[str, Any]] = None
     writeback_capacity: Optional[int] = None
+    calibration_capped: bool = False
 
 
 def validate_barrier_audit(value: Any) -> Optional[Dict[str, Any]]:
@@ -2064,6 +2065,21 @@ def build_calibration_result(
     ):
         raise ValueError("writeback_capacity must be a non-negative integer or null")
     total_erases = int(data.get("total_erases", 0))
+    calibration_capped = data.get("calibration_capped", False)
+    if type(calibration_capped) is not bool:
+        raise ValueError("calibration_capped must be a boolean")
+    validate_calibration_bound(profile, calibration_capped)
+    count_only_writes = int(data.get("count_only_writes", total_writes))
+    if (
+        getattr(profile.fault_sweep, "max_writes", "auto") == "auto"
+        and count_only_writes != total_writes
+    ):
+        raise RuntimeError(
+            "fault_sweep.max_writes: auto requires the same operation count in "
+            "count-only and traced calibration (count-only {}, traced {}). "
+            "Use an explicit fault_sweep.max_writes integer for this controller "
+            "or calibration mode.".format(count_only_writes, total_writes)
+        )
     stop_reason = data.get("calibration_stop_reason")
     if not calibration_completed(stop_reason, profile.expect.control_outcome, total_writes, total_erases):
         limit_detail = ""
@@ -2112,8 +2128,9 @@ def build_calibration_result(
             ),
             file=sys.stderr,
         )
-    return CalibrationResult(
+    calibration = CalibrationResult(
         total_writes=total_writes,
+        calibration_capped=calibration_capped,
         writeback_capacity=writeback_capacity,
         total_erases=total_erases,
         trace_file=data.get("trace_file"),
@@ -2154,6 +2171,22 @@ def build_calibration_result(
             )
         ),
     )
+
+    return calibration
+
+
+def validate_calibration_bound(profile: ProfileConfig, calibration_capped: bool) -> None:
+    """Refuse automatic bounds explicitly cut short by their safety cap."""
+    if (
+        getattr(profile.fault_sweep, "max_writes", None) == "auto"
+        and calibration_capped
+    ):
+        raise RuntimeError(
+            "fault_sweep.max_writes: auto calibration exceeded or was truncated "
+            "by fault_sweep.max_writes_cap={}. Raise fault_sweep.max_writes_cap "
+            "and recalibrate, or use an explicit fault_sweep.max_writes integer."
+            .format(profile.fault_sweep.max_writes_cap)
+        )
 
 
 def run_calibration(

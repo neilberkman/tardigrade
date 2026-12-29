@@ -18,6 +18,7 @@ PY_PATH = ROOT / "scripts" / "run_runtime_fault_sweep.py"
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import renode_runner  # noqa: E402
+from profile_loader import load_profile  # noqa: E402
 
 
 class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
@@ -77,6 +78,127 @@ class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
 
         self.assertEqual(calibration.total_writes, 7)
         self.assertIn("plan will be capped to 3", stderr.getvalue())
+
+    def test_auto_bound_refuses_trace_count_smaller_than_live_count(self) -> None:
+        result, _ = self._run_dispatch_calibration_update_sequence(
+            on_run_phase=lambda _prepared, phase: (
+                (8, 0) if phase == "calibration_p1" else (4, 0)
+            ),
+            backend_kind="fast",
+        )
+        profile = load_profile(
+            ROOT / "profiles/mcuboot_head_offset_stm32f4_upgrade.yaml"
+        )
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"fault_sweep.max_writes: auto.*count-only.*8.*traced.*4.*"
+            r"fault_sweep.max_writes.*integer",
+        ):
+            renode_runner.build_calibration_result(profile, result)
+
+    def test_nrf_calibration_tracks_stores_outside_the_program_window(self) -> None:
+        # The controller Robot case exercises these hooks with CPU stores.
+        # Guard their interval here as well as the produced calibration result.
+        source = (ROOT / "peripherals/NRF52NVMC.cs").read_text(encoding="utf-8")
+        hook = source.split("private void OnCpuMemoryWrite(", 1)[1].split(
+            "private ", 1
+        )[0]
+        self.assertNotIn("if(configValue != 1 || operation", hook)
+        outside_wen = hook.split("if(configValue != 1)", 1)[1].split(
+            "if(timing != FlashTiming.Off", 1
+        )[0]
+        self.assertIn("Flash.ReadBytes(rel, checked((int)width))", outside_wen)
+        self.assertIn("Array.Copy(stored, 0, operationTraceShadow", outside_wen)
+        hook_setup = source.split("private void UpdateMemoryAccessHook(", 1)[1].split(
+            "private void OnCpuMemoryWrite(", 1
+        )[0]
+        self.assertIn("if(WriteTraceEnabled", hook_setup)
+        for property_name in ("WriteTraceEnabled", "OperationTraceFastMode"):
+            setter = source.split("public bool " + property_name, 1)[1].split(
+                "public ", 1
+            )[0]
+            self.assertIn("UpdateMemoryAccessHook(configValue == 1);", setter)
+
+        result, state = self._run_dispatch_calibration_update_sequence(
+            on_run_phase=lambda *_: (1, 0), backend_kind="fast", max_writes_cap=4,
+        )
+        self.assertEqual(result["count_only_writes"], 1)
+        self.assertEqual(result["total_writes"], 1)
+        self.assertIn("1,0,1,4,", state["write_trace_csv"])
+        for path in (
+            "examples/volatile_marker_recovery/profile.yaml",
+            "examples/volatile_marker_recovery/profile_marker_only.yaml",
+            "examples/recovery_vector_fault/profile.yaml",
+        ):
+            with self.subTest(profile=path):
+                calibration = renode_runner.build_calibration_result(
+                    load_profile(ROOT / path), result
+                )
+                self.assertEqual(calibration.total_writes, 1)
+                self.assertFalse(calibration.calibration_capped)
+
+    def test_calibration_exports_wide_model_program_records(self):
+        import io
+        from writeback_reconstruction import decode_write_trace_rows
+        records = (
+            ('1:0:1157425246505017344:16:0x2000040A', 16, 1157425246505017344),
+            ('1:0:7884799568630120448:32:0x100040FC', 32, 7884799568630120448),
+            ('1:256:6075997274826165297:16:0x10000044', 16, 6075997274826165297),
+        )
+        for record, width, value in records:
+            with self.subTest(record=record):
+                result, state = self._run_dispatch_calibration_update_sequence(
+                    on_run_phase=lambda *_: (1, 0), backend_kind='fast', max_writes_cap=4,
+                    trace_records=[record])
+                self.assertEqual(result['count_only_writes'], 1)
+                self.assertEqual(result['total_writes'], 1)
+                self.assertIsNone(result.get('trace_file_bin'))
+                row = next(decode_write_trace_rows(io.StringIO(state['write_trace_csv'])))
+                self.assertEqual((row['width'], row['value']), (width, value))
+
+    def test_nonprogram_store_trace_preserves_example_program_totals(self):
+        result, state = self._run_dispatch_calibration_update_sequence(
+            on_run_phase=lambda *_: (1, 0), backend_kind='fast', max_writes_cap=4,
+            trace_records=['store:0:0:4:268435475:4:0', '1:4:268435477:4:0x20000012'])
+        self.assertEqual(result['count_only_writes'], 1)
+        self.assertEqual(result['total_writes'], 1)
+        self.assertIsNone(result.get('trace_file_bin'))
+        self.assertIn(',store,0', state['write_trace_csv'])
+        for relative in ('examples/recovery_vector_fault/profile.yaml',
+                         'examples/volatile_marker_recovery/profile.yaml',
+                         'examples/volatile_marker_recovery/profile_marker_only.yaml'):
+            with self.subTest(profile=relative):
+                self.assertEqual(renode_runner.build_calibration_result(load_profile(ROOT / relative), result).total_writes, 1)
+
+        for coarse, traced in ((1, 2), (2, 1)):
+            raw, _ = self._run_dispatch_calibration_update_sequence(
+                on_run_phase=lambda _ready, phase: ((coarse if phase == 'calibration_p1' else traced), 0),
+                backend_kind='fast', max_writes_cap=4)
+            with self.assertRaisesRegex(RuntimeError, 'same operation count'):
+                renode_runner.build_calibration_result(load_profile(ROOT / 'examples/recovery_vector_fault/profile.yaml'), raw)
+
+    def test_completed_calibration_at_the_cap_is_accepted(self) -> None:
+        from trigger_discovery import _calibration_from_raw_data
+
+        result, _ = self._run_dispatch_calibration_update_sequence(
+            on_run_phase=lambda *_: (4, 0), backend_kind="fast", max_writes_cap=4,
+        )
+        profile = load_profile(ROOT / "examples/recovery_vector_fault/profile.yaml")
+        self.assertIs(result["calibration_capped"], False)
+        self.assertEqual(renode_runner.build_calibration_result(profile, result).total_writes, 4)
+        self.assertEqual(_calibration_from_raw_data(profile, result).total_writes, 4)
+
+    def test_auto_bound_refuses_an_observed_program_beyond_the_cap(self) -> None:
+        for reason in ("pc_captured", "budget"):
+            with self.subTest(reason=reason):
+                result, _ = self._run_dispatch_calibration_update_sequence(
+                    on_run_phase=lambda *_: (5, 0), backend_kind="fast",
+                    max_writes_cap=4, stop_reason=reason,
+                )
+                profile = load_profile(ROOT / "examples/recovery_vector_fault/profile.yaml")
+                self.assertIs(result["calibration_capped"], True)
+                with self.assertRaisesRegex(RuntimeError, r"max_writes: auto.*max_writes_cap=4.*Raise"):
+                    renode_runner.build_calibration_result(profile, result)
 
     def test_success_before_configured_address_is_reported(self) -> None:
         profile = SimpleNamespace(
@@ -290,6 +412,9 @@ class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
         calibration_time_slice_explicit: bool = False,
         stop_reason: str = "pc_captured",
         backend_kind: str = "mram",
+        trace_write_indices=None,
+        max_writes_cap=100000,
+        trace_records=None,
     ):
         from script_notices import merge_notices
         from profile_loader import FaultSweepConfig
@@ -341,14 +466,14 @@ class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
 
             @property
             def WriteTraceCount(self):
-                return len(self.write_entries)
+                return len(trace_records) if trace_records is not None else len(self.write_entries)
 
             @property
             def EraseTraceCount(self):
                 return len(self.erase_entries)
 
             def WriteTraceToString(self):
-                return "\n".join(self.write_entries)
+                return "\n".join(trace_records if trace_records is not None else self.write_entries)
 
             def EraseTraceToString(self):
                 return "\n".join(self.erase_entries)
@@ -375,7 +500,11 @@ class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
             tracker.writes += writes
             tracker.erases += erases
             if tracker.WriteTraceEnabled:
-                for idx in range(1, writes + 1):
+                indices = (
+                    range(1, writes + 1)
+                    if trace_write_indices is None else trace_write_indices
+                )
+                for idx in indices:
                     tracker.write_entries.append(
                         "{}:{}:{}:4:0x10000100".format(idx, (idx - 1) * 4, idx)
                     )
@@ -409,6 +538,7 @@ class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
                 "struct": struct,
                 "_time": _time,
                 "calibration_mode": True,
+                "max_writes_cap": max_writes_cap,
                 "evaluation_mode": "execute",
                 "metadata_delta_enabled": bool(defaults.metadata_delta.enabled and defaults.metadata_delta.fields),
                 "_confirm_cycle_enabled": defaults.confirm_cycle.enabled,
@@ -467,9 +597,7 @@ class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
                 "writeback_active": lambda: False,
                 "_calibration_counter_at_stop": lambda _k, cur, base: cur - base,
                 "evaluate_boot_outcome": lambda *_a, **_kw: ("success", "exec", {}),
-                "parse_write_trace_record": lambda line: tuple(
-                    int(p, 0) for p in line.split(":")
-                ),
+                "parse_write_trace_record": __import__("writeback_reconstruction").parse_write_trace_record,
                 "_calibration_event_within_stop": lambda **_kw: True,
                 "_writeback_legacy_trace_width": lambda: 4,
                 "write_trace_csv_header": lambda has_width=False, has_pc=False: "write_index,flash_offset,value,width,pc",
@@ -493,7 +621,14 @@ class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
                 namespace,
             )
             namespace["_execute_main_dispatch"]()
-            return json.loads(result_path.read_text(encoding="utf-8")), state
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+            if result.get("trace_file"):
+                state["write_trace_csv"] = Path(result["trace_file"]).read_text(
+                    encoding="utf-8"
+                )
+            if result.get("trace_file_bin"):
+                state["write_trace_bin"] = Path(result["trace_file_bin"]).read_bytes()
+            return result, state
 
     def test_settled_no_boot_calibration_captures_program_trace_for_cross_checks(self) -> None:
         result, state = self._run_dispatch_calibration_update_sequence(

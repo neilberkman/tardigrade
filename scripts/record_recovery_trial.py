@@ -346,8 +346,10 @@ def _load_operations_from_calibration_cache(cache_path, kind):
     reader = csv.DictReader(io.StringIO(text))
     operations = []
     for row in reader:
+        if row.get('kind') == 'store':
+            continue
         raw_idx = row.get("index") or row.get("write_index") or row.get("erase_index")
-        raw_off = row.get("offset")
+        raw_off = row.get("flash_offset")
         if raw_idx is None or raw_off is None:
             continue
         idx = int(str(raw_idx).strip(), 0)
@@ -355,7 +357,7 @@ def _load_operations_from_calibration_cache(cache_path, kind):
         pc_raw = (row.get("pc") or "").strip()
         operations.append({
             "kind": kind,
-            "operation_index": idx,
+            "operation_index": idx - 1,
             "offset": offset,
             "pc": int(pc_raw, 0) if pc_raw else None,
             "call_context": contexts.get(idx),

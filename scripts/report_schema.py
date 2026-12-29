@@ -228,6 +228,26 @@ def _point_counts_schema() -> Dict[str, Any]:
                 "Calibration-to-plan coverage accounting for program and erase operations.",
                 stability="diagnostic",
                 additionalProperties=True,
+                properties={
+                    operation: _prop(
+                        "object", "Coverage of calibrated {} operations.".format(operation),
+                        additionalProperties=True,
+                        properties={
+                            field: _prop(
+                                "array", description,
+                                items={
+                                    "type": "array", "minItems": 2, "maxItems": 2,
+                                    "items": {"type": "integer", "minimum": 0},
+                                },
+                            )
+                            for field, description in (
+                                ("cut_ranges", "Sorted, disjoint half-open ranges [start, end) of zero-based cut indices where a fault fired."),
+                                ("not_cut_ranges", "Complement of cut_ranges within [0, calibrated), including sampled, capped and unreached cuts."),
+                            )
+                        },
+                    )
+                    for operation in ("program", "erase")
+                },
             ),
             "first_cut_states": _prop(
                 "object",
@@ -622,12 +642,12 @@ def _runtime_sweep_summary_schema() -> Dict[str, Any]:
             "total_writes": _nonneg_int("Total calibrated writes when recorded in summary.", stability="diagnostic"),
             "writes_cap": _prop(
                 "object",
-                "Recorded when fault_sweep.max_writes_cap truncated calibrated writes ({calibrated, cap}).",
+                "Single-profile enumeration truncated by fault_sweep.max_writes_cap: an explicit bound or a geometry-derived state-mode count ({calibrated, cap}). Execute-mode automatic calibration above the cap or truncated by it is refused instead.",
                 stability="diagnostic",
                 nullable=True,
                 additionalProperties=False,
                 properties={
-                    "calibrated": _nonneg_int("Calibrated write count before applying max_writes_cap.", stability="diagnostic"),
+                    "calibrated": _nonneg_int("Requested or geometry-derived write count before applying max_writes_cap; this need not be a measured calibration total.", stability="diagnostic"),
                     "cap": _nonneg_int("Applied fault_sweep.max_writes_cap limit.", stability="diagnostic"),
                 },
                 required=["calibrated", "cap"],
@@ -1271,7 +1291,7 @@ def build_audit_report_schema() -> Dict[str, Any]:
             "rc_injection_config": _prop("object", "Return-code injection configuration (present only when configured).", stability="diagnostic", nullable=True, additionalProperties=True),
             "runtime_sweep_plan": _prop("array", "Planned main-runtime cut list.", stability="diagnostic", items={"type": "object", "additionalProperties": True}),
             "calibration": _prop("object", "Calibration execution metadata and boot-time breakdown.", stability="diagnostic", nullable=True, additionalProperties=True),
-            "clean_trace": _prop("object", "Calibration write/erase trace summary.", stability="diagnostic", nullable=True, additionalProperties=True),
+            "clean_trace": _prop("object", "Calibration program/erase totals and the non-program persistent_stores count; timeline sequences include stores.", stability="diagnostic", nullable=True, additionalProperties=True),
             "contracts": _prop("object", "Serialized state-probe and success-check contracts.", stability="diagnostic", nullable=True, additionalProperties=True),
             "execution": _prop("object", "Run timestamps, worker sizing, CLI policy flags, and artifact paths.", stability="diagnostic", nullable=True, additionalProperties=True),
             "emulation": _prop(

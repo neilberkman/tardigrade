@@ -688,6 +688,13 @@ def _first_sequence_difference(expected, observed, operation):
     return None
 
 
+def _program_trace(records):
+    from writeback_reconstruction import PersistentStore
+    return [record for record in records
+            if not isinstance(record, PersistentStore)
+            and not (isinstance(record, dict) and record.get('kind') == 'store')]
+
+
 def first_interrupted_operation_difference(
     cut_kind,
     cut_index,
@@ -698,6 +705,8 @@ def first_interrupted_operation_difference(
 ):
     """Compare the interrupted cut operation itself (1-based index cut_index + 1)."""
 
+    expected_writes = _program_trace(expected_writes)
+    observed_writes = _program_trace(observed_writes)
     cut_kind = str(cut_kind).strip().lower()
     cut_index = int(cut_index)
     if cut_kind not in ("write", "erase"):
@@ -783,6 +792,8 @@ def first_pre_cut_trace_difference(
 ):
     """Return the first operation-prefix or interrupted-operation difference for a cut."""
 
+    expected_writes = _program_trace(expected_writes)
+    observed_writes = _program_trace(observed_writes)
     cut_kind = str(cut_kind).strip().lower()
     cut_index = int(cut_index)
     if cut_kind not in ("write", "erase"):

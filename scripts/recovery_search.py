@@ -629,7 +629,7 @@ def recovery_trace_size(operations, tracking_start, flash_base, config):
     ranges = config.get("address_ranges") or ()
     return {
         "address": "0x{:08X}".format(tracking_start),
-        "traced_operations": len(operations),
+        "traced_operations": sum(op.get("kind") != "store" for op in operations),
         "candidate_operations": _count_recovery_candidates(
             operations, kinds, flash_base, ranges
         ),
@@ -1444,7 +1444,7 @@ def classify_trace_operation_tiers(
 
 
 def _completed_op_bytes(operation, erase_fill):
-    if operation["kind"] == "write":
+    if operation["kind"] in ("write", "store"):
         width = int(operation["width"])
         val = int(operation["completed_value"])
         return bytes(
@@ -1538,7 +1538,7 @@ class _PrefixWalker(object):
                 clear_ranges = []
             cur_region = region_name
             writes.append((offset, data))
-            if has_marks and data:
+            if has_marks and data and op["kind"] != "store":
                 clear_ranges.append((offset, len(data)))
         if writes and cur_region is not None:
             state = state.write_many(

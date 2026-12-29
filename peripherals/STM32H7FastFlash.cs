@@ -145,14 +145,18 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         // --- Write trace ---
 
-        public bool WriteTraceEnabled { get => tracker.WriteTraceEnabled; set => tracker.WriteTraceEnabled = value; }
+        public bool WriteTraceEnabled
+        {
+            get => tracker.WriteTraceEnabled;
+            set { tracker.WriteTraceEnabled = value; UpdateTimedHook(); }
+        }
         public int WriteTraceCount => tracker.WriteTraceCount;
+        public int PersistentStoreCount => tracker.PersistentStoreCount;
         public string WriteTraceToString() => tracker.WriteTraceToString();
         public IEnumerable<Tuple<ulong, int, ulong, int, ulong, string>> DrainWriteTraceContexts()
             => tracker.DrainWriteTraceContexts();
         public void WriteTraceClear() => tracker.WriteTraceClear();
-        // The fast tracker diffs aligned dwords, so every trace row is an
-        // explicit aligned uint write.
+        // Programs trace aligned dwords; persistent stores carry their CPU width.
         public bool WriteTraceWidthExplicit => true;
 
         // --- Erase trace ---
@@ -307,9 +311,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             base.Reset();
             tracker.Reset();
             acrValue = 0;
-            UpdateTimedHook();
             bank1State.Reset();
             bank2State.Reset();
+            UpdateTimedHook();
             bank1State.WearStatus = bank2State.WearStatus = 0;
             preFaultSnapshot = null;
             dualView = null;
@@ -330,6 +334,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 bank.locked = false;
                 bank.crValue &= ~LOCK_BIT;
                 bank.keySequence = 0;
+                UpdateTimedHook();
             }
             else
             {
@@ -340,6 +345,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         // ---------------------------------------------------------------
         // FLASH_CR handler.
         // ---------------------------------------------------------------
+
+        public bool MemoryProgramHookInstalled => timedHookInstalled;
 
         private bool timedHookInstalled;
 
@@ -394,6 +401,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             var bank = offset >= Bank2BaseOffset ? bank2State : bank1State;
             if(!bank.pgActive)
             {
+                tracker.RecordPersistentStore(checked((int)offset), value, checked((int)width), pc, (ulong)(FlashBaseAddress + offset));
                 return;
             }
             long localOffset = offset % Bank2BaseOffset;
@@ -414,7 +422,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void UpdateTimedHook()
         {
-            bool needHook = (OperationTiming != FlashTiming.Off || Wear.FailureEnabled || (readObserver.Enabled && !readObserver.Observed)) && machine.IsRegistered(this);
+            // Observe from unlock through relock, before the first PG store and
+            // across successive windows, plus tracing, timing, wear and read observation.
+            bool needHook = (WriteTraceEnabled || !bank1State.locked || !bank2State.locked
+                || OperationTiming != FlashTiming.Off || Wear.FailureEnabled
+                || (readObserver.Enabled && !readObserver.Observed)) && machine.IsRegistered(this);
             if(needHook == timedHookInstalled) return;
             FlashDurations.SetCpuWriteHook(machine, this, needHook ? (Antmicro.Renode.Peripherals.CPU.MemoryAccessHook)OnCpuStore : null);
             timedHookInstalled = needHook;
@@ -432,8 +444,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 {
                     bank.pgActive = false;
                     HandlePgDeactivation();
-                    UpdateTimedHook();
                 }
+                UpdateTimedHook();
                 return;
             }
 

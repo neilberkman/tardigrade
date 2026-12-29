@@ -26,6 +26,23 @@ def test_shipped_mram_trace_control_expects_synthetic_handoff_fault(filename: st
     assert profile.expect.control_outcome == "hard_fault"
 
 
+def test_store_entries_do_not_add_heuristic_or_plan_operations(tmp_path):
+    import io
+    from writeback_reconstruction import PersistentStore, export_write_trace
+    from write_trace_heuristic import load_trace
+    from fault_plan import _cut_rotation_operation_digests
+    stream = io.StringIO()
+    export_write_trace(stream, [PersistentStore(0,4,0x10000013,4), (1,4,0x10000015,4)])
+    path = tmp_path / 'trace.csv'
+    path.write_text(stream.getvalue())
+    assert load_trace(str(path)) == [(1, 4)]
+    cal = CalibrationInputs(max_writes=1, trace_file=str(path), total_erases=0)
+    digests, counts, _ = _cut_rotation_operation_digests(cal)
+    assert counts['program'] == 1
+    profile = load_profile(ROOT / 'examples/recovery_vector_fault/profile.yaml')
+    assert build_fault_plan(profile, cal, quick=True).fault_points == [0]
+
+
 def test_shipped_traceless_example_plans_without_cli_bounds() -> None:
     profile = load_profile(FIXTURE / "profile_traceless.yaml", strict=True)
     calibration = CalibrationInputs(max_writes=64, backend_name="nvm_ctrl")

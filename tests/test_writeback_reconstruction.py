@@ -21,6 +21,41 @@ from writeback_reconstruction import (
 )
 
 
+
+@pytest.mark.parametrize("width", [1, 2, 4, 8])
+def test_persistent_stores_replay_without_program_credit(tmp_path, width):
+    import io
+    from writeback_reconstruction import PersistentStore, export_write_trace
+    stream = io.StringIO()
+    export_write_trace(stream, [PersistentStore(0, 4, 0x13 if width < 4 else 0x10000013, width),
+                               (1, 4, 0x10000015, 4, 0x20000012)])
+    path = tmp_path / "trace.csv"
+    path.write_text(stream.getvalue())
+    from writeback_reconstruction import decode_write_trace_rows, write_trace_event
+    rows = list(decode_write_trace_rows(io.StringIO(stream.getvalue()), require_contiguous=True))
+    events = [write_trace_event(row) for row in rows]
+    assert rows[0]['kind'] == 'store' and rows[1]['write_index'] == 1
+    initial = bytearray(16)
+    initial[4:8] = (0x10000015).to_bytes(4, 'little')
+    image, pending = reconstruct_committed_snapshot(initial, events, [], 0,
+        0x10000000, 16, 0, torn_word_mode='untouched')
+    assert image[4:8] == (0x10000013).to_bytes(4, 'little')
+    assert pending == 0
+    image, pending = reconstruct_committed_snapshot(initial, events, [], 1,
+        0x10000000, 16, 0)
+    assert image[4:8] == initial[4:8] and pending == 0
+
+
+
+def test_stores_between_programs_and_erases_keep_device_order():
+    from writeback_reconstruction import PersistentStore
+    events = [(1, 8, 1, 4), PersistentStore(1, 4, 0x13, 4, 0),
+              PersistentStore(1, 4, 0x17, 4, 1), (2, 4, 0x15, 4)]
+    image, discarded = reconstruct_committed_snapshot(bytes(16), events, [(0, 1, 8)],
+        1, 0x10000000, 16, 0, torn_word_mode='untouched')
+    assert image[4] == 0x17 and image[8] == 1 and discarded == 0
+
+
 def test_committed_write_then_erase_then_pending_write_is_erased():
     baseline = bytes([0xFF] * 32)
     trace = [
@@ -164,14 +199,77 @@ def test_legacy_trace_requires_explicit_backend_width():
 def test_write_trace_parser_accepts_colon_comma_and_width_records():
     assert parse_write_trace_record('1:16:287454020') == (1, 16, 287454020)
     assert parse_write_trace_record('1,16,287454020') == (1, 16, 287454020)
-    assert parse_write_trace_record('1,16,287454020,2') == (1, 16, 287454020, 2)
+    assert parse_write_trace_record('1,16,13124,2') == (1, 16, 13124, 2)
     assert parse_write_trace_record('1:16:287454020:4') == (1, 16, 287454020, 4)
-    assert parse_write_trace_record('1:16') == (1, 16, 0)
     assert parse_write_trace_record('1:16:4294967041:4') == (1, 16, 0xFFFFFF01, 4)
 
 
+def test_model_trace_formats_and_robot_reconstruction(capsys):
+    from types import SimpleNamespace
+    # Literal program records from the five WriteTraceToString implementations.
+    samples = (
+        ('FaultTracker.cs', '1:4:268435713:4', '1:4:268435713:4:0x2000000E'),
+        ('MappedMRAMTracker.cs', '1:4:268435713:4', '1:4:268435713:4:0x2000000E'),
+        ('NVMemoryController.cs', '1:4:268435713:4', '1:4:268435713:4:0x2000000E'),
+        ('CustomMemoryFaultTracker.cs', '1:4:268435713:4', '1:4:268435713:4:0x2000000E'),
+        ('CFIFlash.cs', '1,4,268435713,4', None),
+    )
+    for filename, plain, with_pc in samples:
+        source = (ROOT / 'peripherals' / filename).read_text()
+        if filename == 'CFIFlash.cs':
+            assert '"{0},{1},{2},4"' in source
+        else:
+            body = source.split('public string WriteTraceToString()', 1)[1].split('\n        }\n', 1)[0]
+            assert '.Append(":0x")' in body and '.ToString("X8")' in body
+            assert body.count(".Append(':')") == 3
+        assert parse_write_trace_record(plain) == (1, 4, 268435713, 4)
+        if with_pc:
+            assert parse_write_trace_record(with_pc) == (1, 4, 268435713, 4, 0x2000000E)
+    for legacy in ('1:4:268435713', '1,4,268435713'):
+        assert parse_write_trace_record(legacy) == (1, 4, 268435713)
+    # Literal wide-unit output from NVMemory, CustomMemory and mapped MRAM.
+    wide_records = (
+        ('1:0:1157425246505017344:16:0x2000040A', (1, 0, 1157425246505017344, 16, 0x2000040A)),
+        ('1:0:7884799568630120448:32:0x100040FC', (1, 0, 7884799568630120448, 32, 0x100040FC)),
+        ('1:256:6075997274826165297:16:0x10000044', (1, 256, 6075997274826165297, 16, 0x10000044)),
+    )
+    for record, expected in wide_records:
+        assert parse_write_trace_record(record) == expected
+    # Context is emitted separately, never as another program field.
+    import ast
+    runtime = ROOT / 'scripts/run_runtime_fault_sweep.py'
+    tree = ast.parse(runtime.read_text())
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_iter_call_context_records')
+    ns = {}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(runtime), 'exec'), ns)
+    context = '1:0x2000000E@0x10000001@0x20001000@0x00000000@0x00000000@00112233'
+    assert dict(ns['_iter_call_context_records']([context])) == {1: context.split(':', 1)[1]}
+    for filename in ('FaultTracker.cs', 'CFIFlash.cs'):
+        assert '"store:{0}:{1}:{2}:{3}:{4}:{5}' in (ROOT / 'peripherals' / filename).read_text()
+    # Run the Robot case's own Python command against literal model output.
+    trace = 'store:0:0:4:268435969:4:536870920\n1:4:268435713:4:0x2000000E\n'
+    flash = bytearray(16)
+    flash[4:8] = (268435713).to_bytes(4, 'little')
+    controller = SimpleNamespace(WriteTraceToString=lambda: trace, FlashSize=16,
+                                 FlashBaseAddress=0x10000000, PageSize=16)
+    memory = SimpleNamespace(ReadBytes=lambda offset, count: flash[offset:offset+count])
+    robot = (ROOT / 'tests/write_trace_widths.robot').read_text()
+    line = next(line for line in robot.splitlines() if 'es=[w.parse_write_trace_record' in line)
+    command = line.split('python "', 1)[1].rsplit('"', 1)[0].replace('${CURDIR}', str(ROOT / 'tests'))
+    exec(command, {'monitor': SimpleNamespace(Machine={'sysbus.faultFlash': controller, 'sysbus.flash': memory})})
+    assert capsys.readouterr().out.strip() == '268435969'
+
+
+def test_write_trace_parser_rejects_records_no_model_emits():
+    for record in ('1:16', '1:16:2:4:', '1:16:2::0x20000012',
+                   '1:16:2:4:0x20000012:context', '1,16,2,4,0x20000012',
+                   '1:16:2:4:context', '0:16:2:4', 'store:0:0:4:2:4:-1'):
+        with pytest.raises(AmbiguousWriteEvent, match='invalid write trace record'):
+            parse_write_trace_record(record)
+
+
 def test_write_trace_parser_rejects_extra_fields():
-    with pytest.raises(AmbiguousWriteEvent, match="more than four fields"):
+    with pytest.raises(AmbiguousWriteEvent, match="invalid write trace record"):
         parse_write_trace_record('1:16:287454020:4:unexpected')
     with pytest.raises(AmbiguousWriteEvent, match="more than four fields"):
         normalise_write_event((1, 16, 287454020, 4, 99))

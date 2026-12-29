@@ -137,6 +137,19 @@ def test_sample_selection_is_stable_across_batches_and_zero_disables():
         replay_cross_check_selected(0, -1)
 
 
+@pytest.mark.parametrize('as_dicts', [False, True])
+def test_live_cross_check_counts_programs_without_counting_stores(tmp_path, as_dicts):
+    import io
+    from writeback_reconstruction import (PersistentStore, export_write_trace,
+        decode_write_trace_rows, write_trace_event)
+    stream = io.StringIO()
+    export_write_trace(stream, [PersistentStore(0,4,0x10000013,4), (1,4,0x10000015,4)])
+    rows = list(decode_write_trace_rows(io.StringIO(stream.getvalue())))
+    events = rows if as_dicts else [write_trace_event(row) for row in rows]
+    for kind, erases in (('write', []), ('erase', [(0,1,16)])):
+        assert first_pre_cut_trace_difference(kind, 0, events, events[-1:], erases, erases) is None
+
+
 def test_pre_cut_write_divergence_names_the_first_different_operation():
     expected = [
         (1, 0x10, 0x11111111, 4),

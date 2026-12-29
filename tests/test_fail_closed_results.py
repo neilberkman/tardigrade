@@ -923,7 +923,8 @@ def calibrate(result):
     assignment = next(node for node in state.orelse if isinstance(node, ast.Assign)
                       and isinstance(node.targets[0], ast.Name) and node.targets[0].id == 'result')
     produced = eval(compile(ast.Expression(assignment.value), 'calibration', 'eval'), {
-        'total_writes': 5, 'total_erases': 0, 'total_i2c_transactions': 0,
+        'total_writes': 5, 'count_only_writes': 5, 'max_writes_cap': 100000,
+        'total_erases': 0, 'total_i2c_transactions': 0,
         'total_otp_blows': 0, 'base_writes': 5, 'pre_boot_write_count': 0,
         'cal_status': {'reason': 'vtor_captured'}, 'calibration_boot_outcome': 'success',
         'calibration_boot_slot': 'exec', 'calibration_signals': {},

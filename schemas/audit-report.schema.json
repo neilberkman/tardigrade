@@ -1309,7 +1309,81 @@
               "type": "object",
               "description": "Calibration-to-plan coverage accounting for program and erase operations.",
               "x-stability": "diagnostic",
-              "additionalProperties": true
+              "additionalProperties": true,
+              "properties": {
+                "program": {
+                  "type": "object",
+                  "description": "Coverage of calibrated program operations.",
+                  "x-stability": "diagnostic",
+                  "additionalProperties": true,
+                  "properties": {
+                    "cut_ranges": {
+                      "type": "array",
+                      "description": "Sorted, disjoint half-open ranges [start, end) of zero-based cut indices where a fault fired.",
+                      "x-stability": "diagnostic",
+                      "items": {
+                        "type": "array",
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "items": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      }
+                    },
+                    "not_cut_ranges": {
+                      "type": "array",
+                      "description": "Complement of cut_ranges within [0, calibrated), including sampled, capped and unreached cuts.",
+                      "x-stability": "diagnostic",
+                      "items": {
+                        "type": "array",
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "items": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      }
+                    }
+                  }
+                },
+                "erase": {
+                  "type": "object",
+                  "description": "Coverage of calibrated erase operations.",
+                  "x-stability": "diagnostic",
+                  "additionalProperties": true,
+                  "properties": {
+                    "cut_ranges": {
+                      "type": "array",
+                      "description": "Sorted, disjoint half-open ranges [start, end) of zero-based cut indices where a fault fired.",
+                      "x-stability": "diagnostic",
+                      "items": {
+                        "type": "array",
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "items": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      }
+                    },
+                    "not_cut_ranges": {
+                      "type": "array",
+                      "description": "Complement of cut_ranges within [0, calibrated), including sampled, capped and unreached cuts.",
+                      "x-stability": "diagnostic",
+                      "items": {
+                        "type": "array",
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "items": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      }
+                    }
+                  }
+                }
+              }
             },
             "first_cut_states": {
               "type": "object",
@@ -1861,13 +1935,13 @@
             "object",
             "null"
           ],
-          "description": "Recorded when fault_sweep.max_writes_cap truncated calibrated writes ({calibrated, cap}).",
+          "description": "Single-profile enumeration truncated by fault_sweep.max_writes_cap: an explicit bound or a geometry-derived state-mode count ({calibrated, cap}). Execute-mode automatic calibration above the cap or truncated by it is refused instead.",
           "x-stability": "diagnostic",
           "additionalProperties": false,
           "properties": {
             "calibrated": {
               "type": "integer",
-              "description": "Calibrated write count before applying max_writes_cap.",
+              "description": "Requested or geometry-derived write count before applying max_writes_cap; this need not be a measured calibration total.",
               "x-stability": "diagnostic",
               "minimum": 0
             },
@@ -3809,7 +3883,7 @@
         "object",
         "null"
       ],
-      "description": "Calibration write/erase trace summary.",
+      "description": "Calibration program/erase totals and the non-program persistent_stores count; timeline sequences include stores.",
       "x-stability": "diagnostic",
       "additionalProperties": true
     },

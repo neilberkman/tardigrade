@@ -1498,9 +1498,77 @@ fault_sweep:
   max_step_limit: 20000000 # optional explicit CPU instruction limit
 ```
 
-In `evaluation_mode: execute`, `max_writes: auto` runs the firmware once during calibration and counts NVM writes. In `evaluation_mode: state`, `max_writes: auto` derives the write count from slot geometry (`exec.size // write_granularity`) without running the firmware. Set a fixed number if you know it. `max_writes_cap` (default 100000) is a safety limit: writes after `max_writes_cap` are not cut, and when truncation occurs the report names it in `summary.runtime_sweep.writes_cap`, sets `summary.has_warnings: true`, and appends a warning suffix to the verdict.
+In `evaluation_mode: execute`, `max_writes: auto` calibrates the firmware's NVM program-operation count in the same units as live cut indices. In `evaluation_mode: state`, `max_writes: auto` derives the write count from slot geometry (`exec.size // write_granularity`) without running the firmware. Set a fixed number if you know it.
+
+`max_writes_cap` (default 100000) is a safety ceiling for enumerated write
+indices, including an explicit integer `max_writes`. Execute-mode automatic
+calibration refuses measured totals above the cap or evidence that the count
+was truncated by it, including trigger-discovery and cached calibrations. Raise the cap and recalibrate, or
+choose an explicit integer bound for a deliberately partial campaign.
+An automatic calibration that completed with its total equal to the cap is
+accepted. Explicit integer bounds and geometry-derived state-mode counts can
+exceed the cap and produce a partial plan. In a single-profile audit, that
+truncation records `summary.runtime_sweep.writes_cap`, sets
+`summary.has_warnings: true`, and appends a warning naming the uncut requested
+range. Multi-component sweeps apply each component's cap independently, log
+the reduction and retain its pre-cap count under `calibrated_writes`; they do
+not produce this single-profile warning field.
+
+Set `max_writes_cap` at or above the complete calibrated program count
+when an automatic plan must span the whole update.
 
 `max_writes` and `max_writes_cap` bound the write indices the sweep enumerates. A cut that `swap_progress` or `security_state_erase` takes from the clean trace, or that a multi-fault stage names, can lie past both. It interrupts the write its index names all the same: cut `N` lets writes `1..N` of that boot complete and interrupts write `N + 1`, in trace replay and in a live run alike. A cut index past the last write of the boot does not fire.
+
+On mapped STM32F4 platforms, calibration and live cuts count each completed
+programming window (`PG` set and then cleared),
+including byte programs that leave the stored value intact. Several programs
+within the same aligned word have separate indices; their trace records carry
+that word's post-state at each index. Calibration refuses `max_writes: auto`
+when its count-only and traced passes produce different operation totals.
+Use an explicit integer `fault_sweep.max_writes` for such a controller or mode.
+Raw calibration output includes `calibration_capped`: it is true when a
+program beyond the safety cap was observed or trigger discovery truncated the
+count to the cap. Automatic bounds refuse that evidence and name
+`fault_sweep.max_writes_cap` to raise before recalibrating. A completed update
+with a total equal to its cap is accepted when `calibration_capped` is false.
+The cap alone does not terminate CPU calibration; completion criteria and
+execution limits determine when it stops.
+An automatic bound reuses only calibrations produced with `max_writes: auto`,
+which check that the count-only and traced passes agree.
+On mapped nRF52, STM32F4 and STM32H7 platforms, traced CPU stores outside
+programming windows have `kind: store` entries. Replay applies these entries
+in order, including before the first program. They have no cut index and
+contribute neither to the calibrated program count nor to plan bounds.
+The trace comparison baseline includes them. Raw CFI bulk writes made by a
+CPU use the same entries; normal CFI commands outside program mode do not
+change flash. The optional STM32F4 interceptor refuses traced CPU stores
+outside PG and reports their address and PC; use mapped flash for firmware
+that makes such stores. Traced mapped stores wider than eight bytes are
+refused with address and PC when they cannot be represented completely. Restoring the
+boot image's original value inside a write-enable window counts as a program
+when a preceding store changed that word, including a store outside the window.
+The STM32H7 register controller observes CPU stores while a bank has PG set,
+operation timing is enabled, a read observation is pending, or write tracing
+is enabled. As a model limitation, a store to a bank with PG clear sets
+PGSERR only when the controller observes it for a reason other than tracing
+and timing is off. Tracing alone records the persistent store without
+changing the controller status or interrupt output.
+The fast STM32H7 controller also observes stores from the first bank unlock
+until both banks are locked again, so count-only programs remain observable
+across programming windows. A read-only boot with both banks locked, tracing
+and timing disabled, and no pending read observation runs without this hook.
+CFI flash counts each four-byte program, including repeated values. Its
+trace indices start at one; zero-based cut `N` interrupts trace write `N + 1`.
+
+The report's `summary.runtime_sweep.point_counts.calibration.program` and
+`.erase` entries include `cut_ranges` and `not_cut_ranges`. Each pair
+`[start, end]` denotes a half-open range of zero-based cut indices: `start`
+is included and `end` is excluded. `cut_ranges` records first cuts that fired;
+`not_cut_ranges` covers every other calibrated index, including indices
+represented by sampling, capped out of the plan, or requested without firing.
+Quick and heuristic sampling do not imply that every represented index was cut.
+Coverage uses the measured calibration total even when the trace contains
+fewer records than the program counter.
 
 When `max_step_limit` is omitted, Tardigrade derives it at runtime from
 `run_duration` and the emulated CPU's `PerformanceInMips`, with two-times
@@ -2258,6 +2326,9 @@ booleans selecting or excluding the first/last planned cut of each kind, and
 the `trace_replay_cross_check_every` interval rule is not applied unless
 `every` is also explicitly set inside the `trace_replay_cross_check` mapping.
 
+Program-history comparisons exclude non-program store entries. The
+persistent-state byte comparison verifies the resulting store contents.
+
 The comparison covers every byte in the backend region restored for the
 recovery boot, all MRAM uncorrectable-word marks, and any named persistent
 values represented by the shared recovery-state model. It runs for native and
@@ -2584,6 +2655,12 @@ fault_sweep:
   workers: 1 # optional default worker count for ordinary sweeps (overridden by explicit --workers N)
   require_evaluated_points_per_kind: false # optional: fail closed if any planned operation kind evaluates zero points
 ```
+
+Recovery after a replayed cut uses the same halt targets, fault-handler and
+stimulus early stops, stall rule and execution evidence as recovery after a
+live cut. Explicit halt symbols and addresses apply even with
+`fault_handler_early_stop.mode: off`. A zero `progress_stall_timeout_s`
+disables stall detection; it does not disable configured halt targets.
 
 `phase2_time_slice` controls the emulation time per slice during Phase 2 recovery boot (and `phase1_wall_timeout_s` optionally bounds wall-clock time for Phase 1 / cut-1 boots). Defaults to the calibration slice. Larger values mean fewer IPC round-trips but coarser progress detection. When `fault_sweep.calibration_time_slice` is explicitly declared, calibration phase 1 honors it even when `calibration_stop` is omitted (falling back to `1.0` s only when `calibration_time_slice` is omitted). When a profile uses a long single slice (for example, `3.5` seconds for post-boot host stimulus), enabling `fault_handler_early_stop: self_branch` (or `true`) installs a dynamic CPU execution hook whenever a Cortex-M fault exception targets a provable self-branch (`b .` / `b.w .`, including unconditional branch trampolines) and halts the CPU on the first handler instruction rather than spinning through the full slice. Use `fault_handler_early_stop: any` (or `{mode: self_branch, symbols: [...], addresses: [...]}`) when your firmware's fault or halt handlers are known to be non-returning loops; profiles with recoverable fault handlers that trigger a system reset should keep `self_branch` or `off`. Setting `skip_followup_on_terminal_fault: true` skips remaining `boot_cycles` when cycle 0 hits a provable terminal fault or CPU lockup with zero persistent writes/erases — including when declarative `machine_properties` (or its `peripheral_properties` alias) is configured, or when `boot_cycle_hook` declares `mutates_state: false` or `skip_on_terminal_fault: true` (via mapping syntax `{path: ..., mutates_state: false}` or `boot_cycle_hook_mutates_state: false` / `boot_cycle_hook_skip_on_terminal_fault: true`). Use top-level `machine_properties: {"sysbus.cpu": {"PerformanceInMips": 80}, ...}` to declare CPU or peripheral properties that Tardigrade applies automatically on machine creation (before deriving `max_step_limit`), cold reset, snapshot restore, follow-up boot cycles, and exported reproducer bundles without needing a `setup_script` or `boot_cycle_hook`.
 
@@ -7322,7 +7399,7 @@ is empty, and `writeback_capacity`: the observed buffer capacity for writeback
 calibration, or `null` for direct durability. Earlier versions are refused with
 a regenerate message.
 
-Cache files use JSON schema version 9 with a 256 MiB input limit, bounded
+Cache files use JSON schema version 10 with a 256 MiB input limit, bounded
 counters, per-artifact digests, and agreement checks between CSV and binary
 traces. Exact MRAM program traces and writeback barrier diagnostics are also
 validated. A missing unpinned cache or a key mismatch on an authenticated
@@ -7332,6 +7409,9 @@ The loader refuses invalid schemas or traces, caches that record a
 `RunFor` infrastructure error, and pinned caches that are missing or fail
 either the digest or key check. A valid cache bypasses calibration. The
 audit still runs its configured control and fault points.
+The cache retains `calibration_capped` as a boolean. Automatic runs refuse
+cached cap-limited counts using that field. Older cache versions require
+regeneration because they do not record that distinction.
 
 A calibration cache can determine which fault points run, so an existing cache
 is trusted input. When `audit_bootloader.py` saves a cache, it writes a
@@ -7415,13 +7495,40 @@ and digest mismatches.
 The emulator exports calibration traces with the CSV headers below. Host
 analysis, replay and cache validation use the same column definitions.
 
+Program trace widths are powers of two from 1 through 1048576 bytes. In
+model integer records, the value holds the first `min(width, 8)` bytes of
+that unit in little-endian order. Exact program traces carry the complete
+unit bytes. Persistent-store records describe CPU stores and support only
+1, 2, 4 or 8 bytes; wider observed stores are refused with address and PC
+before a partial store record can be emitted.
+
+Model write records have index, offset and value, with optional width and
+then PC. Colon records carry the optional hexadecimal PC; CFI program records
+use commas. Call contexts are separate records keyed by program index, rather
+than extra program fields. A persistent store carries its completed-program
+and completed-erase boundaries, offset, value, width and PC. Missing numeric
+fields, unknown suffixes and two-field program records are refused. PC and
+call-context metadata do not become replay operands.
+
 - **Clean write trace (`write_trace.csv`)**:
   - Accepted headers:
     - `write_index,flash_offset,value`
     - `write_index,flash_offset,value,width`
     - `write_index,flash_offset,value,pc`
     - `write_index,flash_offset,value,width,pc`
+    - `write_index,flash_offset,value,width,pc,kind,erases_at`
   - Column rules: `write_index` (`1..0xFFFFFFFF`, strictly increasing), `flash_offset` (`0..0xFFFFFFFF`), `width` (optional column; when present, every row must be a positive power of two in `1..1048576`), `value` (`0..(1 << (width * 8)) - 1` when `width` is present, otherwise `0..0xFFFFFFFF`), and `pc` (optional column; when present, each cell is either empty when no PC was recorded for that event or a non-zero 32-bit unsigned address in `1..0xFFFFFFFF`). When the native binary companion (`write_trace.bin`) is present, its `<III` records `(write_index, flash_offset, value)` must match the CSV row-for-row and every `width` (when present) must be `4`.
+  - In the mixed format, `kind` is `write` or `store`. For a program,
+    `write_index` retains its positive program index and `erases_at` is empty.
+    For a store, `write_index` is the number of completed programs (zero before
+    the first), and `erases_at` is the number of completed erases. Stores can
+    repeat a boundary and retain source order there. They require a width of
+    1, 2, 4 or 8 bytes. Both boundaries must agree with the program and erase
+    traces. These entries describe persistent changes without a program or
+    erase operation; no cut can select them. A mixed trace uses CSV replay
+    and has no native binary companion. Caches refuse a binary companion
+    that would omit stores.
+
 - **Clean erase trace (`erase_trace.csv`)**:
   - Accepted headers:
     - `erase_index,flash_offset,writes_at_this_point,erase_size`
@@ -8211,7 +8318,7 @@ Renode emulation clock settings.
 | `mode` | string | `runtime` | always | Sweep execution mode (only `runtime` is supported). |
 | `max_writes` | int \| `auto` | `auto` | always | Maximum write points to plan (`0` for control-only, or `auto` from calibration). |
 | `max_otp_blows` | int (> 0) | none | OTP platforms | Cap on planned OTP fuse-blow fault points. |
-| `max_writes_cap` | int (> 0) | `100000` | always | Upper bound when `max_writes: auto`. Writes after `max_writes_cap` are not cut; when truncation occurs, the report records `summary.runtime_sweep.writes_cap`, sets `has_warnings: true`, and appends a warning to the verdict. |
+| `max_writes_cap` | int (> 0) | `100000` | always | Safety ceiling for enumerated write indices, including explicit `max_writes`. Execute-mode automatic calibration (including trigger discovery and cached calibration) refuses totals above the cap or evidence that the count was truncated by it; raise the cap and recalibrate, or use an explicit integer. A completed automatic calibration equal to the cap is accepted. Geometry-derived state-mode counts and explicit integer bounds can be capped. Single-profile audits then record `summary.runtime_sweep.writes_cap`, set `has_warnings: true`, and append the uncut requested range to the verdict. Component sweeps cap each component independently and retain its pre-cap count. Explicit trace-selected or multi-fault cuts can lie beyond this enumeration ceiling. |
 | `max_step_limit` | int (> 0) | none | always | Maximum CPU instructions per boot before timeout. |
 | `run_duration` | float \| string (> 0) | `"0.5"` | always | Emulated virtual-time budget per boot in seconds. |
 | `calibration_time_slice` | float \| string (> 0) | none | always | Emulated polling interval during calibration in seconds. |

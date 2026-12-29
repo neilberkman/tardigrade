@@ -389,7 +389,21 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         // --- Trace access ---
 
-        public int WriteTraceCount => writeTrace.Count;
+        public int WriteTraceCount => writeTrace.Count + persistentStores.Count;
+        public int PersistentStoreCount => persistentStores.Count;
+
+        // Source order plus both completed counters places stores among erases.
+        private readonly List<Tuple<int, string>> persistentStores = new List<Tuple<int, string>>();
+        public void RecordPersistentStore(int offset, ulong value, int width, ulong pc, ulong address)
+        {
+            if(!WriteTraceEnabled) return;
+            if(width != 1 && width != 2 && width != 4 && width != 8)
+                throw new InvalidOperationException(string.Format(
+                    "Cannot trace persistent store at 0x{0:X8}, pc 0x{1:X8}: unsupported width {2}", address, pc, width));
+            if(width < 8) value &= (1UL << (width * 8)) - 1UL;
+            persistentStores.Add(Tuple.Create(writeTrace.Count, string.Format(
+                "store:{0}:{1}:{2}:{3}:{4}:{5}\n", TotalWordWrites, TotalPageErases, offset, value, width, pc)));
+        }
 
         public IEnumerable<Tuple<ulong, int, ulong, int, ulong, string>> DrainWriteTraceContexts()
         {
@@ -408,8 +422,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public string WriteTraceToString()
         {
             var sb = new StringBuilder(writeTrace.Count * 40);
+            var storeCursor = 0;
+            var programPosition = 0;
             foreach(var entry in writeTrace)
             {
+                while(storeCursor < persistentStores.Count && persistentStores[storeCursor].Item1 == programPosition)
+                    sb.Append(persistentStores[storeCursor++].Item2);
+                programPosition++;
                 sb.Append(entry.Item1);
                 sb.Append(':');
                 sb.Append(entry.Item2);
@@ -425,12 +444,15 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 }
                 sb.Append('\n');
             }
+            while(storeCursor < persistentStores.Count)
+                sb.Append(persistentStores[storeCursor++].Item2);
             return sb.ToString();
         }
 
         public void WriteTraceClear()
         {
             writeTrace.Clear();
+            persistentStores.Clear();
             writeTracePcs.Clear();
             writeTraceCallContexts.Clear();
         }
@@ -525,6 +547,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 PendingCallContext = null;
                 FaultFlashSnapshot = null;
                 writeTrace.Clear();
+                persistentStores.Clear();
                 writeTracePcs.Clear();
                 writeTraceCallContexts.Clear();
                 eraseTrace.Clear();

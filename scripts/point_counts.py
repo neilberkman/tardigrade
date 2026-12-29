@@ -131,6 +131,8 @@ def _new_calibration_row() -> Dict[str, Any]:
         "outside_planned_range": 0,
         "not_cut_or_represented": 0,
         "representation": [],
+        "cut_ranges": [],
+        "not_cut_ranges": [],
     }
 
 
@@ -466,6 +468,28 @@ def _direct_calibration_cuts(
     return cuts
 
 
+def _cut_ranges(cuts: Iterable[int]) -> List[List[int]]:
+    ranges: List[List[int]] = []
+    for cut in sorted(set(cuts)):
+        if ranges and ranges[-1][1] == cut:
+            ranges[-1][1] = cut + 1
+        else:
+            ranges.append([cut, cut + 1])
+    return ranges
+
+
+def _not_cut_ranges(cut_ranges: Sequence[Sequence[int]], total: int) -> List[List[int]]:
+    ranges: List[List[int]] = []
+    cursor = 0
+    for start, end in cut_ranges:
+        if cursor < start:
+            ranges.append([cursor, start])
+        cursor = end
+    if cursor < total:
+        ranges.append([cursor, total])
+    return ranges
+
+
 def _populate_calibration(
     counts: Dict[str, Any],
     results: Sequence[Mapping[str, Any]],
@@ -480,9 +504,9 @@ def _populate_calibration(
             0,
             min(calibrated, int(supplied.get("planned_range", calibrated) or 0)),
         )
-        direct_count = len(
-            {index for index in direct[operation] if 0 <= index < calibrated}
-        )
+        direct_cuts = {index for index in direct[operation] if 0 <= index < calibrated}
+        direct_count = len(direct_cuts)
+        cut_ranges = _cut_ranges(direct_cuts)
         representation = supplied.get("representation") or []
         if isinstance(representation, str):
             representation = [representation]
@@ -529,6 +553,8 @@ def _populate_calibration(
                 "outside_planned_range": outside,
                 "not_cut_or_represented": not_cut,
                 "representation": representation,
+                "cut_ranges": cut_ranges,
+                "not_cut_ranges": _not_cut_ranges(cut_ranges, calibrated),
             }
         )
 

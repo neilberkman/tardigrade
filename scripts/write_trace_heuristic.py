@@ -42,6 +42,8 @@ def load_trace(trace_path: str) -> List[Tuple[int, int]]:
     with open(trace_path, "r") as f:
         reader = csv.DictReader(f)
         for row in reader:
+            if row.get("kind") == "store":
+                continue
             entries.append(
                 (
                     int(str(row["write_index"]).strip(), 0),

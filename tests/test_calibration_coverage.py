@@ -84,6 +84,38 @@ def _base_summary() -> dict:
     }
 
 
+
+def test_store_trace_rows_are_excluded_from_program_coverage(tmp_path):
+    import io
+    from writeback_reconstruction import PersistentStore, export_write_trace
+    stream = io.StringIO()
+    export_write_trace(stream, [PersistentStore(0, 4, 0x10000013, 4),
+                               (1, 4, 0x10000015, 4, 0x20000012)])
+    path = tmp_path / "trace.csv"
+    path.write_text(stream.getvalue())
+    from trace_utils import annotate_clean_trace, load_normalized_write_spans
+    coverage = summarize_calibration_coverage(trace_file=str(path), erase_trace_file=None,
+        flash_base=0x10000000, slots={'exec': _slot(0x10000000)}, page_size=16)
+    from debug_point import _checkpoint_clean_trace
+    from recovery_state import normalize_trace
+    from result_checks import check_write_order_constraints
+    from profile_loader import WriteOrderConstraint
+    entries = load_clean_write_trace(str(path))
+    operations = normalize_trace(build_clean_operation_trace(entries, [], 0x10000000))
+    debug_ops = _checkpoint_clean_trace(operations, 0x10000000, None)
+    assert [op['kind'] for op in debug_ops] == ['store', 'write']
+    constraints = [WriteOrderConstraint(first_start=8, first_size=4, then_start=4, then_size=4)]
+    assert check_write_order_constraints(entries, constraints) == check_write_order_constraints(entries[1:], constraints)
+    assert coverage['writes'] == 1 and coverage['slot_data_writes'] + coverage['slot_trailer_writes'] == 1
+    assert len(load_normalized_write_spans(str(path), 0x10000000, 4)) == 1
+    rows = [{'fault_at': 0, 'fault_type': 'w', 'fault_injected': True}]
+    annotate_clean_trace(rows, str(path), None, 0x10000000)
+    assert rows[0]['fault_window']['at']['address'] == '0x10000004'
+    assert rows[0]['fault_window']['at']['kind'] == 'write'
+    assert rows[0]['fault_window']['at']['write_index'] == 1
+    assert rows[0]['fault_window']['before']['kind'] == 'store'
+
+
 def test_summarize_calibration_coverage_detects_slot_activity() -> None:
     with tempfile.TemporaryDirectory() as td:
         trace_file = Path(td) / "trace.csv"

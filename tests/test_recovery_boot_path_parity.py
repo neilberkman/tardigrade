@@ -50,6 +50,76 @@ def _load_sweep_defs(names: set[str], namespace: dict) -> None:
     exec(compile(module, str(SWEEP_PATH), "exec"), namespace)
 
 
+def test_replayed_cut_arms_the_same_recovery_stops_and_signals(tmp_path):
+    import base64
+    import json
+    from profile_loader import load_profile
+    from elf_symbols import symbol_source
+    from test_resolve_symbol import _write_minimal_elf32
+    from test_run_runtime_fault_sweep_script import _build_instruction_skip_runtime_env, _FakeClock
+
+    profile = load_profile(ROOT / 'examples/volatile_marker_recovery/profile_marker_only.yaml')
+    variables = dict(item.split(':', 1) for item in profile.robot_vars(ROOT))
+    halt_config = json.loads(base64.b64decode(variables['FAULT_HANDLER_EARLY_STOP_B64']))
+    elf = tmp_path / 'boot.elf'
+    _write_minimal_elf32(elf, [('Brick_Handler', 0x10000013, 0x12)])
+    symbols = symbol_source(elf)
+    source_tree = ast.parse(SWEEP_PATH.read_text())
+    live_function = next(n for n in source_tree.body if isinstance(n, ast.FunctionDef) and n.name == 'run_execute_fault')
+    # Execute the live recovery call site itself, including its keyword values.
+    live_call = next(n.value for n in ast.walk(live_function)
+                     if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'phase2_status' for t in n.targets)
+                     and isinstance(n.value, ast.Call)
+                     and any(k.arg == 'reset_already_observed' for k in n.value.keywords))
+    observed = []
+    for path in ('live', 'replay'):
+        clock = _FakeClock()
+        hooks = {}
+        installed = []
+        def runfor(state, duration, _watchdog, _label):
+            clock.advance(duration)
+            state['insns'] += 1
+            if 0x10000012 in hooks:
+                hooks[0x10000012](cpu, 0x10000012)
+            return None
+        ns, cpu, state = _build_instruction_skip_runtime_env(
+            read_halfword=lambda addr: 0xE7FE if addr == 0x10000012 else 0xBF00,
+            is_mapped=lambda _addr: True, runfor_handler=runfor, clock=clock,
+            regs={15: 0x10000012}, cpu_model='cortex-m0',
+            slot_ranges={name: (slot.base, slot.base + slot.size) for name, slot in profile.memory.slots.items()},
+            success_vtor_slot='', success_marker_addr=profile.success_criteria.marker_address,
+            success_marker_value=profile.success_criteria.marker_value)
+        def add_hook(address, callback):
+            hooks[address] = callback
+            installed.append(address)
+        cpu.AddHook = add_hook
+        cpu.RemoveHook = lambda address, callback: hooks.pop(address, None)
+        ns.update(fault_handler_early_stop_config=halt_config,
+                  progress_stall_timeout_s=profile.fault_sweep.progress_stall_timeout_s,
+                  _elf_symbol_sources={'bootloader': symbols}, _elf_symbol_ranges=None,
+                  _symbols_elf_path='', _bootloader_elf_path=str(elf),
+                  phase2_wall_timeout_s=120, phase2_time_slice='0.05',
+                  _last_recovery_setup_detail={}, fault_at=0, fault_injected=True,
+                  eff_criteria={}, cpu_ref=cpu, get_effective_criteria=lambda _fault: {},
+                  arm_vtor_watchpoint=lambda: None, disarm_vtor_watchpoint=lambda: None)
+        _load_sweep_defs({'_load_elf_symbol_sources', '_resolve_elf_symbol_addresses',
+                          '_elf_symbol_context', '_evaluate_trace_replay_recovery'}, ns)
+        if path == 'live':
+            status = eval(compile(ast.Expression(live_call), str(SWEEP_PATH), 'eval'), ns)
+            outcome, slot, signals = ns['evaluate_boot_outcome'](0, 0x10000012,
+                fault_injected=True, effective_criteria={}, p2_status=status)
+        else:
+            signals, result = ns['_evaluate_trace_replay_recovery']('w', True, 'replay',
+                False, lambda _start: (None, 0, 0), clock.time(), 0, 0, 0)
+            status = result['p2_status']
+            outcome = result['boot_outcome']
+        observed.append((status['reason'], outcome, signals['execution_observed'],
+                         signals['liveness_established'], installed, sorted(hooks)))
+    assert observed[0] == observed[1]
+    assert observed[0][:4] == ('fault_handler_early_stop(configured_halt_symbol)', 'no_boot', False, False)
+    assert observed[0][4:] == ([0x10000012], [])
+
+
 def test_power_reset_domain_enables_released_cpu_time_handles_on_every_reset_path() -> None:
     cs_text = POWER_RESET_CS_PATH.read_text(encoding="utf-8")
     assert "private void EnableReleasedCpuTimeHandles()" in cs_text

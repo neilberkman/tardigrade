@@ -26,6 +26,7 @@ from renode_runner import (
     calibration_completed,
     run_single_point,
     validate_barrier_audit,
+    validate_calibration_bound,
 )
 from profile_loader import (
     ProfileConfig,
@@ -1067,10 +1068,15 @@ def apply_recorded_trigger(
 def _calibration_from_raw_data(profile: ProfileConfig, data: Dict[str, Any]) -> CalibrationResult:
     total_writes = _strict_nonnegative_counter(data, "total_writes")
     cap = int(profile.fault_sweep.max_writes_cap)
+    calibration_capped = data.get("calibration_capped", False)
+    if type(calibration_capped) is not bool:
+        raise ValueError("calibration_capped must be a boolean")
     if total_writes > cap:
+        calibration_capped = True
         total_writes = cap
-    return CalibrationResult(
+    calibration = CalibrationResult(
         total_writes=total_writes,
+        calibration_capped=calibration_capped,
         writeback_capacity=(
             _strict_nonnegative_counter(data, "writeback_capacity")
             if data.get("writeback_capacity") is not None else None
@@ -1098,6 +1104,9 @@ def _calibration_from_raw_data(profile: ProfileConfig, data: Dict[str, Any]) -> 
         total_otp_blows=_strict_nonnegative_counter(data, "total_otp_blows"),
         barrier_audit=validate_barrier_audit(data.get("barrier_audit")),
     )
+
+    validate_calibration_bound(profile, calibration.calibration_capped)
+    return calibration
 
 
 def _attempt_calibration_dict(data: Dict[str, Any]) -> Dict[str, Any]:

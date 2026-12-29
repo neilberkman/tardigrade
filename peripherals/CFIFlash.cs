@@ -257,6 +257,23 @@ namespace Antmicro.Renode.Peripherals.Tardigrade
                 startingIndex < 0 || startingIndex > array.Length - count)
                 return;
             Array.Copy(array, startingIndex, flash, offset, count);
+            if(WriteTraceEnabled && count > 0)
+            {
+                var owner = this.GetMachine();
+                if(owner.GetSystemBus(this).TryGetCurrentCPU(out var cpu) && cpu != null)
+                {
+                    for(var done = 0; done < count;)
+                    {
+                        var width = 1;
+                        while(width < 8 && width * 2 <= count - done) width *= 2;
+                        ulong stored = 0;
+                        for(var i = 0; i < width; i++) stored |= (ulong)array[startingIndex + done + i] << (8 * i);
+                        writeTrace.Add(string.Format("store:{0}:{1}:{2}:{3}:{4}:{5}",
+                            totalWrites, totalErases, offset + done, stored, width, cpu.PC.RawValue));
+                        done += width;
+                    }
+                }
+            }
         }
 
         // --- IDoubleWordPeripheral ---
@@ -505,7 +522,7 @@ namespace Antmicro.Renode.Peripherals.Tardigrade
 
             if (WriteTraceEnabled)
             {
-                writeTrace.Add(string.Format("{0},{1},{2},4", totalWrites, offset, value));
+                writeTrace.Add(string.Format("{0},{1},{2},4", totalWrites + 1, offset, value));
             }
 
             totalWrites++;

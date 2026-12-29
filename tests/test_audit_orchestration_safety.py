@@ -886,6 +886,50 @@ def test_calibration_key_includes_success_criteria() -> None:
     assert before != after
 
 
+@pytest.mark.parametrize("writes", [4, 8])
+def test_auto_cache_distinguishes_completed_and_capped_calibrations(tmp_path, writes):
+    from calibration_cache import save_calibration
+    from audit_bootloader import _load_calibration_cache
+    from trigger_discovery import _calibration_from_raw_data
+    from test_runtime_fault_sweep_calibration import RuntimeFaultSweepCalibrationTests
+
+    raw, _ = RuntimeFaultSweepCalibrationTests()._run_dispatch_calibration_update_sequence(
+        on_run_phase=lambda *_: (writes, 0), backend_kind="fast",
+        trace_write_indices=(), max_writes_cap=16,
+    )
+    profile_path = ROOT / "examples/recovery_vector_fault/profile.yaml"
+    profile = load_profile(profile_path)
+    profile.fault_sweep.max_writes = 4
+    calibration = _calibration_from_raw_data(profile, raw)
+    profile.fault_sweep.max_writes = "auto"
+    cache = tmp_path / "calibration.json"
+    args = parse_args([
+        "--profile", str(profile_path), "--reuse-calibration", str(cache),
+        "--trust-unsigned-calibration-cache", "--output", str(tmp_path / "report.json"),
+    ])
+    key = _compute_calibration_cache_key(
+        profile, ROOT, None, args.robot_suite or DEFAULT_ROBOT_SUITE, [],
+        args.renode_remote_server_dir,
+    )
+    save_calibration(str(cache), calibration, key)
+    if writes == 4:
+        _, loaded = _load_calibration_cache(args, profile, ROOT, None, [], tmp_path)
+        assert loaded.total_writes == 4
+    else:
+        with pytest.raises(RuntimeError, match=r"max_writes_cap=4"):
+            _load_calibration_cache(args, profile, ROOT, None, [], tmp_path)
+
+
+def test_automatic_bound_does_not_reuse_a_fixed_bound_calibration() -> None:
+    profile = load_profile(ROOT / "profiles/mcuboot_head_offset_stm32f4_upgrade.yaml")
+    automatic = _compute_calibration_cache_key(profile, ROOT)
+    profile.fault_sweep.max_writes = 8
+    fixed = _compute_calibration_cache_key(profile, ROOT)
+    assert fixed != automatic
+    profile.fault_sweep.max_writes = 16
+    assert _compute_calibration_cache_key(profile, ROOT) == fixed
+
+
 def test_calibration_key_is_shared_only_across_state_search_shard_owners() -> None:
     profile = load_profile(
         ROOT / "examples/phase2_mram_parity/profile_state_search.yaml"

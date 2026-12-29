@@ -147,6 +147,7 @@ from renode_runner import (
     RenodeCommandError,
     retain_command_failure,
     set_debug_diagnostics,
+    validate_calibration_bound,
 )
 from calibration_inputs import calibration_dependencies
 from peripheral_sources import UnresolvedInclude
@@ -352,17 +353,15 @@ def _calibrated_program_operation_count(
     heuristic_summary: Optional[Dict[str, Any]],
 ) -> int:
     """Return the complete calibrated program domain used for accounting."""
+    if calibration is not None:
+        return int(calibration.total_writes)
     if isinstance(heuristic_summary, dict):
         try:
             heuristic_total = int(heuristic_summary.get("total_writes", 0) or 0)
         except (TypeError, ValueError):
             heuristic_total = 0
         if heuristic_total > 0:
-            # A bounded execute sweep can cap CalibrationResult while active
-            # heuristic selection still reads and classifies the full trace.
             return heuristic_total
-    if calibration is not None:
-        return int(calibration.total_writes)
     return int(planned_program_operations)
 
 
@@ -2840,6 +2839,8 @@ def _calibration_fault_sweep_material(profile: ProfileConfig) -> Dict[str, Any]:
     return {
         "mode": fs.mode,
         "evaluation_mode": fs.evaluation_mode,
+        # Only automatic bounds require agreement between calibration passes.
+        "automatic_bound": fs.max_writes == "auto",
         "max_writes_cap": fs.max_writes_cap,
         "max_step_limit": fs.max_step_limit,
         "run_duration": fs.run_duration,
@@ -3590,6 +3591,7 @@ def _load_calibration_cache(args, profile, repo_root, renode_test, robot_vars, w
         ),
     )
     if calibration is not None:
+        validate_calibration_bound(profile, calibration.calibration_capped)
         print("Loaded calibration from cache: {}".format(args.reuse_calibration), file=sys.stderr)
     return key, calibration
 

@@ -25,6 +25,25 @@ Read Should Equal
     ${raw}=    Execute Command    ${command}
     Should Be Equal As Integers    ${raw.strip()}    ${expected}
 
+Program Hook Should Be Installed
+    [Arguments]    ${expected}
+    ${actual}=    Execute Command    ctl MemoryProgramHookInstalled
+    Should Be Equal    ${actual.strip()}    ${expected}
+
+Run H7 CPU Store
+    [Arguments]    ${address}    ${value}
+    # Store once, publish completion in RAM, then poll RAM rather than sleeping
+    # in a self-branch. Every later invocation must execute another store.
+    Execute Command    sysbus WriteDoubleWord 0x20000000 0x60106008
+    Execute Command    sysbus WriteDoubleWord 0x20000004 0xE7FD6813
+    Execute Command    sysbus WriteDoubleWord 0x20000100 0
+    Execute Command    cpu SetRegister 0 ${value}
+    Execute Command    cpu SetRegister 1 ${address}
+    Execute Command    cpu SetRegister 2 0x20000100
+    Execute Command    cpu PC 0x20000001
+    Execute Command    emulation RunFor "10us"
+    Read Should Equal    sysbus ReadDoubleWord 0x20000100    ${value}
+
 Start CFI Program
     [Arguments]    ${value}
     Execute Command    sysbus WriteDoubleWord 0x04000000 0x40
@@ -225,6 +244,26 @@ F4 Consecutive Firmware Program Windows
 F4 Fast Consecutive Firmware Program Windows
     Check Serialized F4 Programs    STM32F4FastFlash    0x40023c00
 
+CFI Calibration Trace Indices Address The Same Programs As Live Cuts
+    Create Timing Machine
+    Execute Command    nor FlashBaseAddress 0x04000000
+    Execute Command    nor WriteTraceEnabled true
+    Start CFI Program    0x11223344
+    Execute Command    sysbus WriteDoubleWord 0x04000004 0x40
+    Execute Command    sysbus WriteDoubleWord 0x04000004 0x55667788
+    ${trace}=    Execute Command    nor WriteTraceToString
+    Read Should Equal    nor TotalWordWrites    2
+    Execute Command    nor WriteTraceEnabled false
+    Execute Command    nor TotalWordWrites 0
+    Execute Command    nor FaultAtWordWrite 2
+    Start CFI Program    0x11223344
+    Execute Command    sysbus WriteDoubleWord 0x04000004 0x40
+    Execute Command    sysbus WriteDoubleWord 0x04000004 0x55667788
+    Read Should Equal    nor TotalWordWrites    2
+    Read Should Equal    nor LastFaultAddress    0x04000004
+    Should Contain    ${trace}    1,0,287454020,4
+    Should Contain    ${trace}    2,4,1432778632,4
+
 CFI Word Program Finishes At The Typical Deadline
     Create Timing Machine
     Execute Command    nor OperationTiming Typical
@@ -306,8 +345,145 @@ STM32F4 Fast Controller Holds BSY Until Program And Erase Complete
 STM32H743 Controller Times One Flash Word And One Bank
     Check H7 Device    STM32H7FlashController    flash1: bankA; flash2: bankB
 
+STM32H743 Controller Reports The Same Store Outside PG With Either Trace Setting
+    FOR    ${setup}    IN    idle    other_bank_pg    read_observer    timed
+        FOR    ${trace}    IN    default    false    true
+            Execute Command    mach clear
+            Create Timing Machine
+            Load Flash Controller    STM32H7FlashController    0x52002000    flash1: bankA; flash2: bankB
+            IF    $trace != "default"
+                Execute Command    ctl WriteTraceEnabled ${trace}
+            END
+            Execute Command    sysbus WriteDoubleWord 0x52002004 0x45670123
+            Execute Command    sysbus WriteDoubleWord 0x52002004 0xCDEF89AB
+            # Enable PGSERRIE without enabling PG in the bank receiving the store.
+            Execute Command    sysbus WriteDoubleWord 0x5200200C 0x40000
+            ${expected}=    Set Variable    0x40000
+            ${irq_expected}=    Set Variable    True
+            ${hook_expected}=    Set Variable    True
+            IF    $setup == "idle"
+                ${expected}=    Set Variable    0
+                ${irq_expected}=    Set Variable    False
+                IF    $trace != "true"
+                    ${hook_expected}=    Set Variable    False
+                END
+            END
+            IF    $setup == "other_bank_pg"
+                Execute Command    sysbus WriteDoubleWord 0x52002104 0x45670123
+                Execute Command    sysbus WriteDoubleWord 0x52002104 0xCDEF89AB
+                Execute Command    sysbus WriteDoubleWord 0x5200210C 2
+            ELSE IF    $setup == "read_observer"
+                Execute Command    ctl BeginFirstReadObservation
+            ELSE IF    $setup == "timed"
+                Execute Command    ctl OperationTiming Typical
+                ${expected}=    Set Variable    0
+                ${irq_expected}=    Set Variable    False
+            END
+            # str r0,[r1]; ldr r3,[r2]; b . -- the firmware reads FLASH_SR1.
+            Execute Command    sysbus WriteDoubleWord 0x20000000 0x68136008
+            Execute Command    sysbus WriteWord 0x20000004 0xE7FE
+            Execute Command    cpu SetRegister 0 0x11223344
+            Execute Command    cpu SetRegister 1 0x08000000
+            Execute Command    cpu SetRegister 2 0x52002010
+            Execute Command    cpu PC 0x20000001
+            Execute Command    emulation RunFor "10us"
+            Read Should Equal    cpu GetRegister 3    ${expected}
+            Read Should Equal    sysbus ReadDoubleWord 0x52002010    ${expected}
+            ${irq}=    Execute Command    python "print monitor.Machine['sysbus.ctl'].IRQ.IsSet"
+            Should Be Equal    ${irq.strip()}    ${irq_expected}
+            Read Should Equal    ctl TotalWordWrites    0
+            Read Should Equal    ctl TotalPageErases    0
+            Read Should Equal    sysbus ReadDoubleWord 0x08000000    0x11223344
+            ${stores}=    Set Variable    0
+            IF    $trace == "true"
+                ${stores}=    Set Variable    1
+            END
+            Read Should Equal    ctl PersistentStoreCount    ${stores}
+            Program Hook Should Be Installed    ${hook_expected}
+        END
+    END
+
 STM32H743 Fast Controller Times One Flash Word And One Bank
     Check H7 Device    STM32H7FastFlash    Flash1: bankA; Flash2: bankB
+
+STM32H743 Fast Observes Programs From Unlock Through Relock
+    FOR    ${trace}    IN    false    true
+        Execute Command    mach clear
+        Create Timing Machine
+        Load Flash Controller    STM32H7FastFlash    0x52002000    Flash1: bankA; Flash2: bankB
+        Execute Command    ctl WriteTraceEnabled false
+        # A boot that only reads flash leaves the hook absent.
+        Execute Command    sysbus WriteDoubleWord 0x20000000 0x68136808
+        Execute Command    sysbus WriteWord 0x20000004 0xE7FD
+        Execute Command    cpu SetRegister 1 0x08000000
+        Execute Command    cpu SetRegister 2 0x20000100
+        Execute Command    cpu PC 0x20000001
+        Execute Command    emulation RunFor "10us"
+        Program Hook Should Be Installed    False
+        Execute Command    ctl WriteTraceEnabled ${trace}
+        # A store with PG clear has the same mapped bytes and status either way.
+        Run H7 CPU Store    0x08000100    0x11223344
+        Read Should Equal    sysbus ReadDoubleWord 0x08000100    0x11223344
+        Read Should Equal    sysbus ReadDoubleWord 0x52002010    0
+        Read Should Equal    ctl TotalWordWrites    0
+        Execute Command    sysbus WriteDoubleWord 0x52002004 0x45670123
+        Execute Command    sysbus WriteDoubleWord 0x52002004 0xCDEF89AB
+        Program Hook Should Be Installed    True
+        FOR    ${address}    IN    0x08000000    0x08000004    0x08000008
+            Execute Command    sysbus WriteDoubleWord 0x5200200C 2
+            Run H7 CPU Store    ${address}    0x11223344
+            Execute Command    sysbus WriteDoubleWord 0x5200200C 0
+            Program Hook Should Be Installed    True
+        END
+        Read Should Equal    ctl TotalWordWrites    3
+        Execute Command    sysbus WriteDoubleWord 0x5200200C 1
+        # A store during the unobserved locked interval must not leave a stale
+        # count-only baseline when the bank is unlocked for another program.
+        Run H7 CPU Store    0x08000000    0x55667788
+        Read Should Equal    ctl TotalWordWrites    3
+        Read Should Equal    sysbus ReadDoubleWord 0x52002010    0
+        Execute Command    sysbus WriteDoubleWord 0x52002004 0x45670123
+        Execute Command    sysbus WriteDoubleWord 0x52002004 0xCDEF89AB
+        Execute Command    sysbus WriteDoubleWord 0x5200200C 2
+        Run H7 CPU Store    0x08000000    0x11223344
+        Execute Command    sysbus WriteDoubleWord 0x5200200C 0
+        Read Should Equal    ctl TotalWordWrites    4
+        Program Hook Should Be Installed    True
+        Execute Command    sysbus WriteDoubleWord 0x5200200C 1
+        IF    $trace == "true"
+            Read Should Equal    ctl WriteTraceCount    6
+            Execute Command    ctl WriteTraceEnabled false
+        END
+        Program Hook Should Be Installed    False
+    END
+
+STM32H743 Fast Keeps Its Prepared Shadow During Untimed Programs
+    FOR    ${trace}    IN    false    true
+        Execute Command    mach clear
+        Create Timing Machine
+        Load Flash Controller    STM32H7FastFlash    0x52002000    Flash1: bankA; Flash2: bankB
+        Execute Command    ctl WriteTraceEnabled ${trace}
+        Execute Command    sysbus WriteDoubleWord 0x52002004 0x45670123
+        Execute Command    sysbus WriteDoubleWord 0x52002004 0xCDEF89AB
+        # Prepare a committed shadow, then run with wear failure disabled.
+        Execute Command    python "wear=monitor.Machine['sysbus.ctl'].Wear; wear.Configure(1,9)"
+        Execute Command    sysbus WriteDoubleWord 0x5200200C 2
+        Execute Command    sysbus WriteDoubleWord 0x5200200C 0
+        Execute Command    python "wear.Configure(0,9)"
+        Execute Command    ctl BeginFirstReadObservation
+        FOR    ${value}    IN    0x11223344    0x55667788
+            Execute Command    sysbus WriteDoubleWord 0x5200200C 2
+            Run H7 CPU Store    0x08000000    ${value}
+            Execute Command    sysbus WriteDoubleWord 0x5200200C 0
+            Read Should Equal    sysbus ReadDoubleWord 0x08000000    0x11223344
+            # Seed the worn unit through the same wear recorder used by erases.
+            IF    $value == "0x11223344"
+                Execute Command    python "wear.Configure(1,9); wear.RecordErase(0,131072,0); wear.RecordErase(0,131072,0)"
+            END
+        END
+        Read Should Equal    sysbus ReadDoubleWord 0x52002010    0x400000
+        Read Should Equal    python "print(wear.ProgramFailures)"    1
+    END
 
 NRF52840 Buffered Programs And Maximum Page Erase
     Create Timing Machine

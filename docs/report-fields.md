@@ -71,7 +71,7 @@ Root keys emitted by `tardigrade audit`, `tardigrade report --rejudge`, `tardigr
 | `rc_injection_config` | object \\| null | `diagnostic` | no | — | Return-code injection configuration (present only when configured). |
 | `runtime_sweep_plan` | array | `diagnostic` | no | — | Planned main-runtime cut list. |
 | `calibration` | object \\| null | `diagnostic` | no | — | Calibration execution metadata and boot-time breakdown. |
-| `clean_trace` | object \\| null | `diagnostic` | no | — | Calibration write/erase trace summary. |
+| `clean_trace` | object \\| null | `diagnostic` | no | — | Calibration program/erase totals and the non-program persistent_stores count; timeline sequences include stores. |
 | `contracts` | object \\| null | `diagnostic` | no | — | Serialized state-probe and success-check contracts. |
 | `execution` | object \\| null | `diagnostic` | no | — | Run timestamps, worker sizing, CLI policy flags, and artifact paths. |
 | `emulation` | object \\| null | `diagnostic` | no | — | Effective emulation clock settings applied during execution (for example advance_immediately). |
@@ -270,7 +270,7 @@ Aggregated fault-sweep counters, integrity checks, control baseline, and diagnos
 | `total_differing_bytes` | integer | `diagnostic` | no | — | Sum of differing bytes across snapshot comparisons. |
 | `total_ranges` | integer | `diagnostic` | no | — | Total differing byte ranges across snapshot comparisons. |
 | `total_writes` | integer | `diagnostic` | no | — | Total calibrated writes when recorded in summary. |
-| `writes_cap` | object \\| null | `diagnostic` | no | — | Recorded when fault_sweep.max_writes_cap truncated calibrated writes ({calibrated, cap}). |
+| `writes_cap` | object \\| null | `diagnostic` | no | — | Single-profile enumeration truncated by fault_sweep.max_writes_cap: an explicit bound or a geometry-derived state-mode count ({calibrated, cap}). Execute-mode automatic calibration above the cap or truncated by it is refused instead. |
 | `trace_replay_cross_check` | object \\| null | `diagnostic` | no | — | Trace-replay cross-check diagnostic summary. |
 | `trace_replay_cross_check_checked_indices` | object \\| null | `diagnostic` | no | — | Write/erase indices verified by trace-replay cross-checks ({program: [...], erase: [...]}). |
 | `truncated` | boolean | `diagnostic` | no | — | True when a diagnostic list was truncated. |

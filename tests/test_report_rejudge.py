@@ -1225,6 +1225,7 @@ def test_state_fuzz_findings_satisfy_only_the_expectation_of_findings(run_stubbe
     )
     assert saved["summary"]["verdict_causes"] == []
     assert saved["summary"]["has_warnings"] is True
+    assert saved["summary"]["runtime_sweep"]["writes_cap"] == {"calibrated": 10, "cap": 2}
 
     rejudge_exit, rejudged = _rejudge_saved_report(profile_path, report_path)
     assert rejudge_exit == 0
