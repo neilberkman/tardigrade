@@ -540,6 +540,7 @@ def test_ordinary_batch_sweep_and_persistent_session_oom_classification(
     #    and plain RuntimeError on SIGKILL without oom_kill rise.
     session = object.__new__(PersistentAuditSession)
     session.num_workers = 1
+    session.result_file = tmp_path / 'session_result.json'
     session.stdout_log = tmp_path / "s_out.log"
     session.stderr_log = tmp_path / "s_err.log"
     session._proc = SimpleNamespace(returncode=-9)

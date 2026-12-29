@@ -13,6 +13,8 @@ import textwrap
 import pytest
 
 
+from test_runtime_fault_sweep_loader import with_provisioning
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -51,7 +53,7 @@ def _runtime_functions(*names, namespace=None):
     }
     namespace = {} if namespace is None else namespace
     exec(
-        compile(ast.Module(body=functions, type_ignores=[]), str(RUNTIME_PATH), "exec"),
+        compile(ast.Module(body=with_provisioning(functions), type_ignores=[]), str(RUNTIME_PATH), "exec"),
         namespace,
     )
     return namespace
@@ -1037,14 +1039,26 @@ def test_single_non_cut_uses_current_memory_without_a_frozen_snapshot(code, inje
 
 
 @pytest.mark.parametrize("stop_reason", ["fault_fired", "vtor_captured"])
-def test_slow_program_recovery_restores_the_frozen_image_after_provisioning(stop_reason):
+@pytest.mark.parametrize("raw_restore", [False, True])
+@pytest.mark.parametrize("drop_restore", [False, True])
+def test_slow_program_recovery_verifies_the_frozen_image_after_provisioning(stop_reason, raw_restore, drop_restore):
     harness = _execute_fault_cross_check_harness()
     ns, model, state = harness["ns"], harness["fake_flash"], harness["state"]
     frozen = model.Flash.ReadBytes(0, model.FlashSize)
     model.FaultFlashSnapshot = frozen
     model.Nvm = model
     model.Size = model.FlashSize
-    model.RestoreSnapshotRaw = lambda image: state.update(live_snapshot=bytes(image))
+    def write_bytes(offset, image, start, count):
+        if not drop_restore:
+            current = bytearray(state['live_snapshot'])
+            current[offset:offset + count] = image[start:start + count]
+            state['live_snapshot'] = bytes(current)
+
+    if raw_restore:
+        model.RestoreSnapshotRaw = lambda image: write_bytes(0, image, 0, len(image))
+    else:
+        model.WriteBytes = write_bytes
+    model.ReadBytes = lambda offset, count: state['live_snapshot'][offset:offset + count]
     ns["backend"]["kind"] = "slow"
     ns["monitor"].Parse = lambda command: None
     state.update(injected=True, p1_status={"reason": stop_reason})
@@ -1066,9 +1080,15 @@ def test_slow_program_recovery_restores_the_frozen_image_after_provisioning(stop
         "phase2_wall_timeout_s": 1, "phase2_time_slice": "0.01",
         "_hash_bypass_active": False,
     })
-    result = ns["run_execute_fault"](2, "w")
-    assert observed == [frozen]
-    assert result["fault_injected"] is True
+    if drop_restore:
+        with pytest.raises(RuntimeError) as error:
+            ns["run_execute_fault"](2, "w")
+        assert error.value.fatal_provisioning is True
+        assert observed == []
+    else:
+        result = ns["run_execute_fault"](2, "w")
+        assert observed == [frozen]
+        assert result["fault_injected"] is True
 
 
 def _run_replay_entry(tmp_path, mode, scenario):

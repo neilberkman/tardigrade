@@ -14,6 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from test_runtime_fault_sweep_loader import with_provisioning
+
 SCRIPTS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "scripts"))
 if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
@@ -600,11 +602,13 @@ class TestSnapshotBootStart(unittest.TestCase):
                 self.IsHalted = True
 
         fake_cpu = _FakeSnapCPU()
-        fake_monitor = type("FakeMon", (), {"Machine": {"sysbus.cpu": fake_cpu}})()
+        fake_monitor = type("FakeMon", (), {"Machine": {"sysbus.cpu": fake_cpu},
+                                           'Parse': lambda self, command: None})()
         stim = _FakeStimulus()
         ns = {
             "_time": time,
             "monitor": fake_monitor,
+            'backend': {'data': object()},
             "_phase_setup_runs": set(),
             "_declarative_stimulus_runs": set(),
             "stimulus": stim,
@@ -633,7 +637,7 @@ class TestSnapshotBootStart(unittest.TestCase):
                 ("include_phase_setup", path, phase_key, stim.hold_depth)
             ),
         }
-        exec(compile(ast.Module(body=selected, type_ignores=[]), runtime_path, "exec"), ns, ns)
+        exec(compile(ast.Module(body=with_provisioning(selected), type_ignores=[]), runtime_path, "exec"), ns, ns)
 
         ns["_begin_boot_tree"](hold_delivery=True)
         detail = ns["_restore_pre_first_read_snapshot_state"](
@@ -714,7 +718,7 @@ class TestSnapshotBootStart(unittest.TestCase):
                 "flash_timing_active": False,
                 "flash_timing_peripheral": None,
             }
-            exec(compile(ast.Module(body=selected, type_ignores=[]), runtime_path, "exec"), ns, ns)
+            exec(compile(ast.Module(body=with_provisioning(selected), type_ignores=[]), runtime_path, "exec"), ns, ns)
             return ns["_evaluate_snapshot_start_safety"](state)
 
         # Clean single-CPU single-MRAM target passes.
@@ -807,7 +811,7 @@ class TestSnapshotBootStart(unittest.TestCase):
             "flash_timing_active": False,
             "flash_timing_peripheral": None,
         }
-        exec(compile(ast.Module(body=selected, type_ignores=[]), runtime_path, "exec"), ns_xip, ns_xip)
+        exec(compile(ast.Module(body=with_provisioning(selected), type_ignores=[]), runtime_path, "exec"), ns_xip, ns_xip)
         ok, reason = ns_xip["_evaluate_snapshot_start_safety"](_make_state(0x11))
         self.assertFalse(ok)
         self.assertEqual(reason, "array_memory_xip_snapshot_unsafe:sysbus.boot:BootRomStub")
@@ -816,7 +820,7 @@ class TestSnapshotBootStart(unittest.TestCase):
         ns_mmio = dict(ns_xip)
         ns_mmio["bus"] = _FakeRegBus(["cpu0"], {id(mmio_stub): [_FakeReg(0x40000000, 0x40000FFF)]})
         ns_mmio["_enumerate_machine_peripherals"] = lambda: [("sysbus.mram", primary), ("sysbus.clock", mmio_stub)]
-        exec(compile(ast.Module(body=selected, type_ignores=[]), runtime_path, "exec"), ns_mmio, ns_mmio)
+        exec(compile(ast.Module(body=with_provisioning(selected), type_ignores=[]), runtime_path, "exec"), ns_mmio, ns_mmio)
         ok, reason = ns_mmio["_evaluate_snapshot_start_safety"](_make_state(0x11))
         self.assertTrue(ok)
         self.assertIsNone(reason)
@@ -827,10 +831,17 @@ class TestSnapshotBootStart(unittest.TestCase):
         class _FakeOtp(object):
             def TestRestore(self, snap):
                 otp_restored.append(snap)
+                self.snapshot = snap
+
+            def TestSnapshot(self):
+                return self.snapshot
 
         class _FakeMram(object):
             def RestoreSnapshotRaw(self, raw):
-                pass
+                self.snapshot = raw
+
+            def ReadBytes(self, offset, count):
+                return self.snapshot[offset:offset + count]
 
         ns_ov = {
             "backend": {"kind": "mram", "data": _FakeMram(), "otp": _FakeOtp()},
@@ -838,7 +849,7 @@ class TestSnapshotBootStart(unittest.TestCase):
             "_restore_mram_uncorrectable_offsets": lambda _m: None,
             "_pending_recovery_otp_snapshot": b"\xAA\xBB",
         }
-        exec(compile(ast.Module(body=selected, type_ignores=[]), runtime_path, "exec"), ns_ov, ns_ov)
+        exec(compile(ast.Module(body=with_provisioning(selected), type_ignores=[]), runtime_path, "exec"), ns_ov, ns_ov)
         ns_ov["_overlay_persistent_state_on_loaded_machine"](b"\x00" * 16, [])
         self.assertEqual(otp_restored, [b"\xAA\xBB"])
         self.assertNotIn("_pending_recovery_otp_snapshot", ns_ov)
@@ -1122,7 +1133,7 @@ class TestSnapshotBootStart(unittest.TestCase):
             "_enable_released_cpu_time_handles": lambda: calls.append("enable_th"),
             "log": lambda _m: None,
         }
-        exec(compile(ast.Module(body=selected, type_ignores=[]), runtime_path, "exec"), ns, ns)
+        exec(compile(ast.Module(body=with_provisioning(selected), type_ignores=[]), runtime_path, "exec"), ns, ns)
 
         ok = ns["_recreate_clean_cold_machine"](
             reason="snapshot_cold_boot_mismatch",
@@ -1147,6 +1158,50 @@ class TestSnapshotBootStart(unittest.TestCase):
         self.assertIn("restore_hooks", calls)
         self.assertEqual(len(ns["volatile_regions"]), 2)
         self.assertEqual({addr for addr, _ in fresh_cpu.hooks}, {0x1000, 0x2000, 0x3000})
+
+    def test_snapshot_provisioning_failure_cannot_fall_back_to_a_passing_cold_boot(self):
+        import ast
+        import tempfile
+        import time
+        from pathlib import Path
+        from test_runtime_fault_sweep_loader import ProvisioningMemory, provisioning_runtime
+        from test_state_completion_marker import _state_runner
+
+        root = Path(SCRIPTS_DIR).parent
+        source = root / 'scripts/run_runtime_fault_sweep.py'
+        tree = ast.parse(source.read_text())
+        selected = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                    and node.name == '_run_verified_snapshot_boot']
+        # Saved output of the real pre-first-read capture path.
+        record = json.loads((root / 'tests/fixtures/power_cut_capture/snapshot_record.json').read_text())
+        state = _make_state(0x42)
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / 'image.bin'
+            image.write_bytes(b'1234')
+            for loaded, verify_every in ((False, 1), (True, 1), (False, 10)):
+                recreated = []
+
+                def boot(state, chain, generation, **kwargs):
+                    if kwargs.get('snapshot_record') is not None:
+                        memory = ProvisioningMemory()
+                        memory.FaultEverFired = True
+                        runtime = provisioning_runtime(memory, 'slow', image, 'unused.elf')
+                        runtime['_bus_load_binary'](str(image), 0x10000300, 'exec')
+                    return _state_runner()[0](-1), (), state
+
+                ns = {'_time': time, '_machine_loaded_from_snapshot': loaded,
+                      '_state_search_boot_state': boot,
+                      '_recreate_clean_cold_machine': lambda **kwargs: recreated.append(kwargs),
+                      '_state_search_should_capture_trace': lambda *args, **kwargs: False,
+                      'log': lambda message: None}
+                exec(compile(ast.Module(body=with_provisioning(selected), type_ignores=[]), str(source), 'exec'), ns)
+                manager = SnapshotBootManager(enabled=True, verify_every=verify_every)
+                manager.capture_or_get(('baseline',), lambda key: record)
+                manager.note_snapshot_boot()
+                with self.assertRaisesRegex(RuntimeError, 'verification failed'):
+                    ns['_run_verified_snapshot_boot'](
+                        manager, manager.get_snapshot(('baseline',)), None, state, (), 1)
+                self.assertEqual(recreated, [])
 
     def test_verified_snapshot_boot_recreates_clean_machine_on_xip_busfault_fallback(self):
         import ast
@@ -1217,7 +1272,7 @@ class TestSnapshotBootStart(unittest.TestCase):
 
         ns["_recreate_clean_cold_machine"] = fake_recreate
         ns["_state_search_boot_state"] = fake_boot
-        exec(compile(ast.Module(body=selected, type_ignores=[]), runtime_path, "exec"), ns, ns)
+        exec(compile(ast.Module(body=with_provisioning(selected), type_ignores=[]), runtime_path, "exec"), ns, ns)
 
         mgr = SnapshotBootManager(enabled=True, verify_every=10)
         mgr.capture_or_get(
@@ -1360,7 +1415,7 @@ class TestSnapshotBootStart(unittest.TestCase):
             "merge_byte_spans": merge_byte_spans,
             "subtract_byte_spans": subtract_byte_spans,
         }
-        exec(compile(ast.Module(body=selected, type_ignores=[]), runtime_path, "exec"), ns, ns)
+        exec(compile(ast.Module(body=with_provisioning(selected), type_ignores=[]), runtime_path, "exec"), ns, ns)
 
         # Cycle 0 starts on Machine 0.
         session = ns["_start_boot_read_set_session"](

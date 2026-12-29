@@ -1,6 +1,7 @@
 *** Settings ***
 Library    OperatingSystem
 Library    ../scripts/elf_symbols.py
+Library    ../scripts/robot_command.py
 
 *** Variables ***
 ${ROOT}                        ${CURDIR}/..
@@ -258,12 +259,12 @@ Load Runtime Scenario
     Run Keyword If    '${EVALUATION_MODE}' == 'execute'    Execute Command    emulation SetGlobalAdvanceImmediately ${EMULATION_ADVANCE_IMMEDIATELY}
     Execute Command    machine LoadPlatformDescription @${PLATFORM_REPL}
     Run Keyword If    '${WATCHDOG_FREQUENCY}' != ''    Execute Command    watchdogNs ClockFrequency ${WATCHDOG_FREQUENCY}
-    Execute Command    python "bus=monitor.Machine.SystemBus; observed_image_loads=set()"
+    Execute Command    python "import sys; sys.path.insert(0, r'${ROOT}/scripts'); from storage_provisioning import load_binary, load_elf, prepare_storage_provisioning; bus=monitor.Machine.SystemBus; observed_image_loads=set(); prepare_storage_provisioning(monitor, '${FLASH_BACKEND}', '${NVM_CONTROLLER}', '${OTP_PERIPHERAL}', '${I2C_FAULT_PERIPHERAL}')"
     Load Slot Image    exec       ${IMAGE_EXEC}        ${IMAGE_EXEC_LOAD_ADDR}
     Load Slot Image    staging    ${IMAGE_STAGING}     ${IMAGE_STAGING_LOAD_ADDR}
     Load Slot Image    tertiary   ${IMAGE_TERTIARY}    ${IMAGE_TERTIARY_LOAD_ADDR}
     Load Slot Image    recovery   ${IMAGE_RECOVERY}    ${IMAGE_RECOVERY_LOAD_ADDR}
-    Execute Command    python "bus.LoadELF(r'${BOOTLOADER_ELF}'); observed_image_loads.add(('bootloader', r'${BOOTLOADER_ELF}', None))"
+    Execute Command    python "load_elf(monitor, r'${BOOTLOADER_ELF}'); observed_image_loads.add(('bootloader', r'${BOOTLOADER_ELF}', None))"
 
 Load Resolved Peripherals
     [Documentation]    Compile or load a cached assembly for only the resolved peripheral sources.
@@ -312,7 +313,7 @@ Load Default Bundled Peripherals
 Load Slot Image
     [Arguments]    ${slot}    ${path}    ${address}
     IF    $path != '' and $address != ''
-        Execute Command    python "bus.LoadBinary(r'${path}', ${address}); observed_image_loads.add(('${slot}', r'${path}', ${address}))"
+        Execute Command    python "load_binary(monitor, r'${path}', ${address}); observed_image_loads.add(('${slot}', r'${path}', ${address}))"
     END
 
 Load Extra Peripherals
@@ -567,4 +568,4 @@ Run Runtime Fault Point
 Run OTA Fault Point
     [Timeout]    ${TEST_TIMEOUT}
     Run Keyword And Ignore Error    Set Crash On Abort    False
-    Run Runtime Fault Point
+    Run Checked Keyword    ${RESULT_FILE}    Run Runtime Fault Point

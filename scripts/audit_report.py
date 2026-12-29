@@ -4253,6 +4253,15 @@ def summarize_runtime_sweep(
         if cov_report is not None:
             summary["recovery_coverage"] = cov_report
 
+    command_failures = []
+    for row in results:
+        for failure in row.get('runner_command_failures', []):
+            if failure not in command_failures:
+                command_failures.append(failure)
+    if command_failures:
+        summary['runner_command_failures'] = command_failures
+        summary['campaign_complete'] = False
+        summary['campaign_integrity']['complete'] = False
     return summary
 
 
@@ -5346,6 +5355,17 @@ def _base_verdict(
             missing_findings_only=missing_findings_only,
         )
 
+    command_failures = []
+    for campaign in (sweep_summary, multi_fault_summary, partial_staging_summary):
+        for failure in (campaign or {}).get('runner_command_failures', []):
+            if failure not in command_failures:
+                command_failures.append(failure)
+    if command_failures:
+        reason = 'runner command failed: ' + '; '.join(
+            'points {} ({}): {}'.format(item['fault_points'], item['fault_types'], item['error'])
+            for item in command_failures)
+        return _finish('ERROR', reason, _verdict_cause(
+            "runner_command_failure", reason, failures=command_failures))
     if sweep_summary.get("expected_points_error"):
         reason = str(sweep_summary["expected_points_error"])
         return _finish(
@@ -6043,6 +6063,13 @@ def assemble_audit_verdict(
         )
 
     _apply_ownership_assessment(state, ownership_plan)
+    command_failures = []
+    for campaign in (sweep_summary, multi_fault_summary, partial_staging_summary):
+        command_failures.extend((campaign or {}).get('runner_command_failures') or [])
+    if command_failures:
+        cause = next((item for item in state.causes if item['id'] == 'runner_command_failure'), None)
+        if cause is not None:
+            state.replace('ERROR', cause['reason'])
     return state.text, state.causes
 
 

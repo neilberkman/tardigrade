@@ -11,6 +11,8 @@ import xml.etree.ElementTree as ET
 import pytest
 import yaml
 
+from test_runtime_fault_sweep_loader import with_provisioning
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -206,7 +208,7 @@ def _wear_runtime(backend, config):
         "get_optional_var": lambda _name, default="": default,
         "fmt_u32": lambda value: "0x{:08X}".format(value),
     }
-    exec(compile(ast.Module(body=body, type_ignores=[]), str(RUNTIME), "exec"), namespace)
+    exec(compile(ast.Module(body=with_provisioning(body), type_ignores=[]), str(RUNTIME), "exec"), namespace)
     return namespace
 
 
@@ -277,6 +279,7 @@ class _CountingWearModel:
         self.thresholds = None
         self.WordWearCorrectableReads = 0
         self.written = []
+        self.memory = bytearray(16)
 
     def ConfigureWordWear(self, correctable_after, uncorrectable_after):
         self.thresholds = (correctable_after, uncorrectable_after)
@@ -298,6 +301,11 @@ class _CountingWearModel:
 
     def WriteBytes(self, *args):
         self.written.append(args)
+        offset, data, start, count = args
+        self.memory[offset:offset + count] = data[start:start + count]
+
+    def ReadBytes(self, offset, count):
+        return self.memory[offset:offset + count]
 
 
 @pytest.mark.parametrize("update_sequence", [False, True])
@@ -333,7 +341,7 @@ def test_restoring_a_fault_point_baseline_starts_a_new_wear_life(update_sequence
         "_cached_initial_flash": b"\xff" * 16,
         "_cached_update_sequence_fault_flash": b"\xff" * 16,
     }
-    exec(compile(ast.Module(body=body, type_ignores=[]), str(RUNTIME), "exec"), namespace)
+    exec(compile(ast.Module(body=with_provisioning(body), type_ignores=[]), str(RUNTIME), "exec"), namespace)
 
     # A fault point wears a unit and reads it; the next point starts clean.
     namespace["_begin_word_wear_device_life"]()
@@ -725,7 +733,7 @@ def _runtime_startup(variables, device=None, machine_name="sysbus.mram", control
         "expected_exec_sha256": "",
         "_set_session_hash_bypass": lambda _enabled: None,
     }
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(RUNTIME), "exec"), namespace)
+    exec(compile(ast.Module(body=with_provisioning(nodes), type_ignores=[]), str(RUNTIME), "exec"), namespace)
     for start_marker, end_marker in (
         ("_word_wear_raw = get_optional_var('word_wear', '').strip()\n", "\ndef _word_wear_target():"),
         ("machine_properties = _decode_profile_json_variable(", "\nrun_duration = "),
@@ -888,7 +896,7 @@ def _wear_life_runtime(model, hook, wear=(1, 1), controller=None):
         "_publish_setup_hook_context": lambda: None,
         "setup_phases": ("recovery",),
     }
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(RUNTIME), "exec"), namespace)
+    exec(compile(ast.Module(body=with_provisioning(nodes), type_ignores=[]), str(RUNTIME), "exec"), namespace)
     return namespace
 
 

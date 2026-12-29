@@ -466,9 +466,12 @@ def test_mram_residual_fill_uses_the_storage_bus_origin():
     tree = ast.parse(source.read_text())
     function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_fill_slot_region")
     namespace = {
-        "backend": {"kind": "mram", "bus_base": origin, "data": SimpleNamespace(WriteBytes=write_bytes)},
+        "backend": {"kind": "mram", "bus_base": origin, "data": SimpleNamespace(
+            WriteBytes=write_bytes, ReadBytes=lambda offset, length: memory[offset:offset + length])},
         "nvm_base_address": profile.bootloader_entry,
     }
+    from storage_provisioning import write_memory
+    namespace['write_provisioned_memory'] = write_memory
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
     system = SimpleNamespace(Byte=int, Array=SimpleNamespace(CreateInstance=lambda _type, length: bytearray(length)))
     with patch.dict(sys.modules, System=system):

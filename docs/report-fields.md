@@ -178,6 +178,7 @@ Aggregated fault-sweep counters, integrity checks, control baseline, and diagnos
 | `intentionally_skipped_fault_points` | integer | `diagnostic` | no | — | Points skipped by intentional configuration (for example probability gate or range limit). |
 | `oom_kill_points` | integer | `stable` | no | — | Points lost to kernel OOM-killer termination. |
 | `runner_error_points` | integer | `stable` | no | — | Points failed due to runner subprocess exit errors. |
+| `runner_command_failures` | array | `diagnostic` | no | — | Completed runner command failures retained across isolation; each names its error and covered points. |
 | `protocol_error_points` | integer | `stable` | no | — | Points failed due to persistent-session protocol errors. |
 | `semantic_issue_points` | integer | `stable` | no | — | Points failing semantic assertions. |
 | `invariant_issue_points` | integer | `stable` | no | — | Points violating profile invariants. |
@@ -455,6 +456,7 @@ Core outcome, classification, check, and evidence fields emitted per fault or co
 
 | Field | Type | Stability | Required | Allowed values | Description |
 | --- | --- | --- | :---: | --- | --- |
+| `runner_command_failures` | array | `diagnostic` | no | — | Completed runner command failures retained across isolation; each names its error and covered points. |
 | `is_control` | boolean | `stable` | no | — | True when this row is the unfaulted clean control. |
 | `point_id` | string | `stable` | no | — | Human-readable point label (for example 'clean control', 'w[0]', 'power_loss[0] -> power_loss[1]'). |
 | `fault_at` | integer \\| null | `stable` | no | — | Executed fault operation index (or control sentinel). |

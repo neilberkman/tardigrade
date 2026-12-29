@@ -2,6 +2,7 @@
 Library    OperatingSystem
 Library    String
 Library    Collections
+Library    ../scripts/robot_command.py
 
 *** Variables ***
 ${ROOT}                        ${CURDIR}/..
@@ -28,6 +29,7 @@ ${WRITE_GRANULARITY}           ${EMPTY}
 ${ACTIVE_BASE}                 ${EMPTY}
 ${STAGING_BASE}                ${EMPTY}
 ${NVM_CTRL_PATH}               ${EMPTY}
+${FLASH_BACKEND}               ${EMPTY}
 ${NVM_BASE}                    ${EMPTY}
 ${NVM_SIZE}                    ${EMPTY}
 ${SLOT_A_BASE}                 ${EMPTY}
@@ -72,12 +74,14 @@ Load ELF If Provided
     Run Keyword If    '${elf_path}' == '${EMPTY}'    Return From Keyword
     ${resolved_elf}=    Resolve Path    ${elf_path}
     Execute Command    sysbus LoadELF @${resolved_elf}
+    Execute Command    python "import sys; sys.path.insert(0, r'${ROOT}/scripts'); from storage_provisioning import verify_elf; verify_elf(monitor.Machine.SystemBus, r'${resolved_elf}')"
 
 Load Binary If Provided
     [Arguments]    ${bin_path}    ${address}
     Run Keyword If    '${bin_path}' == '${EMPTY}'    Return From Keyword
     ${resolved_bin}=    Resolve Path    ${bin_path}
     Execute Command    sysbus LoadBinary @${resolved_bin} ${address}
+    Execute Command    python "import sys; sys.path.insert(0, r'${ROOT}/scripts'); from storage_provisioning import verify_bytes; verify_bytes('image load ${resolved_bin}', monitor.Machine.SystemBus.ReadBytes, ${address}, open(r'${resolved_bin}', 'rb').read())"
 
 Load Generic Firmware
     Execute Command    include "${ROOT}/peripherals/ITardigradeFaultInjectable.cs"
@@ -101,6 +105,10 @@ Load Generic Firmware
     Execute Command    $platform_repl="${resolved_platform}"
     Execute Command    mach create
     Execute Command    machine LoadPlatformDescription @${resolved_platform}
+    ${provisioning_backend}=    Set Variable If    '${FLASH_BACKEND}' != ''    ${FLASH_BACKEND}    ${NVM_CTRL_PATH}
+    IF    '${provisioning_backend}' != ''
+        Execute Command    python "import sys; sys.path.insert(0, r'${ROOT}/scripts'); from storage_provisioning import prepare_storage_provisioning; prepare_storage_provisioning(monitor, '${provisioning_backend}')"
+    END
 
     ${resolved_firmware}=    Set Variable    ${EMPTY}
     ${resolved_firmware}=    Run Keyword If    '${FIRMWARE_ELF}' != '${EMPTY}'    Resolve Path    ${FIRMWARE_ELF}
@@ -163,8 +171,8 @@ Run Generic Fault Point
     Run Keyword If    '${OTA_HEADER_SIZE}' != '${EMPTY}'    Execute Command    $ota_header_size=${OTA_HEADER_SIZE}
 
     ${resolved_fault_script}=    Resolve Path    ${FAULT_POINT_SCRIPT}
-    Load Generic Firmware
+    Run Checked Keyword    ${RESULT_FILE}    Load Generic Firmware
 
-    Execute Script    ${resolved_fault_script}
+    Run Checked Keyword    ${RESULT_FILE}    Execute Script    ${resolved_fault_script}
 
     File Should Exist    ${RESULT_FILE}

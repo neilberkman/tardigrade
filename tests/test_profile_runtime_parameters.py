@@ -124,6 +124,8 @@ def _exec_source(source: str, filename: str, names: set[str], namespace: dict):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         and node.name in names
     ]
+    selected = [node for node in tree.body if isinstance(node, ast.ImportFrom)
+                and node.module == 'storage_provisioning'] + selected
     exec(compile(ast.Module(body=selected, type_ignores=[]), filename, "exec"), namespace)
     return namespace
 
@@ -151,6 +153,8 @@ def test_shared_profile_script_receives_each_profiles_setup_args(tmp_path: Path)
         encoding="utf-8",
     )
     namespace = {
+        'bus': SimpleNamespace(),
+        'backend': {'data': SimpleNamespace()},
         "_phase_setup_runs": set(),
         "setup_once_per_machine": False,
         "stimulus": stimulus,
@@ -158,6 +162,7 @@ def test_shared_profile_script_receives_each_profiles_setup_args(tmp_path: Path)
     }
 
     class Monitor:
+        Machine = SimpleNamespace()
         def Parse(self, command):
             script = Path(command.split("@", 1)[1])
             exec(compile(script.read_text(encoding="utf-8"), str(script), "exec"), namespace)
@@ -178,6 +183,46 @@ def test_shared_profile_script_receives_each_profiles_setup_args(tmp_path: Path)
         update_file = variables.get("UPDATE_SEQUENCE_FILE")
         if update_file:
             Path(update_file).unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize('access', [
+    "bus.WriteDoubleWord(0x10000380, 0x12345678)",
+    "machine.SystemBus.WriteDoubleWord(0x10000380, 0x12345678)",
+    "monitor.Machine.SystemBus.WriteDoubleWord(0x10000380, 0x12345678)",
+    "monitor.Machine['sysbus.nvm'].WriteBytes(0x380, bytearray([1, 2, 3, 4]), 0, 4)",
+    "monitor.Machine['sysbus.nvm_ctrl'].Nvm.WriteBytes(0x380, bytearray([1, 2, 3, 4]), 0, 4)",
+    "monitor.Parse('sysbus WriteDoubleWord 0x10000380 0x12345678')",
+])
+def test_setup_storage_write_that_does_not_land_is_an_infrastructure_error(tmp_path, access):
+    from test_runtime_fault_sweep_loader import ProvisioningMemory
+
+    memory = ProvisioningMemory()
+    memory.FaultEverFired = True
+    bus = SimpleNamespace(WriteDoubleWord=lambda address, value: None,
+                          ReadBytes=lambda address, size: bytes(size))
+
+    class Machine(dict):
+        SystemBus = bus
+
+    controller = SimpleNamespace(Nvm=memory)
+    monitor = SimpleNamespace(Machine=Machine({'sysbus.nvm': memory, 'sysbus.nvm_ctrl': controller}),
+                              Parse=lambda command: None)
+    script = tmp_path / 'storage_setup.py'
+    script.write_text("machine.saved_bus = bus\n"
+                      "assert int(monitor.Machine['sysbus.nvm'].WriteFaultMode) == 0\n" + access + '\n')
+    namespace = {
+        'monitor': monitor, 'bus': bus,
+        'backend': {'kind': 'slow', 'data': controller,
+                    'bus_base': 0x10000000, 'bus_size': memory.Size},
+        '_phase_setup_runs': set(), 'setup_once_per_machine': False,
+    }
+    _exec_functions(SCRIPTS / 'run_runtime_fault_sweep.py',
+                    {'_include_phase_setup', '_publish_setup_hook_context'}, namespace)
+    with pytest.raises(RuntimeError, match='setup script.*verification failed'):
+        namespace['_include_phase_setup'](str(script), 'profile')
+    # A callback retained by the script belongs to guest execution after setup.
+    monitor.Machine.saved_bus.WriteDoubleWord(0x10000380, 0x12345678)
+    assert memory.ReadBytes(0x380, 4) == bytes(4)
 
 
 def test_phase_values_are_merged_and_reported(tmp_path: Path) -> None:

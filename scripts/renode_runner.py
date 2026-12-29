@@ -45,6 +45,7 @@ from peripheral_sources import (
 )
 from profile_loader import HeuristicConfig, ProfileConfig, load_profile
 from renode_test import renode_test_command
+from robot_command import failure_path as runner_failure_path, read_failure as read_runner_failure
 
 
 DOCKER_RENODE_PREFIX = "docker://"
@@ -1020,6 +1021,29 @@ class RenodeProtocolError(RenodeRunnerError):
     """Renode returned a malformed or incomplete result payload."""
 
 
+class RenodeCommandError(RenodeRunnerError):
+    """A structured failure record identifies a completed command error."""
+
+
+def retain_command_failure(rows, exc, fault_points, fault_types=None):
+    """Carry command failure evidence without replacing evaluated rows."""
+    if rows and isinstance(exc, RenodeCommandError):
+        record = {
+            'error': _relative_tool_diagnostic(str(exc)),
+            'fault_points': list(fault_points),
+            'fault_types': list(fault_types or ['w'] * len(fault_points)),
+        }
+        rows[0].setdefault('runner_command_failures', []).append(record)
+    return rows
+
+
+def _read_runner_failure(result_file):
+    try:
+        return read_runner_failure(result_file)
+    except (ValueError, OSError) as exc:
+        raise RenodeProtocolError('runner failure record could not be read: {}'.format(exc)) from exc
+
+
 class RenodeOomKillError(RenodeRunnerError):
     """A Renode worker process was terminated by a cgroup OOM kill."""
 
@@ -1742,6 +1766,7 @@ def run_single_point(
         )
     process_timeout_s = _renode_process_timeout(timeout_s)
 
+    runner_failure_path(result_file).unlink(missing_ok=True)
     run_succeeded = False
     try:
         try:
@@ -1784,13 +1809,24 @@ def run_single_point(
                 include_resc=_include_resc_diagnostics(),
             )
             rf_block = (rf_summary + "\n") if rf_summary else ""
-            err_exc = RuntimeError(
+            failure = _read_runner_failure(result_file)
+            error_class = (RenodeTimeoutError if failure and failure['kind'] == 'timeout'
+                           else RenodeCommandError if failure
+                           else RenodeRunnerError)
+            err_exc = error_class(
                 "renode-test failed for {} fault_at={}\n{}STDOUT:\n{}\nSTDERR:\n{}".format(
-                    label, fault_at, rf_block, _format_failure_stream(proc.stdout),
+                    label, fault_at, rf_block + (str(failure['error']) + '\n' if failure else ''), _format_failure_stream(proc.stdout),
                     _format_failure_stream(proc.stderr),
                 )
             )
             setattr(err_exc, "returncode", proc.returncode)
+            if isinstance(err_exc, RenodeCommandError) and not (is_control or calibration):
+                types = [expected_fault_type or 'w']
+                return retain_command_failure(_synthetic_failed_batch_results(
+                    fault_points=[fault_at], fault_types_list=types,
+                    error=_relative_tool_diagnostic(str(err_exc)), timeout=False,
+                    error_kind='runner_error',
+                ), err_exc, [fault_at], types)[0]
             raise err_exc
 
         if not result_file.exists():
@@ -2383,6 +2419,7 @@ def run_batch(
         process_timeout_s = search_guard_s
         guard_options["progress_file"] = search_progress
 
+    runner_failure_path(result_file).unlink(missing_ok=True)
     batch_ck_file = batch_checkpoint_path(result_file)
     if batch_ck_file.exists():
         try:
@@ -2455,13 +2492,29 @@ def run_batch(
                 include_resc=_include_resc_diagnostics(),
             )
             rf_block = (rf_summary + "\n") if rf_summary else ""
-            raise RuntimeError(
+            failure = _read_runner_failure(result_file)
+            if failure and failure['kind'] == 'timeout':
+                raise RenodeTimeoutError(
+                    'Robot batch timed out during {}: {}'.format(failure['keyword'], failure['error']),
+                    partial_results=load_partial_batch_checkpoint(
+                        result_file, fault_points, expected_fault_types=fault_types_list) or None,
+                )
+            error_class = (RenodeCommandError if failure
+                           else RenodeRunnerError)
+            error = error_class(
                 "renode-test batch failed\n{}STDOUT:\n{}\nSTDERR:\n{}".format(
-                    rf_block,
+                    rf_block + (str(failure['error']) + '\n' if failure else ''),
                     _format_failure_stream(proc.stdout),
                     _format_failure_stream(proc.stderr),
                 )
             )
+            if failure:
+                error.partial_results = load_complete_batch_result_file(
+                    result_file, fault_points, expected_fault_types=fault_types_list,
+                ) or load_partial_batch_checkpoint(
+                    result_file, fault_points, expected_fault_types=fault_types_list,
+                )
+            raise error
 
         if not result_file.exists():
             raise RuntimeError("Batch run did not produce {}".format(result_file))
@@ -2600,7 +2653,7 @@ def _run_batch_with_fallback(
     deadline_reserve_s: float = 0.0,
     min_retry_budget_s: float = 0.0,
 ) -> List[Dict[str, Any]]:
-    """Run one batch; on failure recursively retry smaller sub-batches.
+    """Isolate failed points and preserve completed command failure evidence.
 
     Fallback directories are FLAT (all at _fallback_root level) to avoid
     deeply nested paths that exceed OS path length limits on macOS.
@@ -2680,6 +2733,9 @@ def _run_batch_with_fallback(
     except RenodeOomKillError:
         raise
     except Exception as exc:
+        def finish(rows):
+            return retain_command_failure(rows, exc, fault_points, fault_types_list)
+
         recovered_rows: List[Dict[str, Any]] = []
         raw_partial = getattr(exc, "partial_results", None)
         if (
@@ -2706,7 +2762,7 @@ def _run_batch_with_fallback(
             else None
         )
         if recovered_rows and not rem_fault_points:
-            return recovered_rows
+            return finish(recovered_rows)
 
         remaining_after_exc = remaining_deadline_seconds(
             deadline_monotonic, reserve_s=deadline_reserve_s
@@ -2730,12 +2786,12 @@ def _run_batch_with_fallback(
                     max(0.0, remaining_after_exc),
                 )
             )
-            return recovered_rows + _synthetic_deadline_exceeded_results(
+            return finish(recovered_rows + _synthetic_deadline_exceeded_results(
                 fault_points=rem_fault_points,
                 fault_types_list=rem_fault_types,
                 context="retry wall-clock deadline",
                 remaining_s=remaining_after_exc,
-            )
+            ))
         if (
             (len(fault_points) <= 1 and len(rem_fault_points) <= 1)
             or _depth >= _MAX_FALLBACK_DEPTH
@@ -2770,13 +2826,13 @@ def _run_batch_with_fallback(
                         error_text,
                     )
                 )
-            return recovered_rows + _synthetic_failed_batch_results(
+            return finish(recovered_rows + _synthetic_failed_batch_results(
                 fault_points=rem_fault_points,
                 fault_types_list=rem_fault_types,
                 error=_relative_tool_diagnostic(error_text),
                 timeout=verified_timeout,
                 error_kind=error_kind,
-            )
+            ))
         if len(rem_fault_points) == 1:
             _progress(
                 "Batch run failed after recovering {} point(s) (depth {}); "
@@ -2787,7 +2843,7 @@ def _run_batch_with_fallback(
                     exc,
                 )
             )
-            return recovered_rows + _run_batch_with_fallback(
+            return finish(recovered_rows + _run_batch_with_fallback(
                 repo_root=repo_root,
                 renode_test=renode_test,
                 robot_suite=robot_suite,
@@ -2808,7 +2864,7 @@ def _run_batch_with_fallback(
                 deadline_monotonic=deadline_monotonic,
                 deadline_reserve_s=deadline_reserve_s,
                 min_retry_budget_s=min_retry_budget_s,
-            )
+            ))
         mid = max(1, len(rem_fault_points) // 2)
         left_points = rem_fault_points[:mid]
         right_points = rem_fault_points[mid:]
@@ -2907,7 +2963,7 @@ def _run_batch_with_fallback(
                         **child_deadline_kwargs,
                     )
                 )
-        return results
+        return finish(results)
 
 
 def _run_batches_chunked(

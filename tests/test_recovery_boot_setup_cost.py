@@ -13,6 +13,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 
+from test_runtime_fault_sweep_loader import with_provisioning
+
 ROOT = Path(__file__).resolve().parents[1]
 PY_PATH = ROOT / "scripts" / "run_runtime_fault_sweep.py"
 
@@ -77,7 +79,7 @@ def sweep_function_code(name):
         if isinstance(node, ast.FunctionDef) and node.name == name
     ]
     assert len(functions) == 1, name
-    return compile(ast.Module(body=functions, type_ignores=[]), str(PY_PATH), "exec")
+    return compile(ast.Module(body=with_provisioning(functions), type_ignores=[]), str(PY_PATH), "exec")
 
 
 class RecordingBus:
@@ -97,9 +99,12 @@ class RecordingBus:
             self.memory.get(address + index, BACKGROUND) for index in range(size)
         )
 
+    def ReadBytes(self, address, size):
+        return self.read(address, size)
+
 
 class CountingStruct:
-    """struct stand-in that records each call and its buffer type."""
+    """struct stand-in that records unpack calls and their buffer types."""
 
     def __init__(self):
         self.calls = []
@@ -111,6 +116,9 @@ class CountingStruct:
     def unpack(self, fmt, buffer):
         self.calls.append(("unpack", type(buffer)))
         return struct.unpack(fmt, buffer)
+
+    def pack(self, fmt, *values):
+        return struct.pack(fmt, *values)
 
 
 def reference_per_word_load(image, bus):

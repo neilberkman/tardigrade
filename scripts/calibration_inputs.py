@@ -138,6 +138,7 @@ def calibration_dependencies(
                 # runtime script, images and platform already keyed by the audit.
                 if source in (
                     runtime_root / "scripts/load_peripherals.py",
+                    runtime_root / "scripts/storage_provisioning.py",
                     runtime_root / "scripts/run_runtime_fault_sweep.resc",
                     repo_root / "scripts/run_runtime_fault_sweep.resc",
                 ):

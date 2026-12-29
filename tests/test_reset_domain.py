@@ -4,6 +4,8 @@ import sys
 
 import pytest
 
+from test_runtime_fault_sweep_loader import with_provisioning
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from profile_loader import ProfileError, load_profile
@@ -107,7 +109,7 @@ def test_sweep_power_domain_lifecycle_and_reset_kind_reporting():
         for node in tree.body
         if isinstance(node, ast.FunctionDef) and node.name in wanted
     ]
-    module = ast.Module(body=selected, type_ignores=[])
+    module = ast.Module(body=with_provisioning(selected), type_ignores=[])
 
     events = []
 
@@ -132,12 +134,15 @@ def test_sweep_power_domain_lifecycle_and_reset_kind_reporting():
 
     class FakeMonitor:
         def Parse(self, cmd):
+            if cmd == 'machine Pause':
+                return
             assert cmd == "machine Reset"
             events.append("machine_reset")
             domain.BootCount += 1
 
     namespace = {
         "power_domain": domain,
+        'backend': {'data': object()},
         "monitor": FakeMonitor(),
         "_next_reset_kind": "power_on",
         "_current_boot_reset_kind": "power_on",

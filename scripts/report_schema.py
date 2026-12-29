@@ -489,6 +489,7 @@ def _runtime_sweep_summary_schema() -> Dict[str, Any]:
             "intentionally_skipped_fault_points": _nonneg_int("Points skipped by intentional configuration (for example probability gate or range limit).", stability="diagnostic"),
             "oom_kill_points": _nonneg_int("Points lost to kernel OOM-killer termination.", stability="stable"),
             "runner_error_points": _nonneg_int("Points failed due to runner subprocess exit errors.", stability="stable"),
+            "runner_command_failures": _command_failure_field(),
             "protocol_error_points": _nonneg_int("Points failed due to persistent-session protocol errors.", stability="stable"),
             "semantic_issue_points": _nonneg_int("Points failing semantic assertions.", stability="stable"),
             "invariant_issue_points": _nonneg_int("Points violating profile invariants.", stability="stable"),
@@ -992,6 +993,20 @@ def _mram_fault_evidence_schema() -> Dict[str, Any]:
     }
 
 
+def _command_failure_field() -> Dict[str, Any]:
+    return _prop(
+        "array", "Completed runner command failures retained across isolation; each names its error and covered points.",
+        stability="diagnostic", items={
+            "type": "object", "required": ["error", "fault_points", "fault_types"],
+            "additionalProperties": False, "properties": {
+                "error": {"type": "string"},
+                "fault_points": {"type": "array", "items": {"type": "integer"}},
+                "fault_types": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+    )
+
+
 def _result_row_schema() -> Dict[str, Any]:
     return {
         "type": "object",
@@ -1003,6 +1018,7 @@ def _result_row_schema() -> Dict[str, Any]:
         "x-stability": "stable",
         "additionalProperties": True,
         "properties": {
+            "runner_command_failures": _command_failure_field(),
             "is_control": _prop("boolean", "True when this row is the unfaulted clean control.", stability="stable"),
             "point_id": _prop("string", "Human-readable point label (for example 'clean control', 'w[0]', 'power_loss[0] -> power_loss[1]').", stability="stable"),
             "fault_at": _prop("integer", "Executed fault operation index (or control sentinel).", stability="stable", nullable=True),

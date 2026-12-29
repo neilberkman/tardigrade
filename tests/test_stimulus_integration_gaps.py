@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 
 
+from test_runtime_fault_sweep_loader import with_provisioning
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 RUNTIME = SCRIPTS / "run_runtime_fault_sweep.py"
@@ -31,7 +33,7 @@ def _runtime_nodes(*names: str, globals_dict=None):
     assert {node.name for node in selected} == wanted
     namespace = dict(globals_dict or {})
     exec(
-        compile(ast.Module(body=selected, type_ignores=[]), str(RUNTIME), "exec"),
+        compile(ast.Module(body=with_provisioning(selected), type_ignores=[]), str(RUNTIME), "exec"),
         namespace,
         namespace,
     )
@@ -471,7 +473,11 @@ def _run_restore_flash_and_boot(snapshot: bool, *, fail_setup: bool = False):
 
     class Flash:
         def WriteBytes(self, _offset, _data):
+            self.data = bytes(_data)
             events.append("flash_overlay")
+
+        def ReadBytes(self, offset, count):
+            return self.data[offset:offset + count]
 
     class Data:
         pass
@@ -732,7 +738,9 @@ def test_point_start_clears_stimulus_and_setup_once_scope() -> None:
     ns = _runtime_nodes(
         "_begin_boot_tree",
         "_begin_fault_point",
-        globals_dict={"_phase_setup_runs": phase_runs, "stimulus": API()},
+        globals_dict={"_phase_setup_runs": phase_runs, "stimulus": API(),
+                      'backend': {'data': object()},
+                      'monitor': __import__('types').SimpleNamespace(Parse=lambda command: None)},
     )
     ns["_begin_fault_point"]()
 
@@ -1061,8 +1069,15 @@ def test_snapshot_load_rebinds_reset_observer_and_firmware_hook() -> None:
         "_remove_tardigrade_boot_hooks",
         "_restore_tardigrade_boot_hooks",
         "load_machine_snapshot",
+        'save_machine_snapshot', '_provisioning_storage_identity', '_snapshot_current_flash',
+        '_mram_uncorrectable_target', '_suspend_cpu_interrupt_begin_hooks',
+        '_resume_cpu_interrupt_begin_hooks',
         globals_dict={
             "monitor": monitor,
+            '_provisioning_snapshot_identities': {},
+            'backend': {'kind': 'mram', 'data': __import__('types').SimpleNamespace(
+                Size=4, ReadBytes=lambda offset, count: bytes(count))},
+            'hashlib': __import__('hashlib'),
             "stimulus": api,
             "firmware_reset_symbol": "request_reset",
             "_install_stimulus_symbol_hook": install_symbol,
@@ -1080,6 +1095,7 @@ def test_snapshot_load_rebinds_reset_observer_and_firmware_hook() -> None:
     assert namespace["_install_stimulus_machine_reset_hook"]() is True
     assert namespace["_install_firmware_reset_hook"]() is True
 
+    namespace['save_machine_snapshot']('recovery.save')
     namespace["load_machine_snapshot"]("recovery.save")
 
     assert old_machine.MachineReset.handlers == []
@@ -1389,6 +1405,7 @@ def test_setup_include_publishes_raw_probe_context() -> None:
     parsed: list[str] = []
 
     class Monitor:
+        Machine = object()
         def Parse(self, command):
             parsed.append(command)
 
@@ -1402,6 +1419,7 @@ def test_setup_include_publishes_raw_probe_context() -> None:
                 "reset:{}".format(required)
             ),
             "monitor": Monitor(),
+            'bus': object(), 'backend': {'data': object()},
         },
     )
 

@@ -1733,6 +1733,25 @@ or a `Changelog: none` line in the PR description or commit message).
   images never reach the vulnerable erase. No tracked image both fits their
   compiled slots and spans more than one scratch pass.
 
+- Clear storage cut latches and disarm injection before provisioning each
+  point or boot, so reused `nvm_ctrl` sessions load the next point's images
+  and `pre_boot_state`. Check image loads, fills, cached restores and setup
+  and hook storage writes by readback. A failed provisioning write is an
+  infrastructure error. Isolate failed commands, keep checkpointed rows and
+  record points that fail alone as infrastructure errors. Retain completed
+  command failures in the report even when every point passes in isolation;
+  the campaign has an error verdict with the command's error and covered points.
+  Reports retain `runner_command_failures` and the `runner_command_failure`
+  verdict cause.
+  Guest programs after a power cut remain suppressed until the next
+  provisioning boundary.
+  Load files through monitor commands in suites, persistent sessions and
+  Python setup or hook handles, so loading also works from imported modules.
+  Use monitor file-path tokens for binary and ELF loads, escaping spaces
+  without adding filename quotes.
+  Capture frozen cascade ECC marks before clearing the cut state for the
+  next recovery boot, and check the recovery probe's provisioning writes.
+
 - Default quick power-loss selection samples distinct first-cut states, keeping
   repeated programs from diluting the smoke subset. It ranks states at
   operations whose completion or interruption changes persistent state.

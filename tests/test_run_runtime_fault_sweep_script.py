@@ -5,6 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 
+from test_runtime_fault_sweep_loader import with_provisioning
+
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = ROOT / "scripts" / "run_runtime_fault_sweep.py"
 if str(ROOT / "scripts") not in sys.path:
@@ -19,7 +21,7 @@ def test_apply_pre_boot_state_runs_setup_script_before_pre_boot_state() -> None:
 
     assert block.index("if setup_script:") < block.index("if pre_boot_bin:")
     assert block.index("monitor.Parse('include @' + setup_script)") < block.index(
-        "bus.WriteDoubleWord(addr, val)"
+        "_write_pre_boot_value(addr, val, 'pre_boot_state[{}]'.format(i // 8))"
     )
 
 
@@ -93,7 +95,7 @@ def _load_probe_reset_functions():
         "_time": SimpleNamespace(time=lambda: 123.0),
     }
     exec(
-        compile(ast.Module(body=functions, type_ignores=[]), str(SCRIPT_PATH), "exec"),
+        compile(ast.Module(body=with_provisioning(functions), type_ignores=[]), str(SCRIPT_PATH), "exec"),
         namespace,
     )
     return namespace
@@ -185,7 +187,7 @@ def _load_runtime_functions(*names: str, globals_dict: dict | None = None) -> di
     if globals_dict:
         namespace.update(globals_dict)
     exec(
-        compile(ast.Module(body=nodes, type_ignores=[]), str(SCRIPT_PATH), "exec"),
+        compile(ast.Module(body=with_provisioning(nodes), type_ignores=[]), str(SCRIPT_PATH), "exec"),
         namespace,
     )
     return namespace
@@ -601,7 +603,7 @@ def test_null_emulator_lookups_never_raise_in_halt_and_budget_helpers() -> None:
     run_fn = next(
         n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "run_until_done"
     )
-    code = compile(ast.Module(body=[run_fn], type_ignores=[]), str(SCRIPT_PATH), "exec")
+    code = compile(ast.Module(body=with_provisioning([run_fn]), type_ignores=[]), str(SCRIPT_PATH), "exec")
     fn_code = next(c for c in code.co_consts if hasattr(c, "co_varnames"))
     assert [
         c.co_firstlineno
@@ -1797,6 +1799,7 @@ def test_setup_notice_uses_runtime_globals_and_preserves_script_exceptions(tmp_p
             '_notice_recorders': {}, '_notice_lock': threading.RLock(),
             'get_optional_var': lambda name, default: str(tmp_path) if name == 'notice_dir' else default,
             'monitor': SimpleNamespace(Machine=None), 'bus': None,
+            'backend': {'data': object()},
             'setup_once_per_machine': False, '_phase_setup_runs': set(),
         },
     )

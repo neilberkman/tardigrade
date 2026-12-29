@@ -532,26 +532,28 @@ def test_reconfigure_to_a_profile_on_the_same_platform_recreates_the_machine(
     events: List[str] = []
 
     class _Bus:
-        def __init__(self) -> None:
+        def __init__(self, model) -> None:
+            self.model = model
             self.loads: List[tuple] = []
+            self.memory = {}
 
-        def LoadBinary(self, path, address):
-            self.loads.append(("binary", path, address))
-
-        def LoadELF(self, path):
-            self.loads.append(("elf", path))
+        def ReadBytes(self, address, size):
+            return bytes(self.memory.get(int(address) + offset, 0) for offset in range(size))
 
     class _Cpu:
         IsHalted = False
 
     class _Machine:
         def __init__(self) -> None:
-            self.SystemBus = _Bus()
+            self.mram = _Mram()
+            self.SystemBus = _Bus(self.mram)
             self.cpu = _Cpu()
 
         def __getitem__(self, name):
             if name == "sysbus.cpu":
                 return self.cpu
+            if name == 'sysbus.mram':
+                return self.mram
             raise KeyError(name)
 
     class _Monitor:
@@ -571,6 +573,27 @@ def test_reconfigure_to_a_profile_on_the_same_platform_recreates_the_machine(
             elif command == "mach create":
                 self.Machine = _Machine()
                 self.machines.append(self.Machine)
+            elif command.startswith('sysbus Load'):
+                import shlex
+                from elftools.elf.elffile import ELFFile
+                words = shlex.split(command)
+                bus = self.Machine.SystemBus
+                path = words[2].lstrip('@')
+                if words[1] == 'LoadBinary':
+                    address = int(words[3], 0)
+                    bus.loads.append(('binary', path, address))
+                    spans = [(address, Path(path).read_bytes())]
+                else:
+                    assert words[1] == 'LoadELF'
+                    bus.loads.append(('elf', path))
+                    with open(path, 'rb') as stream:
+                        spans = [(int(segment['p_paddr']), segment.data())
+                                 for segment in ELFFile(stream).iter_segments()
+                                 if segment['p_type'] == 'PT_LOAD']
+                if not bus.model.FaultEverFired:
+                    for address, data in spans:
+                        bus.memory.update({address + offset: value
+                                           for offset, value in enumerate(data)})
 
     class _Mram:
         """The first profile's NVM backend, in the machine that gets replaced."""
@@ -579,6 +602,8 @@ def test_reconfigure_to_a_profile_on_the_same_platform_recreates_the_machine(
         EraseFill = 0
         WriteTraceEnabled = True
         EraseTraceEnabled = True
+        FaultEverFired = True
+        FaultAtWordWrite = 1
 
         def WriteBytes(self, *_args):
             events.append("storage_written")
@@ -684,7 +709,10 @@ def test_reconfigure_to_a_profile_on_the_same_platform_recreates_the_machine(
     assert monitor.commands[start : start + len(recreate)] == recreate
     # ... rather than reset and partly wiped in place.
     assert "machine Reset" not in monitor.commands
-    assert "machine Pause" not in monitor.commands
+    assert monitor.commands.index('machine Pause') > start + len(recreate) - 1
+    assert first_machine.mram.FaultEverFired is True
+    assert second_machine.mram.FaultEverFired is False
+    assert second_machine.mram.FaultAtWordWrite == 18446744073709551615
     assert "storage_written" not in events
     assert "backend_reset" not in events
     assert "marks_cleared" not in events

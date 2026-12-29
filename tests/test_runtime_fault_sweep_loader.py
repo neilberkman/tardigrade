@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 import re
 import ast
+import hashlib
+from functools import lru_cache
 import struct
 import sys
 import tempfile
@@ -34,7 +36,25 @@ IRONPYTHON_HELPERS = (
     ROOT / "scripts" / "first_cut_states.py",
     ROOT / "scripts" / "torn_word.py",
     ROOT / "scripts" / "replay_cross_check.py",
+    ROOT / "scripts" / "storage_provisioning.py",
 )
+
+
+@lru_cache(maxsize=1)
+def _provisioning_definitions():
+    tree = ast.parse(PY_PATH.read_text(encoding='utf-8'))
+    dependencies = {'_write_pre_boot_value', '_replay_storage_read_bytes',
+                    '_parse_uncorrectable_words_table'}
+    return tuple(node for node in tree.body
+                 if (isinstance(node, ast.ImportFrom) and node.module == 'storage_provisioning')
+                 or (isinstance(node, ast.FunctionDef) and node.name in dependencies))
+
+
+def with_provisioning(nodes):
+    """Include the runner's real provisioning dependencies in extracted tests."""
+    present = {node.name for node in nodes if isinstance(node, ast.FunctionDef)}
+    return [node for node in _provisioning_definitions()
+            if not isinstance(node, ast.FunctionDef) or node.name not in present] + list(nodes)
 
 
 def load_runtime_symbols(names: set[str], extra_globals: dict) -> dict:
@@ -52,12 +72,136 @@ def load_runtime_symbols(names: set[str], extra_globals: dict) -> dict:
         )
     ]
     ns = dict(extra_globals)
+    selected = [node for node in tree.body if isinstance(node, ast.ImportFrom)
+                and node.module == 'storage_provisioning'] + selected
     exec(
         compile(ast.Module(body=selected, type_ignores=[]), str(PY_PATH), "exec"),
         ns,
         ns,
     )
     return ns
+
+
+def provisioning_runtime(memory, kind, image, elf):
+    """Use the runner's provisioning path with a bus obeying the cut guards."""
+    origin = 0x10000000
+
+    class Bus:
+        drop = False
+
+        def WriteDoubleWord(self, address, value):
+            payload = struct.pack('<I', value)
+            self.WriteBytes(payload, address)
+
+        def WriteBytes(self, payload, address):
+            if not self.drop:
+                memory.WriteBytes(address - origin, payload, 0, len(payload))
+
+        def ReadBytes(self, address, size):
+            return memory.ReadBytes(address - origin, size)
+
+        def ReadDoubleWord(self, address):
+            return struct.unpack('<I', self.ReadBytes(address, 4))[0]
+
+    bus = Bus()
+    class Machine(dict):
+        SystemBus = bus
+
+    machine = Machine()
+
+    def parse(command):
+        if not command.startswith(('sysbus LoadBinary ', 'sysbus LoadELF ')):
+            return
+        # Match Renode 1.17.1's path regex and PathToken decoding, not shell quoting.
+        match = re.fullmatch(r'sysbus (LoadBinary|LoadELF) (@(?:(?!;)(?:\\ |\S))+)(?: (0x[0-9A-Fa-f]+))?', command)
+        if match is None or (match[1] == 'LoadBinary') != (match[3] is not None):
+            raise RuntimeError('monitor load command has an invalid path token: ' + command)
+        path = Path(match[2][1:].replace('\\ ', ' '))
+        if not path.is_file():
+            raise RuntimeError('monitor file path does not exist: ' + str(path))
+        if match[1] == 'LoadBinary':
+            bus.WriteBytes(path.read_bytes(), int(match[3], 0))
+        else:
+            from elftools.elf.elffile import ELFFile
+            with path.open('rb') as stream:
+                for segment in ELFFile(stream).iter_segments():
+                    if segment['p_type'] == 'PT_LOAD':
+                        bus.WriteBytes(segment.data(), int(segment['p_paddr']))
+
+    data = SimpleNamespace(Nvm=memory) if kind == 'slow' else memory
+    machine['sysbus.nvm_ctrl'] = data
+    namespace = {
+        'bus': bus, 'monitor': SimpleNamespace(Machine=machine, Parse=parse),
+        'backend': {'kind': kind, 'data': data, 'bus_base': origin, 'bus_size': memory.Size},
+        'struct': struct, 'hashlib': hashlib,
+        'bootloader_elf': str(elf), 'observed_image_loads': set(),
+        'slot_load_addresses': {'exec': origin + 0x300}, '_phase_setup_runs': set(),
+        'prime_bootloader_entry': Mock(),
+    }
+    try:
+        from storage_provisioning import (
+            clear_storage_faults, verify_bytes, write_memory,
+        )
+    except ImportError:
+        pass  # The base runner does not use the checked provisioning helpers.
+    else:
+        namespace.update(clear_storage_faults=clear_storage_faults,
+                         verify_provisioned_bytes=verify_bytes,
+                         write_provisioned_memory=write_memory)
+    return load_runtime_symbols({
+        '_begin_boot_tree', '_begin_fault_point', 'reload_images_from_map',
+        '_load_images_mapping', '_bus_load_elf', '_bus_load_binary',
+        '_verify_loaded_binary_samples', '_verify_loaded_binary',
+        '_read_bus_bytes', '_to_byte_list', '_apply_pre_boot_entries',
+        '_write_pre_boot_value',
+        'restore_initial_flash_cache', '_fill_slot_region',
+        'restore_initial_otp_cache', '_mram_uncorrectable_target',
+        '_restore_mram_uncorrectable_offsets', '_parse_uncorrectable_words_table',
+        'save_machine_snapshot', 'load_machine_snapshot', '_provisioning_storage_identity',
+        '_snapshot_current_flash', '_suspend_cpu_interrupt_begin_hooks',
+        '_resume_cpu_interrupt_begin_hooks', '_provisioning_snapshot_identities',
+    }, namespace)
+
+
+class ProvisioningMemory:
+    """The NVMemory guard used by the command-register backend at a cut."""
+    Size = 0x1000
+    EraseFill = 0
+    FaultAtWordWrite = 18446744073709551615
+    FaultAtPageErase = 18446744073709551615
+    FaultEverFired = False
+    EraseFaultFired = False
+    FaultFired = False
+    WriteFaultMode = 0
+    drop = False
+
+    def __init__(self):
+        self.contents = bytearray(self.Size)
+
+    def WriteBytes(self, offset, data, start, count):
+        if self.drop or self.EraseFaultFired or self.FaultEverFired or self.FaultFired:
+            return
+        self.contents[offset:offset + count] = data[start:start + count]
+
+    def ReadBytes(self, offset, size):
+        return self.contents[offset:offset + size]
+
+    def EraseSectorRaw(self, offset, size):
+        self.contents[offset:offset + size] = bytes(size)
+
+
+class ProvisioningAlias(ProvisioningMemory):
+    def __init__(self, owner):
+        self.AliasTarget = owner
+
+    def WriteBytes(self, offset, data, start, count):
+        self.AliasTarget.WriteBytes(offset, data, start, count)
+
+    def ReadBytes(self, offset, size):
+        return self.AliasTarget.ReadBytes(offset, size)
+
+    def EraseSectorRaw(self, offset, size):
+        self.AliasTarget.EraseSectorRaw(offset, size)
 
 
 class RuntimeFaultSweepLoaderTests(unittest.TestCase):
@@ -898,7 +1042,11 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
         clean = bytes.fromhex("01 00 A5 FF")
         cpu = Mock()
         bus = Mock()
-        bus.ReadBytes.return_value = clean
+        memory = bytearray(clean)
+        bus.ReadBytes.side_effect = lambda address, size: bytes(memory[address - 0x10103000:address - 0x10103000 + size])
+        def write_bytes(payload, address):
+            memory[address - 0x10103000:address - 0x10103000 + len(payload)] = payload
+        bus.WriteBytes.side_effect = write_bytes
 
         def observe_boot(cpu_ref, **_kwargs):
             self.assertIs(cpu_ref, cpu)
@@ -936,6 +1084,8 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
             "run_until_done": observe_boot,
             "string_types": (str,),
         })
+        from storage_provisioning import verify_bytes
+        namespace['verify_provisioned_bytes'] = verify_bytes
         exec(compile(ast.Module(body=functions, type_ignores=[]), str(PY_PATH), "exec"), namespace)
 
         system = SimpleNamespace(Array=FakeArray, Byte=object())
@@ -944,7 +1094,8 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
                 namespace["run_nvs_corruption_fault"](variant_index)
 
         self.assertEqual(observed, [b"\x01\x00\x00\x00", b"\x01\x00\xA5\x00"])
-        bus.ReadBytes.assert_called_once_with(address, len(clean))
+        self.assertEqual(bus.ReadBytes.call_args_list,
+                         [unittest.mock.call(address, len(clean))] * 3)
 
     def test_runtime_helper_modules_avoid_unsupported_future_annotations(self) -> None:
         for path in IRONPYTHON_HELPERS:
@@ -1072,14 +1223,343 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
         self.assertIn("def set_multiboot_cycles_run(signals, cycle_records):", text)
         self.assertIn("signals['multiboot_cycles_run'] = count_followup_boot_cycles(cycle_records)", text)
 
-    def test_runtime_runner_uses_verified_inline_binary_loads(self) -> None:
+    def test_runtime_runner_uses_verified_monitor_binary_loads(self) -> None:
         text = PY_PATH.read_text(encoding="utf-8")
-        self.assertIn("def _verify_loaded_binary_samples(path, addr):", text)
-        self.assertIn(
-            "monitor.Parse(\"python \\\"bus=monitor.Machine.SystemBus; bus.LoadBinary",
-            text,
-        )
-        self.assertIn("_verify_loaded_binary_samples(path, _a)", text)
+        self.assertIn("def _verify_loaded_binary(path, addr):", text)
+        self.assertIn("monitor.Parse('sysbus LoadBinary", text)
+        self.assertIn("_verify_loaded_binary(path, _a)", text)
+
+    def provisioning_files(self, directory):
+        from test_docs_yaml_examples import _build_minimal_arm_elf
+        elf_data = bytearray(_build_minimal_arm_elf([]))
+        # Relocate the real ELF fixture's PT_LOAD into the storage window.
+        struct.pack_into('<II', elf_data, 52 + 8, 0x10000100, 0x10000100)
+        elf = Path(directory) / 'boot.elf'
+        elf.write_bytes(elf_data)
+        image = Path(directory) / 'image.bin'
+        image.write_bytes(bytes(range(64)))
+        return image, elf
+
+    def test_second_point_provisions_nvm_ctrl_images_and_pre_boot_values_before_boot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image, elf = self.provisioning_files(directory)
+            memory = ProvisioningMemory()
+            ns = provisioning_runtime(memory, 'slow', image, elf)
+            for point in range(2):
+                payload = bytes(value ^ (0xff if point else 0) for value in range(64))
+                image.write_bytes(payload)
+                value = 0x87654321 if point else 0x12345678
+                ns['_begin_fault_point']()
+                ns['reload_images_from_map']({'exec': str(image)})
+                ns['_apply_pre_boot_entries']([{'address': 0x10000380, 'u32': value}])
+                self.assertEqual(memory.ReadBytes(0x300, 64), image.read_bytes())
+                self.assertEqual(memory.ReadBytes(0x380, 4), struct.pack('<I', value))
+                self.assertFalse(memory.FaultEverFired)
+                if point == 0:
+                    # The prior point stopped at a program cut with tracking active.
+                    memory.FaultEverFired = True
+
+    def test_imported_file_loaders_use_unquoted_monitor_path_tokens(self):
+        from storage_provisioning import load_binary, load_elf
+
+        with tempfile.TemporaryDirectory() as directory:
+            image, elf = self.provisioning_files(directory)
+            memory = ProvisioningMemory()
+            ns = provisioning_runtime(memory, 'slow', image, elf)
+            self.assertFalse(hasattr(ns['bus'], 'LoadBinary'))
+            self.assertFalse(hasattr(ns['bus'], 'LoadELF'))
+            load_binary(ns['monitor'], str(image), 0x10000300)
+            load_elf(ns['monitor'], str(elf))
+            ns['_bus_load_binary'](str(image), 0x10000300, 'exec')
+            self.assertEqual(memory.ReadBytes(0x300, 64), image.read_bytes())
+            self.assertNotEqual(memory.ReadBytes(0x100, 8), bytes(8))
+
+    def test_imported_file_loaders_escape_spaces_in_monitor_path_tokens(self):
+        from storage_provisioning import load_binary, load_elf
+
+        with tempfile.TemporaryDirectory(prefix='monitor files ') as directory:
+            image, elf = self.provisioning_files(directory)
+            image = image.rename(image.with_name('slot image.bin'))
+            elf = elf.rename(elf.with_name('boot image.elf'))
+            memory = ProvisioningMemory()
+            ns = provisioning_runtime(memory, 'slow', image, elf)
+            load_binary(ns['monitor'], str(image), 0x10000300)
+            load_elf(ns['monitor'], str(elf))
+            ns['_bus_load_binary'](str(image), 0x10000300, 'exec')
+            self.assertEqual(memory.ReadBytes(0x300, 64), image.read_bytes())
+            self.assertNotEqual(memory.ReadBytes(0x100, 8), bytes(8))
+
+    def test_monitor_rejects_quoted_or_unescaped_file_path_tokens(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image, elf = self.provisioning_files(directory)
+            ns = provisioning_runtime(ProvisioningMemory(), 'slow', image, elf)
+            for operation, path, suffix in [('LoadBinary', image, ' 0x10000300'),
+                                             ('LoadELF', elf, '')]:
+                with self.subTest(operation=operation, token='quoted'):
+                    with self.assertRaisesRegex(RuntimeError, 'monitor (file path does not exist|load command has an invalid path token)'):
+                        ns['monitor'].Parse('sysbus {} @"{}"{}'.format(operation, path, suffix))
+                with self.subTest(operation=operation, token='unescaped space'):
+                    path = path.rename(path.with_name('image with spaces' + path.suffix))
+                    with self.assertRaisesRegex(RuntimeError, 'invalid path token'):
+                        ns['monitor'].Parse('sysbus {} @{}{}'.format(operation, path, suffix))
+
+    def test_generic_batch_loaders_share_the_monitor_path_token_helper(self):
+        path = ROOT / 'scripts' / 'run_bootloader_ab_fault_batch.py'
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        definitions = [node for node in tree.body
+                       if isinstance(node, ast.FunctionDef)
+                       and node.name in ('_load_machine', '_prepare_point_storage', '_path_token')
+                       or isinstance(node, ast.ImportFrom) and node.module == 'storage_provisioning']
+        with tempfile.TemporaryDirectory(prefix='batch files ') as directory:
+            image, elf = self.provisioning_files(directory)
+            memory = ProvisioningMemory()
+            ns = provisioning_runtime(memory, 'slow', image, elf)
+            ns['monitor'].Machine['sysbus.cpu'] = object()
+            ns.update(firmware_elf=str(elf), bootloader_elf=str(elf),
+                      boot_meta_bin=str(image), boot_meta_load_addr=0x10000300,
+                      nvm_ctrl_path='sysbus.nvm_ctrl', platform_repl='platform.repl')
+            exec(compile(ast.Module(body=definitions, type_ignores=[]), str(path), 'exec'), ns)
+            ns['_load_machine']()
+            self.assertEqual(memory.ReadBytes(0x300, 64), image.read_bytes())
+            self.assertNotEqual(memory.ReadBytes(0x100, 8), bytes(8))
+
+    def test_suite_startup_loads_with_an_extensionless_bus_and_shared_python_scope(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image, elf = self.provisioning_files(directory)
+            memory = ProvisioningMemory()
+            ns = provisioning_runtime(memory, 'slow', image, elf)
+            text = ROBOT_PATH.read_text()
+            scenario = text.split('\nLoad Runtime Scenario\n', 1)[1].split('\nLoad Resolved Peripherals\n', 1)[0]
+            slot = text.split('\nLoad Slot Image\n', 1)[1].split('\nLoad Extra Peripherals\n', 1)[0]
+            commands = [line.split('Execute Command    ', 1)[1]
+                        for line in scenario.splitlines() if 'Execute Command    ' in line
+                        and ('observed_image_loads' in line or 'verify_elf(' in line or 'sysbus LoadELF' in line)]
+            commands.insert(1, next(line.split('Execute Command    ', 1)[1]
+                                    for line in slot.splitlines() if 'Execute Command    ' in line))
+            values = {'ROOT': str(ROOT), 'FLASH_BACKEND': 'nvm_ctrl', 'NVM_CONTROLLER': '',
+                      'OTP_PERIPHERAL': '', 'I2C_FAULT_PERIPHERAL': '', 'path': str(image),
+                      'address': '0x10000300', 'slot': 'exec', 'BOOTLOADER_ELF': str(elf)}
+            scope = {'monitor': ns['monitor']}
+            for command in commands:
+                for key, value in values.items():
+                    command = command.replace('${' + key + '}', value)
+                if command.startswith('python "'):
+                    exec(command[len('python "'):-1], scope)
+                else:
+                    ns['monitor'].Parse(command)
+            self.assertEqual(memory.ReadBytes(0x300, 64), image.read_bytes())
+            self.assertEqual(scope['observed_image_loads'],
+                             {('exec', str(image), 0x10000300), ('bootloader', str(elf), None)})
+
+    def test_setup_file_loads_use_monitor_with_an_extensionless_bus(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image, elf = self.provisioning_files(directory)
+            memory = ProvisioningMemory()
+            ns = provisioning_runtime(memory, 'slow', image, elf)
+            ns.update(setup_once_per_machine=False)
+            ns = load_runtime_symbols({'_include_phase_setup', '_publish_setup_hook_context'}, ns)
+            script = Path(directory) / 'load_storage.py'
+            script.write_text('bus.LoadBinary({!r}, 0x10000300)\nbus.LoadELF({!r})\n'
+                              'machine.saved_bus = bus\n'.format(str(image), str(elf)))
+            ns['_include_phase_setup'](str(script), 'profile')
+            self.assertEqual(memory.ReadBytes(0x300, 64), image.read_bytes())
+            self.assertNotEqual(memory.ReadBytes(0x100, 8), bytes(8))
+            # A retained callback still dispatches loads outside checked setup.
+            memory.contents[0x300:0x340] = bytes(64)
+            ns['monitor'].Machine.saved_bus.LoadBinary(str(image), 0x10000300)
+            ns['monitor'].Machine.saved_bus.LoadELF(str(elf))
+            self.assertEqual(memory.ReadBytes(0x300, 64), image.read_bytes())
+
+    def test_monitor_load_failure_is_fatal_even_when_old_bytes_match(self):
+        from storage_provisioning import load_binary
+
+        with tempfile.TemporaryDirectory() as directory:
+            image, elf = self.provisioning_files(directory)
+            memory = ProvisioningMemory()
+            ns = provisioning_runtime(memory, 'slow', image, elf)
+            memory.WriteBytes(0x300, image.read_bytes(), 0, 64)
+            ns['monitor'].Parse = lambda command: False
+            with self.assertRaisesRegex(RuntimeError, 'LoadBinary failed'):
+                load_binary(ns['monitor'], str(image), 0x10000300)
+
+    def test_second_point_provisions_through_an_nvm_alias_after_its_owners_cut(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image, elf = self.provisioning_files(directory)
+            owner = ProvisioningMemory()
+            ns = provisioning_runtime(ProvisioningAlias(owner), 'slow', image, elf)
+            for point in range(2):
+                image.write_bytes(bytes(value ^ (0xff if point else 0) for value in range(64)))
+                ns['_begin_fault_point']()
+                ns['reload_images_from_map']({'exec': str(image)})
+                ns['_apply_pre_boot_entries']([{'address': 0x10000380, 'u32': 0x12345678}])
+                self.assertEqual(owner.ReadBytes(0x300, 64), image.read_bytes())
+                self.assertEqual(owner.ReadBytes(0x380, 4), b'\x78\x56\x34\x12')
+                self.assertFalse(owner.FaultEverFired)
+                if point == 0:
+                    owner.FaultEverFired = True
+
+    def test_dropped_pre_boot_value_is_an_infrastructure_error_before_boot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image, elf = self.provisioning_files(directory)
+            ns = provisioning_runtime(ProvisioningMemory(), 'slow', image, elf)
+            ns['bus'].drop = True
+            with self.assertRaisesRegex(RuntimeError, 'update pre_boot_state.*verification failed'):
+                ns['_apply_pre_boot_entries']([{'address': 0x10000380, 'u32': 0x12345678}])
+            ns['prime_bootloader_entry'].assert_not_called()
+
+    def test_dropped_elf_segment_is_an_infrastructure_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image, elf = self.provisioning_files(directory)
+            ns = provisioning_runtime(ProvisioningMemory(), 'slow', image, elf)
+            ns['bus'].drop = True
+            with self.assertRaisesRegex(RuntimeError, 'ELF load.*verification failed'):
+                ns['_bus_load_elf'](str(elf))
+
+    def test_generic_batch_image_load_cannot_silently_drop_a_segment(self):
+        path = ROOT / 'scripts' / 'run_bootloader_ab_fault_batch.py'
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        names = {'_load_machine', '_prepare_point_storage', '_path_token'}
+        definitions = [node for node in tree.body
+                       if isinstance(node, ast.FunctionDef) and node.name in names
+                       or isinstance(node, ast.ImportFrom) and node.module == 'storage_provisioning']
+        with tempfile.TemporaryDirectory() as directory:
+            image, elf = self.provisioning_files(directory)
+            memory = ProvisioningMemory()
+            ns = provisioning_runtime(memory, 'slow', image, elf)
+            machine = {'sysbus.cpu': object(), 'sysbus.nvm_ctrl': ns['backend']['data']}
+
+            class Machine(dict):
+                SystemBus = ns['bus']
+
+            ns.update(monitor=SimpleNamespace(Machine=Machine(machine), Parse=lambda command: None),
+                      firmware_elf=str(elf), bootloader_elf=str(elf), boot_meta_bin='',
+                      nvm_ctrl_path='sysbus.nvm_ctrl', platform_repl='platform.repl')
+            exec(compile(ast.Module(body=definitions, type_ignores=[]), str(path), 'exec'), ns)
+            with self.assertRaisesRegex(RuntimeError, 'ELF load.*verification failed'):
+                ns['_load_machine']()
+
+    def test_generic_batch_dropped_slot_fill_is_an_infrastructure_error(self):
+        path = ROOT / 'scripts' / 'run_bootloader_ab_fault_batch.py'
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        definitions = [node for node in tree.body
+                       if isinstance(node, ast.FunctionDef) and node.name in ('_fill_region', '_write_chunk')
+                       or isinstance(node, ast.ImportFrom) and node.module == 'storage_provisioning']
+        class Array:
+            def __class_getitem__(cls, item):
+                return bytearray
+
+        ns = {'Array': Array, 'Byte': int}
+        exec(compile(ast.Module(body=definitions, type_ignores=[]), str(path), 'exec'), ns)
+        bus = SimpleNamespace(ReadBytes=lambda address, size: bytes(size),
+                              WriteBytes=lambda address, data, start, count: None)
+        with self.assertRaisesRegex(RuntimeError, 'slot fill.*verification failed'):
+            ns['_fill_region'](bus, 0x10000000, 16, 0xff)
+
+    def test_copy_in_place_dropped_staging_write_is_an_infrastructure_error(self):
+        path = ROOT / 'scripts' / 'run_copy_in_place_fault_point.resc'
+        source = path.read_text(encoding='utf-8').split('python """', 1)[1].rsplit('"""', 1)[0]
+        tree = ast.parse(source)
+        definitions = [node for node in tree.body
+                       if isinstance(node, ast.FunctionDef) and node.name == 'write_chunk']
+        class Array:
+            def __class_getitem__(cls, item):
+                return bytearray
+
+        ns = {'Array': Array, 'Byte': int,
+              'bus': SimpleNamespace(WriteBytes=lambda address, data, start, count: None,
+                                     ReadBytes=lambda address, size: bytes(size))}
+        exec(compile(ast.Module(body=definitions, type_ignores=[]), str(path), 'exec'), ns)
+        with self.assertRaisesRegex(RuntimeError, 'copy-in-place write verification failed'):
+            ns['write_chunk'](0x10000000, b'provisioned bytes')
+
+    def test_native_elf_load_checks_64_bit_segment_bytes(self):
+        from storage_provisioning import verify_elf
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'boot.elf'
+            address = 0x100000000
+            payload = bytearray(b'persisted segment')
+            header = struct.pack('<16sHHIQQQIHHHHHH',
+                                 b'\x7fELF\x02\x01\x01' + bytes(9),
+                                 2, 183, 1, address, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+            segment = struct.pack('<IIQQQQQQ', 1, 5, 120, address, address,
+                                  len(payload), len(payload), 8)
+            path.write_bytes(header + segment + payload)
+            bus = SimpleNamespace(ReadBytes=lambda start, size: payload[start - address:start - address + size])
+            verify_elf(bus, path)
+            payload[8] = 0
+            with self.assertRaisesRegex(RuntimeError, 'ELF load.*verification failed'):
+                verify_elf(bus, path)
+
+    def test_binary_load_checks_bytes_between_the_old_samples(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image, elf = self.provisioning_files(directory)
+            memory = ProvisioningMemory()
+            ns = provisioning_runtime(memory, 'slow', image, elf)
+            memory.contents[0x300:0x340] = image.read_bytes()
+            memory.contents[0x309] = 0
+            ns['bus'].drop = True
+            with self.assertRaisesRegex(RuntimeError, 'image load.*verification failed'):
+                ns['_bus_load_binary'](str(image), 0x10000300, 'exec')
+
+    def test_dropped_cached_snapshot_is_an_infrastructure_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image, elf = self.provisioning_files(directory)
+            memory = ProvisioningMemory()
+            memory.drop = True
+            ns = provisioning_runtime(memory, 'slow', image, elf)
+            ns['_cached_initial_flash'] = bytearray(range(64))
+            with self.assertRaisesRegex(RuntimeError, 'restore_initial_flash_cache.*verification failed'):
+                ns['restore_initial_flash_cache']()
+
+    def test_dropped_slot_fill_is_an_infrastructure_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image, elf = self.provisioning_files(directory)
+            memory = ProvisioningMemory()
+            memory.drop = True
+            ns = provisioning_runtime(memory, 'slow', image, elf)
+            system = SimpleNamespace(Byte=int, Array=SimpleNamespace(
+                CreateInstance=lambda byte_type, size: bytearray(size)))
+            with patch.dict(sys.modules, System=system):
+                with self.assertRaisesRegex(RuntimeError, 'slot fill.*verification failed'):
+                    ns['_fill_slot_region'](0x10000300, 16, 0xa5)
+
+    def test_dropped_otp_restore_is_an_infrastructure_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image, elf = self.provisioning_files(directory)
+            ns = provisioning_runtime(ProvisioningMemory(), 'slow', image, elf)
+            otp = SimpleNamespace(TestRestore=lambda data: None,
+                                  TestSnapshot=lambda: b'\x00\x00\x00\x00')
+            ns['backend']['otp'] = otp
+            ns['_cached_initial_otp'] = b'\x01\x02\x03\x04'
+            with self.assertRaisesRegex(RuntimeError, 'OTP restore verification failed'):
+                ns['restore_initial_otp_cache']()
+
+    def test_dropped_ecc_mark_restore_is_an_infrastructure_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image, elf = self.provisioning_files(directory)
+            memory = ProvisioningMemory()
+            memory.MarkWordUncorrectable = lambda offset: None
+            memory.ClearUncorrectableWords = lambda: None
+            memory.UncorrectableWordsToString = lambda: ''
+            ns = provisioning_runtime(memory, 'slow', image, elf)
+            with self.assertRaisesRegex(RuntimeError, 'restore uncorrectable marks verification failed'):
+                ns['_restore_mram_uncorrectable_offsets']([0x100])
+
+    def test_machine_snapshot_restore_checks_storage_before_boot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image, elf = self.provisioning_files(directory)
+            memory = ProvisioningMemory()
+            memory.contents[0x300:0x340] = image.read_bytes()
+            ns = provisioning_runtime(memory, 'slow', image, elf)
+            ns['_machine_selector'] = '0'
+            ns['refresh_runtime_handles'] = lambda: None
+            # The native monitor double accepts Save/Load while dropping the restore.
+            # Save records the expected persistent identity through the real runner.
+            ns['save_machine_snapshot']('baseline.save')
+            memory.contents[0x301] = 0
+            with self.assertRaisesRegex(RuntimeError, 'machine snapshot restore verification failed'):
+                ns['load_machine_snapshot']('baseline.save')
 
     def test_runtime_runner_persists_fault_snapshots_under_robot_artifacts(self) -> None:
         text = PY_PATH.read_text(encoding="utf-8")

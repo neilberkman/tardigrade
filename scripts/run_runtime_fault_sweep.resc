@@ -357,16 +357,20 @@ while True:
             pass
 
         _tg_bus = monitor.Machine.SystemBus
+        from storage_provisioning import load_binary as _tg_load_binary, load_elf as _tg_load_elf, prepare_storage_provisioning as _tg_prepare_storage
+        _tg_prepare_storage(monitor, _tg_monitor_vars.get('flash_backend'),
+                            _tg_monitor_vars.get('nvm_controller'), _tg_monitor_vars.get('otp_peripheral'),
+                            _tg_monitor_vars.get('i2c_fault_peripheral'))
         _tg_observed_image_loads = set()
         for _tg_slot_item in (_tg_req.get('slot_images') or []):
             if len(_tg_slot_item) == 3:
                 _tg_s_name, _tg_s_path, _tg_s_addr = _tg_slot_item
                 if _tg_s_path and _tg_s_addr is not None:
-                    _tg_bus.LoadBinary(str(_tg_s_path), int(_tg_s_addr))
+                    _tg_load_binary(monitor, str(_tg_s_path), int(_tg_s_addr))
                     _tg_observed_image_loads.add((str(_tg_s_name), str(_tg_s_path), int(_tg_s_addr)))
         _tg_new_bl_elf = str(_tg_req.get('bootloader_elf') or '').strip()
         if _tg_new_bl_elf:
-            _tg_bus.LoadELF(_tg_new_bl_elf)
+            _tg_load_elf(monitor, _tg_new_bl_elf)
             _tg_observed_image_loads.add(('bootloader', _tg_new_bl_elf, None))
 
         _tg_session_state['pending_reconfigure_ack'] = {
