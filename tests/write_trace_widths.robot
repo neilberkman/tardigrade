@@ -597,6 +597,50 @@ NRF52 Ready Poll Flushes Consecutive WEN Writes Without REN Toggle
     ${closed_count}=    Execute Command    faultFlash TotalWordWrites
     Should Be Equal As Integers    ${closed_count}    2
 
+NRF52 Same Page Windows Count Six Programs
+    Create NRF52 Fast Machine
+    Execute Command    include @${CURDIR}/fixtures/nrf52_windows.py
+    Execute Command    python "nrf52_windows('same_page')"
+
+NRF52 Two Page Windows Count Six Programs In Store Order
+    Create NRF52 Fast Machine
+    Execute Command    include @${CURDIR}/fixtures/nrf52_windows.py
+    Execute Command    python "nrf52_windows('two_pages', trace=True)"
+
+NRF52 Mixed Page Windows Count Nine Programs
+    Create NRF52 Fast Machine
+    Execute Command    include @${CURDIR}/fixtures/nrf52_windows.py
+    Execute Command    python "nrf52_windows('three_same_page', trace=True)"
+    Execute Command    mach clear
+    Create NRF52 Fast Machine
+    Execute Command    include @${CURDIR}/fixtures/nrf52_windows.py
+    Execute Command    python "nrf52_windows('three_same_page', per_window=True)"
+
+NRF52 Previously Translated Windows Count Six Programs
+    Create NRF52 Fast Machine
+    Execute Command    include @${CURDIR}/fixtures/nrf52_windows.py
+    Execute Command    python "nrf52_windows('same_page', trace=True, warm=True)"
+
+NRF52 Ready Polls Count All Six Reverse Order Programs
+    Create NRF52 Fast Machine
+    Execute Command    include @${CURDIR}/fixtures/nrf52_windows.py
+    Execute Command    python "nrf52_windows('reverse', trace=True, ready=True)"
+
+NRF52 Mixed Observation Cuts Freeze The Second Program
+    Create NRF52 Fast Machine
+    Execute Command    include @${CURDIR}/fixtures/nrf52_windows.py
+    Execute Command    python "nrf52_windows('three_same_page', trace=True, cut=2)"
+
+NRF52 Untraced Cuts Freeze The Second Reverse Order Program
+    Create NRF52 Fast Machine
+    Execute Command    include @${CURDIR}/fixtures/nrf52_windows.py
+    Execute Command    python "nrf52_windows('reverse', cut=2, warm=True)"
+
+NRF52 Operation Traces Count All Six Window Programs
+    Create NRF52 Fast Machine
+    Execute Command    include @${CURDIR}/fixtures/nrf52_windows.py
+    Execute Command    python "nrf52_windows('reverse', trace=True, fast_trace=True)"
+
 NRF52 Write Power Cut Stops Guest Before The Next Store
     Create NRF52 Fast Machine
     # r0 = CONFIG, r1 = flash word, r2 = SRAM marker.

@@ -524,6 +524,17 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             foreach(var cpu in cpus)
             {
                 cpu.SetHookAtMemoryAccess(enabled ? (MemoryAccessHook)OnCpuMemoryWrite : null);
+                if(enabled && !memoryAccessHookInstalled && cpu is TranslationCPU translationCpu)
+                {
+                    // The hook flag affects the slow store helper at runtime,
+                    // but disabling the generated TLB fast path takes effect
+                    // only when code is translated. End the issuing MMIO block
+                    // after its current instruction and clear old translations
+                    // before executing again. Defer clearing so the restart
+                    // can locate the current block's instruction metadata.
+                    translationCpu.RequestTranslationBlockRestart(quiet: true);
+                    translationCpu.RequestTranslationCacheClearing();
+                }
             }
             memoryAccessHookInstalled = enabled;
         }

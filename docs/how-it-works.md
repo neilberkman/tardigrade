@@ -13,7 +13,15 @@ allow execution to continue keep that behavior. For timed operation
 completion and cancellation, see [Flash operation durations](flash-timing.md#cut-and-reset-semantics-during-timed-operations).
 
 The NVMC flushes pending writes made in its write-enabled window when
-firmware polls READY or leaves write-enabled mode. In the STM32F4
+firmware polls READY or leaves write-enabled mode. Word-level counting
+records every changed four-byte word in CPU store order, including several
+stores to one page and stores following the write-enable instruction in
+the same translated block. A program cut freezes the preceding words and
+the selected torn word; later words in the window are absent from the
+snapshot. Tooling writes are reconstructed in address order when the
+window closes. Per-window counting counts one write-enable window.
+
+In the STM32F4
 controller's flash-diff path, a torn program applies to the aligned 32-bit
 word recorded in the trace. Its direct program path uses the recorded
 access width.
