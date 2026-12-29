@@ -641,6 +641,31 @@ NRF52 Operation Traces Count All Six Window Programs
     Execute Command    include @${CURDIR}/fixtures/nrf52_windows.py
     Execute Command    python "nrf52_windows('reverse', trace=True, fast_trace=True)"
 
+NRF52 Empty CPU Windows Avoid Three Closing Flash Scans
+    FOR    ${trace}    IN    False    True
+        Create NRF52 Fast Machine
+        Execute Command    include @${CURDIR}/fixtures/WindowReadCounter.cs
+        Execute Command    include @${CURDIR}/fixtures/nrf52_windows.py
+        Execute Command    python "nrf52_empty_windows('${CURDIR}/..', ${trace})"
+        Execute Command    mach clear
+    END
+
+NRF52 Cached Windows Count Nine Programs And Preserve Erases And Cuts
+    Create NRF52 Fast Machine
+    Execute Command    include @${CURDIR}/fixtures/nrf52_windows.py
+    Execute Command    python "nrf52_windows('three_same_page', cached=True)"
+    Execute Command    python "nrf52_windows_after_pause()"
+    Execute Command    mach clear
+    Create NRF52 Fast Machine
+    Execute Command    include @${CURDIR}/fixtures/nrf52_windows.py
+    # Three programs separated by two page erases.
+    Execute Command    python "nrf52_windows('erase_between', cached=True)"
+    Execute Command    mach clear
+    Create NRF52 Fast Machine
+    Execute Command    include @${CURDIR}/fixtures/nrf52_windows.py
+    # Freeze at program four, after completing the first two-word window.
+    Execute Command    python "nrf52_windows('reverse', cut=4, warm=True, cached=True)"
+
 NRF52 Write Power Cut Stops Guest Before The Next Store
     Create NRF52 Fast Machine
     # r0 = CONFIG, r1 = flash word, r2 = SRAM marker.

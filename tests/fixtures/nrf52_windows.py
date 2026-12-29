@@ -125,3 +125,70 @@ def nrf52_windows(arrangement, trace=False, cut=0, warm=False, ready=False,
     print('NVMC programs: %d' % expected_count)
 
 
+def nrf52_windows_after_pause():
+    from System import Array, Byte
+
+    model = monitor.Machine['sysbus.faultFlash']
+    # The preceding nine-program run paused after closing WEN. Tooling can
+    # replace flash directly at that boundary, without shadow synchronization.
+    # Re-enter the same CPU code without resetting the model or its shadow.
+    model.Flash.WriteBytes(0, Array[Byte]([255] * int(model.FlashSize)), 0, int(model.FlashSize))
+    model.TotalWordWrites = 0
+    monitor.Parse('cpu PC 0x101')
+    monitor.Machine['sysbus.cpu'].IsHalted = False
+    monitor.Parse('emulation RunFor "0.001"')
+    assert int(model.TotalWordWrites) == 9, 'programs after pause and replacement: %d, expected 9; %s' % (
+        int(model.TotalWordWrites), _nrf52_window_state([0, 4, 0x14000, 8, 12, 0x14008, 16, 20, 0x14010]))
+
+
+def nrf52_empty_windows(root, trace):
+    import json
+    import os
+    import time
+    from System import Activator, AppDomain
+
+    # The counter is compiled by the suite's include, into an assembly the
+    # interpreter has no reference to; find its type among the loaded ones.
+    name = 'Antmicro.Renode.Peripherals.Memory.WindowReadCounter'
+    counter_type = [t for t in (a.GetType(name) for a in AppDomain.CurrentDomain.GetAssemblies())
+                    if t is not None][-1]
+    model = monitor.Machine['sysbus.faultFlash']
+    memory = Activator.CreateInstance(counter_type, model.Flash)
+    model.Flash = memory
+    model.SkipShadowScan = True
+    cpu = monitor.Machine['sysbus.cpu']
+    initial_time = float(monitor.Machine.ElapsedVirtualTime.TimeElapsed.TotalSeconds)
+    initial_instructions = int(cpu.ExecutedInstructions)
+    started = time.time()
+    nrf52_windows('empty', trace=trace, observe=True, cached=True)
+    record = {
+        'tracing': trace,
+        'wall_s': time.time() - started,
+        'emulated_s': float(monitor.Machine.ElapsedVirtualTime.TimeElapsed.TotalSeconds) - initial_time,
+        'instructions': int(cpu.ExecutedInstructions) - initial_instructions,
+        'full_flash_reads': int(memory.FullReads),
+        'full_flash_bytes': int(memory.FullReads) * int(model.FlashSize),
+        'programs': int(model.TotalWordWrites),
+        'trace': str(model.WriteTraceToString()),
+        'fault_fired': bool(model.FaultFired),
+    }
+    directory = root + '/results/ci_artifacts'
+    if not os.path.isdir(directory):
+        os.makedirs(directory)
+    with open(directory + '/nrf52-empty-windows-%s.json' % str(trace).lower(), 'w') as stream:
+        json.dump(record, stream, sort_keys=True, indent=2)
+    # Both modes retain one preimage across these empty windows. Neither
+    # mode needs a closing scan.
+    assert record['full_flash_reads'] == 1, str(record)
+    assert not record['fault_fired'], str(record)
+    assert model.FaultFlashSnapshot is None, str(record)
+
+    # A monitor-controlled window must reconstruct a store that has no CPU
+    # hook. StopFirstReadObservation above also exercises hook removal.
+    bus = monitor.Machine.SystemBus
+    bus.WriteDoubleWord(0x4001e504, 1)
+    bus.WriteDoubleWord(0xc038, 3)
+    bus.WriteDoubleWord(0x4001e504, 0)
+    assert int(model.TotalWordWrites) == 1, 'monitor window programs %d' % int(model.TotalWordWrites)
+    assert int(memory.FullReads) == record['full_flash_reads'] + (1 if trace else 2), 'full reads %d after the monitor window, %d before' % (
+        int(memory.FullReads), record['full_flash_reads'])

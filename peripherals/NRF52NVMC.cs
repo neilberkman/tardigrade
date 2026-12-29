@@ -69,6 +69,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             tracker.Bind(machine, this);
             operation = new FlashOperationTimer(this);
             DefineRegisters();
+            if(machine is Machine concreteMachine)
+            {
+                concreteMachine.StateChanged += (_, __) =>
+                {
+                    cachedWenSnapshot = null;
+                    wenWriteCpu = null;
+                };
+            }
         }
 
         public long Size => 0x1000;
@@ -87,6 +95,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     throw new InvalidOperationException("Select NVMC timing in read mode while ready");
                 }
                 timing = value;
+                cachedWenSnapshot = null;
                 programBuffer.Invalidate();
                 UpdateMemoryAccessHook(false);
             }
@@ -266,11 +275,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
             configValue = 0;
             wenSnapshot = null;
+            cachedWenSnapshot = null;
             operationTraceShadow = null;
             wenWriteOffsets.Clear();
             wenWritePcs.Clear();
             wenWriteContexts.Clear();
             wenFlushedAnyInWindow = false;
+            wenWriteCpu = null;
             OperationTraceFastMode = false;
             memoryAccessHookInstalled = false;
             UpdateMemoryAccessHook(false);
@@ -332,6 +343,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             set
             {
                 tracker.WriteTraceEnabled = value;
+                cachedWenSnapshot = null;
                 if(!value)
                 {
                     wenSnapshot = null;
@@ -364,6 +376,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 skipShadowScan = value;
                 wenSnapshot = null;
+                cachedWenSnapshot = null;
             }
         }
         // Recovery boots already avoid the expensive full diff path via
@@ -390,6 +403,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public void InvalidateShadow()
         {
             wenSnapshot = null;
+            cachedWenSnapshot = null;
             programBuffer.RefreshIfPrepared(Flash);
         }
 
@@ -402,6 +416,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             if(wenSnapshot != null && offset + count <= wenSnapshot.Length)
             {
                 Array.Copy(data, index, wenSnapshot, offset, count);
+            }
+            if(cachedWenSnapshot != null && offset + count <= cachedWenSnapshot.Length)
+            {
+                Array.Copy(data, index, cachedWenSnapshot, offset, count);
             }
             if(operationTraceShadow != null && offset + count <= operationTraceShadow.Length)
             {
@@ -425,10 +443,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private uint configValue = 0;
 
         private byte[] wenSnapshot;
+        private byte[] cachedWenSnapshot;
+        private IMemory cachedWenFlash;
         private readonly List<int> wenWriteOffsets = new List<int>();
         private readonly Dictionary<int, ulong> wenWritePcs = new Dictionary<int, ulong>();
         private readonly Dictionary<int, string> wenWriteContexts = new Dictionary<int, string>();
         private bool wenFlushedAnyInWindow;
+        private ICPU wenWriteCpu;
         private bool memoryAccessHookInstalled;
 
         private ulong CurrentCpuPc()
@@ -520,6 +541,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 memoryAccessHookInstalled = false;
                 return;
             }
+            if(!enabled)
+            {
+                wenWriteCpu = null;
+                cachedWenSnapshot = null;
+            }
             var cpus = machine.GetSystemBus(this).GetCPUs().OfType<ICPUWithMemoryAccessHooks>();
             foreach(var cpu in cpus)
             {
@@ -562,7 +588,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 }
                 return;
             }
-            if(operation != MemoryOperation.MemoryWrite || FlashSize <= 0)
+            if((operation != MemoryOperation.MemoryWrite && operation != MemoryOperation.MemoryIOWrite)
+               || FlashSize <= 0)
             {
                 return;
             }
@@ -580,8 +607,15 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 return;
             }
+            if(operation == MemoryOperation.MemoryIOWrite)
+            {
+                cachedWenSnapshot = null;
+                wenWriteCpu = null;
+                return;
+            }
             if(configValue != 1)
             {
+                cachedWenSnapshot = null;
                 tracker.RecordPersistentStore(checked((int)rel), value, checked((int)width), pc, (ulong)(FlashBaseAddress + rel));
                 // Mapped flash also accepts CPU stores outside WEN. Keep the
                 // comparison baseline current without counting those stores.
@@ -865,7 +899,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     wenWritePcs.Clear();
                     wenWriteContexts.Clear();
                 }
-                else if(!keepWenOpen && !wenFlushedAnyInWindow)
+                else if(!keepWenOpen && !wenFlushedAnyInWindow && !CanSkipWenScan())
                 {
                     var current = Flash.ReadBytes(0, len);
                     for(int off = 0; off <= len - 4; off += 4)
@@ -994,6 +1028,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
             if(!keepWenOpen)
             {
+                cachedWenSnapshot = CanCacheWenSnapshot() && CanSkipWenScan() ? wenSnapshot : null;
+                cachedWenFlash = Flash;
                 wenWriteOffsets.Clear();
                 wenWritePcs.Clear();
                 wenWriteContexts.Clear();
@@ -1002,8 +1038,28 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     wenSnapshot = null;
                 }
                 wenFlushedAnyInWindow = false;
+                wenWriteCpu = null;
             }
             HaltCpuOnImmediateStopFault();
+        }
+
+        private bool CanSkipWenScan()
+        {
+            // Enabling the hook ends the old MMIO block and clears cached
+            // direct stores. An empty list in an uninterrupted CPU window
+            // therefore means no CPU program, not an unobserved program.
+            // Monitor-controlled windows retain their address-scan fallback.
+            return SkipShadowScan && wenWriteCpu != null && memoryAccessHookInstalled
+                && machine.GetSystemBus(this).TryGetCurrentCPU(out var cpu)
+                && ReferenceEquals(cpu, wenWriteCpu);
+        }
+
+        private bool CanCacheWenSnapshot()
+        {
+            return SkipShadowScan && !WriteTraceEnabled && !PassthroughMode
+                && !AnyFaultFired && WriteFaultMode == 0 && !Wear.Enabled
+                && timing == FlashTiming.Off
+                && FaultAtWordWrite == ulong.MaxValue && FaultAtPageErase == ulong.MaxValue;
         }
 
         private void DefineRegisters()
@@ -1120,6 +1176,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     {
                         if(oldConfig != 1)
                         {
+                            machine.GetSystemBus(this).TryGetCurrentCPU(out wenWriteCpu);
                             wenWriteOffsets.Clear();
                             wenWritePcs.Clear();
                             wenWriteContexts.Clear();
@@ -1138,8 +1195,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                             }
                             if(wenSnapshot == null)
                             {
-                                wenSnapshot = Flash.ReadBytes(0, checked((int)FlashSize));
+                                wenSnapshot = CanCacheWenSnapshot() && wenWriteCpu != null
+                                    && cachedWenSnapshot != null && cachedWenSnapshot.Length == FlashSize
+                                    && ReferenceEquals(cachedWenFlash, Flash)
+                                    ? cachedWenSnapshot
+                                    : Flash.ReadBytes(0, checked((int)FlashSize));
                             }
+                            cachedWenSnapshot = null;
                         }
                         else
                         {
@@ -1152,6 +1214,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                                 UpdateMemoryAccessHook(false);
                             }
                             wenSnapshot = null;
+                            cachedWenSnapshot = null;
                         }
                     }
                 }, valueProviderCallback: _ => configValue, name: "WEN");
@@ -1235,6 +1298,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void CompletePageErase(long pageAddr, ulong issuingPc)
         {
+            cachedWenSnapshot = null;
             var erasePc = CurrentCpuPc();
             long wearOffset = pageAddr - (Nvm != null ? NvmBaseAddress : FlashBaseAddress);
             bool worn = Wear.Enabled && wearOffset >= 0
@@ -1397,6 +1461,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void CompleteEraseAll(ulong issuingPc)
         {
+            cachedWenSnapshot = null;
             bool worn = Wear.Enabled
                 && Wear.RecordErase(0, checked((int)(Nvm != null ? Nvm.Size : FlashSize)), issuingPc, PageSize);
             if(Nvm != null)

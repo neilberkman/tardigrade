@@ -21,6 +21,14 @@ the selected torn word; later words in the window are absent from the
 snapshot. Tooling writes are reconstructed in address order when the
 window closes. Per-window counting counts one write-enable window.
 
+For a CPU-controlled window with continuous store observation, an empty
+store list needs no closing full-flash scan when shadow scanning is
+disabled. Unarmed windows also reuse the preceding preimage when tracing,
+operation timing and wear are disabled. A pause, reset, erase, shadow
+invalidation, hook removal or a store outside write-enabled mode discards
+that reusable preimage. Armed untraced cuts take their own preimages. Windows
+controlled through the monitor keep their full-flash reconstruction.
+
 In the STM32F4
 controller's flash-diff path, a torn program applies to the aligned 32-bit
 word recorded in the trace. Its direct program path uses the recorded

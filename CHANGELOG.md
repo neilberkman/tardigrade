@@ -1730,6 +1730,14 @@ or a `Changelog: none` line in the PR description or commit message).
   trace records and retain PC metadata outside snapshot reconstruction
   (`docs/writing-profiles.md`).
 
+- Avoid closing full-flash scans for empty nRF52 CPU write windows when
+  shadow scanning is disabled and store observation covers the window.
+  Reuse unarmed preimages within continuous CPU execution when tracing,
+  timing and wear are disabled. Invalidate reuse at pauses, resets,
+  erases and shadow changes; retain monitor reconstruction and cut snapshots.
+  `profiles/esp_idf_ota_upgrade_instruction_skip.yaml` completes without
+  timeouts.
+
 - Count every changed nRF52 flash word in CPU store order within a write
   window, including stores in previously translated code and stores on the
   same page after the write-enable instruction. Preserve that order in
