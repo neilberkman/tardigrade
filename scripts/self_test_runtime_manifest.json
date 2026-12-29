@@ -5,11 +5,7 @@
     "fault_copy_before_validate_selftest.yaml",
     "fault_no_crc_selftest.yaml",
     "fault_no_fallback_selftest.yaml",
-    "fault_no_meta_replication_selftest.yaml",
     "fault_no_vector_check_selftest.yaml",
-    "fault_single_replica_selftest.yaml",
-    "fault_staging_overlap_selftest.yaml",
-    "fault_wrong_slot_order_selftest.yaml",
     "mcuboot_head_move_nrf52_revert_rc_injection_selftest.yaml",
     "mcuboot_head_move_nrf52_revert_write_faults_selftest.yaml",
     "mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_candidates.yaml",
@@ -31,9 +27,7 @@
     "nxboot_style_no_crc.yaml",
     "nxboot_style_no_recovery.yaml",
     "nxboot_style_no_revert.yaml",
-    "nxboot_style_partial_staging.yaml",
-    "security_rollback_no_protection.yaml",
-    "security_rollback_with_protection.yaml"
+    "nxboot_style_partial_staging.yaml"
   ],
   "ci_shards": [
     [
@@ -41,8 +35,7 @@
       "mcuboot_head_move_stm32f4_revert_driver_error.yaml",
       "mcuboot_head_move_stm32f4_revert_driver_error_selftest.yaml",
       "mcuboot_pr2214_offset_fixed.yaml",
-      "nxboot_style_no_revert.yaml",
-      "security_rollback_no_protection.yaml"
+      "nxboot_style_no_revert.yaml"
     ],
     [
       "fault_no_crc_selftest.yaml",
@@ -62,17 +55,12 @@
       "nxboot_style_partial_staging.yaml"
     ],
     [
-      "fault_no_meta_replication_selftest.yaml",
-      "fault_staging_overlap_selftest.yaml",
-      "fault_wrong_slot_order_selftest.yaml",
       "mcuboot_pr2206_scratch_geom_broken.yaml",
       "mcuboot_pr2214_offset_geom_broken.yaml",
-      "naive_partial_staging.yaml",
-      "security_rollback_with_protection.yaml"
+      "naive_partial_staging.yaml"
     ],
     [
       "fault_copy_before_validate_selftest.yaml",
-      "fault_single_replica_selftest.yaml",
       "mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_critical.yaml",
       "mcuboot_head_offset_nrf52_revert_rc_injection_multiboot.yaml",
       "mcuboot_pr2214_offset_broken.yaml",
@@ -92,11 +80,7 @@
     "fault_copy_before_validate_selftest.yaml": 12.8,
     "fault_no_crc_selftest.yaml": 9.7,
     "fault_no_fallback_selftest.yaml": 9.7,
-    "fault_no_meta_replication_selftest.yaml": 10.5,
     "fault_no_vector_check_selftest.yaml": 12.0,
-    "fault_single_replica_selftest.yaml": 14.8,
-    "fault_staging_overlap_selftest.yaml": 15.7,
-    "fault_wrong_slot_order_selftest.yaml": 12.7,
     "firmware_otp_blow_nop_harness.yaml": 1800,
     "mcuboot_head_move_nrf52_revert_extended_selftest.yaml": 221,
     "mcuboot_head_move_nrf52_revert_phase2fault_selftest.yaml": 88,
@@ -155,11 +139,7 @@
     "nxboot_style_no_crc.yaml": 11.1,
     "nxboot_style_no_recovery.yaml": 18.0,
     "nxboot_style_no_revert.yaml": 9.2,
-    "nxboot_style_partial_staging.yaml": 74.2,
-    "security_otp_rollback_counter.yaml": 43,
-    "security_otp_security_fuses.yaml": 45,
-    "security_rollback_no_protection.yaml": 24.1,
-    "security_rollback_with_protection.yaml": 40.0
+    "nxboot_style_partial_staging.yaml": 74.2
   },
   "example_costs_s": {
     "profiles/fault_no_crc.yaml": 13.5,

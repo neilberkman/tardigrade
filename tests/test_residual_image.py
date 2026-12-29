@@ -255,16 +255,6 @@ class TestResidualImageProfileLoading(unittest.TestCase):
         self.assertFalse(result["signals"]["reset_vector_offset_ok"])
         self.assertEqual(profile.expect.control_outcome, "wrong_image")
 
-    def test_load_erased_profile(self):
-        profile_path = ROOT / "profiles" / "fault_residual_image_erased.yaml"
-        if not profile_path.exists():
-            self.skipTest("Profile not found")
-        profile = load_profile(profile_path)
-        self.assertIsNotNone(profile.residual_image)
-        self.assertEqual(profile.residual_image.slot, "staging")
-        self.assertEqual(profile.residual_image.fill_pattern, 0x00)
-        self.assertEqual(profile.success_criteria.max_reset_vector_offset, 248)
-
     def test_load_pr2199_profile_uses_explicit_erased_staging_asset(self):
         profile_path = ROOT / "profiles" / "mcuboot_pr2199_move_broken.yaml"
         if not profile_path.exists():
@@ -300,7 +290,7 @@ class _ImageBus:
         self.load(address, struct.pack("<Q", value))
 
 
-def _residual_state_runner(name):
+def _residual_state_runner(name, *, seed_tail_vector=True):
     from test_state_completion_marker import _state_runner
 
     profile = load_profile(ROOT / "profiles" / name, repo_root=ROOT)
@@ -333,21 +323,22 @@ def _residual_state_runner(name):
     )
     exec(compile(ast.Module(body=[function], type_ignores=[]), "runtime", "exec"), namespace)
     namespace["_apply_residual_image"]()
-    for write in profile.pre_boot_state:
-        bus.WriteDoubleWord(write.address, write.u32)
+    if seed_tail_vector:
+        for write in profile.pre_boot_state:
+            bus.WriteDoubleWord(write.address, write.u32)
     return profile, run_state, bus
 
 
 class TestStateResetVectorBoundary(unittest.TestCase):
     def test_state_copy_enforces_reset_vector_bound(self):
-        _profile, run_state, _bus = _residual_state_runner("fault_residual_image_erased.yaml")
+        _profile, run_state, _bus = _residual_state_runner("fault_residual_image_naive.yaml", seed_tail_vector=False)
         run_state.__globals__["max_reset_vector_offset"] = 0
         result = run_state(-1)
         self.assertEqual(result["boot_outcome"], "wrong_image")
         self.assertTrue(result["signals"]["reset_vector_offset_exceeded"])
 
     def test_state_copy_records_reset_vector_within_bound(self):
-        _profile, run_state, _bus = _residual_state_runner("fault_residual_image_erased.yaml")
+        _profile, run_state, _bus = _residual_state_runner("fault_residual_image_naive.yaml", seed_tail_vector=False)
         result = run_state(-1)
         self.assertEqual(result["boot_outcome"], "success")
         self.assertTrue(result["signals"]["reset_vector_offset_ok"])
@@ -400,9 +391,6 @@ class TestResidualImageRobotVars(unittest.TestCase):
     def test_robot_suite_delivers_residual_inputs_for_naive_profile(self):
         self._check_robot_inputs("fault_residual_image_naive.yaml")
 
-    def test_robot_suite_delivers_residual_inputs_for_erased_profile(self):
-        self._check_robot_inputs("fault_residual_image_erased.yaml")
-
     def test_residual_vars_emitted(self):
         profile_path = ROOT / "profiles" / "fault_residual_image_naive.yaml"
         if not profile_path.exists():
@@ -419,10 +407,11 @@ class TestResidualImageRobotVars(unittest.TestCase):
         self.assertNotIn("RESIDUAL_IMAGE_FILL", var_dict)
 
     def test_residual_vars_with_fill(self):
-        profile_path = ROOT / "profiles" / "fault_residual_image_erased.yaml"
+        profile_path = ROOT / "profiles" / "fault_residual_image_naive.yaml"
         if not profile_path.exists():
             self.skipTest("Profile not found")
         profile = load_profile(profile_path)
+        profile.residual_image.fill_pattern = 0x00
         vars_list = self._robot_vars(profile)
         var_dict = {}
         for v in vars_list:

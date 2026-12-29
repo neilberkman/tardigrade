@@ -788,8 +788,8 @@ slot, without running the CPU. The runtime receives the prior-image path,
 optional tail fill and reset-vector bound for every audit. The
 `fault_residual_image_naive.yaml` fixture directs the staging reset vector to
 offset `0x400` in the retained prior-image tail; its expected `wrong_image`
-control demonstrates the boundary violation. The
-`fault_residual_image_erased.yaml` counterpart retains an in-bounds reset vector.
+control demonstrates the boundary violation. A counterpart that tests slot
+erasure requires firmware that actually erases the destination before copying.
 
 ### Example: naive vs erased
 

@@ -1717,6 +1717,10 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Remove thirteen synthetic copy-firmware profiles that described metadata,
+  slot overlap, rollback, OTP or destination-erase operations absent from
+  their firmware. Their copy-loss findings did not exercise those defects.
+
 - Align the bounded nRF52840 extended move-upgrade smoke profile with its
   full-size sibling's no-finding expectation. The bounded profile describes
   recovery coverage rather than a defect regression.
