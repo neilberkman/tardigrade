@@ -1133,7 +1133,6 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
             text,
         )
         self.assertIn("wall_timeout = phase2_wall_timeout_s", text)
-        self.assertIn("cycle_wall_timeout=3", text)
 
     def test_renode_imported_python_has_embedded_runtime_safe_syntax(self) -> None:
         # Renode embeds IronPython 2.7.  Parse every imported helper and the

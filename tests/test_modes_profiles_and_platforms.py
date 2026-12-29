@@ -509,6 +509,7 @@ def copy_guard_boot():
         success_allow_fault_after_success=False,
         _success_criteria_overrides=profile.success_criteria_overrides,
         _FAULT_CODE_TO_NAME={code: name for name, code in FAULT_TYPE_NAME_TO_CODE.items()},
+        boot_cycles=profile.fault_sweep.boot_cycles,
         merge_verification_probe_signals=lambda _signals: None,
         run_followup_boot_cycles=lambda *args, **kwargs: (None, None, 0),
         set_multiboot_cycles_run=lambda _signals, _cycles: None,
@@ -641,7 +642,7 @@ def test_off_slot_boot_cannot_pass_with_an_unchecked_allowlist(copy_guard_boot):
     assert row["signals"]["image_hash_match"] == "skipped"
     assert "last_slot_hash_evidence" not in runtime
     assert classify_instruction_skip_severity(row)["severity"] == "security_bypass"
-    assert result_issue_reasons(row, "success") == ["boot_outcome"]
+    assert result_issue_reasons(row, "success") == ["content_criteria"]
     summary, verdict = _summarize_single_point(profile, control, row)
     assert summary["issue_points"] == 1
     assert verdict.startswith("FAIL")

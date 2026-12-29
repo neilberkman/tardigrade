@@ -137,6 +137,7 @@ FAULT_CLASSES = (
     "safe_dos",
     "self_healed",
     "silent_corruption",
+    "single_boot_failure",
     "skipped",
     "toctou_corruption",
     "unrecoverable",

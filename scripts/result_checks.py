@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 from boot_cycle_analysis import (
     cycle_has_concrete_terminal_outcome,
     cycle_has_unresolved_timeout,
+    cycle_is_unresolved_automatic_followup,
+    judged_boot_cycles,
 )
 from fault_classification import (
     _effective_boot_cycle_is_final,
@@ -305,7 +307,8 @@ def _followup_timeout_cycles(result: Dict[str, Any]) -> List[int]:
     for index, cycle in enumerate(cycles[1:], 1):
         if not isinstance(cycle, dict):
             continue
-        if cycle_has_unresolved_timeout(cycle):
+        if (cycle_has_unresolved_timeout(cycle)
+                and not cycle_is_unresolved_automatic_followup(cycle)):
             timed_out.append(int(cycle.get("cycle", index)))
     return timed_out
 
@@ -806,13 +809,15 @@ def _result_cycle_count(result: Dict[str, Any]) -> int:
     """Boot cycles a row ran: its cycle records, or one boot without them."""
     boot_cycles = result.get("boot_cycles")
     if isinstance(boot_cycles, list) and boot_cycles:
-        return len(boot_cycles)
+        return len(judged_boot_cycles(boot_cycles))
     return 1
 
 
 def _result_state_payload(result: Dict[str, Any]) -> Any:
     # Prefer the final boot cycle's semantic state when multi-boot cycles exist.
     boot_cycles = result.get("boot_cycles")
+    if isinstance(boot_cycles, list):
+        boot_cycles = judged_boot_cycles(boot_cycles)
     if isinstance(boot_cycles, list) and boot_cycles:
         last_cycle = boot_cycles[-1]
         if isinstance(last_cycle, dict):
@@ -1107,6 +1112,8 @@ def _evaluate_semantic_assertions(
             if key != "min_cycles"
         }
         boot_cycles = result.get("boot_cycles")
+        if isinstance(boot_cycles, list):
+            boot_cycles = judged_boot_cycles(boot_cycles)
         if isinstance(boot_cycles, list) and boot_cycles:
             seen_cycles = set()
             for idx, cycle_rec in enumerate(boot_cycles):
@@ -1579,6 +1586,12 @@ def _evaluate_invariants(
             for p in profile_update_seq
             if str(getattr(p, "name", "") or "").strip()
         ]
+    invariant_cycles = result.get("boot_cycles")
+    invariant_result = result
+    if isinstance(invariant_cycles, list):
+        invariant_cycles = judged_boot_cycles(invariant_cycles)
+        if len(invariant_cycles) != len(result['boot_cycles']):
+            invariant_result = dict(result, boot_cycles=invariant_cycles)
     violations = run_invariants(
         fault_result,
         invariant_fns,
@@ -1590,11 +1603,11 @@ def _evaluate_invariants(
         partition_ranges=_profile_partition_ranges(profile),
         write_width=profile.memory.write_granularity,
         multi_boot_analysis=result.get("multi_boot_analysis"),
-        boot_cycles=result.get("boot_cycles"),
+        boot_cycles=invariant_cycles,
         invariant_config=invariant_config,
         boot_register_values=boot_register_values,
         result_signals=invariant_signals,
-        result_dict=result,
+        result_dict=invariant_result,
         **extra_invariant_kwargs,
     )
     violation_dicts = []

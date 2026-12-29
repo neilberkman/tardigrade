@@ -1750,6 +1750,22 @@ or a `Changelog: none` line in the PR description or commit message).
   same page after the write-enable instruction. Preserve that order in
   traces, program cuts and frozen snapshots, including READY polling.
 
+- Require recorded follow-up boots for instruction/read-fault persistence and
+  brick labels, restore skipped instructions before fault-free recovery boots,
+  and judge boot-slot selection against the matching PC or VTOR criterion.
+  Preserve contradictions of named slot criteria across recovery boots.
+  Control-slot comparisons are diagnostic evidence. Reports
+  distinguish execution without vector-table relocation from failure to reach
+  an image and count observed instruction-skip recovery as `dos_recovery`.
+  Crash-only skips retain their severity-model finding policy, while
+  `dos_persistent_points` and verdict text identify DoS observed again on a
+  fault-free boot without changing status. Use the profile's recovery-boot
+  budgets for fault-free retries. Record an unresolved automatic retry as
+  cycle telemetry without changing the initial judgment or campaign
+  completeness when `boot_cycles: 1`; requested cycles retain their timeout
+  policy. `profiles/esp_idf_ota_upgrade_instruction_skip.yaml` passes: its two
+  handoff points recover on the fault-free boot and are advisories.
+
 - Remove thirteen synthetic copy-firmware profiles that described metadata,
   slot overlap, rollback, OTP or destination-erase operations absent from
   their firmware. Their copy-loss findings did not exercise those defects.

@@ -176,7 +176,7 @@ class BusFaultClassificationTest(unittest.TestCase):
             "boot_outcome": "bus_fault",
             "boot_slot": "staging",
             "effective_success_criteria": {"vtor_slot": "exec", "image_hash_slot": ""},
-            "signals": {"vtor_ok": False, "expectations_met": False},
+            "signals": {"vtor_slot": "staging", "vtor_ok": False, "expectations_met": False},
         }
         self.assertIn("boot_outcome", result_issue_reasons(r, "success"))
         self.assertTrue(result_has_issues(r, "success"))
@@ -288,7 +288,7 @@ class BusFaultSummaryTest(unittest.TestCase):
                 "fault_at": 3,
                 "fault_type": "i:0x1234:nop",
                 "effective_success_criteria": {"vtor_slot": "exec", "image_hash_slot": ""},
-                "signals": {"vtor_ok": False, "expectations_met": False},
+                "signals": {"vtor_slot": "staging", "vtor_ok": False, "expectations_met": False},
             },
         ]
         summary = summarize_runtime_sweep(results)

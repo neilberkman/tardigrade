@@ -69,10 +69,47 @@ def boot_outcome_after_stop(boot_outcome, stop_reason):
 
 
 def count_followup_boot_cycles(cycle_records):
-    """Return recorded follow-up boot attempts, excluding the initial cycle."""
+    """Return follow-ups that supply evidence, excluding optional timeouts."""
+    from boot_cycle_analysis import cycle_is_unresolved_automatic_followup
     if not isinstance(cycle_records, (list, tuple)):
         return 0
-    return max(0, len(cycle_records) - 1)
+    return sum(1 for cycle in cycle_records[1:]
+               if isinstance(cycle, dict) and not cycle.get('skipped_due_to_point_budget')
+               and not cycle_is_unresolved_automatic_followup(cycle))
+
+
+def followup_boot_observed(result):
+    """Use recorded attempts, never a copied final outcome, as boot evidence."""
+    cycles = result.get('boot_cycles')
+    if isinstance(cycles, list):
+        return count_followup_boot_cycles(cycles) > 0
+    signals = result.get('signals') or {}
+    count = signals.get('multiboot_cycles_run')
+    if count is not None:
+        try:
+            return int(count) > 0
+        except (TypeError, ValueError):
+            return False
+    analysis = result.get('multi_boot_analysis') or {}
+    try:
+        return int(analysis.get('completed_cycles') or 0) > 1
+    except (TypeError, ValueError):
+        return False
+
+
+def fault_free_boot_failed(result):
+    """Require a judged failure on a recorded follow-up, excluding timeouts."""
+    from boot_cycle_analysis import _FAILURE_BOOT_OUTCOMES, cycle_has_unresolved_timeout
+    if not followup_boot_observed(result):
+        return False
+    cycles = result.get('boot_cycles')
+    final = cycles[-1] if isinstance(cycles, list) else {
+        'boot_outcome': result.get('final_boot_outcome') or (result.get('multi_boot_analysis') or {}).get('final_outcome'),
+    }
+    return (not cycle_has_unresolved_timeout(final)
+            and final.get('boot_outcome') in (
+                _FAILURE_BOOT_OUTCOMES | {'wrong_image', 'previous_image'}
+            ))
 
 
 def is_canonical_boot_outcome(value):

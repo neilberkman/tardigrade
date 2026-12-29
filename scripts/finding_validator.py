@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, List, Optional
 from fault_classification import (
     _effective_boot_result,
     annotate_instruction_skip_severity,
+    annotate_boot_slot_evidence,
     classify_instruction_skip_severity,
     instruction_skip_severity_model,
     result_has_initial_timeout,
@@ -24,6 +25,7 @@ from fault_classification import (
     result_is_software_return_code_fault,
     result_is_timeout,
 )
+from boot_outcomes import followup_boot_observed
 from renode_runner import merge_robot_vars, run_single_point
 from result_checks import annotate_result_checks
 from sweep import build_fault_robot_vars
@@ -77,23 +79,10 @@ def _security_property(result: Dict[str, Any], expected_outcome: str) -> str:
 
 
 def _steady_state_status(result: Dict[str, Any]) -> str:
-    # A failed first boot intentionally skips follow-up cycles.  Do not infer
-    # persistence merely because the report copies the initial outcome into
-    # ``final_boot_outcome``; there was no second observation.
-    cycle_results = result.get("boot_cycles")
-    signals = result.get("signals")
-    cycles_run = signals.get("multiboot_cycles_run") if isinstance(signals, dict) else None
-    if isinstance(cycle_results, list):
-        # The cycle records are the authoritative observation count.  A
-        # copied/stale counter must not make one initial boot look persistent.
-        if len(cycle_results) <= 1:
-            return "single_boot_only"
-    elif cycles_run is not None:
-        try:
-            if int(cycles_run) <= 0:
-                return "single_boot_only"
-        except (TypeError, ValueError):
-            pass
+    # The final outcome can copy the initial outcome when no follow-up ran.
+    # An outcome alone does not establish another observation.
+    if not followup_boot_observed(result):
+        return "single_boot_only"
     mba = result.get("multi_boot_analysis")
     if isinstance(mba, dict):
         status = str(mba.get("status") or "").strip()
@@ -801,6 +790,8 @@ def validate_runtime_findings(
 
     def annotate_checks(items: List[Dict[str, Any]]) -> None:
         annotate_result_checks(items, profile, repo_root=repo_root)
+
+    annotate_boot_slot_evidence(results, profile)
 
     # Separate instruction-skip findings (need Renode reruns, slow) from
     # others (instant, no Renode). Instruction-skip validations are

@@ -420,7 +420,7 @@
         },
         "bricks": {
           "type": "integer",
-          "description": "Number of injected fault points classified as bricks (compatibility field).",
+          "description": "Injected fault points with a failed recovery boot; transient instruction/read faults require a failing fault-free follow-up (compatibility field).",
           "x-stability": "stable",
           "minimum": 0
         },
@@ -432,7 +432,7 @@
         },
         "brick_rate": {
           "type": "number",
-          "description": "Fraction of evaluated fault points classified as bricks (0.0-1.0, compatibility field).",
+          "description": "Bricks divided by injected fault points; one boot affected by a transient instruction/read fault cannot establish a brick (0.0-1.0, compatibility field).",
           "x-stability": "stable",
           "minimum": 0.0,
           "maximum": 1.0
@@ -482,7 +482,7 @@
         },
         "timeout_points": {
           "type": "integer",
-          "description": "Non-control points that hit execution or follow-up timeouts.",
+          "description": "Non-control points that hit execution or requested follow-up timeouts; excludes unresolved automatic persistence retries with boot_cycles: 1.",
           "x-stability": "stable",
           "minimum": 0
         },
@@ -861,6 +861,7 @@
                 "safe_dos",
                 "self_healed",
                 "silent_corruption",
+                "single_boot_failure",
                 "skipped",
                 "toctou_corruption",
                 "unrecoverable",
@@ -1089,7 +1090,14 @@
               "x-stability": "diagnostic",
               "items": {
                 "type": "object",
-                "additionalProperties": true
+                "additionalProperties": true,
+                "properties": {
+                  "automatic_followup": {
+                    "type": "boolean",
+                    "description": "True for a persistence retry added to boot_cycles: 1. An unresolved timeout on this cycle retains the initial judgment and supplies no persistence or point-timeout evidence.",
+                    "x-stability": "diagnostic"
+                  }
+                }
               }
             },
             "failure_explanation": {
@@ -1445,7 +1453,7 @@
         },
         "recoveries": {
           "type": "integer",
-          "description": "Count of injected fault points that recovered cleanly.",
+          "description": "Injected fault points with an observed acceptable boot and no issues or timeout; does not imply a later boot ran.",
           "x-stability": "stable",
           "minimum": 0
         },
@@ -1570,9 +1578,15 @@
           "x-stability": "diagnostic",
           "minimum": 0
         },
+        "dos_persistent_points": {
+          "type": "integer",
+          "description": "Instruction-skip DoS points with a failed initial boot and a separately observed failed fault-free boot; diagnostic only and does not change verdict status.",
+          "x-stability": "diagnostic",
+          "minimum": 0
+        },
         "dos_recovery_points": {
           "type": "integer",
-          "description": "Points classified as DoS recovery.",
+          "description": "Instruction-skip points whose initial denial of service was followed by an observed successful boot.",
           "x-stability": "diagnostic",
           "minimum": 0
         },
@@ -2233,7 +2247,7 @@
             "string",
             "null"
           ],
-          "description": "Final boot outcome across multi-boot cycles.",
+          "description": "Last judged boot outcome; copies the initial outcome when no follow-up ran or an automatic persistence retry timed out.",
           "x-stability": "stable",
           "enum": [
             "bus_fault",
@@ -2288,7 +2302,7 @@
             "string",
             "null"
           ],
-          "description": "Boot-level failure classification (recoverable, unrecoverable, wrong_image, silent_corruption, infrastructure_error, incomplete, etc.).",
+          "description": "Boot-level classification; single_boot_failure records a transient instruction/read fault without a failing fault-free follow-up, while unrecoverable requires that follow-up for those faults.",
           "x-stability": "stable",
           "enum": [
             "boot_count_exhausted",
@@ -2311,6 +2325,7 @@
             "safe_dos",
             "self_healed",
             "silent_corruption",
+            "single_boot_failure",
             "skipped",
             "toctou_corruption",
             "unrecoverable",
@@ -2442,6 +2457,12 @@
           "description": "Booted slot name (for example exec, staging, primary).",
           "x-stability": "stable"
         },
+        "boot_slot_comparison": {
+          "type": "object",
+          "description": "Diagnostic cycle-zero slots by pc and vtor, each with observed and control reference slots; this comparison does not decide findings.",
+          "x-stability": "diagnostic",
+          "additionalProperties": true
+        },
         "effective_failed_checks": {
           "type": "array",
           "description": "Checks failed on the effective boot cycle.",
@@ -2528,17 +2549,24 @@
         },
         "signals": {
           "type": "object",
-          "description": "Raw evaluator/emulator signals dictionary; <phase>_operation_counts records observed program and erase counts with the phase stop reason.",
+          "description": "Raw evaluator/emulator signals; pc_slot and vtor_slot identify each register's slot, pc_expected_slot records the PC slot criterion, vector_table_relocated states whether VTOR is in a declared slot, and <phase>_operation_counts records observed program and erase counts with the phase stop reason.",
           "x-stability": "diagnostic",
           "additionalProperties": true
         },
         "boot_cycles": {
           "type": "array",
-          "description": "Per-boot-cycle observation list for multi-boot rows.",
+          "description": "Per-boot-cycle observation list, including unresolved automatic persistence retries.",
           "x-stability": "diagnostic",
           "items": {
             "type": "object",
-            "additionalProperties": true
+            "additionalProperties": true,
+            "properties": {
+              "automatic_followup": {
+                "type": "boolean",
+                "description": "True for a persistence retry added to boot_cycles: 1. An unresolved timeout on this cycle retains the initial judgment and supplies no persistence or point-timeout evidence.",
+                "x-stability": "diagnostic"
+              }
+            }
           }
         }
       }

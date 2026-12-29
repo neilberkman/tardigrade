@@ -18,6 +18,7 @@ from fault_classification import (
     _effective_boot_result,
     _effective_boot_signals,
     annotate_instruction_skip_severity,
+    annotate_boot_slot_evidence,
     classify_failure_class,
     classify_instruction_skip_severity,
     classify_issue_category,
@@ -25,6 +26,7 @@ from fault_classification import (
     finding_validation_stage,
     finding_validation_disposition,
     instruction_skip_severity_model,
+    instruction_skip_dos_persisted,
     is_resilient_rollback,
     profile_allows_previous_image,
     result_has_initial_timeout,
@@ -3127,6 +3129,7 @@ def summarize_runtime_sweep(
         if rci is not None and rc_injection_severity_model is None:
             rc_injection_severity_model = getattr(rci, "severity_model", "security") or "security"
     allow_prev_image = profile_allows_previous_image(profile) if profile is not None else None
+    annotate_boot_slot_evidence(results, profile)
     for r in injected:
         if allow_prev_image is not None and r.get("previous_image_allowed") is None:
             eff_out_check, _ = _effective_boot_result(r)
@@ -3146,6 +3149,8 @@ def summarize_runtime_sweep(
             expected_outcome=expected_outcome,
             default_model=instruction_skip_model,
         )
+        if r.get('fault_class') == 'unrecoverable' or classify_instruction_skip_severity(r) is not None:
+            r['fault_class'] = classify_failure_class(r)
     # A later follow-up timeout does not erase a concrete initial result; only
     # an initial timeout is excluded from security issue/failure points.
     reportable_injected = [r for r in injected if not result_has_initial_timeout(r)]
@@ -3303,6 +3308,7 @@ def summarize_runtime_sweep(
     security_bypass_points = 0
     dos_crash_points = 0
     dos_recovery_points = 0
+    dos_persistent_points = 0
     instruction_skip_points = 0
     categorized_failures: List[Dict[str, Any]] = []
     uncorrectable_cut_word_points = 0
@@ -3325,6 +3331,8 @@ def summarize_runtime_sweep(
                 dos_crash_points += 1
             elif iskip["severity"] == "dos_recovery":
                 dos_recovery_points += 1
+        if instruction_skip_dos_persisted(r):
+            dos_persistent_points += 1
         signals = r.get("signals") or {}
         if any(
             isinstance(v, dict) and v.get("name") == "success_implies_effect"
@@ -3512,6 +3520,7 @@ def summarize_runtime_sweep(
         "terminal_error_unresolved_points": len(terminal_unresolved_results),
         "dos_crash_points": dos_crash_points,
         "dos_recovery_points": dos_recovery_points,
+        "dos_persistent_points": dos_persistent_points,
         "trace_replay_cross_check": trace_replay_cross_check_eval,
         "trace_replay_cross_check_checked_indices": observed_cross_check_indices["checked"],
         **(
@@ -4978,6 +4987,7 @@ def non_ignored_issue_counts(
     security_bypass_points = int(sweep_summary.get("security_bypass_points", 0) or 0)
     dos_crash_points = int(sweep_summary.get("dos_crash_points", 0) or 0)
     dos_recovery_points = int(sweep_summary.get("dos_recovery_points", 0) or 0)
+    dos_persistent_points = int(sweep_summary.get("dos_persistent_points", 0) or 0)
     counts: Dict[str, Any] = {
         "ignored_issue_points": 0,
         "ignored_by_type": {},
@@ -4990,6 +5000,7 @@ def non_ignored_issue_counts(
         "security_bypass_points": security_bypass_points,
         "dos_crash_points": dos_crash_points,
         "dos_recovery_points": dos_recovery_points,
+        "dos_persistent_points": dos_persistent_points,
         "instruction_skip_points": int(
             sweep_summary.get(
                 "instruction_skip_points",
@@ -5039,6 +5050,7 @@ def non_ignored_issue_counts(
             "security_bypass_points",
             "dos_crash_points",
             "dos_recovery_points",
+            "dos_persistent_points",
             "instruction_skip_points",
         ):
             counts[key] = 0
@@ -5246,6 +5258,7 @@ def _base_verdict(
     security_bypass_points = int(counted["security_bypass_points"])
     dos_crash_points = int(counted["dos_crash_points"])
     dos_recovery_points = int(counted["dos_recovery_points"])
+    dos_persistent_points = int(counted["dos_persistent_points"])
     instruction_skip_points = int(counted["instruction_skip_points"])
 
     resilient_rollbacks = int(sweep_summary.get("resilient_rollbacks", 0))
@@ -5335,6 +5348,10 @@ def _base_verdict(
         missing_findings_only: bool = False,
     ) -> "_VerdictState":
         annotation = ""
+        if dos_persistent_points > 0:
+            annotation += " ({} DoS points failed again on a fault-free boot)".format(
+                dos_persistent_points
+            )
         if previous_image_points:
             if not names_previous_image:
                 annotation += " ({} previous_image points)".format(previous_image_points)
