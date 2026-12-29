@@ -330,6 +330,23 @@ class NuttxNxbootBuildScaffoldTest(unittest.TestCase):
         finally:
             shutil.rmtree(temp_dir)
 
+    def test_generated_automatic_profiles_cover_complete_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            build_dir = Path(td) / "build"
+            images_dir = build_dir / "images"
+            images_dir.mkdir(parents=True)
+            (build_dir / "nxboot-loader.elf").write_bytes(b"ELF")
+            for suffix in ("", "-sector-boundary"):
+                for image in ("nxboot-primary-v1-h400", "nxboot-update-v2-h400"):
+                    (images_dir / f"{image}{suffix}.img").write_bytes(b"I")
+            for campaign in CAMPAIGNS:
+                with self.subTest(campaign=campaign):
+                    profile_path = Path(td) / "profile.yaml"
+                    profile_path.write_text(render_runtime_profile(build_dir, campaign=campaign))
+                    profile = load_profile(profile_path)
+                    self.assertEqual(profile.fault_sweep.max_writes, "auto")
+                    self.assertEqual(profile.fault_sweep.max_writes_cap, 1000000)
+
     def test_all_campaigns_allow_slow_recovery_without_extending_emulation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             build_dir = Path(td) / "build"

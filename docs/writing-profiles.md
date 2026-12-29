@@ -1523,6 +1523,10 @@ The move-revert self-test intentionally uses a 512-operation cap with a
 256-operation explicit bound to keep its smoke campaign bounded; it does
 not claim whole-update fault coverage.
 
+Generated NuttX nxboot profiles use a 1000000-operation safety cap to cover
+the complete update with room for copy and metadata programs. This does not
+change the schema default for other profiles.
+
 `max_writes` and `max_writes_cap` bound the write indices the sweep enumerates. A cut that `swap_progress` or `security_state_erase` takes from the clean trace, or that a multi-fault stage names, can lie past both. It interrupts the write its index names all the same: cut `N` lets writes `1..N` of that boot complete and interrupts write `N + 1`, in trace replay and in a live run alike. A cut index past the last write of the boot does not fire.
 
 On mapped STM32F4 platforms, calibration and live cuts count each completed

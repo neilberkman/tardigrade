@@ -457,6 +457,35 @@ class SelfTestProfileDiscoveryTests(unittest.TestCase):
         self.assertEqual(raw.get("success_criteria", {}).get("marker_value"), 0x00000101)
         self.assertNotIn("page_size", raw.get("memory", {}))
 
+    def test_stm32f4_update_caps_have_family_headroom(self):
+        names = (
+            'mcuboot_stm32f4_upgrade',
+            'mcuboot_head_move_stm32f4_revert',
+            'mcuboot_head_move_stm32f4_revert_state_search',
+            'mcuboot_head_move_stm32f4_fast_revert',
+            'mcuboot_head_move_stm32f4_upgrade',
+            'mcuboot_head_move_stm32f4_upgrade_state_search',
+            'mcuboot_head_move_stm32f4_fast_upgrade',
+            'mcuboot_head_offset_stm32f4_revert',
+            'mcuboot_head_offset_stm32f4_revert_state_search',
+            'mcuboot_head_offset_stm32f4_fast_revert',
+            'mcuboot_head_offset_stm32f4_upgrade',
+            'mcuboot_head_offset_stm32f4_upgrade_state_search',
+            'mcuboot_head_offset_stm32f4_fast_upgrade',
+            'mcuboot_head_move_stm32f4_revert_driver_error',
+            'mcuboot_head_scratch_stm32f4_fast_upgrade',
+        )
+        for name in names:
+            with self.subTest(profile=name):
+                profile = load_profile(ROOT / "profiles" / (name + ".yaml"))
+                self.assertEqual(profile.fault_sweep.max_writes, "auto")
+                self.assertEqual(profile.fault_sweep.max_writes_cap, 1000000)
+        bounded = load_profile(
+            ROOT / "profiles/mcuboot_head_move_stm32f4_revert_selftest.yaml"
+        )
+        self.assertEqual(bounded.fault_sweep.max_writes, 256)
+        self.assertEqual(bounded.fault_sweep.max_writes_cap, 512)
+
     def test_generic_nrf52_move_profile_stays_discovery_driven(self):
         raw = yaml.safe_load(
             (
