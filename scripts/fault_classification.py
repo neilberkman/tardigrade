@@ -11,9 +11,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from boot_cycle_analysis import (
     _FAILURE_BOOT_OUTCOMES,
+    cycle_has_infrastructure_error,
     cycle_has_unresolved_timeout,
+    cycle_is_unresolved_automatic_followup,
 )
-from fault_types import FAULT_TYPE_NAME_TO_CODE, multi_fault_stage_code
+from boot_outcomes import followup_boot_observed, fault_free_boot_failed
+from fault_types import FAULT_TYPE_NAME_TO_CODE, TRANSIENT_BOOT_FAULT_CODES, multi_fault_stage_code
 
 
 # Multi-boot statuses that promote the final cycle's outcome/slot as the
@@ -156,6 +159,26 @@ def _expected_boot_slot(result: Dict[str, Any]) -> Optional[str]:
 
 
 def selected_unexpected_boot_slot(result: Dict[str, Any]) -> bool:
+    instruction_skip = _base_fault_type_code(result) == 'i'
+    signals = _effective_boot_signals(result)
+    if instruction_skip:
+        criteria = result.get('effective_success_criteria') or {}
+        observations = [_initial_boot_signals(result), signals]
+        for cycle in result.get('boot_cycles') or ():
+            if (isinstance(cycle, dict) and isinstance(cycle.get('signals'), dict)
+                    and not cycle_has_unresolved_timeout(cycle)
+                    and not cycle_has_infrastructure_error(cycle)):
+                observations.append(cycle['signals'])
+        return any(
+            observed.get(source + '_slot') is not None
+            and expected not in (None, '', 'any')
+            and observed[source + '_slot'] != expected
+            for observed in observations
+            for source, expected in (
+                ('pc', criteria.get('pc_slot') or criteria.get('pc_in_slot') or observed.get('pc_expected_slot')),
+                ('vtor', criteria.get('vtor_slot') or criteria.get('vtor_in_slot')),
+            )
+        )
     _, observed_slot = _effective_boot_result(result)
     observed = _normalize_slot_name(observed_slot)
     if observed is None:
@@ -165,11 +188,82 @@ def selected_unexpected_boot_slot(result: Dict[str, Any]) -> bool:
     if expected is not None:
         return observed != expected
 
-    signals = _effective_boot_signals(result)
-    if isinstance(signals, dict):
-        return signals.get("vtor_ok") is False
+    return signals.get('vtor_ok') is False
 
-    return False
+
+def annotate_boot_slot_evidence(results: List[Dict[str, Any]], profile: Any) -> None:
+    """Compare cycle-zero PC with PC and VTOR with VTOR in the clean control."""
+    slots = getattr(getattr(profile, 'memory', None), 'slots', {})
+    if not slots:
+        return
+
+    def slot_at(raw: Any) -> Optional[str]:
+        if raw is None:
+            return None
+        try:
+            address = int(raw, 0) if isinstance(raw, str) else int(raw)
+        except (TypeError, ValueError):
+            return None
+        return next((name for name, slot in slots.items()
+                     if slot.base <= (address & ~1) < slot.base + slot.size), None)
+
+    control = next((r for r in reversed(results) if r.get('is_control')), None)
+    reference = _initial_boot_signals(control) if control is not None else {}
+    for result in results:
+        signals = _initial_boot_signals(result)
+        evidence = {}
+        for source in ('pc', 'vtor'):
+            if source in signals:
+                observed = signals.get(source + '_slot') if source + '_slot' in signals else slot_at(signals[source])
+                signals[source + '_slot'] = observed
+                reference_slot = reference.get(source + '_slot') if source + '_slot' in reference else slot_at(reference.get(source))
+                evidence[source] = {'observed': observed, 'reference': reference_slot}
+        if 'pc' in evidence and 'vtor' in evidence:
+            signals['vector_table_relocated'] = evidence['vtor']['observed'] is not None
+        if control is not None and evidence and any(source in reference for source in evidence):
+            result['boot_slot_comparison'] = evidence
+
+
+def result_requires_fault_free_followup(result: Dict[str, Any]) -> bool:
+    return _base_fault_type_code(result) in TRANSIENT_BOOT_FAULT_CODES
+
+
+def _failed_vector_handoff(signals: Dict[str, Any]) -> bool:
+    return bool(
+        signals.get('vector_table_relocated') is False
+        and signals.get('vtor_ok') is False
+        and signals.get('execution_observed') is True
+        and signals.get('pc_slot') is not None
+        and signals.get('pc_ok') is True
+        and signals.get('image_policy_rejected') is not True
+        and (
+            signals.get('image_hash_match') in _KNOWN_GOOD_IMAGE_HASH_MATCHES
+            or (signals.get('marker_ok') is True
+                and signals.get('content_mismatch') is not True
+                and signals.get('content_criteria_ok') is not False)
+        )
+        and all(signals.get(key) is not False for key in (
+            'otadata_expect_ok', 'anti_rollback_ok',
+            'reset_vector_offset_ok', 'memory_checks_ok', 'config_checks_ok',
+            'bootloader_integrity_ok',
+        ))
+        and (signals.get('approved_image_running') or {}).get('ok') is not False
+    )
+
+
+def instruction_skip_image_was_unchecked(result: Dict[str, Any]) -> bool:
+    if _base_fault_type_code(result) != 'i':
+        return False
+    criteria = result.get('effective_success_criteria') or {}
+    signals = _initial_boot_signals(result)
+    hash_slot = criteria.get('image_hash_slot')
+    return bool(
+        criteria.get('allowed_images') and criteria.get('image_hash')
+        and hash_slot not in (None, '', 'any')
+        and signals.get('vtor_slot') is not None
+        and signals['vtor_slot'] != hash_slot
+        and signals.get('image_hash_match') == 'skipped'
+    )
 
 
 def _base_fault_type_code(result: Dict[str, Any]) -> str:
@@ -323,6 +417,8 @@ def is_instruction_skip_nonsecurity_wrong_image(result: Dict[str, Any]) -> bool:
         return False
     if signals.get("anti_rollback_ok") is False:
         return False
+    if signals.get('vector_table_relocated') is False:
+        return False
 
     hash_match = str(signals.get("image_hash_match", "") or "").strip().lower()
     if hash_match in _KNOWN_GOOD_IMAGE_HASH_MATCHES:
@@ -355,29 +451,52 @@ def classify_instruction_skip_severity(
     ).strip().lower()
     expected = str(expected_outcome or "success").strip().lower()
 
-    if is_instruction_skip_nonsecurity_wrong_image(result):
-        return None
     if selected_unexpected_boot_slot(result):
         return {
             "severity": "security_bypass",
             "severity_rationale": "Fault changed boot-slot selection to a slot that does not match the declared success criteria.",
         }
-    if effective in _INSTRUCTION_SKIP_SECURITY_OUTCOMES or raw_outcome in _INSTRUCTION_SKIP_SECURITY_OUTCOMES:
+    if instruction_skip_image_was_unchecked(result):
+        return {
+            'severity': 'security_bypass',
+            'severity_rationale': 'Instruction skip reached firmware without checking it against the declared allowed images.',
+        }
+    initial_handoff = _failed_vector_handoff(_initial_boot_signals(result))
+    effective_handoff = _failed_vector_handoff(_effective_boot_signals(result))
+    if is_instruction_skip_nonsecurity_wrong_image(result) and not (initial_handoff or effective_handoff):
+        return None
+    if (
+        (effective in _INSTRUCTION_SKIP_SECURITY_OUTCOMES and not (effective == 'wrong_image' and effective_handoff))
+        or (raw_outcome in _INSTRUCTION_SKIP_SECURITY_OUTCOMES and not (raw_outcome == 'wrong_image' and initial_handoff))
+    ):
         return {
             "severity": "security_bypass",
             "severity_rationale": "Bootloader jumped to unvalidated or policy-rejected firmware after a single instruction skip.",
         }
-    if raw_outcome in _INSTRUCTION_SKIP_DOS_OUTCOMES or effective in _INSTRUCTION_SKIP_DOS_OUTCOMES:
-        if effective == expected and raw_outcome in _INSTRUCTION_SKIP_DOS_OUTCOMES:
+    if raw_outcome in _INSTRUCTION_SKIP_DOS_OUTCOMES or effective in _INSTRUCTION_SKIP_DOS_OUTCOMES or initial_handoff or effective_handoff:
+        if followup_boot_observed(result) and effective == expected and (raw_outcome in _INSTRUCTION_SKIP_DOS_OUTCOMES or initial_handoff):
             return {
                 "severity": "dos_recovery",
                 "severity_rationale": "Instruction skip caused a transient denial of service but the device recovered on a later boot.",
             }
         return {
             "severity": "dos_crash",
-            "severity_rationale": "CPU crash or hang from a skipped instruction caused denial of service without booting the wrong firmware.",
+            "severity_rationale": "A skipped instruction caused a crash, hang, or failed vector-table handoff without booting the wrong firmware.",
         }
     return None
+
+
+def instruction_skip_dos_persisted(result: Dict[str, Any]) -> bool:
+    """Return whether denial of service failed again on a fault-free boot."""
+    severity = classify_instruction_skip_severity(result)
+    initial = result.get('initial_boot_outcome') or result.get('boot_outcome')
+    return bool(
+        severity is not None
+        and severity['severity'] in {'dos_crash', 'dos_recovery'}
+        and (initial in _INSTRUCTION_SKIP_DOS_OUTCOMES
+             or _failed_vector_handoff(_initial_boot_signals(result)))
+        and fault_free_boot_failed(result)
+    )
 
 
 def annotate_instruction_skip_severity(
@@ -393,6 +512,9 @@ def annotate_instruction_skip_severity(
     if severity_info is not None:
         result["severity"] = severity_info["severity"]
         result["severity_rationale"] = severity_info["severity_rationale"]
+    elif _base_fault_type_code(result) == "i":
+        result.pop("severity", None)
+        result.pop("severity_rationale", None)
     return severity_info
 
 
@@ -435,9 +557,14 @@ def _should_promote_multi_boot_final(
     mba: Dict[str, Any],
     raw_outcome: Any,
     final_outcome: Any,
+    result: Dict[str, Any],
 ) -> bool:
     """Return whether ``multi_boot_analysis`` should promote the final cycle."""
     status = mba.get("status")
+    if (result_requires_fault_free_followup(result)
+            and followup_boot_observed(result)
+            and status == 'initial_no_boot_recovered'):
+        return True
     if status in _MULTI_BOOT_PROMOTED_STATUSES:
         return True
     if status == "oscillating":
@@ -503,7 +630,7 @@ def _effective_boot_result(result: Dict[str, Any]) -> Tuple[str, Optional[str]]:
             final_slot = mba.get("final_slot")
         if final_outcome is None:
             return (raw_outcome, raw_slot)
-        if not _should_promote_multi_boot_final(mba, raw_outcome, final_outcome):
+        if not _should_promote_multi_boot_final(mba, raw_outcome, final_outcome, result):
             return (raw_outcome, raw_slot)
         return (final_outcome, final_slot)
     final_outcome = result.get("final_boot_outcome")
@@ -515,6 +642,8 @@ def _effective_boot_result(result: Dict[str, Any]) -> Tuple[str, Optional[str]]:
 
 def _effective_boot_cycle_is_final(result: Dict[str, Any]) -> bool:
     """Return whether ``_effective_boot_result`` resolves to the final boot cycle."""
+    if not followup_boot_observed(result):
+        return False
     if _followup_timeout_is_tolerated(result):
         return _final_failure_after_tolerated_timeout(result) is not None
     if result.get("timeout", False):
@@ -531,7 +660,7 @@ def _effective_boot_cycle_is_final(result: Dict[str, Any]) -> bool:
             final_slot = mba.get("final_slot")
         if final_outcome is None:
             return False
-        if not _should_promote_multi_boot_final(mba, raw_outcome, final_outcome):
+        if not _should_promote_multi_boot_final(mba, raw_outcome, final_outcome, result):
             return False
         if isinstance(boot_cycles, list) and len(boot_cycles) >= 2:
             return True
@@ -651,11 +780,13 @@ def result_is_invalidated_finding(result: Dict[str, Any]) -> bool:
     disposition = finding_validation_disposition(result)
     if (
         disposition == "dos_only"
-        and rc_injection_availability_model(result)
+        and (rc_injection_availability_model(result)
+             or (_base_fault_type_code(result) == "i"
+                 and instruction_skip_severity_model(result) == "availability"))
     ):
         # Reports produced under the default security policy may carry a stale
-        # dismissed/dos_only validation.  An embedded availability policy is
-        # authoritative when reports are merged or re-summarized.
+        # dismissed/dos_only validation. An availability policy retains the finding
+        # on re-summarization.
         return False
     if stage in _NON_REPORTABLE_VALIDATION_STAGES:
         return True
@@ -751,7 +882,7 @@ def result_recovered_after_failure(
     position other than the effective one: every recorded cycle is judged,
     and an unresolved follow-up timeout excuses only the cycle that timed out.
     """
-    if result_is_invalidated_finding(result):
+    if not followup_boot_observed(result) or result_is_invalidated_finding(result):
         return False
     if result_has_initial_timeout(result):
         return False
@@ -776,7 +907,9 @@ def result_recovered_after_failure(
     def _cycle_failed(outcome: str, slot: Optional[str], signals: Dict[str, Any]) -> bool:
         if outcome in _INITIAL_FAILURE_OUTCOMES:
             return True
-        if outcome == "bus_fault" and availability_rc:
+        if _failed_vector_handoff(signals):
+            return True
+        if outcome == "bus_fault" and (availability_rc or result_requires_fault_free_followup(result)):
             return True
         if outcome in {"wrong_image", "previous_image"} and slot == effective_slot:
             return bool(
@@ -789,9 +922,7 @@ def result_recovered_after_failure(
     boot_cycles = result.get("boot_cycles")
     effective_is_final = _effective_boot_cycle_is_final(result)
     if isinstance(boot_cycles, list) and len(boot_cycles) >= 2:
-        # A skipped instruction is transient: under the security model a
-        # crash or hang on any boot it leaves behind is denial of service,
-        # like a crashed initial boot, not a finding.
+        # The security model treats crash-only cycles as DoS advisories.
         dos_only = model == "security" and _base_fault_type_code(result) == "i"
         effective_index = len(boot_cycles) - 1 if effective_is_final else 0
         for index, cycle in enumerate(boot_cycles):
@@ -811,7 +942,11 @@ def result_recovered_after_failure(
                 signals if isinstance(signals, dict) else {},
             ):
                 return True
-        return mba_status in _RECOVERED_AFTER_FAILURE_STATUSES
+        # Generic image-change status alone is not a security finding. Retain
+        # recovery evidence for a classified security bypass.
+        return (mba_status in _RECOVERED_AFTER_FAILURE_STATUSES
+                and (not dos_only or (iskip is not None
+                     and iskip["severity"] == "security_bypass")))
     if mba_status == "rollback_converged":
         return False
     if mba_status in _RECOVERED_AFTER_FAILURE_STATUSES:
@@ -878,6 +1013,7 @@ def result_issue_reasons(result: Dict[str, Any], expected_outcome: str) -> List[
         eff_outcome == "bus_fault"
         and not unexpected_slot
         and not rc_injection_availability_model(result)
+        and not (result_requires_fault_free_followup(result) and fault_free_boot_failed(result))
     ):
         return reasons
     # timeout means the bootloader was still working when the wall-clock
@@ -895,6 +1031,8 @@ def result_issue_reasons(result: Dict[str, Any], expected_outcome: str) -> List[
         if not is_resilient_rollback(result) and not safe_instruction_skip_divergence:
             reasons.append("boot_outcome")
     signals = _effective_boot_signals(result)
+    if instruction_skip_image_was_unchecked(result):
+        reasons.append('content_criteria')
     if isinstance(signals, dict):
         if signals.get("marker_ok") is False and not safe_instruction_skip_divergence:
             reasons.append("content_criteria")
@@ -1030,6 +1168,7 @@ def result_is_timeout(result: Dict[str, Any]) -> bool:
         if any(
             cycle_has_unresolved_timeout(cycle)
             for cycle in cycles if isinstance(cycle, dict)
+            and not cycle_is_unresolved_automatic_followup(cycle)
         ):
             return True
         # A recorded cycle-0 terminal result outranks copied aggregate/raw
@@ -1104,12 +1243,15 @@ def result_has_initial_timeout(result: Dict[str, Any]) -> bool:
 
 
 def result_is_brick(result: Dict[str, Any]) -> bool:
+    if result_requires_fault_free_followup(result) and not fault_free_boot_failed(result):
+        return False
     if result_is_invalidated_finding(result):
         return False
     if result_has_initial_timeout(result):
         return False
     iskip = classify_instruction_skip_severity(result)
-    if iskip is not None and iskip["severity"] in {"dos_crash", "dos_recovery"}:
+    if (iskip is not None and instruction_skip_severity_model(result) == "security"
+            and iskip["severity"] in {"dos_crash", "dos_recovery"}):
         return False
     eff_outcome, _ = _effective_boot_result(result)
     outcome = str(eff_outcome or "unknown").strip().lower()
@@ -1117,7 +1259,9 @@ def result_is_brick(result: Dict[str, Any]) -> bool:
     # the wall-clock budget expired. Increase run_duration to resolve.
     return bool(
         outcome in {"no_boot", "hard_fault", "wrong_pc", "misaligned_vtor", "config_crash"}
-        or (outcome == "bus_fault" and rc_injection_availability_model(result))
+        or (outcome == "bus_fault" and (
+            rc_injection_availability_model(result) or result_requires_fault_free_followup(result)
+        ))
     )
 
 
@@ -1127,6 +1271,10 @@ def result_is_recovery(result: Dict[str, Any], expected_outcome: str) -> bool:
         return False
     outcome, _ = _effective_boot_result(result)
     normalized = str(outcome or "unknown").strip().lower()
+    if not followup_boot_observed(result):
+        initial = result.get('initial_boot_outcome') or result.get('boot_outcome') or 'unknown'
+        if str(initial).strip().lower() != normalized:
+            return False
     expected = str(expected_outcome or "success").strip().lower()
     return normalized == expected or is_resilient_rollback(result)
 
@@ -1144,9 +1292,23 @@ def classify_failure_class(result: Dict[str, Any]) -> str:
       - toctou_corruption: corruption injected between validation and execution
     """
     availability_rc = rc_injection_availability_model(result)
+    persistent_transient_failure = result_requires_fault_free_followup(result) and fault_free_boot_failed(result)
     eff_outcome, _ = _effective_boot_result(result)
     eff_outcome_norm = str(eff_outcome or "unknown").strip().lower()
     raw = str(result.get("fault_class", "") or "").strip().lower()
+    severity = classify_instruction_skip_severity(result)
+    if (severity is not None and severity['severity'] in {'dos_crash', 'dos_recovery'}
+            and raw not in {'incomplete', 'infrastructure_error', 'skipped'}
+            and not result_has_initial_timeout(result)):
+        if fault_free_boot_failed(result):
+            return 'unrecoverable'
+        if followup_boot_observed(result) and eff_outcome_norm == 'success':
+            return 'recoverable'
+        return 'single_boot_failure'
+    if raw == 'safe_dos' and persistent_transient_failure:
+        raw = 'unrecoverable'
+    if raw == 'unrecoverable' and result_requires_fault_free_followup(result) and not fault_free_boot_failed(result):
+        return 'recoverable' if eff_outcome_norm == 'success' and followup_boot_observed(result) else 'single_boot_failure'
     if raw == "wrong_image" and eff_outcome_norm == "previous_image":
         raw = "previous_image"
     if (
@@ -1172,7 +1334,7 @@ def classify_failure_class(result: Dict[str, Any]) -> str:
         return "defense_in_depth"
     if disposition == "no_verification_bypass":
         return "defense_in_depth"
-    if disposition == "dos_only" and not availability_rc:
+    if disposition == "dos_only" and not availability_rc and not persistent_transient_failure:
         return "safe_dos"
     if disposition == "low_confidence":
         return "low_confidence"
@@ -1204,9 +1366,6 @@ def classify_failure_class(result: Dict[str, Any]) -> str:
 
     eff_outcome, _ = _effective_boot_result(result)
     outcome = str(eff_outcome or "unknown").strip().lower()
-    iskip = classify_instruction_skip_severity(result)
-    if iskip is not None and iskip["severity"] in {"dos_crash", "dos_recovery"}:
-        return "safe_dos"
     if outcome == "config_lost":
         return "config_lost"
     if outcome == "config_crash":
@@ -1222,7 +1381,7 @@ def classify_failure_class(result: Dict[str, Any]) -> str:
     if outcome == "memory_checks_unmet":
         return "memory_checks_unmet"
     if outcome == "bus_fault":
-        return "unrecoverable" if availability_rc else "safe_dos"
+        return "unrecoverable" if availability_rc or persistent_transient_failure else "safe_dos"
     if outcome == "previous_image":
         if is_resilient_rollback(result):
             return "resilient_rollback"
@@ -1250,6 +1409,8 @@ def classify_failure_class(result: Dict[str, Any]) -> str:
             return "silent_corruption"
         return "wrong_image"
     if outcome in {"no_boot", "hard_fault", "wrong_pc", "misaligned_vtor"}:
+        if result_requires_fault_free_followup(result) and not fault_free_boot_failed(result):
+            return 'single_boot_failure'
         return "unrecoverable"
     return "unrecoverable"
 

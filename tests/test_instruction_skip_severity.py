@@ -4,9 +4,13 @@
 from __future__ import annotations
 
 import sys
+import copy
+import json
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
+import tempfile
 
 import yaml
 
@@ -25,7 +29,7 @@ from fault_classification import (
     result_issue_reasons,
     selected_unexpected_boot_slot,
 )
-from finding_validator import _validate_instruction_skip
+from finding_validator import _validate_instruction_skip, validate_runtime_findings
 from profile_loader import ProfileError, _parse_instruction_skip_config
 
 
@@ -684,7 +688,7 @@ class SeverityClassificationTests(unittest.TestCase):
         self.assertEqual(severity["severity"], "dos_crash")
         self.assertFalse(result_has_issues(result, "success"))
         self.assertFalse(result_is_brick(result))
-        self.assertEqual(classify_failure_class(result), "safe_dos")
+        self.assertEqual(classify_failure_class(result), "single_boot_failure")
 
     def test_availability_model_keeps_no_boot_as_issue(self) -> None:
         result = {
@@ -697,7 +701,7 @@ class SeverityClassificationTests(unittest.TestCase):
         self.assertEqual(severity["severity"], "dos_crash")
         self.assertTrue(result_has_issues(result, "success"))
         self.assertFalse(result_is_brick(result))
-        self.assertEqual(classify_failure_class(result), "safe_dos")
+        self.assertEqual(classify_failure_class(result), "single_boot_failure")
 
     def test_wrong_image_is_security_bypass(self) -> None:
         result = {
@@ -717,7 +721,7 @@ class SeverityClassificationTests(unittest.TestCase):
             "boot_slot": "staging",
             "fault_injected": True,
             "effective_success_criteria": {"vtor_slot": "exec", "image_hash_slot": ""},
-            "signals": {"vtor_ok": False, "expectations_met": False},
+            "signals": {"vtor_slot": "staging", "vtor_ok": False, "expectations_met": False},
         }
         self.assertTrue(selected_unexpected_boot_slot(result))
         severity = classify_instruction_skip_severity(result, expected_outcome="success")
@@ -734,7 +738,7 @@ class SeverityClassificationTests(unittest.TestCase):
             "timeout": True,
             "fault_injected": True,
             "effective_success_criteria": {"vtor_slot": "exec", "image_hash_slot": ""},
-            "signals": {"vtor_ok": False, "expectations_met": False},
+            "signals": {"vtor_slot": "staging", "vtor_ok": False, "expectations_met": False},
         }
         self.assertTrue(selected_unexpected_boot_slot(result))
         severity = classify_instruction_skip_severity(result, expected_outcome="success")
@@ -755,7 +759,7 @@ class SeverityClassificationTests(unittest.TestCase):
         severity = classify_instruction_skip_severity(result, expected_outcome="success")
         self.assertEqual(severity["severity"], "dos_crash")
         self.assertFalse(result_has_issues(result, "success"))
-        self.assertEqual(classify_failure_class(result), "safe_dos")
+        self.assertEqual(classify_failure_class(result), "single_boot_failure")
 
     def test_known_good_exec_hash_is_not_security_bypass(self) -> None:
         result = {
@@ -1036,7 +1040,7 @@ class SeverityClassificationTests(unittest.TestCase):
 
         self.assertEqual(measured, [])
         self.assertEqual(signals["image_hash_match"], "skipped")
-        self.assertTrue(selected_unexpected_boot_slot(row))
+        self.assertFalse(selected_unexpected_boot_slot(row))
         verdict, summary = self._summarize_row(row)
         self.assertTrue(verdict.startswith("FAIL"))
         self.assertEqual(summary["issue_points"], 1)
@@ -1120,6 +1124,339 @@ class SeverityClassificationTests(unittest.TestCase):
 
 
 class SeveritySummaryTests(unittest.TestCase):
+    def evidence_rows(self):
+        return json.loads((ROOT / 'tests/fixtures/instruction_skip_single_boot.json').read_text())
+
+    def evidence_profile(self, severity_model='security'):
+        from profile_loader import load_profile
+        profile = load_profile(ROOT / 'profiles/esp_idf_ota_upgrade_instruction_skip.yaml')
+        profile.fault_sweep.instruction_skip_config.severity_model = severity_model
+        return profile
+
+    def observed_cycles(self, *boots):
+        from test_runtime_fault_sweep_loader import load_runtime_symbols
+        build_cycle = load_runtime_symbols({'build_cycle_record'}, {'collect_semantic_state': lambda _ctx: None})['build_cycle_record']
+        return [build_cycle(index, boot['boot_outcome'], boot['boot_slot'], boot['signals'], fault_injected=True)
+                for index, boot in enumerate(boots)]
+
+    def validate_evidence(self, rows, profile):
+        # The external emulator boundary returns the recorded NOP observation.
+        # Classification, checks, validation and summaries all run their real paths.
+        def replay(**kwargs):
+            return copy.deepcopy(next(r for r in rows if r.get('fault_at') == kwargs['fault_at']))
+        with tempfile.TemporaryDirectory() as work, mock.patch('finding_validator.run_single_point', side_effect=replay):
+            validate_runtime_findings(
+                results=rows, profile=profile, repo_root=ROOT, renode_test='renode-test',
+                robot_suite='tests/ota_fault_point.robot', robot_vars=[],
+                work_dir=Path(work), renode_remote_server_dir='',
+            )
+
+    def test_allowed_slots_keep_previous_images_and_recovered_handoffs_out_of_security_findings(self):
+        for model in ('security', 'availability'):
+            with self.subTest(model=model):
+                rows = json.loads((ROOT / 'tests/fixtures/instruction_skip_allowed_slots.json').read_text())
+                profile = self.evidence_profile(model)
+                self.validate_evidence(rows, profile)
+                summary = summarize_runtime_sweep(rows, profile=profile)
+                self.assertEqual(summary['security_bypass_points'], 0)
+                self.assertEqual(summary['issue_points'], 0 if model == 'security' else 4)
+                self.assertEqual(summary['dos_recovery_points'], 2)
+                self.assertEqual(summary['bricks'], 0)
+                for row in rows:
+                    if row.get('is_control'):
+                        continue
+                    self.assertFalse(selected_unexpected_boot_slot(row))
+                    if row['boot_outcome'] == 'previous_image':
+                        self.assertIsNone(classify_instruction_skip_severity(row))
+                        self.assertIsNone(row.get('severity'))
+                        self.assertEqual(result_has_issues(row, 'success'), model == 'availability')
+                        self.assertEqual(row['boot_slot_comparison']['pc'], {'observed': 'exec', 'reference': 'staging'})
+                    else:
+                        self.assertEqual(row['severity'], 'dos_recovery')
+                        self.assertEqual(row['fault_class'], 'recoverable')
+                        self.assertFalse(row['signals']['vector_table_relocated'])
+                        self.assertEqual(len(row['boot_cycles']), 2)
+                        self.assertEqual(row['boot_cycles'][1]['boot_outcome'], 'success')
+                        self.assertEqual(row['finding_validation']['counterfactuals']['multi_boot_replay'], 'recovered_after_failure')
+                self.assertEqual(compute_verdict(summary, profile.expect).startswith('PASS'), model == 'security')
+
+        # A real content failure remains a security finding after a clean retry.
+        import hashlib
+        from boot_cycle_analysis import analyze_boot_cycles
+        runtime = SeverityClassificationTests()._build_runtime_evaluator_env()
+        profile = self.evidence_profile()
+        runtime['slot_ranges'] = {name: (slot.base, slot.base + slot.size)
+                                  for name, slot in profile.memory.slots.items()}
+        vectors = {0: 0x20000100, 4: 0x101}
+        for image_slot in profile.memory.slots.values():
+            vectors.update({image_slot.base: 0x20000100, image_slot.base + 4: image_slot.base + 0x55})
+        runtime['bus'].ReadDoubleWord = lambda address: vectors.get(address, 0)
+        vtor, pc = profile.memory.slots['exec'].base, profile.memory.slots['exec'].base + 0x54
+        runtime['sticky_vtor'].update(captured=True, value=vtor, slot='exec')
+        runtime['sticky_pc'].update(captured=True, value=pc, slot='exec')
+        runtime.update(compute_slot_hash=lambda _slot: hashlib.sha256(b'corrupted firmware').hexdigest(),
+                       image_exec_sha256=hashlib.sha256(b'previous firmware').hexdigest(),
+                       image_staging_sha256=hashlib.sha256(b'updated firmware').hexdigest())
+        row, control = self.evidence_rows()[0], self.evidence_rows()[-1]
+        criteria = row['effective_success_criteria']
+        outcome, slot, signals = runtime['evaluate_boot_outcome'](
+            vtor, pc, fault_injected=True, effective_criteria=criteria, p2_status={'reason': 'vtor_captured'},
+        )
+        self.assertEqual(outcome, 'wrong_image')
+        row.update(boot_outcome=outcome, initial_boot_outcome=outcome,
+                   boot_slot=slot, initial_boot_slot=slot, signals=signals,
+                   final_boot_outcome=control['boot_outcome'], final_boot_slot=control['boot_slot'],
+                   fault_class=runtime['classify_fault_result'](outcome, slot, signals, criteria))
+        row['boot_cycles'] = self.observed_cycles(row, control)
+        row['multi_boot_analysis'] = analyze_boot_cycles(row['boot_cycles'], requested_cycles=2)
+        summary = summarize_runtime_sweep([control, row], profile=profile)
+        self.assertEqual(summary['security_bypass_points'], 1)
+        self.assertEqual(summary['issue_points'], 1)
+        self.assertEqual(summary['recovered_after_failure_points'], 1)
+
+    def test_single_boot_evidence_has_no_persistence_or_slot_change_labels(self):
+        rows, profile = self.evidence_rows(), self.evidence_profile()
+        self.validate_evidence(rows, profile)
+        summary = summarize_runtime_sweep(rows, total_writes=0, profile=profile)
+        for row in rows:
+            if row.get('is_control'):
+                continue
+            self.assertEqual(row['finding_validation']['counterfactuals']['multi_boot_replay'], 'single_boot_only')
+            self.assertEqual(row['fault_class'], 'single_boot_failure')
+            self.assertEqual(row['severity'], 'dos_crash')
+            self.assertFalse(row['signals']['vector_table_relocated'])
+            self.assertEqual(row['boot_slot_comparison']['pc'], {'observed': 'staging', 'reference': 'staging'})
+            self.assertFalse(result_has_issues(row, 'success'))
+        self.assertEqual((summary['bricks'], summary['brick_rate'], summary['security_bypass_points'], summary['dos_recovery_points']), (0, 0.0, 0, 0))
+        self.assertEqual(summary['issue_points'], 0)
+        self.assertEqual(summary['dos_persistent_points'], 0)
+        self.assertEqual(compute_verdict(summary, profile.expect), 'PASS — 0 security bypass points (2 DoS crash points, expected for glitch model)')
+
+    def test_real_followup_evidence_keeps_persistence_and_reports_recovery(self):
+        from boot_cycle_analysis import analyze_boot_cycles
+        for model in ('security', 'availability'):
+            for recovered in (False, True):
+                with self.subTest(recovered=recovered):
+                    rows, profile = self.evidence_rows(), self.evidence_profile(model)
+                    control = next(r for r in rows if r.get('is_control'))
+                    for row in rows:
+                        if row.get('is_control'):
+                            continue
+                        final = copy.deepcopy(control if recovered else row)
+                        row['boot_cycles'] = self.observed_cycles(row, final)
+                        row['multi_boot_analysis'] = analyze_boot_cycles(row['boot_cycles'], requested_cycles=2)
+                        row['final_boot_outcome'], row['final_boot_slot'] = final['boot_outcome'], final['boot_slot']
+                        if recovered:
+                            row['fault_class'] = 'recoverable'
+                    self.validate_evidence(rows, profile)
+                    summary = summarize_runtime_sweep(rows, total_writes=0, profile=profile)
+                    self.assertEqual(summary['bricks'], 2 if model == 'availability' and not recovered else 0)
+                    self.assertEqual(summary['issue_points'], 2 if model == 'availability' else 0)
+                    self.assertEqual(summary['dos_persistent_points'], 0 if recovered else 2)
+                    self.assertEqual(summary['dos_recovery_points'], 2 if recovered else 0)
+                    self.assertEqual(summary['failure_classes'].get('unrecoverable', 0), 2 if model == 'availability' and not recovered else 0)
+                    for row in rows:
+                        if not row.get('is_control'):
+                            self.assertEqual(row['severity'], 'dos_recovery' if recovered else 'dos_crash')
+                            self.assertEqual(row['fault_class'], 'recoverable' if recovered else 'unrecoverable')
+
+
+    def test_failed_vector_handoff_recovers_even_with_wrong_image_coarse_outcome(self):
+        from boot_cycle_analysis import analyze_boot_cycles
+        rows, profile = self.evidence_rows(), self.evidence_profile()
+        control = next(row for row in rows if row.get('is_control'))
+        runtime = SeverityClassificationTests()._build_runtime_evaluator_env()
+        runtime['slot_ranges'] = {name: (slot.base, slot.base + slot.size)
+                                  for name, slot in profile.memory.slots.items()}
+        runtime['sticky_vtor'].update(captured=False, value=0, slot=None)
+        runtime['sticky_pc'].update(captured=True, value=0x80054, slot='staging')
+        words = {0: 0x20000100, 4: 0x101}
+        for slot in profile.memory.slots.values():
+            words.update({slot.base: 0x20000100, slot.base + 4: slot.base + 0x55})
+        runtime['bus'].ReadDoubleWord = lambda address: words.get(address, 0)
+        for row in rows:
+            if row.get('is_control'):
+                continue
+            criteria = row['effective_success_criteria']
+            outcome, slot, signals = runtime['evaluate_boot_outcome'](
+                0, 0x80054, fault_injected=True, effective_criteria=criteria,
+                p2_status={'reason': 'vtor_captured'},
+            )
+            self.assertEqual(outcome, 'wrong_image')
+            row.update(boot_outcome=outcome, initial_boot_outcome=outcome,
+                       boot_slot=slot, initial_boot_slot=slot, signals=signals,
+                       fault_class=runtime['classify_fault_result'](outcome, slot, signals, criteria),
+                       final_boot_outcome=control['boot_outcome'], final_boot_slot=control['boot_slot'])
+            row['boot_cycles'] = self.observed_cycles(row, control)
+            row['multi_boot_analysis'] = analyze_boot_cycles(row['boot_cycles'], requested_cycles=2)
+        self.validate_evidence(rows, profile)
+        summary = summarize_runtime_sweep(rows, total_writes=0, profile=profile)
+        self.assertEqual(summary['dos_recovery_points'], 2)
+        self.assertEqual(summary['recovered_after_failure_points'], 0)
+        self.assertEqual(summary['security_bypass_points'], 0)
+        self.assertEqual(summary['bricks'], 0)
+        self.assertEqual(summary['issue_points'], 0)
+        optional_criteria = dict(criteria, vtor_slot='')
+        outcome, slot, signals = runtime['evaluate_boot_outcome'](
+            0, 0x80054, fault_injected=True, effective_criteria=optional_criteria,
+            p2_status={'reason': 'vtor_captured'},
+        )
+        self.assertEqual(outcome, 'success')
+        optional = self.evidence_rows()[0]
+        optional.update(boot_outcome=outcome, initial_boot_outcome=outcome,
+                        final_boot_outcome=outcome, boot_slot=slot,
+                        initial_boot_slot=slot, final_boot_slot=slot, signals=signals,
+                        effective_success_criteria=optional_criteria,
+                        fault_class=runtime['classify_fault_result'](outcome, slot, signals, optional_criteria))
+        optional['boot_cycles'] = self.observed_cycles(optional, optional)
+        optional['multi_boot_analysis'] = analyze_boot_cycles(optional['boot_cycles'], requested_cycles=2)
+        self.validate_evidence([control, optional], profile)
+        summary = summarize_runtime_sweep([control, optional], total_writes=0, profile=profile)
+        self.assertEqual(summary['dos_crash_points'], 0)
+        self.assertEqual(summary['dos_recovery_points'], 0)
+        self.assertEqual(summary['issue_points'], 0)
+
+    def test_persistent_dos_counter_requires_two_failed_boots(self):
+        from boot_cycle_analysis import analyze_boot_cycles
+        for initial_failed, followup_failed in ((False, True), (True, False), (True, True)):
+            with self.subTest(initial_failed=initial_failed, followup_failed=followup_failed):
+                rows, profile = self.evidence_rows(), self.evidence_profile()
+                failed, control = rows[0], rows[-1]
+                row = copy.deepcopy(failed)
+                initial = failed if initial_failed else control
+                final = failed if followup_failed else control
+                row.update(boot_outcome=initial['boot_outcome'], initial_boot_outcome=initial['boot_outcome'],
+                           final_boot_outcome=final['boot_outcome'], boot_slot=initial['boot_slot'],
+                           initial_boot_slot=initial['boot_slot'], final_boot_slot=final['boot_slot'],
+                           signals=copy.deepcopy(initial['signals']))
+                row['boot_cycles'] = self.observed_cycles(initial, final)
+                row['multi_boot_analysis'] = analyze_boot_cycles(row['boot_cycles'], requested_cycles=2)
+                summary = summarize_runtime_sweep([control, row], profile=profile)
+                self.assertEqual(summary['dos_persistent_points'], int(initial_failed and followup_failed))
+                self.assertEqual(summary['issue_points'], 0)
+                self.assertEqual(summary['bricks'], 0)
+                verdict = compute_verdict(summary, profile.expect)
+                self.assertTrue(verdict.startswith('PASS'))
+                if initial_failed and followup_failed:
+                    self.assertIn('1 DoS points failed again on a fault-free boot', verdict)
+                    bypass = copy.deepcopy(failed)
+                    bypass['signals']['pc'] = '0x0000C054'
+                    bypass['effective_success_criteria']['pc_slot'] = 'staging'
+                    mixed = summarize_runtime_sweep([control, copy.deepcopy(row), bypass], profile=profile)
+                    self.assertEqual(mixed['security_bypass_points'], 1)
+                    self.assertEqual(mixed['dos_persistent_points'], 1)
+                    self.assertTrue(compute_verdict(mixed, profile.expect).startswith('FAIL'))
+                    self.assertIn('1 DoS points failed again on a fault-free boot', compute_verdict(mixed, profile.expect))
+                    timed = copy.deepcopy(row)
+                    timeout = copy.deepcopy(failed)
+                    timeout['boot_outcome'] = 'timeout'
+                    timed['boot_cycles'] = self.observed_cycles(failed, timeout)
+                    timed['multi_boot_analysis'] = analyze_boot_cycles(timed['boot_cycles'], requested_cycles=2)
+                    timed['final_boot_outcome'] = 'timeout'
+                    incomplete = summarize_runtime_sweep([control, timed], profile=profile)
+                    self.assertEqual(incomplete['dos_persistent_points'], 0)
+                ignored = copy.deepcopy(profile.expect)
+                ignored.ignored_issue_fault_types = ['instruction_skip']
+                self.assertNotIn('failed again', compute_verdict(summary, ignored))
+
+    def test_slot_selection_requires_a_matching_named_criterion(self):
+        runtime = SeverityClassificationTests()._build_runtime_evaluator_env()
+        profile = self.evidence_profile()
+        profile.memory.slots = {name: SimpleNamespace(base=lo, size=hi-lo)
+                                for name, (lo, hi) in runtime['slot_ranges'].items()}
+        for source in ('pc', 'vtor'):
+            for reverse in (False, True):
+                with self.subTest(source=source, reverse=reverse):
+                    expected, observed = ('staging', 'exec') if reverse else ('exec', 'staging')
+                    criteria = {'vtor_slot': expected if source == 'vtor' else 'any',
+                                'pc_slot': expected if source == 'pc' else None}
+                    rows = self.evidence_rows()
+                    control = rows[-1]
+                    for row in rows:
+                        is_control = row.get('is_control')
+                        vtor_slot = observed if source == 'vtor' and not is_control else expected
+                        pc_slot = observed if source == 'pc' and not is_control else expected
+                        vtor, pc = runtime['slot_ranges'][vtor_slot][0], runtime['slot_ranges'][pc_slot][0]+0x40
+                        runtime['sticky_vtor'].update(captured=True, value=vtor, slot=vtor_slot)
+                        runtime['sticky_pc'].update(captured=True, value=pc, slot=pc_slot)
+                        outcome, slot, signals = runtime['evaluate_boot_outcome'](
+                            vtor, pc, fault_injected=not is_control, effective_criteria=criteria,
+                            p2_status={'reason': 'vtor_captured'},
+                        )
+                        row.update(boot_outcome=outcome, initial_boot_outcome=outcome, final_boot_outcome=outcome,
+                                   boot_slot=slot, initial_boot_slot=slot, final_boot_slot=slot, signals=signals,
+                                   effective_success_criteria=criteria,
+                                   fault_class=runtime['classify_fault_result'](outcome, slot, signals, criteria))
+                    summary = summarize_runtime_sweep(rows, profile=profile)
+                    self.assertEqual(summary['security_bypass_points'], 2)
+                    for row in rows[:-1]:
+                        self.assertTrue(selected_unexpected_boot_slot(row))
+                        self.assertEqual(row['severity_rationale'], 'Fault changed boot-slot selection to a slot that does not match the declared success criteria.')
+                        for allowed in ('any', None):
+                            unrestricted = dict(criteria)
+                            unrestricted[source + '_slot'] = allowed
+                            outcome, slot, signals = runtime['evaluate_boot_outcome'](
+                                int(row['signals']['vtor'], 0), int(row['signals']['pc'], 0),
+                                fault_injected=True, effective_criteria=unrestricted,
+                                p2_status={'reason': 'vtor_captured'},
+                            )
+                            candidate = copy.deepcopy(row)
+                            candidate.update(boot_outcome=outcome, initial_boot_outcome=outcome, final_boot_outcome=outcome,
+                                             signals=signals, effective_success_criteria=unrestricted)
+                            self.assertFalse(selected_unexpected_boot_slot(candidate))
+                    runtime['sticky_vtor'].update(captured=False, value=0, slot=None)
+                    outcome, slot, signals = runtime['evaluate_boot_outcome'](
+                        0, pc, fault_injected=True,
+                        effective_criteria={'vtor_slot': expected}, p2_status={'reason': 'vtor_captured'},
+                    )
+                    candidate = copy.deepcopy(rows[0])
+                    candidate.update(boot_outcome=outcome, initial_boot_outcome=outcome, final_boot_outcome=outcome,
+                                     boot_slot=slot, initial_boot_slot=slot, final_boot_slot=slot, signals=signals,
+                                     effective_success_criteria={'vtor_slot': expected})
+                    self.assertIsNone(signals['vtor_slot'])
+                    self.assertFalse(selected_unexpected_boot_slot(candidate))
+
+    def test_named_slot_criteria_apply_to_faulted_and_followup_boots(self):
+        from boot_cycle_analysis import analyze_boot_cycles
+        runtime = SeverityClassificationTests()._build_runtime_evaluator_env()
+        profile = self.evidence_profile()
+        profile.memory.slots = {name: SimpleNamespace(base=lo, size=hi-lo)
+                                for name, (lo, hi) in runtime['slot_ranges'].items()}
+        for source in ('pc', 'vtor'):
+            for reverse in (False, True):
+                for mismatch_cycle in (0, 1):
+                    with self.subTest(source=source, reverse=reverse, mismatch_cycle=mismatch_cycle):
+                        expected, other = ('staging', 'exec') if reverse else ('exec', 'staging')
+                        criteria = {'vtor_slot': expected if source == 'vtor' else 'any',
+                                    'pc_slot': expected if source == 'pc' else None,
+                                    'image_hash': False}
+                        observations = []
+                        for index in (0, 1):
+                            vtor_slot = other if source == 'vtor' and index == mismatch_cycle else expected
+                            pc_slot = other if source == 'pc' and index == mismatch_cycle else expected
+                            vtor, pc = runtime['slot_ranges'][vtor_slot][0], runtime['slot_ranges'][pc_slot][0]+0x40
+                            runtime['sticky_vtor'].update(captured=True, value=vtor, slot=vtor_slot)
+                            runtime['sticky_pc'].update(captured=True, value=pc, slot=pc_slot)
+                            outcome, slot, signals = runtime['evaluate_boot_outcome'](
+                                vtor, pc, fault_injected=index == 0, effective_criteria=criteria,
+                                p2_status={'reason': 'vtor_captured'},
+                            )
+                            observation = self.evidence_rows()[0]
+                            observation.update(boot_outcome=outcome, boot_slot=slot, signals=signals,
+                                               effective_success_criteria=criteria,
+                                               fault_class=runtime['classify_fault_result'](outcome, slot, signals, criteria))
+                            observations.append(observation)
+                        self.assertEqual(observations[1-mismatch_cycle]['boot_outcome'], 'success')
+                        row = copy.deepcopy(observations[0])
+                        row.update(initial_boot_outcome=row['boot_outcome'], initial_boot_slot=row['boot_slot'],
+                                   final_boot_outcome=observations[1]['boot_outcome'], final_boot_slot=observations[1]['boot_slot'])
+                        row['boot_cycles'] = self.observed_cycles(*observations)
+                        row['multi_boot_analysis'] = analyze_boot_cycles(row['boot_cycles'], requested_cycles=2)
+                        summary = summarize_runtime_sweep([row], profile=profile)
+                        self.assertEqual(summary['security_bypass_points'], 1)
+                        self.assertEqual(summary['issue_points'], 1)
+                        self.assertTrue(selected_unexpected_boot_slot(row))
+
     def test_crash_only_instruction_skip_passes_with_advisory(self) -> None:
         profile = _profile_stub("security")
         results = [
@@ -1239,7 +1576,7 @@ class SeveritySummaryTests(unittest.TestCase):
                 "boot_outcome": "bus_fault",
                 "boot_slot": "staging",
                 "effective_success_criteria": {"vtor_slot": "exec", "image_hash_slot": ""},
-                "signals": {"vtor_ok": False, "expectations_met": False},
+                "signals": {"vtor_slot": "staging", "vtor_ok": False, "expectations_met": False},
             }
         ]
         summary = summarize_runtime_sweep(results, total_writes=10, profile=profile)
@@ -1309,7 +1646,7 @@ class SeverityValidatorTests(unittest.TestCase):
             "boot_slot": "staging",
             "fault_injected": True,
             "effective_success_criteria": {"vtor_slot": "exec", "image_hash_slot": ""},
-            "signals": {"vtor_ok": False, "expectations_met": False},
+            "signals": {"vtor_slot": "staging", "vtor_ok": False, "expectations_met": False},
         }
 
         def rerun_point(_fault_at, fault_type, _extra_robot_vars=None):
@@ -1319,7 +1656,7 @@ class SeverityValidatorTests(unittest.TestCase):
                 "boot_slot": "staging",
                 "fault_injected": True,
                 "effective_success_criteria": {"vtor_slot": "exec", "image_hash_slot": ""},
-                "signals": {"vtor_ok": False, "expectations_met": False},
+                "signals": {"vtor_slot": "staging", "vtor_ok": False, "expectations_met": False},
             }
 
         validation = _validate_instruction_skip(

@@ -441,8 +441,16 @@ def test_metadata_classes_survive_successful_boot(category):
 
 
 def test_recovered_and_dismissed_findings_follow_audit_classification():
+    from boot_cycle_analysis import analyze_boot_cycles
+    from test_runtime_fault_sweep_loader import load_runtime_symbols
+    build_cycle = load_runtime_symbols(
+        {'build_cycle_record'}, {'collect_semantic_state': lambda _context: None}
+    )['build_cycle_record']
+    cycles = [build_cycle(index, outcome, None, {})
+              for index, outcome in enumerate(('hard_fault', 'success'))]
     recovered = result(outcome="hard_fault", final_boot_outcome="success",
-                       multi_boot_analysis={"status": "recovered_after_failure"})
+                       boot_cycles=cycles,
+                       multi_boot_analysis=analyze_boot_cycles(cycles, requested_cycles=2))
     dismissed = result(outcome="hard_fault", finding_validation={"disposition": "harness_artifact"})
     report = run([recovered, dismissed])
     results = sarif_report([report], ROOT)["runs"][0]["results"]

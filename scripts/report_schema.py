@@ -438,7 +438,9 @@ def _control_summary_schema() -> Dict[str, Any]:
             "fault_snapshot_file": _prop("string", "Materialized persistent-state snapshot path for control.", stability="diagnostic", nullable=True),
             "error_kind": _enum_prop(report_enums.ROW_ERROR_KINDS, "Error classification when the control failed with an error.", stability="stable", nullable=True),
             "error": _prop("string", "Error message if the clean control failed.", stability="stable", nullable=True),
-            "boot_cycles": _prop("array", "Per-boot-cycle telemetry rows.", stability="diagnostic", items={"type": "object", "additionalProperties": True}),
+            "boot_cycles": _prop("array", "Per-boot-cycle telemetry rows.", stability="diagnostic", items={"type": "object", "additionalProperties": True, "properties": {
+                "automatic_followup": _prop("boolean", "True for a persistence retry added to boot_cycles: 1. An unresolved timeout on this cycle retains the initial judgment and supplies no persistence or point-timeout evidence.", stability="diagnostic"),
+            }}),
             "failure_explanation": {"$ref": "#/definitions/failure_explanation"},
         },
     }
@@ -488,9 +490,9 @@ def _runtime_sweep_summary_schema() -> Dict[str, Any]:
             "requested_fault_points": _nonneg_int("Number of fault points requested by the sweep plan.", stability="stable"),
             "returned_fault_points": _nonneg_int("Number of non-control fault rows returned by the runner.", stability="stable"),
             "injected_fault_points": _nonneg_int("Number of fault points where the requested fault was injected.", stability="stable"),
-            "bricks": _nonneg_int("Number of injected fault points classified as bricks (compatibility field).", stability="stable"),
+            "bricks": _nonneg_int("Injected fault points with a failed recovery boot; transient instruction/read faults require a failing fault-free follow-up (compatibility field).", stability="stable"),
             "issue_points": _nonneg_int("Number of fault points with at least one finding (compatibility field).", stability="stable"),
-            "brick_rate": _prop("number", "Fraction of evaluated fault points classified as bricks (0.0-1.0, compatibility field).", stability="stable", minimum=0.0, maximum=1.0),
+            "brick_rate": _prop("number", "Bricks divided by injected fault points; one boot affected by a transient instruction/read fault cannot establish a brick (0.0-1.0, compatibility field).", stability="stable", minimum=0.0, maximum=1.0),
             "issue_rate": _prop("number", "Fraction of evaluated fault points with findings (0.0-1.0).", stability="stable", minimum=0.0, maximum=1.0),
             "campaign_complete": _prop("boolean", "True when every planned point returned without infrastructure/missing-result gaps.", stability="stable"),
             "campaign_integrity": _prop("object", "Detailed completeness and control-integrity checks.", stability="stable", additionalProperties=True),
@@ -503,7 +505,7 @@ def _runtime_sweep_summary_schema() -> Dict[str, Any]:
             ),
             "infrastructure_error_points": _nonneg_int("Non-control points that hit runner or infrastructure errors.", stability="stable"),
             "missing_result_points": _nonneg_int("Planned points missing from returned results.", stability="stable"),
-            "timeout_points": _nonneg_int("Non-control points that hit execution or follow-up timeouts.", stability="stable"),
+            "timeout_points": _nonneg_int("Non-control points that hit execution or requested follow-up timeouts; excludes unresolved automatic persistence retries with boot_cycles: 1.", stability="stable"),
             "point_budget_timeout_points": _nonneg_int("Timeout points caused specifically by --point-budget-s (drives verdict timeout hint).", stability="stable"),
             "skipped_fault_points": _nonneg_int("Non-control points skipped without fault evaluation.", stability="stable"),
             "intentionally_skipped_fault_points": _nonneg_int("Points skipped by intentional configuration (for example probability gate or range limit).", stability="diagnostic"),
@@ -556,7 +558,7 @@ def _runtime_sweep_summary_schema() -> Dict[str, Any]:
             "expected_points": _prop("object", "Evaluation summary for expect.points assertions.", stability="stable", nullable=True, additionalProperties=True),
             "expected_points_error": _prop("string", "Failure summary when expect.points did not match.", stability="stable", nullable=True),
             "failures": _prop("array", "Subset of result rows that recorded findings.", stability="stable", items={"type": "object", "additionalProperties": True}),
-            "recoveries": _nonneg_int("Count of injected fault points that recovered cleanly.", stability="stable"),
+            "recoveries": _nonneg_int("Injected fault points with an observed acceptable boot and no issues or timeout; does not imply a later boot ran.", stability="stable"),
             "resilient_rollbacks": _nonneg_int("Count of injected fault points that rolled back cleanly to the previous image.", stability="stable"),
             # Diagnostic and feature-specific summary fields
             "allowed_images": _str_list("Allowed firmware image names declared by success_criteria.allowed_images.", stability="diagnostic", nullable=True),
@@ -575,7 +577,8 @@ def _runtime_sweep_summary_schema() -> Dict[str, Any]:
             "discarded_no_fault_fired": _nonneg_int("Points discarded because no fault fired.", stability="diagnostic"),
             "dismissed_findings": _nonneg_int("Candidate findings dismissed by finding validation.", stability="diagnostic"),
             "dos_crash_points": _nonneg_int("Points classified as DoS crash.", stability="diagnostic"),
-            "dos_recovery_points": _nonneg_int("Points classified as DoS recovery.", stability="diagnostic"),
+            "dos_persistent_points": _nonneg_int("Instruction-skip DoS points with a failed initial boot and a separately observed failed fault-free boot; diagnostic only and does not change verdict status.", stability="diagnostic"),
+            "dos_recovery_points": _nonneg_int("Instruction-skip points whose initial denial of service was followed by an observed successful boot.", stability="diagnostic"),
             "dropped_fault_types": _prop(
                 "array",
                 "Fault types configured in the profile but dropped as inapplicable to the platform.",
@@ -1070,7 +1073,7 @@ def _result_row_schema() -> Dict[str, Any]:
             ),
             "final_boot_outcome": _enum_prop(
                 [*report_enums.BOOT_OUTCOMES, *report_enums.INTERNAL_BOOT_OUTCOMES],
-                "Final boot outcome across multi-boot cycles.",
+                "Last judged boot outcome; copies the initial outcome when no follow-up ran or an automatic persistence retry timed out.",
                 stability="stable",
                 nullable=True,
             ),
@@ -1082,7 +1085,7 @@ def _result_row_schema() -> Dict[str, Any]:
             ),
             "fault_class": _enum_prop(
                 [*report_enums.FAULT_CLASSES, *report_enums.INTERNAL_FAULT_CLASSES],
-                "Boot-level failure classification (recoverable, unrecoverable, wrong_image, silent_corruption, infrastructure_error, incomplete, etc.).",
+                "Boot-level classification; single_boot_failure records a transient instruction/read fault without a failing fault-free follow-up, while unrecoverable requires that follow-up for those faults.",
                 stability="stable",
                 nullable=True,
             ),
@@ -1107,6 +1110,7 @@ def _result_row_schema() -> Dict[str, Any]:
             "error": _prop("string", "Diagnostic error message when status is infrastructure_failure or skipped.", stability="stable", nullable=True),
             "finding_stage": _prop("string", "Execution stage where the finding was first detected.", stability="stable", nullable=True),
             "boot_slot": _prop("string", "Booted slot name (for example exec, staging, primary).", stability="stable", nullable=True),
+            "boot_slot_comparison": _prop("object", "Diagnostic cycle-zero slots by pc and vtor, each with observed and control reference slots; this comparison does not decide findings.", stability="diagnostic", additionalProperties=True),
             "effective_failed_checks": _prop("array", "Checks failed on the effective boot cycle.", stability="stable", items={"type": "object", "additionalProperties": True}),
             "failed_checks_detail": _prop("array", "Per-cycle failed check descriptors.", stability="stable", items={"type": "object", "additionalProperties": True}),
             "closest_declared_image": _prop("string", "Closest declared firmware image name from snapshot comparison.", stability="stable", nullable=True),
@@ -1118,8 +1122,10 @@ def _result_row_schema() -> Dict[str, Any]:
             "failure_explanation": {"$ref": "#/definitions/failure_explanation"},
             "corpus_replay": _prop("object", "Chain-corpus replay resolution record for this row.", stability="stable", nullable=True, additionalProperties=True),
             "corpus_replay_step": _prop("boolean", "True when the row is a recovery boot of a chain-corpus replay (a prefix step or the final cut of an entry).", stability="diagnostic", nullable=True),
-            "signals": _prop("object", "Raw evaluator/emulator signals dictionary; <phase>_operation_counts records observed program and erase counts with the phase stop reason.", stability="diagnostic", additionalProperties=True),
-            "boot_cycles": _prop("array", "Per-boot-cycle observation list for multi-boot rows.", stability="diagnostic", items={"type": "object", "additionalProperties": True}),
+            "signals": _prop("object", "Raw evaluator/emulator signals; pc_slot and vtor_slot identify each register's slot, pc_expected_slot records the PC slot criterion, vector_table_relocated states whether VTOR is in a declared slot, and <phase>_operation_counts records observed program and erase counts with the phase stop reason.", stability="diagnostic", additionalProperties=True),
+            "boot_cycles": _prop("array", "Per-boot-cycle observation list, including unresolved automatic persistence retries.", stability="diagnostic", items={"type": "object", "additionalProperties": True, "properties": {
+                "automatic_followup": _prop("boolean", "True for a persistence retry added to boot_cycles: 1. An unresolved timeout on this cycle retains the initial judgment and supplies no persistence or point-timeout evidence.", stability="diagnostic"),
+            }}),
         },
     }
 

@@ -8,6 +8,8 @@ It must remain compatible with Renode's embedded Python, so avoid modern
 syntax features here.
 """
 
+from boot_outcomes import count_followup_boot_cycles
+
 
 _CONCRETE_TERMINAL_BOOT_OUTCOMES = frozenset(
     {
@@ -91,12 +93,26 @@ def _pair_sequence(cycle_records):
     ]
 
 
+def cycle_is_unresolved_automatic_followup(record):
+    """An optional persistence retry without a terminal result judges nothing."""
+    return (isinstance(record, dict) and record.get("automatic_followup") is True
+            and cycle_has_unresolved_timeout(record)
+            and not cycle_has_infrastructure_error(record))
+
+
+def judged_boot_cycles(cycle_records):
+    """Keep optional incomplete retries as telemetry, outside boot judgments."""
+    return [record for record in (cycle_records or ())
+            if not cycle_is_unresolved_automatic_followup(record)]
+
+
 def analyze_boot_cycles(
     cycle_records,
     requested_cycles,
     target_slot=None,
     expected_rollback_at_cycle=None,
 ):
+    cycle_records = judged_boot_cycles(cycle_records)
     if not cycle_records:
         return {
             "status": "not_run",
@@ -107,13 +123,15 @@ def analyze_boot_cycles(
     pairs = _pair_sequence(cycle_records)
     analysis = {
         "requested_cycles": int(requested_cycles),
-        "completed_cycles": len(cycle_records),
+        "completed_cycles": 1 + count_followup_boot_cycles(cycle_records),
         "initial_slot": cycle_records[0].get("boot_slot"),
         "initial_outcome": cycle_records[0].get("boot_outcome"),
         "final_slot": cycle_records[-1].get("boot_slot"),
         "final_outcome": cycle_records[-1].get("boot_outcome"),
-        "slots_observed": [record.get("boot_slot") for record in cycle_records],
-        "outcomes_observed": [record.get("boot_outcome") for record in cycle_records],
+        "slots_observed": [record.get("boot_slot") for record in cycle_records
+                           if not record.get('skipped_due_to_point_budget')],
+        "outcomes_observed": [record.get("boot_outcome") for record in cycle_records
+                              if not record.get('skipped_due_to_point_budget')],
     }
 
     if expected_rollback_at_cycle is not None:

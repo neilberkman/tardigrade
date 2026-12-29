@@ -714,6 +714,16 @@ class SummarizeRuntimeSweepTests(unittest.TestCase):
     def test_sweep_rollback_converged_not_counted_as_failure(self):
         """A fault point with raw wrong_image but rollback_converged final
         success should not be an issue point."""
+        from test_runtime_fault_sweep_loader import load_runtime_symbols
+
+        build_cycle = load_runtime_symbols(
+            {"build_cycle_record"}, {"collect_semantic_state": lambda _context: None}
+        )["build_cycle_record"]
+        cycles = [
+            build_cycle(0, "wrong_image", "staging", {}),
+            build_cycle(1, "success", "exec", {}),
+            build_cycle(2, "success", "exec", {}),
+        ]
         results = [
             {
                 "is_control": True,
@@ -727,11 +737,11 @@ class SummarizeRuntimeSweepTests(unittest.TestCase):
                 "boot_slot": "staging",
                 "fault_injected": True,
                 "fault_at": 5,
-                "multi_boot_analysis": {
-                    "status": "rollback_converged",
-                    "final_outcome": "success",
-                    "final_slot": "exec",
-                },
+                "boot_cycles": cycles,
+                "multi_boot_analysis": analyze_boot_cycles(
+                    cycles, requested_cycles=3, target_slot="exec",
+                    expected_rollback_at_cycle=1,
+                ),
             },
         ]
         summary = summarize_runtime_sweep(results)

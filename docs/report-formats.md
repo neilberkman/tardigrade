@@ -84,6 +84,100 @@ For a known-defect profile, the self-test can accept a `FAIL` verdict
 when the recorded status is `fail` and the observations meet the profile's
 expectations. A passing assertion alone does not establish campaign integrity.
 
+## Boot observations and persistence
+
+`boot_cycles` records boot attempts, starting at cycle zero. A later cycle
+supplies a follow-up observation unless it was skipped because the point
+budget was exhausted or is an unresolved automatic persistence retry.
+When cycle records are absent,
+`signals.multiboot_cycles_run > 0` or, if that counter is absent,
+`multi_boot_analysis.completed_cycles > 1` supplies the observation count.
+`final_boot_outcome` alone supplies no evidence of another boot: it can copy
+the initial outcome. Follow-up timing and reset-kind lists do not establish
+another judged boot.
+
+`finding_validation.counterfactuals.multi_boot_replay` is `single_boot_only`
+without that evidence. With follow-up evidence it reports the multi-boot
+analysis status, or `changed_after_followup` / `persistent_after_followup`
+when only initial and final outcomes are available. A timed-out follow-up
+does not establish a persistent failure.
+
+Instruction skips, read bit flips and timed read corruption act during the
+judged boot. A failed boot gets at least one fault-free follow-up, even with
+`boot_cycles: 1`. The instruction bytes are restored before resetting;
+persistent storage retains the faulted boot's changes. The terminal-fault
+follow-up shortcut does not apply to these faults. The retry uses the ordinary
+recovery-boot wall budget (`phase2_wall_timeout_s`), emulated slices
+(`phase2_time_slice`) and instruction limit. A cycle added to `boot_cycles: 1`
+has `automatic_followup: true`. If that retry has an unresolved timeout, its
+cycle retains `boot_outcome: timeout` and the stop reason, while the row keeps
+the initial outcome, `single_boot_only` and `single_boot_failure` labels.
+Its partial semantic state remains cycle telemetry; semantic assertions and
+invariants use the initial judged state. It supplies no completed follow-up
+count, persistence or point timeout, and
+does not change completeness, verdict status or exit status. Requested
+follow-up cycles retain the `allow_followup_timeout` policy. Initial timeouts
+and infrastructure failures remain incomplete observations.
+
+For these transient instruction/read faults, `fault_class: single_boot_failure`
+means a failure was observed without a failing fault-free follow-up.
+`unrecoverable`, `bricks`, `brick_rate`, `fault_type_bricks` and
+`operation_kind_bricks` require a failed fault-free boot. Repeated failures
+retain their persistent classification. Power-cut, write and erase faults
+are judged on their recovery boot after the storage fault.
+Instruction-skip `dos_crash` and `dos_recovery` rows are advisories under
+`severity_model: security`, including failed vector-table handoffs and
+failures observed again after reset. They contribute no issue or brick and
+do not change the verdict status or command exit status. Under
+`severity_model: availability`, they remain findings; a brick also requires
+a failed fault-free boot. The row's persistence classification records the
+boot evidence independently of this finding policy.
+
+`severity: dos_recovery` and `dos_recovery_points` require an observed later
+successful boot following the instruction skip's denial of service.
+`dos_crash` describes a crash or failed handoff without such recovery.
+`dos_persistent_points` counts instruction-skip DoS points whose initial boot
+failed and whose fault-free boot failed again. It excludes one-boot rows,
+successful retries, first failures after a successful initial boot, and
+unresolved follow-up timeouts. The counter applies under both severity
+models and changes no status. Verdict text includes a positive count as
+“DoS points failed again on a fault-free boot”, including alongside other
+findings or execution gates.
+`recovered_after_failure_points` requires separate failed and acceptable boot
+observations. `recoveries` counts acceptable effective boots without issues
+or timeouts; the counter also includes clean first boots after a storage
+fault, so it does not imply multiple boots. Verdict references to bricks,
+recovering DoS points and security bypasses use these same counters.
+A final outcome that differs from the initial one counts as recovery only
+when a follow-up boot was observed.
+
+A later acceptable boot does not erase a named PC- or VTOR-slot contradiction
+observed on the faulted boot. A named-criterion contradiction on any judged
+follow-up boot also retains its slot-selection finding.
+
+`signals.pc_expected_slot` records the slot pinned by the PC success criterion,
+or null when that criterion is absent. `signals.pc_slot` and
+`signals.vtor_slot` identify the declared slots containing
+the observed PC and VTOR; either can be null. `signals.vector_table_relocated`
+is true when VTOR lies in a declared slot. When execution reached an image
+but VTOR lies outside all slots, it is false: execution reached the image
+without relocating its vector table. The `vtor_in_slot` check continues to
+reject the boot; the severity model determines whether its DoS outcome is
+a finding or an advisory.
+
+`boot_slot_comparison` contains `pc` and `vtor` entries for cycle zero, each
+with `observed` and `reference` slot names (or null). The reference is the
+clean control's cycle zero. This comparison is diagnostic evidence and does
+not decide findings. A slot-selection finding requires a known PC-derived
+slot that contradicts a named PC criterion, or a known VTOR-derived slot
+that contradicts a named VTOR criterion. A criterion of `any`, or no
+criterion for that kind of evidence, supplies no slot-selection finding.
+VTOR outside every declared slot supplies no VTOR-slot evidence: its
+criterion can fail, and the outcome rules judge the boot. An image-hash
+slot is not a slot-selection criterion.
+Firmware outside the scope of the image checks remains
+an issue when it was not checked against declared allowed images.
+
 ## Campaign integrity
 
 For a runtime sweep, check the counters in `summary.runtime_sweep` and in

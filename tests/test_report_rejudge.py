@@ -281,6 +281,60 @@ def test_rejudge_and_render_missing_power_cut_snapshot_as_infrastructure(tmp_pat
     assert row["error"] in html.read_text()
 
 
+@pytest.mark.parametrize("severity_model", ["security", "availability"])
+@pytest.mark.parametrize("followup", ["none", "failure", "success"])
+def test_instruction_skip_dos_policy_preserves_audit_and_rejudge_exit_status(
+    run_stubbed_audit, monkeypatch, severity_model, followup,
+):
+    from boot_cycle_analysis import analyze_boot_cycles
+    from finding_validator import validate_runtime_findings
+    from test_instruction_skip_severity import SeveritySummaryTests
+
+    evidence = SeveritySummaryTests()
+    rows = evidence.evidence_rows()
+
+    def replay(**kwargs):
+        return copy.deepcopy(next(row for row in rows if row.get("fault_at") == kwargs["fault_at"]))
+
+    monkeypatch.setattr("finding_validator.run_single_point", replay)
+    control = next(row for row in rows if row.get("is_control"))
+    for row in rows:
+        if row.get("is_control") or followup == "none":
+            continue
+        final = copy.deepcopy(control if followup == "success" else row)
+        row["boot_cycles"] = evidence.observed_cycles(row, final)
+        row["multi_boot_analysis"] = analyze_boot_cycles(row["boot_cycles"], requested_cycles=2)
+        row["final_boot_outcome"] = final["boot_outcome"]
+        row["final_boot_slot"] = final["boot_slot"]
+        if followup == "success":
+            row["fault_class"] = "recoverable"
+    rows = [control] + [row for row in rows if not row.get("is_control")]
+    profile = yaml.safe_load((ROOT / "profiles/esp_idf_ota_upgrade_instruction_skip.yaml").read_text())
+    profile["fault_sweep"]["instruction_skip_config"]["severity_model"] = severity_model
+
+    def retain_real_validation(_rows, _robot_vars):
+        monkeypatch.setattr(audit_bootloader, "validate_runtime_findings", validate_runtime_findings)
+
+    status, profile_path, path = run_stubbed_audit(profile, rows, during_sweep=retain_real_validation)
+    saved = json.loads(path.read_text())
+    rejudge_status, regenerated = _rejudge_saved_report(profile_path, path)
+    availability = severity_model == "availability"
+    assert status == (audit_bootloader.EXIT_ASSERTION_FAILURE if availability else 0)
+    assert rejudge_status == (1 if availability else 0)
+    for report in (saved, regenerated):
+        summary = report["summary"]["runtime_sweep"]
+        assert report["summary"]["verdict_status"] == ("fail" if availability else "pass")
+        assert summary["issue_points"] == (2 if availability else 0)
+        assert summary["bricks"] == (2 if availability and followup == "failure" else 0)
+        assert summary["dos_persistent_points"] == (2 if followup == "failure" else 0)
+        if followup == "failure":
+            assert "2 DoS points failed again on a fault-free boot" in report["verdict"]
+        for row in report["runtime_sweep_results"]:
+            if not row.get("is_control"):
+                assert row["finding_validation"]["disposition"] == ("confirmed" if availability else "dos_only")
+                assert row["fault_class"] == {"none": "single_boot_failure", "failure": "unrecoverable", "success": "recoverable"}[followup]
+
+
 def test_rejudge_exit_checks_the_complete_regenerated_verdict(tmp_path):
     from verdicts import is_pass_verdict
 

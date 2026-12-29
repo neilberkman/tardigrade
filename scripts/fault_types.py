@@ -128,6 +128,11 @@ TRACE_COVERAGE_FAULT_TYPES = frozenset(
 
 # Profile name, wire code and operation kind. Renode and the host share
 # these entries. A fault outside the program and erase domains has no kind.
+TRANSIENT_BOOT_FAULT_CODES = frozenset({
+    'i', 'f', 'tb',
+})
+
+
 _FAULT_TYPES = (
     ("power_loss", "w", "program"),
     ("swap_progress", "w:sp", "program"),

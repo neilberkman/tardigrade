@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import ast
 import json
 import sys
@@ -48,6 +49,329 @@ from thumb_instructions import (  # noqa: E402
     enumerate_instruction_skip_addresses,
     is_thumb_32bit_first_halfword,
 )
+
+
+class InstructionSkipFollowupTest(unittest.TestCase):
+    def runtime(self, persistent_bus_fault=False, followup_wall_s=0,
+                followup_emulated_s=0, followup_stop_reason=None,
+                followup_point_budget=False):
+        from types import SimpleNamespace
+        from boot_cycle_analysis import analyze_boot_cycles
+        from boot_outcomes import count_followup_boot_cycles
+        from success_checks import DEFAULT_BOOT_OBSERVATION_SLICES
+        from test_instruction_skip_severity import SeverityClassificationTests
+        from test_runtime_fault_sweep_loader import load_runtime_symbols
+
+        ns = SeverityClassificationTests()._build_runtime_evaluator_env()
+        cpu = ns['monitor'].Machine['sysbus.cpu']
+        state = {'instruction': 0x6001, 'persistent': b'baseline', 'vtor': 0, 'pc': 0x100, 'bus_fault': False}
+        cpu.GetRegisterUnsafe = lambda index: state['pc'] if index == 15 else (0x20000100 if index == 13 else 0)
+        boots, resets = [], []
+
+        class Bus:
+            def ReadWord(self, addr):
+                return state['instruction'] if addr == 0x100 else 0
+
+            def WriteWord(self, addr, value):
+                assert addr == 0x100
+                state['instruction'] = value
+
+            def ReadDoubleWord(self, addr):
+                if addr == 0xE000ED08:
+                    return state['vtor']
+                if addr == 0xE000ED28:
+                    return 0x100 if state['bus_fault'] else 0
+                return {0: 0x20000100, 4: 0x101, 0x2000: 0x20000100, 0x2004: 0x2041,
+                        0x4000: 0x20000100, 0x4004: 0x4041}.get(addr, 0)
+
+        def run_cpu(_cpu, **kwargs):
+            boots.append((state['instruction'], state['persistent'], kwargs))
+            skipped = state['instruction'] == 0xBF00
+            timed_out = False
+            if kwargs.get('followup_cycle'):
+                state['point_budget_exceeded'] = followup_point_budget
+                emulated_budget = kwargs.get('max_iters', DEFAULT_BOOT_OBSERVATION_SLICES) * float(kwargs['time_slice'])
+                timed_out = (followup_stop_reason is not None
+                             or followup_wall_s > kwargs['wall_timeout']
+                             or followup_emulated_s > emulated_budget)
+            bus_fault = (not timed_out and persistent_bus_fault
+                         and (skipped or state['persistent'] == b'faulted storage'))
+            if skipped:
+                state['persistent'] = b'faulted storage'
+            state['bus_fault'] = bus_fault
+            cpu.XProgramStatusRegister = 5 if bus_fault else 0
+            stalled = (skipped and not bus_fault) or timed_out
+            state['vtor'] = 0 if stalled else 0x4000
+            state['pc'] = 0x100 if stalled else 0x4040
+            ns['sticky_vtor'].update(captured=not stalled, value=state['vtor'])
+            ns['sticky_pc'].update(captured=not stalled, value=state['pc'], slot=None if stalled else 'staging')
+            reason = 'fault_handler_early_stop' if bus_fault else ('no_boot_stall' if stalled else 'vtor_captured')
+            if timed_out:
+                reason = followup_stop_reason or 'wall_timeout(profile_budget)'
+            return {'reason': reason,
+                    'point_budget_exceeded': state.get('point_budget_exceeded', False),
+                    'elapsed_s': followup_wall_s if kwargs.get('followup_cycle') else 0,
+                    'emulated_s': followup_emulated_s if kwargs.get('followup_cycle') else 0,
+                    'instruction_skip_mode': skipped, 'writes': 1, 'erases': 0}
+
+        def restore(snapshot):
+            resets.append((state['instruction'], snapshot))
+            state['persistent'] = snapshot
+            state['vtor'] = 0
+            state['bus_fault'] = False
+            cpu.XProgramStatusRegister = 0
+
+        ns.update({
+            'bus': Bus(), 'monitor': SimpleNamespace(Machine={'sysbus.cpu': cpu}, Parse=lambda _cmd: None),
+            'backend': {'kind': 'mram', 'data': SimpleNamespace(Size=64, ReadBytes=lambda *_args: state['persistent'])},
+            '_time': SimpleNamespace(time=lambda: 0.0),
+            'build_instruction_skip_patch_plan': build_instruction_skip_patch_plan,
+            '_instruction_skip_count': 1, 'progress_stall_timeout_s': 0.5,
+            'phase1_wall_timeout_s': 3, 'phase1_time_slice': '0.01',
+            'phase2_wall_timeout_s': 3, 'phase2_time_slice': '0.01',
+            'parse_duration_seconds': lambda default: default,
+            '_copy_on_boot_vtor_settle_iters': lambda: 0,
+            'get_effective_criteria': lambda _kind: {'vtor_slot': 'any'},
+            'reset_verification_probes': lambda **_kwargs: None,
+            'restore_phase1_baseline': lambda: None,
+            'reset_nvmc_for_sweep': lambda: None, 'reset_nvmc_for_recovery': lambda: None,
+            'disarm_fault': lambda: None,
+            'arm_vtor_watchpoint': lambda: None, 'disarm_vtor_watchpoint': lambda: None,
+            'run_until_done': run_cpu,
+            '_read_bus_u32_safe': lambda addr: ns['bus'].ReadDoubleWord(addr),
+            '_read_cpu_pc_safe': lambda _cpu: state['pc'],
+            'merge_verification_probe_signals': lambda *_args, **_kwargs: None,
+            'merge_stop_status_signals': lambda *_args: None,
+            'collect_semantic_state': lambda _ctx: {'attempt': len(boots)},
+            'boot_cycles': 1, 'skip_followup_on_terminal_fault': True,
+            'count_followup_boot_cycles': count_followup_boot_cycles,
+            'analyze_boot_cycles': lambda records: analyze_boot_cycles(records, requested_cycles=1),
+            'run_boot_cycle_hook': lambda *_args: None,
+            '_snapshot_mram_uncorrectable_offsets': lambda: [],
+            '_snapshot_mram_uncorrectable_addresses': lambda: [],
+            '_read_current_nvm_raw': lambda: state['persistent'],
+            'restore_flash_and_boot': restore, '_hash_bypass_active': False,
+            '_apply_rc_injection_result_contract': lambda *_args: None,
+            'writeback_active': lambda: False, 'durability_model': 'direct',
+            'postmortem_dump_no_boot': False, 'resume_trace_no_boot': False,
+            'log': lambda _message: None,
+        })
+        if followup_point_budget:
+            ns['_point_budget_is_exceeded'] = lambda: state.get('point_budget_exceeded', False)
+        loaded = load_runtime_symbols({
+            'invert_thumb_branch_halfword', 'patch_instruction_halfwords', 'restore_instruction_halfwords',
+            'run_instruction_skip_fault', '_build_fault_result', 'run_followup_boot_cycles',
+            '_continue_followup_boot_cycles', '_boot_followup_cycle', 'build_cycle_record',
+            'set_multiboot_cycles_run', '_instruction_skip_phase1_wall_timeout',
+            '_instruction_skip_stall_timeout', '_instruction_skip_phase1_max_iters',
+            'annotate_boot_span_result', '_instruction_skip_execution_outcome',
+            '_is_unrecoverable_terminal_fault_for_followup_skip',
+        }, ns)
+        # All loaded functions must share the evaluator's state dictionary.
+        ns = loaded
+        return ns, state, boots, resets
+
+    def test_failed_skip_reboots_with_original_code_and_faulted_storage(self):
+        ns, state, boots, resets = self.runtime()
+        row = ns['annotate_boot_span_result'](ns['run_instruction_skip_fault'](0x100))
+        self.assertEqual(len(boots), 2)
+        self.assertEqual(boots[0][:2], (0xBF00, b'baseline'))
+        self.assertEqual(boots[1][:2], (0x6001, b'faulted storage'))
+        self.assertEqual(resets, [(0x6001, b'faulted storage')])
+        self.assertEqual([cycle['boot_outcome'] for cycle in row['boot_cycles']], ['no_boot', 'success'])
+        self.assertEqual(row['final_boot_outcome'], 'success')
+        self.assertEqual(row['signals']['multiboot_cycles_run'], 1)
+        self.assertEqual(row['multi_boot_analysis']['requested_cycles'], 2)
+        self.assertEqual(boots[1][2]['wall_timeout'], 3)
+        from boot_outcomes import followup_boot_observed
+        from audit_report import summarize_runtime_sweep
+        self.assertEqual(summarize_runtime_sweep([row])['dos_recovery_points'], 1)
+        initial = row['boot_cycles'][0]
+        for fault_type in ('f', 'tb'):
+            other = ns['_build_fault_result'](
+                0, fault_type, True, 0x100, 0, dict(initial['signals']),
+                boot_outcome=initial['boot_outcome'], boot_slot=initial['boot_slot'],
+                eff_criteria={'vtor_slot': 'any'},
+            )
+            self.assertEqual(len(other['boot_cycles']), 2)
+            self.assertEqual(other['boot_cycles'][-1]['boot_outcome'], 'success')
+            self.assertEqual(other['fault_class'], 'recoverable')
+        ns['_point_budget_is_exceeded'] = lambda: True
+        budget_row = ns['_build_fault_result'](
+            0, 'f', True, 0x100, 0, dict(initial['signals']),
+            boot_outcome=initial['boot_outcome'], boot_slot=initial['boot_slot'],
+        )
+        self.assertFalse(followup_boot_observed(budget_row))
+        self.assertEqual(budget_row['signals']['multiboot_cycles_run'], 0)
+        self.assertEqual(budget_row['multi_boot_analysis']['completed_cycles'], 1)
+        self.assertEqual(budget_row['multi_boot_analysis']['outcomes_observed'], [initial['boot_outcome']])
+        self.assertEqual(budget_row['fault_class'], 'incomplete')
+        self.assertEqual(summarize_runtime_sweep([budget_row])['bricks'], 0)
+        single = copy.deepcopy(row)
+        single.pop('boot_cycles')
+        single.pop('multi_boot_analysis')
+        single['signals']['multiboot_cycles_run'] = 0
+        summary = summarize_runtime_sweep([single])
+        self.assertEqual(summary['recoveries'], 0)
+        self.assertEqual(summary['dos_recovery_points'], 0)
+
+    def test_persistent_bus_fault_follows_the_severity_model(self):
+        import yaml
+        from audit_report import summarize_runtime_sweep
+        from boot_cycle_analysis import analyze_boot_cycles
+        from finding_validator import validate_runtime_findings
+        runtime, _state, boots, resets = self.runtime(persistent_bus_fault=True)
+        row = runtime['annotate_boot_span_result'](runtime['run_instruction_skip_fault'](0x100))
+        self.assertEqual(len(boots), 2)
+        self.assertEqual([boot['boot_outcome'] for boot in row['boot_cycles']], ['bus_fault', 'hard_fault'])
+        self.assertEqual(resets, [(0x6001, b'faulted storage')])
+        summary = summarize_runtime_sweep([row])
+        self.assertEqual(row['fault_class'], 'unrecoverable')
+        self.assertEqual(summary['bricks'], 0)
+        self.assertEqual(summary['issue_points'], 0)
+        self.assertEqual(summary['failure_classes'], {})
+        self.assertEqual(summary['dos_persistent_points'], 1)
+        raw_profile = yaml.safe_load((ROOT / 'profiles/esp_idf_ota_upgrade_instruction_skip.yaml').read_text())
+        raw_profile['memory']['slots'] = {
+            name: {'base': lo, 'size': hi - lo}
+            for name, (lo, hi) in runtime['slot_ranges'].items()
+        }
+        raw_profile['success_criteria'] = {'vtor_in_slot': raw_profile['success_criteria']['vtor_in_slot']}
+        raw_profile['fault_sweep']['instruction_skip_config']['target_addresses'] = [{'start': 0x100, 'end': 0x102}]
+        single = copy.deepcopy(row)
+        single['boot_cycles'] = single['boot_cycles'][:1]
+        single['multi_boot_analysis'] = analyze_boot_cycles(single['boot_cycles'], requested_cycles=2)
+        single['signals']['multiboot_cycles_run'] = 0
+        single['final_boot_outcome'] = single['initial_boot_outcome']
+        single['fault_class'] = runtime['classify_fault_result'](
+            single['boot_outcome'], single['boot_slot'], single['signals'], single['effective_success_criteria'],
+        )
+        with tempfile.TemporaryDirectory() as work:
+            profile_path = Path(work) / 'profile.yaml'
+            profile_path.write_text(yaml.safe_dump(raw_profile))
+            profile = load_profile(profile_path, repo_root=ROOT)
+            with mock.patch('finding_validator.run_single_point', side_effect=AssertionError('no rerun needed')):
+                validate_runtime_findings(
+                    results=[single], profile=profile, repo_root=ROOT, renode_test='renode-test',
+                    robot_suite='tests/ota_fault_point.robot', robot_vars=[],
+                    work_dir=Path(work), renode_remote_server_dir='',
+                )
+        self.assertEqual(single['finding_validation']['disposition'], 'dos_only')
+        row['finding_validation'] = single['finding_validation']
+        summary = summarize_runtime_sweep([row])
+        self.assertEqual(summary['bricks'], 0)
+        self.assertEqual(summary['issue_points'], 0)
+
+        row['instruction_skip_severity_model'] = 'availability'
+        summary = summarize_runtime_sweep([row])
+        self.assertEqual(summary['bricks'], 1)
+        self.assertEqual(summary['issue_points'], 1)
+        self.assertEqual(summary['failure_classes'], {'unrecoverable': 1})
+        self.assertEqual(summary['dos_persistent_points'], 1)
+
+    def test_fault_free_retry_uses_the_profile_recovery_boot_budgets(self):
+        from audit_report import summarize_runtime_sweep
+        runtime, _state, boots, _resets = self.runtime(
+            followup_wall_s=4, followup_emulated_s=1,
+        )
+        runtime['phase2_wall_timeout_s'] = 9
+        runtime['phase2_time_slice'] = '0.02'
+        row = runtime['annotate_boot_span_result'](runtime['run_instruction_skip_fault'](0x100))
+        self.assertEqual(len(boots), 2)
+        self.assertEqual(boots[1][2]['wall_timeout'], 9)
+        self.assertEqual(boots[1][2]['time_slice'], '0.02')
+        self.assertNotIn('max_iters', boots[1][2])
+        self.assertEqual(row['boot_cycles'][1]['boot_outcome'], 'success')
+        self.assertTrue(row['boot_cycles'][1]['automatic_followup'])
+        self.assertEqual(row['final_boot_outcome'], 'success')
+        self.assertEqual(summarize_runtime_sweep([row])['dos_recovery_points'], 1)
+        runtime['boot_cycles'] = 2
+        runtime['_build_fault_result'](
+            -1, 'w', False, 0, 0, {}, boot_outcome='success', boot_slot='staging',
+        )
+        for key in ('wall_timeout', 'time_slice'):
+            self.assertEqual(boots[-1][2][key], boots[1][2][key])
+
+    def test_unfinished_automatic_retry_keeps_single_boot_labels_and_completeness(self):
+        import yaml
+        from audit_report import compute_verdict, summarize_runtime_sweep
+        from boot_outcomes import followup_boot_observed
+        from boot_cycle_analysis import analyze_boot_cycles
+        from finding_validator import validate_runtime_findings
+        from result_checks import annotate_result_checks
+
+        raw = yaml.safe_load((ROOT / 'profiles/esp_idf_ota_upgrade_instruction_skip.yaml').read_text())
+        raw['success_criteria'] = {'vtor_in_slot': 'any'}
+        clean_runtime, _state, _boots, _resets = self.runtime()
+        clean_runtime['run_until_done'](clean_runtime['monitor'].Machine['sysbus.cpu'])
+        outcome, slot, signals = clean_runtime['evaluate_boot_outcome'](
+            0x4000, 0x4040, fault_injected=False, p2_status={'reason': 'vtor_captured'},
+            effective_criteria={'vtor_slot': 'any'},
+        )
+        control = clean_runtime['annotate_boot_span_result'](clean_runtime['_build_fault_result'](
+            -1, 'w', False, 0, 0, signals, boot_outcome=outcome, boot_slot=slot,
+            eff_criteria={'vtor_slot': 'any'},
+        ))
+        control['is_control'] = True
+        for requested, tolerate, stop, point_budget in (
+            (1, False, 'wall_timeout(profile_budget)', False),
+            (1, False, 'budget', False),
+            (1, False, 'budget', True),
+            (2, False, 'wall_timeout(profile_budget)', False),
+            (2, True, 'wall_timeout(profile_budget)', False),
+        ):
+            with self.subTest(requested=requested, tolerate=tolerate, stop=stop):
+                runtime, _state, boots, _resets = self.runtime(
+                    persistent_bus_fault=True, followup_stop_reason=stop,
+                    followup_point_budget=point_budget,
+                )
+                runtime['boot_cycles'] = requested
+                runtime['phase2_wall_timeout_s'] = 9
+                runtime['analyze_boot_cycles'] = lambda records: analyze_boot_cycles(records, requested)
+                row = runtime['annotate_boot_span_result'](runtime['run_instruction_skip_fault'](0x100))
+                self.assertEqual(len(boots), 2)
+                retry = row['boot_cycles'][1]
+                self.assertEqual(retry['boot_outcome'], 'timeout')
+                self.assertEqual(retry['stop_reason'], stop)
+                self.assertEqual(retry.get('automatic_followup', False), requested == 1)
+                raw['fault_sweep']['boot_cycles'] = requested
+                raw['fault_sweep']['allow_followup_timeout'] = tolerate
+                raw['semantic_assertions'] = {
+                    'faulted': {'semantic_state.attempt': 1 if requested == 1 else 2},
+                    'all_cycles': {'attempt': 1} if requested == 1 else {},
+                }
+                rows = [copy.deepcopy(control), row]
+                with tempfile.TemporaryDirectory() as work:
+                    path = Path(work) / 'profile.yaml'
+                    path.write_text(yaml.safe_dump(raw))
+                    profile = load_profile(path, repo_root=ROOT)
+                    annotate_result_checks(rows, profile, repo_root=ROOT)
+                    validate_runtime_findings(
+                        results=rows, profile=profile, repo_root=ROOT, renode_test='renode-test',
+                        robot_suite='tests/ota_fault_point.robot', robot_vars=[], work_dir=Path(work),
+                        renode_remote_server_dir='',
+                    )
+                summary = summarize_runtime_sweep(rows, profile=profile)
+                self.assertEqual(summary['issue_points'], 0)
+                self.assertEqual(summary['bricks'], 0)
+                self.assertEqual(summary['dos_persistent_points'], 0)
+                self.assertEqual(summary['dos_crash_points'], 1)
+                self.assertEqual(summary['timeout_points'], int(requested == 2 and not tolerate), row)
+                self.assertEqual(summary['campaign_complete'], requested == 1 or tolerate)
+                self.assertEqual(row['boot_outcome'], 'bus_fault')
+                self.assertEqual(row['fault_class'], 'single_boot_failure')
+                self.assertEqual(row['severity'], 'dos_crash')
+                self.assertEqual(row['semantic_state']['attempt'], 1 if requested == 1 else 2)
+                self.assertEqual(retry['semantic_state']['attempt'], 2)
+                self.assertEqual(row.get('followup_timeout_tolerated', False), tolerate)
+                if requested == 1:
+                    self.assertFalse(followup_boot_observed(row))
+                    self.assertEqual(row['final_boot_outcome'], 'bus_fault')
+                    self.assertEqual(row['signals']['multiboot_cycles_run'], 0)
+                    self.assertEqual(row['finding_validation']['counterfactuals']['multi_boot_replay'], 'single_boot_only')
+                    self.assertEqual(row['status'], 'cut_and_judged')
+                    self.assertEqual(compute_verdict(summary, profile.expect),
+                                     'PASS — 0 security bypass points (1 DoS crash points, expected for glitch model)')
 
 
 class InstructionSkipRegistrationTest(unittest.TestCase):

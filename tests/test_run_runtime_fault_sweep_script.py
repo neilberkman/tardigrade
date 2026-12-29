@@ -1829,7 +1829,10 @@ def test_app_slot_wfi_stall_without_vtor_evaluates_real_image_hash_and_catches_c
     assert slot_good == "exec"
     assert sig_good["image_hash_match"] == "exec_image"
     assert sig_good["vtor_ok"] is False
+    assert sig_good["vector_table_relocated"] is False
     assert sum_good["issue_points"] == 0
+    assert sum_good["security_bypass_points"] == 0
+    assert sum_good["dos_crash_points"] == 1
     assert verdict_good.startswith("PASS")
 
     st_bad, out_bad, slot_bad, sig_bad, verdict_bad, sum_bad = _run_app_wfi(corrupt_payload, 0x2054)

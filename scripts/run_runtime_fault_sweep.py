@@ -9730,7 +9730,9 @@ def _boot_followup_cycle(cycle_index, fault_injected, label, effective_criteria=
     return record
 
 
-def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injected, label, effective_criteria=None, cycle_wall_timeout=None):
+def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injected, label, effective_criteria=None, cycle_wall_timeout=None, cycle_limit=None):
+    if cycle_limit is None:
+        cycle_limit = boot_cycles
     from boot_time_breakdown import compute_emulation_rate
 
     cycle_records = list(cycle_records or ())
@@ -9947,7 +9949,7 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
         return _rec
 
     try:
-        for cycle_index in range(int(start_cycle_index), int(boot_cycles)):
+        for cycle_index in range(int(start_cycle_index), int(cycle_limit)):
             _pb_exc_fn_fu = globals().get('_point_budget_is_exceeded')
             if callable(_pb_exc_fn_fu) and _pb_exc_fn_fu():
                 _pb_rsn_fn_fu = globals().get('_point_budget_timeout_reason')
@@ -10298,13 +10300,15 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
             )
 
     followup_ms = int(max(0.0, (_time.time() - followup_t0) - _excluded_followup_wall_s) * 1000)
-    return cycle_records, analyze_boot_cycles(cycle_records), followup_ms
+    analysis = analyze_boot_cycles(cycle_records)
+    analysis['requested_cycles'] = int(cycle_limit)
+    return cycle_records, analysis, followup_ms
 
 
 def run_followup_boot_cycles(initial_boot_outcome, initial_boot_slot, initial_signals,
                              initial_status=None, fault_injected=False, label='followup',
                              effective_criteria=None, cycle_wall_timeout=None,
-                             skip_if_initial_failed=False):
+                             skip_if_initial_failed=False, minimum_cycles=1):
     cycle_records = [
         build_cycle_record(
             0,
@@ -10317,24 +10321,29 @@ def run_followup_boot_cycles(initial_boot_outcome, initial_boot_slot, initial_si
     ]
     followup_t0 = _time.time()
 
-    if boot_cycles <= 1:
+    if max(boot_cycles, minimum_cycles) <= 1:
         return None, None, 0
 
     # Skip followup cycles when the initial boot already failed and the
     # caller says follow-up cycles would produce no new information.
-    # Typical case: instruction-skip faults where the NOP patch persists
-    # in flash — every follow-up cycle will fault identically.
     if skip_if_initial_failed and initial_boot_outcome not in ('success', 'success_wrong_slot'):
         return cycle_records, analyze_boot_cycles(cycle_records), 0
 
-    return _continue_followup_boot_cycles(
+    records, analysis, followup_ms = _continue_followup_boot_cycles(
         cycle_records,
         start_cycle_index=1,
         fault_injected=fault_injected,
         label=label,
         effective_criteria=effective_criteria,
         cycle_wall_timeout=cycle_wall_timeout,
+        cycle_limit=max(boot_cycles, minimum_cycles),
     )
+    if int(boot_cycles) == 1 and minimum_cycles > 1:
+        for record in records[1:]:
+            record['automatic_followup'] = True
+        analysis = analyze_boot_cycles(records)
+        analysis['requested_cycles'] = int(minimum_cycles)
+    return records, analysis, followup_ms
 
 
 def run_hook_fault(hook_fault_at, hook_fault_type='w', measure_only=False):
@@ -16130,6 +16139,11 @@ def evaluate_boot_outcome(
 
     signals = {
         'vtor': fmt_u32(actual_vtor),
+        'pc_slot': _current_pc_slot_eval,
+        'pc_expected_slot': eff_pc_slot or None,
+        'vtor_slot': next((sn for sn, (lo, hi) in slot_ranges.items()
+                           if lo <= actual_vtor < hi), None),
+        'vector_table_relocated': vtor_in_known_slot,
         'vtor_final': fmt_u32(vtor_value),
         'vtor_sticky': sticky_vtor['captured'],
         'pc_sticky': sticky_pc['captured'],
@@ -22913,14 +22927,15 @@ def run_instruction_skip_fault(skip_addr, skip_count=None, patch_model='nop'):
         if phase1_status is not None:
             merge_stop_status_signals(signals, 'phase1', phase1_status)
 
+        # Follow-up boots retain the faulted persistent state but execute the
+        # original code. Restoring the baseline here would erase that evidence.
+        restore_instruction_halfwords(patch_meta)
         return _build_fault_result(
             skip_addr, 'i', True,
             '0x{:08X}'.format(skip_addr & 0xFFFFFFFF),
             0, signals, boot_outcome=boot_outcome, boot_slot=boot_slot,
             eff_criteria=eff_criteria, p2_status=phase1_status,
             followup_label='fp0x{:X}_followup'.format(skip_addr),
-            cycle_wall_timeout=3,
-            skip_followup_if_failed=True,
         )
     finally:
         try:
@@ -23608,8 +23623,11 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
         _cycle0_recovery_writes = p2_status.get('writes')
     else:
         _cycle0_recovery_writes = None
+    from fault_types import TRANSIENT_BOOT_FAULT_CODES
+    _transient_boot_fault = str(fault_type).split(':', 1)[0] in TRANSIENT_BOOT_FAULT_CODES
     if (
         not skip_followup_if_failed
+        and not _transient_boot_fault
         and bool(globals().get('skip_followup_on_terminal_fault', False))
         and int(globals().get('boot_cycles', 1) or 1) > 1
         and _is_unrecoverable_terminal_fault_for_followup_skip(
@@ -23626,6 +23644,10 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
     )
     if _pb_initial_exceeded and boot_outcome == 'timeout':
         skip_followup_if_failed = True
+    _followup_kwargs = {}
+    if (_transient_boot_fault and fault_injected
+            and boot_outcome not in ('success', 'success_wrong_slot', 'timeout', 'infra_error', 'skipped')):
+        _followup_kwargs['minimum_cycles'] = 2
     globals()['_active_followup_boot_timing_context'] = _active_boot_ctx
     try:
         boot_cycle_records, multi_boot_analysis, followup_ms = run_followup_boot_cycles(
@@ -23638,6 +23660,7 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
             effective_criteria=eff_criteria,
             cycle_wall_timeout=cycle_wall_timeout,
             skip_if_initial_failed=skip_followup_if_failed,
+            **_followup_kwargs
         )
     finally:
         globals().pop('_active_followup_boot_timing_context', None)
@@ -23650,14 +23673,24 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
     signals['followup_ms'] = int(followup_ms)
     set_multiboot_cycles_run(signals, boot_cycle_records)
 
-    semantic_state = collect_semantic_state({
-        'cycle': 0,
-        'boot_outcome': boot_outcome,
-        'boot_slot': boot_slot,
-        'signals': signals,
-        'fault_injected': bool(fault_injected),
-        'stage': 'post_boot',
-    })
+    _automatic_followup_unresolved = False
+    if _followup_kwargs.get('minimum_cycles') == 2 and int(boot_cycles) == 1:
+        from boot_cycle_analysis import cycle_is_unresolved_automatic_followup
+        _automatic_followup_unresolved = bool(
+            boot_cycle_records
+            and cycle_is_unresolved_automatic_followup(boot_cycle_records[-1])
+        )
+    if _automatic_followup_unresolved:
+        semantic_state = boot_cycle_records[0].get('semantic_state')
+    else:
+        semantic_state = collect_semantic_state({
+            'cycle': 0,
+            'boot_outcome': boot_outcome,
+            'boot_slot': boot_slot,
+            'signals': signals,
+            'fault_injected': bool(fault_injected),
+            'stage': 'post_boot',
+        })
 
     _fault_addr_int = None
     if isinstance(fault_address, int):
@@ -23697,7 +23730,7 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
             _boot_kinds = [
                 str(c.get('reset_kind') or 'power_on')
                 for c in boot_cycle_records
-                if isinstance(c, dict)
+                if isinstance(c, dict) and not c.get('skipped_due_to_point_budget')
             ]
         else:
             _boot_kinds = [str(globals().get('_current_boot_reset_kind') or 'power_on')]
@@ -23909,6 +23942,14 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
     if boot_cycle_records is not None:
         result['boot_cycles'] = boot_cycle_records
         result['multi_boot_analysis'] = multi_boot_analysis
+    if _transient_boot_fault and fault_class in ('unrecoverable', 'safe_dos'):
+        from boot_outcomes import fault_free_boot_failed, followup_boot_observed
+        if fault_free_boot_failed(result):
+            result['fault_class'] = 'unrecoverable'
+        elif followup_boot_observed(result) and boot_cycle_records[-1].get('boot_outcome') == 'success':
+            result['fault_class'] = 'recoverable'
+        elif fault_class == 'unrecoverable':
+            result['fault_class'] = 'single_boot_failure'
     _cur_role_fn = globals().get('get_boot_role')
     if callable(_cur_role_fn):
         result['boot_role'] = _cur_role_fn()
@@ -23926,6 +23967,8 @@ def _build_fault_result(fault_at, fault_type, fault_injected, fault_address,
             )
         )
     )
+    if not _pb_initial_exceeded and _automatic_followup_unresolved:
+        _pb_any_exceeded = False
     _recovery_skipped_reason = (
         p2_status.get('recovery_skipped_reason')
         if isinstance(p2_status, dict)

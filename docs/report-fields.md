@@ -162,9 +162,9 @@ Aggregated fault-sweep counters, integrity checks, control baseline, and diagnos
 | `requested_fault_points` | integer | `stable` | no | — | Number of fault points requested by the sweep plan. |
 | `returned_fault_points` | integer | `stable` | no | — | Number of non-control fault rows returned by the runner. |
 | `injected_fault_points` | integer | `stable` | no | — | Number of fault points where the requested fault was injected. |
-| `bricks` | integer | `stable` | no | — | Number of injected fault points classified as bricks (compatibility field). |
+| `bricks` | integer | `stable` | no | — | Injected fault points with a failed recovery boot; transient instruction/read faults require a failing fault-free follow-up (compatibility field). |
 | `issue_points` | integer | `stable` | no | — | Number of fault points with at least one finding (compatibility field). |
-| `brick_rate` | number | `stable` | no | — | Fraction of evaluated fault points classified as bricks (0.0-1.0, compatibility field). |
+| `brick_rate` | number | `stable` | no | — | Bricks divided by injected fault points; one boot affected by a transient instruction/read fault cannot establish a brick (0.0-1.0, compatibility field). |
 | `issue_rate` | number | `stable` | no | — | Fraction of evaluated fault points with findings (0.0-1.0). |
 | `campaign_complete` | boolean | `stable` | no | — | True when every planned point returned without infrastructure/missing-result gaps. |
 | `campaign_integrity` | object | `stable` | no | — | Detailed completeness and control-integrity checks. |
@@ -172,7 +172,7 @@ Aggregated fault-sweep counters, integrity checks, control baseline, and diagnos
 | `compatibility_field_scopes` | object | `stable` | no | — | Scope explanations for legacy top-level compatibility fields (total_fault_points, bricks, issue_points, brick_rate). |
 | `infrastructure_error_points` | integer | `stable` | no | — | Non-control points that hit runner or infrastructure errors. |
 | `missing_result_points` | integer | `stable` | no | — | Planned points missing from returned results. |
-| `timeout_points` | integer | `stable` | no | — | Non-control points that hit execution or follow-up timeouts. |
+| `timeout_points` | integer | `stable` | no | — | Non-control points that hit execution or requested follow-up timeouts; excludes unresolved automatic persistence retries with boot_cycles: 1. |
 | `point_budget_timeout_points` | integer | `stable` | no | — | Timeout points caused specifically by --point-budget-s (drives verdict timeout hint). |
 | `skipped_fault_points` | integer | `stable` | no | — | Non-control points skipped without fault evaluation. |
 | `intentionally_skipped_fault_points` | integer | `diagnostic` | no | — | Points skipped by intentional configuration (for example probability gate or range limit). |
@@ -203,7 +203,7 @@ Aggregated fault-sweep counters, integrity checks, control baseline, and diagnos
 | `expected_points` | object \\| null | `stable` | no | — | Evaluation summary for expect.points assertions. |
 | `expected_points_error` | string \\| null | `stable` | no | — | Failure summary when expect.points did not match. |
 | `failures` | array | `stable` | no | — | Subset of result rows that recorded findings. |
-| `recoveries` | integer | `stable` | no | — | Count of injected fault points that recovered cleanly. |
+| `recoveries` | integer | `stable` | no | — | Injected fault points with an observed acceptable boot and no issues or timeout; does not imply a later boot ran. |
 | `resilient_rollbacks` | integer | `stable` | no | — | Count of injected fault points that rolled back cleanly to the previous image. |
 | `allowed_images` | array \\| null | `diagnostic` | no | — | Allowed firmware image names declared by success_criteria.allowed_images. |
 | `boot_time_breakdown` | object \\| null | `diagnostic` | no | — | Aggregated per-phase boot wall-time breakdown. |
@@ -221,7 +221,8 @@ Aggregated fault-sweep counters, integrity checks, control baseline, and diagnos
 | `discarded_no_fault_fired` | integer | `diagnostic` | no | — | Points discarded because no fault fired. |
 | `dismissed_findings` | integer | `diagnostic` | no | — | Candidate findings dismissed by finding validation. |
 | `dos_crash_points` | integer | `diagnostic` | no | — | Points classified as DoS crash. |
-| `dos_recovery_points` | integer | `diagnostic` | no | — | Points classified as DoS recovery. |
+| `dos_persistent_points` | integer | `diagnostic` | no | — | Instruction-skip DoS points with a failed initial boot and a separately observed failed fault-free boot; diagnostic only and does not change verdict status. |
+| `dos_recovery_points` | integer | `diagnostic` | no | — | Instruction-skip points whose initial denial of service was followed by an observed successful boot. |
 | `dropped_fault_types` | array | `diagnostic` | no | — | Fault types configured in the profile but dropped as inapplicable to the platform. |
 | `exact_mram_evidence_points` | integer | `diagnostic` | no | — | Single-cut MRAM points with complete tracked-word evidence. |
 | `extra_result_points` | integer | `diagnostic` | no | — | Returned points beyond the requested plan. |
@@ -336,7 +337,7 @@ Unfaulted clean-control baseline summary.
 | `final_boot_slot` | string \\| null | `diagnostic` | no | — | Slot booted on final control cycle. |
 | `boot_slot` | string \\| null | `stable` | no | — | Booted slot name for the clean control. |
 | `effective_slot` | string \\| null | `stable` | no | — | Effective booted slot name after multi-boot evaluation. |
-| `fault_class` | string \\| null | `stable` | no | `boot_count_exhausted`, `boot_count_suppressed`, `candidate`, `config_crash`, `config_lost`, `defense_in_depth`, `harness_artifact`, `incomplete`, `infrastructure_error`, `low_confidence`, `memory_checks_unmet`, `metadata_delta_violation`, `previous_image`, `recoverable`, `resilient_rollback`, `rollback_accepted`, `rollback_floor_decreased`, `safe_dos`, `self_healed`, `silent_corruption`, `skipped`, `toctou_corruption`, `unrecoverable`, `writeback_buffer_loss`, `wrong_image`, `checkpoint_pending`, `checkpoint_snapshot`, `pending_shard_merge`, `null` | Classification of the control boot. |
+| `fault_class` | string \\| null | `stable` | no | `boot_count_exhausted`, `boot_count_suppressed`, `candidate`, `config_crash`, `config_lost`, `defense_in_depth`, `harness_artifact`, `incomplete`, `infrastructure_error`, `low_confidence`, `memory_checks_unmet`, `metadata_delta_violation`, `previous_image`, `recoverable`, `resilient_rollback`, `rollback_accepted`, `rollback_floor_decreased`, `safe_dos`, `self_healed`, `silent_corruption`, `single_boot_failure`, `skipped`, `toctou_corruption`, `unrecoverable`, `writeback_buffer_loss`, `wrong_image`, `checkpoint_pending`, `checkpoint_snapshot`, `pending_shard_merge`, `null` | Classification of the control boot. |
 | `status` | string \\| null | `stable` | no | `cut_and_judged`, `not_cut`, `infrastructure_failure`, `skipped`, `null` | Execution status of the clean control row. |
 | `issue_count` | integer | `stable` | no | — | Number of issue reasons observed on the clean control. |
 | `control_semantic_assertions_passed` | boolean | `diagnostic` | no | — | True when configured semantic_assertions.control evaluated and passed on the clean control. |
@@ -471,15 +472,16 @@ Core outcome, classification, check, and evidence fields emitted per fault or co
 | `fault_injected` | boolean | `stable` | no | — | True when the configured fault was injected during execution. |
 | `boot_outcome` | string \\| null | `stable` | no | `bus_fault`, `criteria_unmet`, `hard_fault`, `infra_error`, `memory_checks_unmet`, `misaligned_vtor`, `no_boot`, `previous_image`, `skipped`, `success`, `timeout`, `wrong_image`, `wrong_pc`, `checkpoint_pending`, `checkpoint_snapshot`, `pending_shard_merge`, `power_loss_boundary`, `null` | Raw boot outcome recorded by the evaluator. |
 | `initial_boot_outcome` | string \\| null | `stable` | no | `bus_fault`, `criteria_unmet`, `hard_fault`, `infra_error`, `memory_checks_unmet`, `misaligned_vtor`, `no_boot`, `previous_image`, `skipped`, `success`, `timeout`, `wrong_image`, `wrong_pc`, `checkpoint_pending`, `checkpoint_snapshot`, `pending_shard_merge`, `power_loss_boundary`, `null` | Initial boot outcome prior to follow-up recovery boots. |
-| `final_boot_outcome` | string \\| null | `stable` | no | `bus_fault`, `criteria_unmet`, `hard_fault`, `infra_error`, `memory_checks_unmet`, `misaligned_vtor`, `no_boot`, `previous_image`, `skipped`, `success`, `timeout`, `wrong_image`, `wrong_pc`, `checkpoint_pending`, `checkpoint_snapshot`, `pending_shard_merge`, `power_loss_boundary`, `null` | Final boot outcome across multi-boot cycles. |
+| `final_boot_outcome` | string \\| null | `stable` | no | `bus_fault`, `criteria_unmet`, `hard_fault`, `infra_error`, `memory_checks_unmet`, `misaligned_vtor`, `no_boot`, `previous_image`, `skipped`, `success`, `timeout`, `wrong_image`, `wrong_pc`, `checkpoint_pending`, `checkpoint_snapshot`, `pending_shard_merge`, `power_loss_boundary`, `null` | Last judged boot outcome; copies the initial outcome when no follow-up ran or an automatic persistence retry timed out. |
 | `effective_outcome` | string \\| null | `stable` | no | `bus_fault`, `criteria_unmet`, `hard_fault`, `infra_error`, `memory_checks_unmet`, `misaligned_vtor`, `no_boot`, `previous_image`, `skipped`, `success`, `timeout`, `wrong_image`, `wrong_pc`, `checks_failed`, `inconclusive`, `unknown`, `null` | Outcome used for verdicts and summaries after check evaluation and follow-up promotion. |
-| `fault_class` | string \\| null | `stable` | no | `boot_count_exhausted`, `boot_count_suppressed`, `candidate`, `config_crash`, `config_lost`, `defense_in_depth`, `harness_artifact`, `incomplete`, `infrastructure_error`, `low_confidence`, `memory_checks_unmet`, `metadata_delta_violation`, `previous_image`, `recoverable`, `resilient_rollback`, `rollback_accepted`, `rollback_floor_decreased`, `safe_dos`, `self_healed`, `silent_corruption`, `skipped`, `toctou_corruption`, `unrecoverable`, `writeback_buffer_loss`, `wrong_image`, `checkpoint_pending`, `checkpoint_snapshot`, `pending_shard_merge`, `null` | Boot-level failure classification (recoverable, unrecoverable, wrong_image, silent_corruption, infrastructure_error, incomplete, etc.). |
+| `fault_class` | string \\| null | `stable` | no | `boot_count_exhausted`, `boot_count_suppressed`, `candidate`, `config_crash`, `config_lost`, `defense_in_depth`, `harness_artifact`, `incomplete`, `infrastructure_error`, `low_confidence`, `memory_checks_unmet`, `metadata_delta_violation`, `previous_image`, `recoverable`, `resilient_rollback`, `rollback_accepted`, `rollback_floor_decreased`, `safe_dos`, `self_healed`, `silent_corruption`, `single_boot_failure`, `skipped`, `toctou_corruption`, `unrecoverable`, `writeback_buffer_loss`, `wrong_image`, `checkpoint_pending`, `checkpoint_snapshot`, `pending_shard_merge`, `null` | Boot-level classification; single_boot_failure records a transient instruction/read fault without a failing fault-free follow-up, while unrecoverable requires that follow-up for those faults. |
 | `status` | string \\| null | `stable` | no | `cut_and_judged`, `not_cut`, `infrastructure_failure`, `skipped`, `null` | Point evaluation status (cut_and_judged, not_cut, infrastructure_failure, skipped). |
 | `failure_category` | string \\| null | `stable` | no | `infra_error`, `recovery_skipped_point_budget`, `recovery_skipped`, `initial_timeout`, `followup_timeout`, `invariant_violation`, `fault_finding`, `null` | Structured category distinguishing fault findings, invariant violations, timeouts, skips, and infra errors. |
 | `error_kind` | string \\| null | `stable` | no | `control_timeout`, `first_cut_selection_error`, `followup_timeout`, `infra_error`, `instruction_fetch_non_executable_peripheral`, `interrupted_operation_diverged`, `invariant_evaluation_error`, `live_check_error`, `live_cut_not_injected`, `live_snapshot_unavailable`, `machine_aborted`, `missing_power_cut_snapshot`, `mram_fault_evidence_incomplete`, `multi_fault_stage_unsupported`, `native_writeback_replay`, `persistent_state_mismatch`, `point_budget_timeout`, `protocol_error`, `rc_injection_not_applied`, `recovery_coverage_parity`, `recovery_marker_clear_unverified`, `recovery_marker_preexisting`, `recovery_marker_written_by_reset`, `recovery_state_cross_check_cut_not_reached`, `recovery_state_cross_check_mismatch`, `recovery_state_determinism_preflight`, `recovery_state_read_set_mismatch`, `replay_state_error`, `runfor_exception`, `runfor_infrastructure_error`, `runfor_watchdog`, `runner_error`, `sweep_deadline_exceeded`, `test_runfor_error`, `timeout`, `trace_replay_cross_check_error`, `trace_replay_cross_check_mismatch`, `unmapped_fetch`, `wall_timeout`, `worker_boot_error`, `worker_coverage_config_error`, `worker_crash`, `worker_cross_check_error`, `worker_oom_kill`, `worker_preflight_error`, `worker_protocol_error`, `worker_startup_error`, `worker_state_divergence`, `worker_timeout`, `writeback_reconstruction`, `writeback_trace_validation`, `writeback_unsupported_fault`, `null` | Specific runner, timeout, cross-check, or harness error kind. |
 | `error` | string \\| null | `stable` | no | — | Diagnostic error message when status is infrastructure_failure or skipped. |
 | `finding_stage` | string \\| null | `stable` | no | — | Execution stage where the finding was first detected. |
 | `boot_slot` | string \\| null | `stable` | no | — | Booted slot name (for example exec, staging, primary). |
+| `boot_slot_comparison` | object | `diagnostic` | no | — | Diagnostic cycle-zero slots by pc and vtor, each with observed and control reference slots; this comparison does not decide findings. |
 | `effective_failed_checks` | array | `stable` | no | — | Checks failed on the effective boot cycle. |
 | `failed_checks_detail` | array | `stable` | no | — | Per-cycle failed check descriptors. |
 | `closest_declared_image` | string \\| null | `stable` | no | — | Closest declared firmware image name from snapshot comparison. |
@@ -491,8 +493,8 @@ Core outcome, classification, check, and evidence fields emitted per fault or co
 | `failure_explanation` | object | `stable` | no | — | Structured root-cause explanation attached to failing rows. |
 | `corpus_replay` | object \\| null | `stable` | no | — | Chain-corpus replay resolution record for this row. |
 | `corpus_replay_step` | boolean \\| null | `diagnostic` | no | — | True when the row is a recovery boot of a chain-corpus replay (a prefix step or the final cut of an entry). |
-| `signals` | object | `diagnostic` | no | — | Raw evaluator/emulator signals dictionary; <phase>_operation_counts records observed program and erase counts with the phase stop reason. |
-| `boot_cycles` | array | `diagnostic` | no | — | Per-boot-cycle observation list for multi-boot rows. |
+| `signals` | object | `diagnostic` | no | — | Raw evaluator/emulator signals; pc_slot and vtor_slot identify each register's slot, pc_expected_slot records the PC slot criterion, vector_table_relocated states whether VTOR is in a declared slot, and <phase>_operation_counts records observed program and erase counts with the phase stop reason. |
+| `boot_cycles` | array | `diagnostic` | no | — | Per-boot-cycle observation list, including unresolved automatic persistence retries. |
 
 ### `runtime_sweep_results[].failure_explanation`
 
