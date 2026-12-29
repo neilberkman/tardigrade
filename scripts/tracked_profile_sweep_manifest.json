@@ -360,8 +360,7 @@
       "exit_status": 3,
       "verdict_status": "fail",
       "verdict_causes": [
-        "coverage_incomplete:stopped:max_new_states",
-        "sweep_findings"
+        "coverage_incomplete:stopped:max_new_states"
       ],
       "unstable_outcomes": [
         {
@@ -372,7 +371,7 @@
           ]
         }
       ],
-      "observed": "state search stops at its configured max_new_states bound; findings where the profile expects none or state search stops at its configured max_wall_time_s bound"
+      "observed": "state search stops at its configured max_new_states bound or state search stops at its configured max_wall_time_s bound"
     },
     "profiles/mcuboot_head_scratch_stm32f4_writeback.yaml": {
       "mode": "full",
