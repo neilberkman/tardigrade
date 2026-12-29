@@ -1315,6 +1315,12 @@ class TrackedInstructionSkipProfileTest(unittest.TestCase):
                 rvars = profile.robot_vars(ROOT)
                 self.assertIn(f"PHASE1_WALL_TIMEOUT_S:{expected_wall_s}", rvars)
 
+    def test_profile_loop_budget_allows_stall_checks_below_a_minute(self) -> None:
+        profile = load_profile(ROOT / "profiles/esp_idf_ota_upgrade_instruction_skip.yaml")
+        self.assertEqual(profile.fault_sweep.run_duration, "0.5")
+        self.assertEqual(profile.fault_sweep.progress_stall_timeout_s, 0.5)
+        self.assertEqual(profile.fault_sweep.phase1_wall_timeout_s, 120.0)
+
     def test_tracked_instruction_skip_profiles_declare_explicit_stall_timeouts(self) -> None:
         expected_stalls = {
             "nxboot_style_instruction_skip.yaml": 0.5,
@@ -1323,7 +1329,7 @@ class TrackedInstructionSkipProfileTest(unittest.TestCase):
             "nxboot_style_instruction_skip_probe.yaml": 0.5,
             "nxboot_style_instruction_skip_severity.yaml": 0.5,
             "examples/instruction_skip_symbols.yaml": 0.5,
-            "esp_idf_ota_upgrade_instruction_skip.yaml": 2.0,
+            "esp_idf_ota_upgrade_instruction_skip.yaml": 0.5,
             "mcuboot_head_move_nrf52_revert_instruction_skip.yaml": 20.0,
             "mcuboot_head_move_nrf52_verify_instruction_skip.yaml": 20.0,
             "mcuboot_head_move_nrf52_verify_instruction_skip_probe.yaml": 20.0,

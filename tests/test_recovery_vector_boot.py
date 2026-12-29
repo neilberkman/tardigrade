@@ -495,16 +495,24 @@ def test_runtime_erased_vector_and_real_lockup_classify_identically():
     assert sig_le["recovery_execution"]["lockup_kind"] == "lockup_erased_vector"
     assert sig_le["recovery_execution"]["erased_vector_lockup"] is True
 
-    for mode in ("initial_erased_vector", "initial_lockup"):
-        status, outcome, fault_class, signals, _, _ = _run_scenario(mode)
-        assert status["reason"] in ("lockup_erased_vector", "cpu_lockup")
-        assert outcome == "hard_fault"
-        assert fault_class == "unrecoverable"
-        assert signals["recovery_execution"]["lockup_observed"] is True
+    status, outcome, fault_class, signals, _, _ = _run_scenario("initial_erased_vector")
+    assert status["reason"] == "unmapped_fetch"
+    assert outcome == "no_boot"
+    assert fault_class == "unrecoverable"
+    assert signals["recovery_execution"]["unmapped_fetch_observed"] is True
+
+    status, outcome, fault_class, signals, _, _ = _run_scenario("initial_lockup")
+    assert status["reason"] == "cpu_lockup"
+    assert outcome == "hard_fault"
+    assert fault_class == "unrecoverable"
+    assert signals["recovery_execution"]["lockup_observed"] is True
 
     for mode in ("initial_unmapped", "initial_register_peripheral"):
         status, outcome, fault_class, _, _, _ = _run_scenario(mode)
-        assert status["reason"].startswith("no_boot_stall")
+        if mode == "initial_unmapped":
+            assert status["reason"] == "unmapped_fetch"
+        else:
+            assert status["reason"].startswith("no_boot_stall")
         assert outcome == "no_boot"
         assert fault_class == "unrecoverable"
 

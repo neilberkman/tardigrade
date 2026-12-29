@@ -17602,7 +17602,10 @@ def _run_for_with_watchdog(cpu_ref, duration, watchdog_timeout_s, label=''):
                 stuck_src = _check_stuck_invalid_pc(cur_pc, cur_insns, cur_vtime)
                 _trigger_watchdog(stuck_src, cur_pc, cur_insns)
                 return
-            if _runfor_exited.wait(min(_stuck_poll_s, rem)):
+            # Without the synchronous hook, poll without a wall-time sleep.
+            # A half-second wait permits over a hundred thousand fetch retries.
+            poll_s = _stuck_poll_s if fetch_hook_installed else 0.0
+            if _runfor_exited.wait(min(poll_s, rem)):
                 return
             if _runfor_exited.is_set():
                 return
@@ -17612,12 +17615,20 @@ def _run_for_with_watchdog(cpu_ref, duration, watchdog_timeout_s, label=''):
             if not (
                 _is_exc_return_or_lockup_pc(cur_pc)
                 or _is_outside_pc_expected_range(cur_pc)
+                or (not fetch_hook_installed and _fetch_sample() is not None)
             ):
                 exc_hits = 0
                 oor_hits = 0
                 continue
             cur_insns = _capture_insns_safe()
             cur_vtime = _capture_vtime_s_safe()
+            if not fetch_hook_installed:
+                sample = _fetch_sample()
+                prior = fetch_state.get('previous')
+                fetch_state['previous'] = sample
+                if sample is not None and prior is not None and sample['pc'] == prior['pc']:
+                    _observe_fetch([prior, sample], 'stationary_unmapped_fetch', from_watchdog=True)
+                    return
             stuck_src = _check_stuck_invalid_pc(cur_pc, cur_insns, cur_vtime)
             if stuck_src == 'exc_return_zero_progress_cpu_lockup':
                 exc_hits += 1
@@ -17635,17 +17646,99 @@ def _run_for_with_watchdog(cpu_ref, duration, watchdog_timeout_s, label=''):
                 exc_hits = 0
                 oor_hits = 0
 
+    fetch_state = {'observation': None}
+
+    def _fetch_sample():
+        pc = as_int(cpu_ref.GetRegisterUnsafe(15)) & 0xFFFFFFFF
+        # WhatPeripheralIsAt queries this machine's actual registrations.
+        # A peripheral mapping also prevents this rule from declaring a fetch.
+        if (pc & ~1) == 0xEFFFFFFE or bool(getattr(cpu_ref, 'IsLockedUp', False)):
+            return None
+        try:
+            mapped = bus.WhatPeripheralIsAt(pc)
+        except AttributeError:
+            return None
+        if mapped is not None:
+            return None
+        return {
+            'pc': pc, 'instructions': _capture_insns_safe(),
+            'virtual_s': _capture_vtime_s_safe(),
+        }
+
+    def _observe_fetch(samples, source, from_watchdog=False):
+        if fetch_state['observation'] is not None:
+            return
+        current = samples[-1]
+        observation = {
+            'firmware_boot_fault': True, 'error_kind': 'unmapped_fetch',
+            'pc': fmt_u32(current['pc']), 'pc_int': current['pc'],
+            'instructions': current['instructions'],
+            'ipsr': as_int(getattr(cpu_ref, 'XProgramStatusRegister', 0)) & 0x1FF,
+            'source': source, 'progress_samples': samples,
+            'emulated_s': (
+                max(0.0, current['virtual_s'] - start_vtime)
+                if current['virtual_s'] is not None and start_vtime is not None else None
+            ),
+            'message': 'Instruction fetch outside mapped memory at {}'.format(fmt_u32(current['pc'])),
+        }
+        with wd_lock:
+            if _runfor_exited.is_set() or fetch_state['observation'] is not None:
+                return
+            fetch_state['observation'] = observation
+            if from_watchdog:
+                state['fired'] = True
+        cpu_ref.IsHalted = True
+        _request_early_pause()
+        if from_watchdog:
+            stop_stalled_runfor()
+
+    irq_slot = globals().get('_active_interrupt_begin_observer')
+    ensure_irq = globals().get('_ensure_interrupt_begin_hook')
+    previous_irq = irq_slot[0] if irq_slot is not None else None
+    fetch_hook_installed = False
+
+    def _on_fetch_fault(exc_idx):
+        # Renode 1.17.1 tlib EXCP_BUS_FAULT; called before NVIC handler entry.
+        if int(exc_idx) == 21:
+            sample = _fetch_sample()
+            # tlib suppresses IRQ dispatch at magic return addresses. An
+            # ordinary fetch fault can enter a recoverable handler instead.
+            if sample is not None and sample['pc'] >= 0xFEFFFF00:
+                _observe_fetch([sample], 'instruction_fetch_bus_fault')
+        if previous_irq is not None:
+            previous_irq(exc_idx)
+
+    if irq_slot is not None and callable(ensure_irq) and ensure_irq(cpu_ref):
+        irq_slot[0] = _on_fetch_fault
+        fetch_hook_installed = True
+
     watchdog = _runfor_threading.Thread(target=_watchdog_loop)
     watchdog.daemon = True
     watchdog.start()
     started = _time.time()
     runfor_exception = None
     try:
-        _ran_interruptible = False
-        if _use_interruptible:
-            _ran_interruptible = bool(_int_obs.RunForInterruptible(float(duration)))
-        if not _ran_interruptible:
-            monitor.Parse('emulation RunFor "{}"'.format(duration))
+        remaining_s = float(duration)
+        previous_fetch = _fetch_sample() if not fetch_hook_installed else None
+        while remaining_s > 1e-12:
+            # Keep caller budgets intact while returning to Python between
+            # at most 20 ms of emulated execution, on every evaluation path.
+            part_s = min(0.02, remaining_s)
+            part_arg = duration if part_s == float(duration) else '{:.9f}'.format(part_s)
+            _ran_interruptible = False
+            if _use_interruptible:
+                _ran_interruptible = bool(_int_obs.RunForInterruptible(part_s))
+            if not _ran_interruptible:
+                monitor.Parse('emulation RunFor "{}"'.format(part_arg))
+            remaining_s = max(0.0, remaining_s - part_s)
+            if state['fired'] or abort_state['aborted'] or fetch_state['observation'] is not None or early_pause_state['requested']:
+                break
+            if not fetch_hook_installed:
+                current_fetch = _fetch_sample()
+                if previous_fetch is not None and current_fetch is not None and previous_fetch['pc'] == current_fetch['pc']:
+                    _observe_fetch([previous_fetch, current_fetch], 'stationary_unmapped_fetch')
+                    break
+                previous_fetch = current_fetch
     except Exception as exc:
         runfor_exception = exc
     finally:
@@ -17653,6 +17746,8 @@ def _run_for_with_watchdog(cpu_ref, duration, watchdog_timeout_s, label=''):
             _runfor_exited.set()
             _wd_fired = bool(state['fired'] or stuck_state['detected'])
         globals()['_active_runfor_early_pause'] = _prev_early_pause
+        if fetch_hook_installed:
+            irq_slot[0] = previous_irq
         if _wd_fired:
             try:
                 watchdog.join(2.0)
@@ -17669,6 +17764,8 @@ def _run_for_with_watchdog(cpu_ref, duration, watchdog_timeout_s, label=''):
                 _rem_thread.join(5.0)
             except Exception:
                 pass
+    if fetch_state['observation'] is not None and not abort_state['aborted']:
+        return fetch_state['observation']
     if abort_state['aborted']:
         pc_str = abort_state['pc'] or fmt_u32(_capture_pc_aligned())
         if abort_state['unmapped_fetch']:
@@ -17822,6 +17919,18 @@ def _run_for_with_watchdog(cpu_ref, duration, watchdog_timeout_s, label=''):
 
 def _runfor_error_status(error):
     """Convert a bounded RunFor error into the standard stop-status fields."""
+    if error.get('firmware_boot_fault'):
+        status = {
+            'reason': error['error_kind'],
+            'pc': error.get('pc'),
+            'executed_instructions': error.get('instructions'),
+            'emulated_s': error.get('emulated_s'),
+        }
+        if error.get('stuck_lockup'):
+            status['lockup_observation'] = dict(error, detected=True)
+        else:
+            status['unmapped_fetch'] = dict(error)
+        return status
     status = {
         'reason': 'runfor_infrastructure_error',
         'infrastructure_error': True,
@@ -19621,6 +19730,8 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         _s_lo_r, _s_hi_r = slot_ranges[_eff_pc_slot_run]
         _active_pc_expected_range = (_s_lo_r + int(_eff_vec_off_run or 0), _s_hi_r)
 
+    terminal_runfor_observation = {}
+
     def _run_for_tracked(duration, call_label, is_settle=False):
         _stim0 = _stim_time_fn() if callable(_stim_time_fn) else 0.0
         _was_obs = bool(_fpr_observer is not None and getattr(_fpr_observer, 'Observed', False))
@@ -19718,6 +19829,28 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                     _fpr_observer.ExitRunFor()
                 except Exception:
                     pass
+        if _err is not None and _err.get('firmware_boot_fault'):
+            if _err.get('stuck_lockup'):
+                lockup_state['detected'] = True
+            lockup_state.update({
+                key: _err[key] for key in (
+                    'erased_vector_lockup', 'architectural_lockup', 'pc',
+                    'ipsr', 'vtor', 'reset_vector', 'hardfault_vector',
+                    'instructions', 'source', 'progress_samples',
+                ) if key in _err
+            })
+            # Halting can fast-forward the rest of the slice. Keep the
+            # observation taken before the halt, including settling calls.
+            if _err.get('emulated_s') is not None:
+                terminal_runfor_observation['emulated_s'] = emulated_s + min(
+                    float(duration), max(0.0, float(_err['emulated_s']))
+                )
+            if _err.get('instructions') is not None:
+                observed_insns = int(_err['instructions'])
+                terminal_runfor_observation['executed_instructions'] = instructions_executed + (
+                    observed_insns - instruction_previous
+                    if observed_insns >= instruction_previous else observed_insns
+                )
         if _fpr_observer is None and not is_settle and _insns0 is not None:
             try:
                 _insns1 = as_int(cpu_ref.ExecutedInstructions)
@@ -19870,29 +20003,6 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                     )
                 elif runfor_infrastructure_error.get('firmware_boot_fault'):
                     if runfor_infrastructure_error.get('stuck_lockup'):
-                        lockup_state['detected'] = True
-                        lockup_state['erased_vector_lockup'] = bool(
-                            runfor_infrastructure_error.get('erased_vector_lockup')
-                        )
-                        lockup_state['architectural_lockup'] = bool(
-                            runfor_infrastructure_error.get('architectural_lockup', True)
-                        )
-                        lockup_state['pc'] = runfor_infrastructure_error.get('pc')
-                        lockup_state['ipsr'] = runfor_infrastructure_error.get('ipsr')
-                        lockup_state['vtor'] = runfor_infrastructure_error.get('vtor')
-                        if runfor_infrastructure_error.get('reset_vector') is not None:
-                            lockup_state['reset_vector'] = runfor_infrastructure_error.get('reset_vector')
-                        if runfor_infrastructure_error.get('hardfault_vector') is not None:
-                            lockup_state['hardfault_vector'] = runfor_infrastructure_error.get('hardfault_vector')
-                        lockup_state['instructions'] = int(
-                            runfor_infrastructure_error.get('instructions')
-                            if runfor_infrastructure_error.get('instructions') is not None
-                            else instructions_executed
-                        )
-                        lockup_state['source'] = str(
-                            runfor_infrastructure_error.get('source')
-                            or 'exc_return_zero_progress_cpu_lockup'
-                        )
                         reason = str(
                             runfor_infrastructure_error.get('error_kind') or 'cpu_lockup'
                         )
@@ -20592,6 +20702,9 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                                     if callable(_pb_reason_fn)
                                     else 'wall_timeout({:.1f}s;point_budget)'.format(max(0.0, _time.time() - t0))
                                 )
+                            elif runfor_infrastructure_error.get('stuck_lockup'):
+                                reason = runfor_infrastructure_error['error_kind']
+                                runfor_infrastructure_error = None
                             elif runfor_infrastructure_error.get('firmware_boot_fault'):
                                 unmapped_fetch_observation = dict(runfor_infrastructure_error)
                                 runfor_infrastructure_error = None
@@ -20665,6 +20778,9 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                                 if callable(_pb_reason_fn)
                                 else 'wall_timeout({:.1f}s;point_budget)'.format(max(0.0, _time.time() - t0))
                             )
+                        elif runfor_infrastructure_error.get('stuck_lockup'):
+                            reason = runfor_infrastructure_error['error_kind']
+                            runfor_infrastructure_error = None
                         elif runfor_infrastructure_error.get('firmware_boot_fault'):
                             unmapped_fetch_observation = dict(runfor_infrastructure_error)
                             runfor_infrastructure_error = None
@@ -21023,6 +21139,9 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                         if callable(_pb_reason_fn)
                         else 'wall_timeout({:.1f}s;point_budget)'.format(max(0.0, _time.time() - t0))
                     )
+                elif runfor_infrastructure_error.get('stuck_lockup'):
+                    reason = runfor_infrastructure_error['error_kind']
+                    runfor_infrastructure_error = None
                 elif runfor_infrastructure_error.get('firmware_boot_fault'):
                     unmapped_fetch_observation = dict(runfor_infrastructure_error)
                     runfor_infrastructure_error = None
@@ -21181,6 +21300,10 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 _pc_end = None
         pc_now = _pc_end if _pc_end is not None else 0
         console_state = capture_console_state(include_recent=bool(console_fatal))
+    if terminal_runfor_observation.get('emulated_s') is not None:
+        emulated_s = terminal_runfor_observation['emulated_s']
+    if terminal_runfor_observation.get('executed_instructions') is not None:
+        instructions_executed = terminal_runfor_observation['executed_instructions']
     elapsed = max(0.0, _time.time() - t0)
     outside_run_for_s = max(0.0, elapsed - run_for_wall_s)
     per_slice_overhead_s = max(
@@ -22557,6 +22680,15 @@ def restore_instruction_halfwords(patch_meta):
         bus.WriteWord(int(addr), int(original) & 0xFFFF)
 
 
+def _instruction_skip_execution_outcome(outcome, bus_fault, hardfault, status):
+    # A fetch observation is independent of optional core fault registers.
+    if isinstance(status, dict) and isinstance(status.get('unmapped_fetch'), dict):
+        return 'no_boot'
+    if (bus_fault or hardfault) and outcome != 'success':
+        return 'bus_fault'
+    return outcome
+
+
 def run_instruction_skip_fault(skip_addr, skip_count=None, patch_model='nop'):
     # Run a single instruction-skip fault: NOP the instruction(s) at
     # *skip_addr*, then boot the firmware and check recovery.
@@ -22764,8 +22896,9 @@ def run_instruction_skip_fault(skip_addr, skip_count=None, patch_model='nop'):
         # Only classify as bus_fault when we have specific evidence of a
         # memory/bus fault — not generic HardFault which could indicate
         # a real security-relevant crash worth investigating.
-        if (bus_fault_detected or hardfault_entered) and boot_outcome != 'success':
-            boot_outcome = 'bus_fault'
+        boot_outcome = _instruction_skip_execution_outcome(
+            boot_outcome, bus_fault_detected, hardfault_entered, phase1_status
+        )
 
         signals['phase1_ms'] = phase1_ms
         signals['phase2_ms'] = 0
