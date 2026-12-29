@@ -2593,6 +2593,26 @@ With `stimulus_early_stop: off` (the default), a recovery boot stops at its firs
 
 `runfor_watchdog_timeout_s` is an independent wall-clock guard for an individual `RunFor` call that does not return. It defaults to 300 seconds, ten times the ordinary Phase 2 wall limit. Loaded-host measurements included returning slices of 35.5 seconds and 70–86 seconds, so the default leaves more than three times the measured maximum while still bounding a genuine Renode hang. Set it above the longest plausible slice for the profile and host; changing a phase wall limit does not change this guard. Before every `RunFor`, the runner also rejects an instruction fetch from the dynamically compiled `NVMemory` storage peripheral because Renode 1.17.1 raises a fetch fault and locks up before running the instruction. Unmapped addresses, architectural lockup addresses, and other non-memory peripherals remain firmware observations for the existing outcome evaluator. An `NVMemory` instruction fetch, a `RunFor` exception, or a watchdog expiration produces a per-point `infra_error` with the PC and diagnostic instead of leaving the batch to its outer timeout.
 
+An instruction-fetch BusFault at an unmapped magic return address ends as
+`unmapped_fetch`, with outcome `no_boot` on Cortex-M0+ and Cortex-M4. The
+synchronous exception callback captures the address, instruction count,
+virtual time and exception number before handler entry. When that callback
+is unavailable, two observations of the same unmapped PC establish the
+fetch failure even when the instruction counter advances. These observations
+are retained in `signals.recovery_execution.unmapped_fetch.progress_samples`
+(`pc`, `instructions`, `virtual_s`) together with the observation `source`.
+A mapped peripheral prevents this sampled rule from firing.
+
+Individual emulator calls request at most 0.02 emulated seconds. The guard
+checks for fetch failures between calls and through its wall watchdog;
+longer profile slices retain their configured total emulated-time budget.
+The synchronous fetch stop can emit the first bus and CPU warning pair. When the exception callback is
+unavailable, the watchdog samples without an intentional polling delay and
+halts after two observations of the same unmapped PC. Host scheduling and
+sampling latency affect the number of warning pairs before that stop.
+The fault address and observations remain in the report. A progressing
+mapped-code run at its wall deadline remains incomplete (`timeout`).
+
 `progress_stall_timeout_s` is the amount of emulated time with no change in the tracked progress signals before the boot is considered stalled. A terminal `no_boot_stall(...)` or `no_progress_stall(...)` observation is treated as `no_boot` when no valid execution is observed. Exhausting the configured emulation, instruction, or wall-clock limit produces a `timeout` outcome and marks the observation incomplete. A captured PC or VTOR proves progress but does not, by itself, prove that the boot completed. Content mismatches observed at a limit remain supporting evidence and are not promoted to findings until a terminal boot result is captured.
 
 ### Write-back durability model

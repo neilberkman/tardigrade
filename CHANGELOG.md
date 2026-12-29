@@ -1717,6 +1717,14 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Stop unmapped instruction-fetch retries at the synchronous BusFault callback
+  on Cortex-M0+ and Cortex-M4, retaining the address and observations as a
+  `no_boot` outcome. Sample without a polling delay when callbacks are absent,
+  and bound emulator calls to 20 ms of emulated time. Use a 0.5-second
+  emulated run and stall budget for the ESP-IDF instruction-skip profile.
+  `profiles/nxboot_style_instruction_skip_severity.yaml` completes and
+  passes with `--quick`.
+
 - Remove thirteen synthetic copy-firmware profiles that described metadata,
   slot overlap, rollback, OTP or destination-erase operations absent from
   their firmware. Their copy-loss findings did not exercise those defects.

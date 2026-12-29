@@ -486,10 +486,10 @@ def _run_item_473_scenario(
     "scenario",
     ["stuck_exc_return_0xffff7ffe_blocking", "stuck_exc_return_0xffff7ffe_slice"],
 )
-def test_item_473_stuck_exc_return_0xffff7ffe_judged_as_lockup_inside_budget(
+def test_stationary_unmapped_fetch_is_evaluated_inside_budget(
     scenario: str,
 ) -> None:
-    """AT1: Stuck at 0xFFFF7FFE with zero progress is judged as hard_fault / cpu_lockup well inside point budget."""
+    """An unmapped fetch is evaluated without waiting for the point budget."""
     from audit_report import (
         result_has_initial_timeout,
         result_is_infrastructure_error,
@@ -500,15 +500,15 @@ def test_item_473_stuck_exc_return_0xffff7ffe_judged_as_lockup_inside_budget(
         scenario, point_budget_s=120.0, poll_interval_s=0.03
     )
     assert elapsed < 5.0  # Detected before the watchdog deadline.
-    assert status["reason"] == "cpu_lockup"
+    assert status["reason"] == "unmapped_fetch"
     assert not status.get("point_budget_exceeded")
     assert not status.get("infrastructure_error")
-    assert outcome == "hard_fault"
+    assert outcome == "no_boot"
     assert fault_class == "unrecoverable"
     rec_exec = signals["recovery_execution"]
-    assert rec_exec["lockup_observed"] is True
-    assert rec_exec["lockup_kind"] == "cpu_lockup"
-    assert rec_exec["lockup_observation"]["pc"] == "0xFFFF7FFE"
+    assert rec_exec["unmapped_fetch_observed"] is True
+    assert rec_exec["unmapped_fetch"]["pc"] == "0xFFFF7FFE"
+    assert rec_exec["unmapped_fetch"]["progress_samples"]
     row = {
         "fault_at": 1,
         "fault_type": "w",
@@ -572,16 +572,15 @@ def test_item_473_stuck_exc_return_0xffff7ffe_judged_as_lockup_inside_budget(
     assert report["bricks"] == 1
 
 
-def test_item_473_erased_0xffffffff_still_judged_as_erased_vector_lockup() -> None:
-    """AT2: Erased vector 0xFFFFFFFF still classifies as lockup_erased_vector."""
+def test_unmapped_erased_address_retains_fetch_observation() -> None:
     status, outcome, fault_class, signals, _ = _run_item_473_scenario(
         "erased_ffffffff", point_budget_s=120.0, poll_interval_s=0.03
     )
-    assert status["reason"] == "lockup_erased_vector"
-    assert outcome == "hard_fault"
+    assert status["reason"] == "unmapped_fetch"
+    assert outcome == "no_boot"
     assert fault_class == "unrecoverable"
-    assert signals["recovery_execution"]["lockup_observed"] is True
-    assert signals["recovery_execution"]["erased_vector_lockup"] is True
+    assert signals["recovery_execution"]["unmapped_fetch_observed"] is True
+    assert signals["recovery_execution"]["unmapped_fetch"]["pc"] == "0xFFFFFFFE"
 
 
 def test_item_473_busy_loop_in_expected_range_still_hits_point_budget_timeout() -> None:

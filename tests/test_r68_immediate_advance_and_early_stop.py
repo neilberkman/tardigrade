@@ -305,7 +305,7 @@ def test_runfor_guard_registers_early_pause_and_invokes_pause() -> None:
     )
     err = ns["_run_for_with_watchdog"](FakeCpu(), "0.5", 5.0, label="test_early_pause")
     assert err is None
-    assert events == ["run:0.5", "request_early_stop"]
+    assert events == ["run:0.02", "request_early_stop"]
     assert ns.get("_active_runfor_early_pause") is None
 
 

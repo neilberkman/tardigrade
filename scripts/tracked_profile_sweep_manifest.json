@@ -281,15 +281,6 @@
       "verdict_causes": [],
       "observed": "passes only without --quick"
     },
-    "profiles/nxboot_style_instruction_skip_severity.yaml": {
-      "mode": "quick",
-      "exit_status": 3,
-      "verdict_status": "fail",
-      "verdict_causes": [
-        "infrastructure:timeouts"
-      ],
-      "observed": "some fault points time out"
-    },
     "profiles/zephyr_fcb_raw_internal_head_rotation_sweep.yaml": {
       "mode": "full",
       "exit_status": 0,
