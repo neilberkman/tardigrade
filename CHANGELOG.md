@@ -1717,6 +1717,10 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Remove the two scratch erase-direction defect fixtures whose six-sector
+  images never reach the vulnerable erase. No tracked image both fits their
+  compiled slots and spans more than one scratch pass.
+
 - Default quick power-loss selection samples distinct first-cut states, keeping
   repeated programs from diluting the smoke subset. It ranks states at
   operations whose completion or interruption changes persistent state.
