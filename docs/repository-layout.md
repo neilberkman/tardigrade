@@ -57,6 +57,16 @@ full workspace bootstrap, so the workflow does not invoke it a second time.
 
 ## Tracked-profile sweep
 
+Defect fixtures must exercise the operation named in their description.
+The synthetic copy-in-place firmware overwrites the active payload and
+writes a completion marker. It has no slot-selection metadata, version
+gate, OTP programming or destination erase, and its source and destination
+are adjacent. Profiles claiming metadata-replica failures, premature
+metadata switches, overlapping copies, rollback enforcement, OTP fuse
+failures or erase-before-copy coverage are excluded when they use this
+firmware. Those campaigns require firmware that implements the relevant
+operation; ordinary copy-loss findings do not establish that coverage.
+
 `tracked-profiles-sweep.yml` runs `scripts/run_tracked_profiles.py` weekly in
 four shards. The script audits every tracked profile under `profiles/` and
 `examples/` that is not marked `requires_build`. The current-head SPI NOR

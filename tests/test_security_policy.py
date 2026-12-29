@@ -383,26 +383,6 @@ class SecurityFaultClassificationTests(unittest.TestCase):
 class SecurityProfileLoadTests(unittest.TestCase):
     """Load the actual security example profiles from disk."""
 
-    def test_load_rollback_no_protection(self):
-        path = ROOT / "profiles" / "security_rollback_no_protection.yaml"
-        if not path.exists():
-            self.skipTest("profile not found")
-        profile = load_profile(path)
-        self.assertEqual(profile.name, "security_rollback_no_protection")
-        self.assertFalse(profile.security_policy.anti_rollback)
-        self.assertEqual(profile.security_policy.minimum_version, 2)
-        self.assertFalse(profile.security_policy.toctou_protection)
-
-    def test_load_rollback_with_protection(self):
-        path = ROOT / "profiles" / "security_rollback_with_protection.yaml"
-        if not path.exists():
-            self.skipTest("profile not found")
-        profile = load_profile(path)
-        self.assertEqual(profile.name, "security_rollback_with_protection")
-        self.assertTrue(profile.security_policy.anti_rollback)
-        self.assertEqual(profile.security_policy.minimum_version, 2)
-        self.assertFalse(profile.security_policy.toctou_protection)
-
     def test_load_toctou_no_protection(self):
         path = ROOT / "profiles" / "security_toctou_no_protection.yaml"
         if not path.exists():
@@ -468,7 +448,7 @@ class SecurityProfileLoadTests(unittest.TestCase):
                 validate_runtime_fault_mode_compat(profile, "state")
 
     def test_power_loss_profile_remains_valid_in_state_mode_on_pure_nvm(self):
-        path = ROOT / "profiles" / "security_rollback_with_protection.yaml"
+        path = ROOT / "profiles" / "naive_bare_copy.yaml"
         if not path.exists():
             self.skipTest("profile not found")
         profile = load_profile(path)

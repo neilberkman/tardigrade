@@ -43,9 +43,9 @@ After `write_rejection` also left the bypass canary, `move-nrf52-revert` on the 
 | `instruction_skip` | `i` | run elsewhere | `profiles/mcuboot_head_move_nrf52_verify_instruction_skip.yaml`, `profiles/mcuboot_head_move_nrf52_revert_instruction_skip.yaml`, `profiles/mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_critical.yaml`, `profiles/mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_candidates.yaml`, `profiles/mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_full.yaml`, `docs/mcuboot-oss-validation-findings.md` |
 | `reset_at_time` | `t` | never run against real firmware | synthetic `examples/esp_idf_ota/esp_idf_ota.elf` in `profiles/esp_idf_ota_upgrade_reset_at_time.yaml` |
 | `command_drop` | `k` | never run against real firmware | synthetic `examples/` targets in `profiles/esp_idf_ota_upgrade_hook_fault.yaml`, `profiles/esp_idf_ota_upgrade_confirm_cycle.yaml` |
-| `otp_partial_program` | `op` | never run against real firmware | synthetic `examples/vulnerable_ota/firmware.elf` in `profiles/security_otp_rollback_counter.yaml`, `profiles/security_otp_security_fuses.yaml`, `docs/otp-backend.md` |
-| `otp_stuck_bit` | `os` | never run against real firmware | synthetic `examples/vulnerable_ota/firmware.elf` in `profiles/security_otp_rollback_counter.yaml`, `docs/otp-backend.md` |
-| `otp_read_disturb` | `od` | never run against real firmware | synthetic `examples/vulnerable_ota/firmware.elf` in `profiles/security_otp_security_fuses.yaml`, `docs/otp-backend.md` |
+| `otp_partial_program` | `op` | never run against real firmware | No tracked defect fixture; see `docs/otp-backend.md` |
+| `otp_stuck_bit` | `os` | never run against real firmware | No tracked defect fixture; see `docs/otp-backend.md` |
+| `otp_read_disturb` | `od` | never run against real firmware | No tracked defect fixture; see `docs/otp-backend.md` |
 | `otp_overblow` | `oo` | never run against real firmware | `docs/otp-backend.md`, `docs/writing-profiles.md` |
 | `otp_blow_nop` | `on` | never run against real firmware | synthetic `examples/firmware_otp_harness/harness.elf` in execute mode with executable mapped storage in `profiles/firmware_otp_blow_nop_harness.yaml`, `profiles/security_otp_blow_nop.yaml`, `docs/otp-backend.md` |
 | `timed_bit_corruption` | `tb` | never run against real firmware | `docs/writing-profiles.md` |
