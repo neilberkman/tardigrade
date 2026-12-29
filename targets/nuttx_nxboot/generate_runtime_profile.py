@@ -304,6 +304,7 @@ success_criteria:
 fault_sweep:
   mode: runtime
   max_writes: {fault_max_writes}
+  max_writes_cap: 1000000
   evaluation_mode: execute
   run_duration: "{run_duration}"
   calibration_time_slice: "{calibration_time_slice}"

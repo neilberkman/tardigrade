@@ -1765,6 +1765,15 @@ or a `Changelog: none` line in the PR description or commit message).
   Capture frozen cascade ECC marks before clearing the cut state for the
   next recovery boot, and check the recovery probe's provisioning writes.
 
+- Raise the safety cap to 1000000 operations on STM32F4 automatic profiles
+  whose calibration reached or exceeded 200000. Their former bounds excluded
+  the later part of the update. Deliberately bounded self-tests retain their
+  small caps (`docs/writing-profiles.md`).
+
+- Give generated NuttX nxboot profiles a 1000000-operation safety cap. Their
+  updates program more than the 100000 default, which left the tail of the
+  update uncut (`docs/writing-profiles.md`).
+
 - Fast STM32H7 count-only runs count every changed aligned word in a
   programming window, matching traced and armed runs. CPU program windows
   reuse a baseline and read their touched range instead of reading the

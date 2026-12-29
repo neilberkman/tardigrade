@@ -41,7 +41,7 @@ fault_sweep:
   mode: runtime
   evaluation_mode: execute
   max_writes: auto
-  max_writes_cap: 200000
+  max_writes_cap: 1000000
   run_duration: "3.3"
   max_step_limit: 330000000
   sweep_hash_bypass_symbols: ["bootutil_img_validate"]
