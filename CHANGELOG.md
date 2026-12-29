@@ -1730,6 +1730,11 @@ or a `Changelog: none` line in the PR description or commit message).
   trace records and retain PC metadata outside snapshot reconstruction
   (`docs/writing-profiles.md`).
 
+- Count every changed nRF52 flash word in CPU store order within a write
+  window, including stores in previously translated code and stores on the
+  same page after the write-enable instruction. Preserve that order in
+  traces, program cuts and frozen snapshots, including READY polling.
+
 - Remove thirteen synthetic copy-firmware profiles that described metadata,
   slot overlap, rollback, OTP or destination-erase operations absent from
   their firmware. Their copy-loss findings did not exercise those defects.
