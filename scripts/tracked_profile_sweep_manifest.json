@@ -364,15 +364,6 @@
       ],
       "observed": "state search stops at its configured max_new_states bound"
     },
-    "profiles/mcuboot_head_scratch_nrf52_writeback.yaml": {
-      "mode": "quick",
-      "exit_status": 1,
-      "verdict_status": "fail",
-      "verdict_causes": [
-        "expected_findings_missing"
-      ],
-      "observed": "no findings where the profile expects some"
-    },
     "profiles/mcuboot_head_scratch_stm32f4_upgrade_state_search.yaml": {
       "mode": "quick",
       "exit_status": 3,
@@ -682,7 +673,7 @@
     "profiles/mcuboot_head_scratch_nrf52_upgrade_multifault.yaml": 112,
     "profiles/mcuboot_head_scratch_nrf52_upgrade_phase2fault.yaml": 124,
     "profiles/mcuboot_head_scratch_nrf52_upgrade_state_search.yaml": 141,
-    "profiles/mcuboot_head_scratch_nrf52_writeback.yaml": 70,
+    "profiles/mcuboot_head_scratch_nrf52_writeback.yaml": 214,
     "profiles/mcuboot_head_scratch_small_upgrade.yaml": 59,
     "profiles/mcuboot_head_scratch_stm32f4_fast_upgrade.yaml": 250,
     "profiles/mcuboot_head_scratch_stm32f4_upgrade.yaml": 122,

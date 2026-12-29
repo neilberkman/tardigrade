@@ -16,6 +16,50 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from profile_loader import ProfileError, load_profile  # noqa: E402
 
 
+def test_mcuboot_scratch_nrf52_quick_preserves_critical_writeback_states() -> None:
+    profile = load_profile(
+        ROOT / "profiles" / "mcuboot_head_scratch_nrf52_writeback.yaml"
+    )
+    sweep = profile.fault_sweep
+    # The documented 9311..9822 loss window is selected around the transition
+    # from scratch payload to status to staging, rather than three states.
+    assert sweep.quick_use_heuristic is True
+    assert sweep.sweep_strategy == "heuristic"
+    heuristic = sweep.heuristic_config
+    assert heuristic is not None
+    assert heuristic.target_points == 25
+    assert heuristic.preserve_critical_tiers is False
+    primary = profile.memory.slots["exec"]
+    staging = profile.memory.slots["staging"]
+    primary_end = primary.base + primary.size
+    # The tracked build reserves 1024 three-state entries, aligned to four
+    # bytes, followed by the 0x30-byte metadata/magic trailer.
+    status_start = primary_end - (1024 * 3 * 4 + 0x30)
+    assert heuristic.critical_regions == [
+        (status_start, status_start + 4),
+        (primary_end - 0x30, primary_end - 0x1C),
+        (primary_end - 0x10, staging.base + 4),
+        (0xF8000 - (3 * 4 + 0x30), 0xF8000 - 0x1C),
+        (0xF8000 - 0x10, 0xF8000),
+        (0xE8000, 0xE8004),
+        (primary.base, primary.base + 4),
+    ]
+    from trace_utils import _trace_absolute_address, flash_base_for_profile
+
+    # The documented first post-erase program has flash_offset=0x6E000.
+    # Critical regions use bus addresses, including that staging header.
+    address = _trace_absolute_address(
+        0x6E000, flash_base_for_profile(profile), profile.memory.trace_address_map
+    )
+    assert address == staging.base
+    assert any(start <= address < end for start, end in heuristic.critical_regions)
+    assert sweep.durability_model == "writeback"
+    assert sweep.writeback.buffer_capacity == "auto"
+    assert sweep.writeback.erase_flushes_domain is False
+    assert sweep.fault_types == ["power_loss"]
+    assert profile.expect.should_find_issues is True
+
+
 def test_mcuboot_scratch_stm32f4_writeback_profile() -> None:
     profile_path = ROOT / "profiles" / "mcuboot_head_scratch_stm32f4_writeback.yaml"
     raw = yaml.safe_load(profile_path.read_text(encoding="utf-8"))

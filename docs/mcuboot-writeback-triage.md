@@ -163,6 +163,27 @@ When power fails at `fault_at`, all remaining entries in `buffer`, up to the las
 
 ### Per-point extraction across the three new profiles
 
+The nRF52840 scratch writeback profile enables `quick_use_heuristic: true`
+with `heuristic.target_points: 25` and `preserve_critical_tiers: false`.
+Quick and full audits select 25 power-loss cuts for the tracked calibration,
+prioritizing the primary status, metadata, trailer magic and first copied
+words instead of retaining every critical tier. The ordinary three-state
+sample can miss the `9311..9822` loss window documented below.
+
+For the `0xC000/0x6E000` primary and `0x7A000/0x6E000` secondary layout,
+the primary ends at `0x7A000`. The build reserves 1024 three-state status
+entries with four-byte alignment and a `0x30`-byte metadata/magic trailer,
+so primary status starts at `0x76FD0`. Primary metadata is selected at
+`0x79FD0..0x79FE4`, and `0x79FF0..0x7A004` includes trailer magic and the
+first secondary word. Scratch occupies `0xE8000..0xF8000`; its three status
+entries and metadata are selected at `0xF7FC4..0xF7FE4`, with magic at
+`0xF7FF0..0xF8000`. The first scratch and primary words are selected at
+`0xE8000..0xE8004` and `0xC000..0xC004`. These are half-open bus-address
+ranges. `memory.trace_address_map` adds `0xC000` to writable-flash trace
+offsets, so the documented `0x6E000` first post-erase program maps to the
+secondary header at `0x7A000`. The bounded plan must retain this transition:
+its preceding status and scratch tail are buffered when secondary is erased.
+
 1. `profiles/mcuboot_head_scratch_nrf52_writeback.yaml`:
    - Quick sweep command and result: `timeout 1500 python3 scripts/audit_bootloader.py --profile profiles/mcuboot_head_scratch_nrf52_writeback.yaml --renode-test docker://tardigrade-oss-validation:latest --workers 2 --quick --no-assert-verdict --output results/writeback_gen/mcuboot_head_scratch_nrf52_writeback_quick.json` completed in `153.2s` over `23,787` calibrated writes and `60` erases. Points `0`, `11893`, and `23786` all returned `boot_outcome: "success"`, `vtor: "0x0000C200"`, `marker_actual: "0x00000101"`, and `semantic_state.slots.exec.copy_done.state: "set"`.
    - Why `--quick` missed the window: in `boot_swap_sectors` in `boot/bootutil/src/swap_scratch.c` at lines 443 through 468, `BOOT_STATUS_STATE_0` copies `v1.1.0` from `staging` at `0x0006E000` into `scratch` at `0x000CE000` across writes `13..9310` and writes the `BOOT_STATUS_STATE_0` status word at write `9311`, then `BOOT_STATUS_STATE_1` erases `staging` across erases `21..50` at `writes_at = 9311`. Because the nRF52840 writeback buffer holds `512` writes, the unbuffered window where `staging` is erased while write `9311` is still uncommitted spans `fault_at = 9311..9822`. The `--quick` midpoint `11893` lands `2,071` writes after capacity eviction has already committed writes `13..9311`.
