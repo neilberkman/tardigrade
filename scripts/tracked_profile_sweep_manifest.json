@@ -399,24 +399,6 @@
       "verdict_causes": [],
       "observed": "passes only without --quick"
     },
-    "profiles/mcuboot_scratch_broken.yaml": {
-      "mode": "quick",
-      "exit_status": 1,
-      "verdict_status": "fail",
-      "verdict_causes": [
-        "expected_findings_missing"
-      ],
-      "observed": "no findings where the profile expects some"
-    },
-    "profiles/mcuboot_scratch_broken_discovery.yaml": {
-      "mode": "quick",
-      "exit_status": 1,
-      "verdict_status": "fail",
-      "verdict_causes": [
-        "expected_findings_missing"
-      ],
-      "observed": "no findings where the profile expects some"
-    },
     "profiles/nxboot_style_instruction_skip_severity.yaml": {
       "mode": "quick",
       "exit_status": 3,
@@ -732,8 +714,6 @@
     "profiles/mcuboot_pr3011_move_fixed_state_search.yaml": 88,
     "profiles/mcuboot_pr3011_offset_broken.yaml": 22,
     "profiles/mcuboot_pr3011_offset_fixed.yaml": 23,
-    "profiles/mcuboot_scratch_broken.yaml": 49,
-    "profiles/mcuboot_scratch_broken_discovery.yaml": 55,
     "profiles/mcuboot_scratch_fixed.yaml": 55,
     "profiles/mcuboot_scratch_fixed_discovery.yaml": 56,
     "profiles/mcuboot_stm32f103_upgrade.yaml": 34,
