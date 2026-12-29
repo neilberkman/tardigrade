@@ -2684,6 +2684,20 @@ fault_sweep:
 
 `boot_cycles` runs the recovery boot N times. Between each boot, `boot_cycle_hook` runs a Python script that can write to NVM (simulating app confirmation). `expected_rollback_at_cycle` tells the `successful_rollback` invariant when rollback should complete.
 
+Before provisioning a point or boot, Tardigrade disarms storage injection and
+clears the preceding cut latch. Image loads, storage fills, pre-boot values and
+snapshot restores are checked by readback before the boot starts. A failed
+write is an infrastructure error identifying the write and address. Completed
+runner commands that fail retain their completed rows and retry the remaining
+points in isolation. A point that fails alone becomes an infrastructure-error
+row carrying its error. The report records completed command failures in
+`runner_command_failures` on the runtime summary and a retained row, with the
+error, covered `fault_points` and `fault_types`. These failures produce an
+error verdict with the `runner_command_failure` cause even when every point
+passes in isolation. Timeouts, process crashes and incomplete output also use
+isolation; a recovered timeout or crash does not add that cause. A refused
+profile or a session that cannot start is reported as an error at that boundary.
+
 Every recorded cycle is judged. When the row's effective boot is the expected outcome, a concrete failure on any other cycle (`no_boot`, `hard_fault`, `wrong_pc`, `misaligned_vtor`, `config_crash`, `config_lost`, `memory_checks_unmet`, `rollback_accepted` or `toctou_corruption`) makes the row an issue point with the `recovered_after_failure` issue reason, whatever the cycle's position: `[hard_fault, success]`, `[success, hard_fault, success]` and `[success, no_boot, success, success]` are all findings. This holds for every `multi_boot_analysis.status`, including `oscillating`, `converged` and `rollback_converged`; a scheduled rollback whose cycles boot a different slot or image without failing is not a finding. For an instruction-skip point under the `security` severity model, a crash or hang on a later cycle is denial of service, as it is on the first boot, and is not an issue point.
 
 ### Host stimulus pacing and reset tracking
@@ -2880,6 +2894,19 @@ as inline mapping fields `{script: ..., phases: [...], on_recovery: true}` or
 sibling profile fields). Tardigrade automatically adds the script directory,
 `REPRO_BUNDLE_DIR`, and `repo_root` to `sys.path` and traces transitive local
 Python helpers during standalone reproducer export.
+
+Storage writes through the supplied Python storage handles are checked by
+readback during setup and boot-cycle hooks. A mismatch aborts
+the run as an infrastructure error. Scripts that provision storage through
+device commands, such as controller registers or serial transactions, must
+check the resulting storage contents; register echo does not prove that a
+program or erase completed.
+
+Binary and ELF loads requested through those handles use monitor commands
+and receive the same readback checks as the audit's image loads. The checked
+handles accept whole-file binary loads at an address and ELF loads at physical
+load addresses; additional loader parameters are rejected.
+File paths containing spaces are passed to the monitor with escaped spaces.
 
 **Setup-script notices.** Python setup scripts can call the runtime global
 `record_notice(text)` without an import:

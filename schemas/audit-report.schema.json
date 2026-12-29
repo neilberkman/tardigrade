@@ -516,6 +516,37 @@
           "x-stability": "stable",
           "minimum": 0
         },
+        "runner_command_failures": {
+          "type": "array",
+          "description": "Completed runner command failures retained across isolation; each names its error and covered points.",
+          "x-stability": "diagnostic",
+          "items": {
+            "type": "object",
+            "required": [
+              "error",
+              "fault_points",
+              "fault_types"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "error": {
+                "type": "string"
+              },
+              "fault_points": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
+              },
+              "fault_types": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
         "protocol_error_points": {
           "type": "integer",
           "description": "Points failed due to persistent-session protocol errors.",
@@ -1960,6 +1991,37 @@
       "x-stability": "stable",
       "additionalProperties": true,
       "properties": {
+        "runner_command_failures": {
+          "type": "array",
+          "description": "Completed runner command failures retained across isolation; each names its error and covered points.",
+          "x-stability": "diagnostic",
+          "items": {
+            "type": "object",
+            "required": [
+              "error",
+              "fault_points",
+              "fault_types"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "error": {
+                "type": "string"
+              },
+              "fault_points": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
+              },
+              "fault_types": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
         "is_control": {
           "type": "boolean",
           "description": "True when this row is the unfaulted clean control.",
@@ -2647,6 +2709,7 @@
                   "expected_points_mismatch",
                   "fault_kind_coverage",
                   "infrastructure",
+                  "runner_command_failure",
                   "trace_replay_cross_check",
                   "coverage_incomplete",
                   "no_points_executed",

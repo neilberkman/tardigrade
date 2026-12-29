@@ -77,6 +77,8 @@ from renode_runner import (
     calibrate_flash_timing,
     cleanup_transient_runtime_dirs,
     RenodeOomKillError,
+    RenodeCommandError,
+    retain_command_failure,
     RenodeProtocolError,
     RenodeTimeoutError,
     _group_fault_plan_by_type,
@@ -1966,6 +1968,7 @@ def _run_batches_in_audit_session(
 
     shared_bundle_dir: Optional[Path] = None
     combined: List[Dict[str, Any]] = []
+    failed_commands = []
     for idx, (chunk_points, chunk_types) in enumerate(plan):
         remaining_chunk_s = remaining_deadline_seconds(
             deadline_monotonic, reserve_s=deadline_reserve_s
@@ -2058,6 +2061,8 @@ def _run_batches_in_audit_session(
                 )
                 break
             except Exception as exc:
+                if isinstance(exc, RenodeCommandError):
+                    failed_commands.append((exc, list(chunk_points), chunk_types))
                 recovered_rows: List[Dict[str, Any]] = []
                 raw_partial = getattr(exc, "partial_results", None)
                 if (
@@ -2194,6 +2199,8 @@ def _run_batches_in_audit_session(
                 **fallback_deadline_kwargs,
             )
         )
+    for exc, points, types in failed_commands:
+        retain_command_failure(combined, exc, points, types)
     return combined
 
 

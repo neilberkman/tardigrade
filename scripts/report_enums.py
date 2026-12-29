@@ -46,6 +46,7 @@ VERDICT_CAUSES = (
     "expected_points_mismatch",
     "fault_kind_coverage",
     "infrastructure",
+    "runner_command_failure",
     "trace_replay_cross_check",
     "coverage_incomplete",
     "no_points_executed",

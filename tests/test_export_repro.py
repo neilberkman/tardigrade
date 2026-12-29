@@ -2129,9 +2129,9 @@ def _boot_cycle_hook_release(tmp_path, name, *, delivery=None, busy=False):
     namespace: dict[str, object] = {
         "json": json,
         "boot_cycle_hook": str(hook),
-        "monitor": types.SimpleNamespace(Parse=lambda _command: None),
+        "monitor": types.SimpleNamespace(Parse=lambda _command: None, Machine=object()),
         "bus": object(),
-        "backend": {},
+        "backend": {'data': object()},
         "success_vtor_slot": "exec",
         "resolve_symbol": lambda _name: 0,
         "resolve_symbols": lambda _names: {},
@@ -2140,7 +2140,8 @@ def _boot_cycle_hook_release(tmp_path, name, *, delivery=None, busy=False):
         "_state_probe_collect": None,
         "log": lambda _message: None,
     }
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(runtime), "exec"), namespace)
+    from test_runtime_fault_sweep_loader import with_provisioning
+    exec(compile(ast.Module(body=with_provisioning(nodes), type_ignores=[]), str(runtime), "exec"), namespace)
     namespace["run_boot_cycle_hook"](1, [])
     hooks["idle"]()
     record = namespace["build_cycle_record"](1, "success", "exec", {"marker_ok": True})

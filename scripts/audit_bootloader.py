@@ -144,6 +144,8 @@ from renode_runner import (
     parse_robot_vars,
     run_calibration,
     run_single_point,
+    RenodeCommandError,
+    retain_command_failure,
     set_debug_diagnostics,
 )
 from calibration_inputs import calibration_dependencies
@@ -5844,6 +5846,7 @@ def _main_single(
         )
         audit_session: Optional[PersistentAuditSession] = None
         _session_configured_for_profile = False
+        session_command_errors = []
 
         def _ensure_audit_session(extra_mount_vars: Optional[List[str]] = None) -> PersistentAuditSession:
             nonlocal audit_session, _session_configured_for_profile
@@ -5880,12 +5883,18 @@ def _main_single(
             if shared_session_holder is not None:
                 existing_session = shared_session_holder.get("session")
                 if existing_session is not None and getattr(existing_session, "is_alive", False):
-                    reconf_resp = existing_session.reconfigure(
-                        profile=profile,
-                        robot_vars=session_startup_vars,
-                        repo_root=repo_root,
-                        work_dir=work_dir,
-                    )
+                    try:
+                        reconf_resp = existing_session.reconfigure(
+                            profile=profile,
+                            robot_vars=session_startup_vars,
+                            repo_root=repo_root,
+                            work_dir=work_dir,
+                        )
+                    except RenodeCommandError as exc:
+                        session_command_errors.append(exc)
+                        existing_session.close()
+                        shared_session_holder.pop('session', None)
+                        return _ensure_audit_session(extra_mount_vars)
                     shared_session_holder["platform_reloads"] = int(
                         getattr(existing_session, "platform_reloads", 0)
                     )
@@ -6939,6 +6948,8 @@ def _main_single(
             heuristic_used=heuristic_summary is not None,
             first_cut_states_summary=report_first_cut_states,
         )
+        for exc in session_command_errors:
+            retain_command_failure(sweep_results, exc, fault_points, planned_fault_types)
         sweep_summary = summarize_runtime_sweep(
             sweep_results,
             total_writes=max_writes,

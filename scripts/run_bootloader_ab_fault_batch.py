@@ -60,13 +60,6 @@ def _fmt_u32(value):
     return '0x{0:08X}'.format(_as_int(value))
 
 
-def _path_token(path):
-    path = str(path)
-    if any(ch.isspace() for ch in path):
-        return '@"{}"'.format(path.replace('"', '\\"'))
-    return '@' + path
-
-
 def _atomic_write_json(path, payload):
     parent = os.path.dirname(os.path.abspath(path))
     if parent and not os.path.isdir(parent):
@@ -89,6 +82,7 @@ if scripts_dir not in sys.path:
 
 from layout_validation import validate_load_plan
 from boot_observation import poll_boot
+from storage_provisioning import clear_storage_faults, monitor_path_token, verify_bytes, verify_elf
 
 
 result_file = _get_text('result_file', 'bootloader_ab_fault_result.json')
@@ -256,17 +250,25 @@ if bootloader_elf:
 def _load_machine():
     monitor.Parse('mach clear')
     monitor.Parse('mach create')
-    monitor.Parse('machine LoadPlatformDescription {}'.format(_path_token(platform_repl)))
+    monitor.Parse('machine LoadPlatformDescription {}'.format(monitor_path_token(platform_repl)))
+    point_bus, point_cpu, point_ctrl = _prepare_point_storage()
     if firmware_elf:
-        monitor.Parse('sysbus LoadELF {}'.format(_path_token(firmware_elf)))
+        monitor.Parse('sysbus LoadELF {}'.format(monitor_path_token(firmware_elf)))
+        verify_elf(point_bus, firmware_elf)
     if boot_meta_bin:
         monitor.Parse(
             'sysbus LoadBinary {} 0x{:X}'.format(
-                _path_token(boot_meta_bin), boot_meta_load_addr
+                monitor_path_token(boot_meta_bin), boot_meta_load_addr
             )
         )
-    monitor.Parse('sysbus LoadELF {}'.format(_path_token(bootloader_elf)))
+        with open(boot_meta_bin, 'rb') as stream:
+            verify_bytes('boot metadata load', point_bus.ReadBytes, boot_meta_load_addr, stream.read())
+    monitor.Parse('sysbus LoadELF {}'.format(monitor_path_token(bootloader_elf)))
+    verify_elf(point_bus, bootloader_elf)
+    return point_bus, point_cpu, point_ctrl
 
+
+def _prepare_point_storage():
     point_bus = monitor.Machine.SystemBus
     point_cpu = monitor.Machine['sysbus.cpu']
     point_ctrl = None
@@ -275,6 +277,7 @@ def _load_machine():
             point_ctrl = monitor.Machine[nvm_ctrl_path]
         except Exception:
             point_ctrl = None
+    clear_storage_faults({'data': point_ctrl}, monitor)
     return point_bus, point_cpu, point_ctrl
 
 
@@ -295,7 +298,16 @@ def _fill_region(bus, address, size, value):
     while offset < size:
         count = min(block_size, size - offset)
         _write_chunk(bus, address + offset, block[:count])
+        verify_bytes('slot fill', bus.ReadBytes, address + offset, block[:count])
         offset += count
+
+
+def _write_pre_boot_values(bus, ctrl):
+    clear_storage_faults({'data': ctrl}, monitor)
+    for address, value in pre_boot_writes:
+        bus.WriteDoubleWord(address, value & 0xFFFFFFFF)
+        verify_bytes('pre_boot_writes', bus.ReadBytes, address,
+                     struct.pack('<I', value & 0xFFFFFFFF))
 
 
 def _padded_chunk(source, offset, size, fill=0xFF):
@@ -362,16 +374,7 @@ def _observe_boot(bus, cpu, is_control):
 
 def _run_point(point):
     is_control = point < 0
-    bus, cpu, ctrl = _load_machine() if batch_mode else (
-        monitor.Machine.SystemBus,
-        monitor.Machine['sysbus.cpu'],
-        None,
-    )
-    if not batch_mode and nvm_ctrl_path:
-        try:
-            ctrl = monitor.Machine[nvm_ctrl_path]
-        except Exception:
-            ctrl = None
+    bus, cpu, ctrl = _load_machine() if batch_mode else _prepare_point_storage()
 
     state = {
         'index': 0,
@@ -393,6 +396,8 @@ def _run_point(point):
                 slot_a_base + offset,
                 _padded_chunk(slot_a_source, offset, write_granularity),
             )
+            verify_bytes('slot image load', bus.ReadBytes, slot_a_base + offset,
+                         _padded_chunk(slot_a_source, offset, write_granularity))
 
     source = slot_b_source if slot_b_source else slot_a_source
     max_slot_writes = (slot_size + write_granularity - 1) // write_granularity
@@ -450,8 +455,7 @@ def _run_point(point):
     if meta_size > 0 and write_metadata_replica(meta_base_1):
         write_metadata_replica(meta_base_0)
 
-    for address, value in pre_boot_writes:
-        bus.WriteDoubleWord(address, value & 0xFFFFFFFF)
+    _write_pre_boot_values(bus, ctrl)
 
     fault_diag = {}
     if state['faulted']:
@@ -502,10 +506,12 @@ def _run_point(point):
                 monitor.Parse('tracer TraceFormat "PC"')
 
         for offset in range(0, 0x100, 4):
+            vector = _as_int(bus.ReadDoubleWord(bootloader_entry + offset))
             bus.WriteDoubleWord(
                 offset,
-                _as_int(bus.ReadDoubleWord(bootloader_entry + offset)),
+                vector,
             )
+            verify_bytes('boot vector copy', bus.ReadBytes, offset, struct.pack('<I', vector))
         try:
             cpu.VectorTableOffset = bootloader_entry
         except Exception:

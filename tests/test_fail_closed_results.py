@@ -895,6 +895,301 @@ def test_timed_out_control_cannot_validate_control_only_campaign() -> None:
     assert "control run timed out" in verdict
 
 
+def command_failure_worker(tmp_path, mode):
+    """A file-protocol worker using real runtime rows, checkpoints and errors."""
+    worker = tmp_path / 'command-worker'
+    worker.write_text(
+        '#!{}\n'.format(sys.executable)
+        + 'ROOT = {!r}\nMODE = {!r}\nATTEMPTS = {!r}\n'.format(str(ROOT), mode, str(tmp_path / 'attempts.jsonl'))
+        + r"""
+import ast, json, os, signal, sys
+from pathlib import Path
+sys.path[:0] = [str(Path(ROOT) / 'scripts'), str(Path(ROOT) / 'tests')]
+from audit_session import _atomic_write_json
+from robot_command import _run_checked
+from test_state_completion_marker import _state_runner
+from test_runtime_fault_sweep_loader import load_runtime_symbols
+checkpoint = load_runtime_symbols(
+    {'_append_batch_checkpoint', '_json_safe', '_json_dump_text', '_batch_checkpoint_path'},
+    {'json': json, 'os': os, 'string_types': (str,), 'integer_types': (int,)})
+variables = dict(value.split(':', 1) for value in sys.argv if ':' in value)
+
+def calibrate(result):
+    tree = ast.parse((Path(ROOT) / 'scripts/run_runtime_fault_sweep.py').read_text())
+    dispatch = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == '_execute_main_dispatch')
+    calibration = next(node for node in dispatch.body if isinstance(node, ast.If))
+    state = next(node for node in calibration.body if isinstance(node, ast.If))
+    assignment = next(node for node in state.orelse if isinstance(node, ast.Assign)
+                      and isinstance(node.targets[0], ast.Name) and node.targets[0].id == 'result')
+    produced = eval(compile(ast.Expression(assignment.value), 'calibration', 'eval'), {
+        'total_writes': 5, 'total_erases': 0, 'total_i2c_transactions': 0,
+        'total_otp_blows': 0, 'base_writes': 5, 'pre_boot_write_count': 0,
+        'cal_status': {'reason': 'vtor_captured'}, 'calibration_boot_outcome': 'success',
+        'calibration_boot_slot': 'exec', 'calibration_signals': {},
+        'calibration_lr': 0, 'calibration_sp': 0, 'fmt_u32': hex,
+        'backend': {'kind': 'mram', 'data': object()}, 'tracking_start_address_config': 0,
+        '_hash_bypass_active': False, '_hash_bypass_symbols_raw': '',
+        '_hash_bypass_patches': [], 'durability_model': 'immediate'})
+    _atomic_write_json(Path(result), produced)
+
+def run_points(points, result):
+    with open(ATTEMPTS, 'a') as stream:
+        stream.write(json.dumps(points) + '\n')
+    rows = []
+    for index, point in enumerate(points):
+        if MODE == 'point' and point == 2:
+            raise RuntimeError('fault point exception')
+        if len(points) > 1 and index == 1:
+            if MODE == 'provisioning':
+                from test_runtime_fault_sweep_loader import ProvisioningMemory, provisioning_runtime
+                image = Path(result).with_suffix('.bin')
+                image.write_bytes(b'1234')
+                memory = ProvisioningMemory()
+                memory.FaultEverFired = True
+                runtime = provisioning_runtime(memory, 'slow', image, 'unused.elf')
+                runtime['_bus_load_binary'](str(image), 0x10000300, 'exec')
+            if MODE == 'command':
+                raise RuntimeError('completed command exception')
+            if MODE == 'timeout':
+                error = RuntimeError('unrelated diagnostic')
+                error.timeout = True
+                raise error
+            if MODE == 'signal':
+                os.kill(os.getpid(), signal.SIGTERM)
+            if MODE in ('exit', 'exit_high'):
+                sys.exit(1 if MODE == 'exit' else 255)
+        produce = _state_runner()[0]
+        produce.__globals__['total_copy_writes'] = 5
+        row = produce(point)
+        rows.append(row)
+        checkpoint['_append_batch_checkpoint'](checkpoint['_batch_checkpoint_path'](str(result)), row)
+        assert Path(checkpoint['_batch_checkpoint_path'](str(result))).is_file()
+    _atomic_write_json(Path(result), rows)
+    return rows
+
+session_dir = variables.get('AUDIT_SESSION_DIR')
+if session_dir:
+    Path(ATTEMPTS + '.session').write_text('started')
+    session_dir = Path(session_dir)
+    _atomic_write_json(session_dir / 'ready.json', {'ok': True})
+    sequence = 0
+    while True:
+        sequence += 1
+        request = session_dir / ('req_{}.json'.format(sequence))
+        while not request.exists():
+            os.sched_yield()
+        payload = json.loads(request.read_text())
+        request.unlink()
+        command = payload['cmd']
+        response = session_dir / ('resp_{}.json'.format(sequence))
+        if command == 'shutdown':
+            _atomic_write_json(response, {'ok': True})
+            break
+        try:
+            if command == 'reconfigure' and MODE == 'reconfigure':
+                raise RuntimeError('profile switch command exception')
+            if command == 'batch':
+                run_points(payload['fault_points'], payload['result_file'])
+            elif command == 'calibrate':
+                calibrate(payload['result_file'])
+            elif command == 'control':
+                rows = json.loads((Path(ROOT) / 'tests/fixtures/report_formats_mram.json').read_text())['runtime_sweep_results']
+                _atomic_write_json(Path(payload['result_file']), next(row for row in rows if row.get('is_control')))
+            _atomic_write_json(response, {'ok': True})
+        except Exception as exc:
+            _atomic_write_json(response, {'ok': False, 'error': str(exc)})
+else:
+    result = variables.get('RESULT_FILE')
+    if not result:
+        sys.exit(0)
+    points = variables.get('FAULT_POINTS_CSV')
+    try:
+        if points:
+            _run_checked(result, 'Run Runtime Fault Point',
+                         lambda: run_points([int(point) for point in points.split(',')], result))
+        elif variables.get('FAULT_AT', '-1') != '-1':
+            _run_checked(result, 'Run Runtime Fault Point',
+                         lambda: run_points([int(variables['FAULT_AT'])], result))
+        else:
+            rows = json.loads((Path(ROOT) / 'tests/fixtures/report_formats_mram.json').read_text())['runtime_sweep_results']
+            _atomic_write_json(Path(result), next(row for row in rows if row.get('is_control')))
+    except Exception as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)
+""", encoding='utf-8')
+    worker.chmod(0o755)
+    return worker
+
+
+def command_campaign_profile(tmp_path, session=False):
+    import struct
+    import yaml
+    from test_docs_yaml_examples import _build_minimal_arm_elf
+
+    elf, image = tmp_path / 'boot.elf', tmp_path / 'image.bin'
+    elf.write_bytes(_build_minimal_arm_elf([]))
+    image.write_bytes(struct.pack('<II', 0x20001000, 0x10000001) + bytes(56))
+    source = ('examples/phase2_mram_parity/profile_uncorrectable.yaml' if session
+              else 'profiles/fault_residual_image_naive.yaml')
+    profile = yaml.safe_load((ROOT / source).read_text())
+    profile['name'] = 'command_campaign'
+    profile['bootloader']['elf'] = str(elf)
+    profile['images'] = {slot: str(image) for slot in profile['images']}
+    profile.pop('residual_image', None)
+    profile.pop('pre_boot_state', None)
+    profile['fault_sweep'].pop('phase2_fault', None)
+    profile['expect'] = {'should_find_issues': True}
+    profile['success_criteria'] = {'vtor_in_slot': 'exec'}
+    profile['fault_sweep'].update(evaluation_mode='state', max_writes=5,
+                                  max_writes_cap=5, sweep_strategy='exhaustive')
+    path = tmp_path / 'profile.yaml'
+    path.write_text(yaml.safe_dump(profile))
+    return path
+
+
+@pytest.mark.parametrize('mode', ['point', 'command', 'provisioning'])
+@pytest.mark.parametrize('session', [False, True])
+def test_failed_commands_keep_the_campaign_and_its_error(tmp_path, mode, session):
+    import json
+    import os
+    import subprocess
+    from audit_exit_codes import EXIT_INFRA_FAILURE
+
+    profile = command_campaign_profile(tmp_path, session=session)
+    worker = command_failure_worker(tmp_path, mode)
+    report_path = tmp_path / 'report.json'
+    command = [sys.executable, str(SCRIPTS / 'audit_bootloader.py'),
+               '--profile', str(profile), '--repo-root', str(ROOT),
+               '--renode-test', str(worker), '--output', str(report_path),
+               '--fault-start', '0', '--fault-end', '5', '--max-batch-points', '5',
+               '--results-dir', str(tmp_path / 'runs'), '--workers', '1']
+    if session:
+        command.extend(['--evaluation-mode', 'execute', '--no-trace-replay'])
+    env = dict(os.environ, TARDIGRADE_DISABLE_SESSION_REUSE='0' if session else '1')
+    proc = subprocess.run(command, cwd=ROOT, text=True, capture_output=True, env=env)
+    assert report_path.exists(), proc.stderr
+    assert (tmp_path / 'attempts.jsonl.session').exists() is session, proc.stderr
+    report = json.loads(report_path.read_text())
+    summary = report['summary']['runtime_sweep']
+    rows = [row for row in report['runtime_sweep_results'] if not row.get('is_control')]
+    assert len(rows) == 5, proc.stderr
+    assert sorted(row['fault_requested'] for row in rows) == list(range(5))
+    assert summary['infrastructure_error_points'] == (1 if mode == 'point' else 0)
+    assert summary['point_counts']['kinds']['single_cut_program']['evaluated'] == (4 if mode == 'point' else 5)
+    assert report['summary']['verdict_status'] == 'error'
+    assert 'runner_command_failure' in [cause['id'] for cause in report['summary']['verdict_causes']]
+    assert proc.returncode == EXIT_INFRA_FAILURE, proc.stderr
+    failures = summary['runner_command_failures']
+    assert failures[0]['fault_points'] == list(range(5))
+    expected = 'verification failed' if mode == 'provisioning' else 'exception'
+    assert expected in failures[0]['error']
+    if mode == 'point':
+        failed = next(row for row in rows if row.get('infrastructure_error'))
+        assert 'fault point exception' in failed['error']
+        attempts = [json.loads(line) for line in (tmp_path / 'attempts.jsonl').read_text().splitlines()]
+        assert attempts[0] == list(range(5))
+        assert all(0 not in points and 1 not in points for points in attempts[1:])
+
+
+def test_completed_single_point_command_failure_is_an_infrastructure_row(tmp_path):
+    worker = command_failure_worker(tmp_path, 'point')
+    row = run_single_point(
+        repo_root=ROOT, renode_test=str(worker), robot_suite='tests/ota_fault_point.robot',
+        profile=SimpleNamespace(name='isolated'), fault_at=2, robot_vars=[],
+        work_dir=tmp_path / 'run', renode_remote_server_dir='')
+    assert row['infrastructure_error'] is True
+    assert 'fault point exception' in row['error']
+    assert row['runner_command_failures'][0]['fault_points'] == [2]
+
+
+def test_failed_profile_switch_is_retained_after_starting_a_fresh_session(tmp_path):
+    import json
+    import os
+    import subprocess
+    import yaml
+    from audit_exit_codes import EXIT_INFRA_FAILURE
+
+    first = command_campaign_profile(tmp_path, session=True)
+    profile = yaml.safe_load(first.read_text())
+    profile['name'] = 'second_campaign'
+    second = tmp_path / 'second.yaml'
+    second.write_text(yaml.safe_dump(profile))
+    worker = command_failure_worker(tmp_path, 'reconfigure')
+    outputs = [tmp_path / 'first.json', tmp_path / 'second.json']
+    proc = subprocess.run([
+        sys.executable, str(SCRIPTS / 'audit_bootloader.py'),
+        '--profile', str(first), '--profile', str(second),
+        '--output', str(outputs[0]), '--output', str(outputs[1]),
+        '--repo-root', str(ROOT), '--renode-test', str(worker),
+        '--fault-start', '0', '--fault-end', '5', '--max-batch-points', '5',
+        '--evaluation-mode', 'execute', '--no-trace-replay',
+        '--results-dir', str(tmp_path / 'runs'), '--workers', '1',
+    ], cwd=ROOT, text=True, capture_output=True,
+        env=dict(os.environ, TARDIGRADE_DISABLE_SESSION_REUSE='0'))
+    reports = [json.loads(path.read_text()) for path in outputs]
+    assert all(len(report['runtime_sweep_results']) == 6 for report in reports), proc.stderr
+    assert reports[1]['summary']['verdict_status'] == 'error', proc.stderr
+    failures = reports[1]['summary']['runtime_sweep']['runner_command_failures']
+    assert 'profile switch command exception' in failures[0]['error']
+    assert failures[0]['fault_points'] == list(range(5))
+    assert proc.returncode == EXIT_INFRA_FAILURE, proc.stderr
+
+
+@pytest.mark.parametrize('mode', ['timeout', 'signal', 'exit', 'exit_high'])
+def test_recovered_timeout_and_process_exit_do_not_become_command_failures(tmp_path, mode):
+    from audit_report import assemble_audit_verdict
+    worker = command_failure_worker(tmp_path, mode)
+    rows = _run_batch_with_fallback(
+        repo_root=ROOT, renode_test=str(worker), robot_suite='tests/ota_fault_point.robot',
+        profile=SimpleNamespace(name='isolation'), fault_points=list(range(5)),
+        robot_vars=[], work_dir=tmp_path / 'run', renode_remote_server_dir='')
+    summary = summarize_runtime_sweep([_control()] + rows, expected_fault_points=5)
+    assert len(rows) == 5
+    assert summary['infrastructure_error_points'] == 0
+    assert not summary.get('runner_command_failures')
+    _, causes = assemble_audit_verdict(summary, _expect(should_find_issues=True))
+    assert 'runner_command_failure' not in [cause['id'] for cause in causes]
+
+
+def test_robot_timeout_flag_is_preserved_for_batch_isolation(tmp_path):
+    from renode_runner import RenodeTimeoutError
+
+    runner = tmp_path / 'timed-out-runner'
+    runner.write_text(
+        '#!{}\n'.format(sys.executable)
+        + 'import sys\nfrom pathlib import Path\n'
+        + 'result = next(value.split(":", 1)[1] for value in sys.argv if value.startswith("RESULT_FILE:"))\n'
+        + 'record = Path({!r}).read_text()\n'.format(str(ROOT / 'tests/fixtures/power_cut_capture/robot_timeout.json'))
+        + 'Path(result + ".runner_failure.json").write_text(record)\n'
+        + 'sys.exit(1)\n', encoding='utf-8',
+    )
+    runner.chmod(0o755)
+    with pytest.raises(RenodeTimeoutError, match='Robot batch timed out'):
+        run_batch(
+            repo_root=ROOT, renode_test=str(runner), robot_suite='tests/ota_fault_point.robot',
+            profile=SimpleNamespace(name='batch_timeout'), fault_points=[0, 1],
+            robot_vars=[], work_dir=tmp_path / 'run', renode_remote_server_dir='',
+        )
+
+
+@pytest.mark.parametrize('timed_out', [True, False])
+def test_runner_failure_records_the_timeout_flag_independently_of_text(tmp_path, timed_out):
+    from robot_command import _run_checked, read_failure
+
+    class KeywordFailure(RuntimeError):
+        timeout = timed_out
+
+    def fail():
+        raise KeywordFailure('timeout appears in this diagnostic')
+
+    result_file = tmp_path / 'result.json'
+    with pytest.raises(KeywordFailure):
+        _run_checked(result_file, 'Run Runtime Fault Point', fail)
+    failure = read_failure(result_file)
+    assert failure['kind'] == ('timeout' if timed_out else 'command_error')
+
+
 def test_batch_cardinality_mismatch_becomes_protocol_error_result() -> None:
     with tempfile.TemporaryDirectory() as td:
         with mock.patch("renode_runner.run_batch", return_value=[]):

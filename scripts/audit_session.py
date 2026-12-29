@@ -37,6 +37,7 @@ from process_cleanup import (
 )
 from renode_runner import (
     CalibrationResult,
+    RenodeCommandError,
     RenodeOomKillError,
     RenodeTimeoutError,
     attach_peripheral_compile_vars,
@@ -47,6 +48,8 @@ from renode_runner import (
     externalize_large_runtime_payloads,
     load_complete_batch_result_file,
     load_partial_batch_checkpoint,
+    _read_runner_failure,
+    runner_failure_path,
     merge_robot_vars,
     parse_renode_point_timeout,
     parse_renode_robot_timeout_minutes,
@@ -585,13 +588,22 @@ class PersistentAuditSession:
                 oom_kill_delta=oom_delta,
                 num_workers=self.num_workers,
             )
-        err_exc = RuntimeError(
-            "audit session exited {} (rc={})\n{}".format(context, rc, detail)
+        failure = _read_runner_failure(self.result_file)
+        error_class = (RenodeTimeoutError if failure and failure['kind'] == 'timeout'
+                       else RenodeCommandError if failure
+                       else RuntimeError)
+        err_exc = error_class(
+            "audit session exited {} (rc={})\n{}\n{}".format(
+                context, rc, failure['error'] if failure else '', detail)
         )
         setattr(err_exc, "returncode", rc)
         raise err_exc
 
     def start(self) -> Dict[str, Any]:
+        runner_failure_path(self.result_file).unlink(missing_ok=True)
+        for pattern in ('ready.json', 'req_*.json', 'resp_*.json'):
+            for path in self.session_dir.glob(pattern):
+                path.unlink(missing_ok=True)
         launch_t = time.monotonic()
         self._stdout_fp = open(self.stdout_log, "w", encoding="utf-8")
         self._stderr_fp = open(self.stderr_log, "w", encoding="utf-8")
@@ -687,7 +699,7 @@ class PersistentAuditSession:
                     except OSError:
                         pass
                 if not resp.get("ok"):
-                    raise RuntimeError(
+                    raise RenodeCommandError(
                         "audit session {} failed: {}\n{}".format(
                             payload.get("cmd"),
                             resp.get("error", "unknown error"),
@@ -995,13 +1007,13 @@ class PersistentAuditSession:
             self._send_and_wait(
                 req, timeout_s=float(timeout_s), progress_file=progress_file
             )
-        except RenodeTimeoutError as exc:
+        except (RenodeTimeoutError, RenodeCommandError) as exc:
             complete_rows = load_complete_batch_result_file(
                 batch_result_file,
                 [int(x) for x in fault_points],
                 expected_fault_types=normalized_fault_types,
             )
-            if complete_rows is not None:
+            if complete_rows is not None and isinstance(exc, RenodeTimeoutError):
                 self.commands_run.append("batch")
                 return complete_rows
             partial_rows = load_partial_batch_checkpoint(
@@ -1009,8 +1021,8 @@ class PersistentAuditSession:
                 [int(x) for x in fault_points],
                 expected_fault_types=normalized_fault_types,
             )
-            if partial_rows:
-                exc.partial_results = partial_rows
+            if complete_rows or partial_rows:
+                exc.partial_results = complete_rows or partial_rows
             raise
         self.commands_run.append("batch")
         rows = json.loads(batch_result_file.read_text(encoding="utf-8"))

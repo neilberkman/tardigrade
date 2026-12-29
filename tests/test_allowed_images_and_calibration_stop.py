@@ -47,7 +47,9 @@ def _runtime_function(name: str):
         for item in tree.body
         if isinstance(item, ast.FunctionDef) and item.name == name
     )
-    return compile(ast.Module(body=[node], type_ignores=[]), str(RUNTIME_PATH), "exec")
+    imports = [item for item in tree.body if isinstance(item, ast.ImportFrom)
+               and item.module == 'storage_provisioning']
+    return compile(ast.Module(body=imports + [node], type_ignores=[]), str(RUNTIME_PATH), "exec")
 
 
 def test_runtime_symbol_lookup_prefers_symbols_elf() -> None:

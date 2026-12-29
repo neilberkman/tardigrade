@@ -13,6 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from test_runtime_fault_sweep_loader import with_provisioning
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
@@ -35,7 +37,7 @@ def _load_sweep_defs(names: set[str], namespace: dict) -> None:
     tree = ast.parse(source, filename=str(SWEEP_PATH))
     selected = []
     for node in tree.body:
-        if isinstance(node, ast.ImportFrom) and node.module == "fault_types":
+        if isinstance(node, ast.ImportFrom) and node.module in ("fault_types", "storage_provisioning"):
             selected.append(node)
         elif isinstance(node, ast.FunctionDef) and node.name in names:
             selected.append(node)
@@ -44,7 +46,7 @@ def _load_sweep_defs(names: set[str], namespace: dict) -> None:
                 if isinstance(target, ast.Name) and target.id in names:
                     selected.append(node)
                     break
-    module = ast.Module(body=selected, type_ignores=[])
+    module = ast.Module(body=with_provisioning(selected), type_ignores=[])
     exec(compile(module, str(SWEEP_PATH), "exec"), namespace)
 
 
@@ -115,7 +117,9 @@ def test_machine_reset_and_prime_bootloader_entry_reenable_time_handles_after_mi
         "sram_start": 0x20000000,
         "sram_end": 0x20010000,
         "platform_repl": "platforms/cortex_m0_mram.repl",
-        "backend": {"kind": "mram", "data": SimpleNamespace()},
+        "backend": {"kind": "mram", "data": SimpleNamespace(
+            Size=4, ReadBytes=lambda offset, count: bytes(count))},
+        'hashlib': __import__('hashlib'),
         "power_domain": None,
         "_machine_selector": "0",
         "refresh_runtime_handles": lambda: None,
@@ -139,6 +143,10 @@ def test_machine_reset_and_prime_bootloader_entry_reenable_time_handles_after_mi
             "_machine_reset",
             "prime_bootloader_entry",
             "load_machine_snapshot",
+            'save_machine_snapshot', '_provisioning_storage_identity',
+            '_snapshot_current_flash', '_mram_uncorrectable_target',
+            '_provisioning_snapshot_identities', '_suspend_cpu_interrupt_begin_hooks',
+            '_resume_cpu_interrupt_begin_hooks',
         },
         ns,
     )
@@ -166,6 +174,7 @@ def test_machine_reset_and_prime_bootloader_entry_reenable_time_handles_after_mi
     # 3. After load_machine_snapshot(), released CPUs have TimeHandle re-enabled.
     time_handle_main.Enabled = False
     time_handle_aux.Enabled = False
+    ns['save_machine_snapshot']('/tmp/fake.save')
     ns["load_machine_snapshot"]("/tmp/fake.save")
     assert time_handle_main.Enabled is True
     assert time_handle_aux.Enabled is True
@@ -208,6 +217,9 @@ def test_setup_script_runs_on_recovery_with_boot_role_after_snapshot_and_marks_r
     class FakeMram:
         Size = 64
 
+        def ReadBytes(self, offset, count):
+            return bytes(mram_storage[offset:offset + count])
+
         def RestoreSnapshotRaw(self, data: bytes) -> None:
             mram_storage[: len(data)] = data
             events.append(("restore_flash", bytes(mram_storage[:8])))
@@ -235,6 +247,9 @@ def test_setup_script_runs_on_recovery_with_boot_role_after_snapshot_and_marks_r
         "bus": SimpleNamespace(
             WriteDoubleWord=write_dword,
             ReadDoubleWord=lambda addr: sram_words.get(int(addr), 0),
+            ReadBytes=lambda addr, count: bytes(
+                (sram_words.get(int(addr) + offset // 4 * 4, 0) >> (8 * (offset % 4))) & 0xff
+                for offset in range(count)),
         ),
         "backend": {"kind": "mram", "data": FakeMram()},
         "boundary_phase": "",
@@ -362,7 +377,8 @@ def test_setup_script_runs_on_recovery_with_boot_role_after_snapshot_and_marks_r
 
 
 @pytest.mark.parametrize("cached", [False, True])
-def test_recovery_restores_separate_otp_before_setup_after_reset_or_shell_reload(cached):
+@pytest.mark.parametrize("drop_restore", [False, True])
+def test_recovery_restores_separate_otp_before_setup_after_reset_or_shell_reload(cached, drop_restore):
     otp_bytes = bytearray([0xA5])
     flash_bytes = bytearray(16)
     observed = []
@@ -371,9 +387,12 @@ def test_recovery_restores_separate_otp_before_setup_after_reset_or_shell_reload
         TestRestore=lambda image: otp_bytes.__setitem__(slice(None), image),
     )
     flash = SimpleNamespace(
-        WriteBytes=lambda offset, image: flash_bytes.__setitem__(slice(offset, offset + len(image)), image)
+        WriteBytes=lambda offset, image: None if drop_restore else flash_bytes.__setitem__(slice(offset, offset + len(image)), image),
+        ReadBytes=lambda offset, count: flash_bytes[offset:offset + count],
     )
-    reset_otp = lambda *args, **kwargs: otp_bytes.__setitem__(slice(None), b"\x00")
+    def reset_storage(*args, **kwargs):
+        otp_bytes[:] = b'\x00'
+        flash_bytes[:] = bytes(len(flash_bytes))
     ns = {
         "_time": time,
         "backend": {"kind": "fast", "data": SimpleNamespace(Flash=flash), "otp": otp},
@@ -381,7 +400,7 @@ def test_recovery_restores_separate_otp_before_setup_after_reset_or_shell_reload
         "reset_mode": "warm", "bootloader_elf": "boot.elf", "setup_script": "setup.resc",
         "_capture_recovery_marker_precondition": lambda: None,
         "_verify_recovery_marker_cleared": lambda: None,
-        "_machine_reset": reset_otp, "load_machine_snapshot": reset_otp,
+        "_machine_reset": reset_storage, "load_machine_snapshot": reset_storage,
         "_clear_volatile_memory": lambda: None,
         "_bus_load_elf": lambda path: None, "restore_hw_init": lambda: None,
         "monitor": SimpleNamespace(Parse=lambda command: observed.append(bytes(otp_bytes))
@@ -392,9 +411,77 @@ def test_recovery_restores_separate_otp_before_setup_after_reset_or_shell_reload
     for value in (0xA5, 0x5A):
         otp_bytes[:] = bytes([value])
         image = bytes(range(16))
-        ns["restore_flash_and_boot"](image)
-        assert observed[-2:] == [bytes([value]), bytes([value])]
-        assert flash_bytes == image
+        if drop_restore:
+            with pytest.raises(RuntimeError) as error:
+                ns["restore_flash_and_boot"](image)
+            assert error.value.fatal_provisioning is True
+            assert observed == []
+        else:
+            ns["restore_flash_and_boot"](image)
+            assert observed[-2:] == [bytes([value]), bytes([value])]
+            assert flash_bytes == image
+
+
+def test_robot_recovery_probe_restores_and_verifies_bytes_before_guest_execution(monkeypatch):
+    import runpy
+    import struct
+
+    monkeypatch.setitem(sys.modules, 'System', SimpleNamespace(
+        Byte=int, Array=SimpleNamespace(CreateInstance=lambda element, count: bytearray(count))))
+
+    class BootReached(Exception):
+        pass
+
+    storage = bytearray(range(256)) * 16
+
+    class Flash:
+        def ReadBytes(self, offset, count):
+            return bytes(storage[offset:offset + count])
+
+        def WriteBytes(self, offset, image):
+            assert not model.FaultFired
+            storage[offset:offset + len(image)] = image
+
+    model = SimpleNamespace(Flash=Flash(), FlashSize=len(storage), FaultFired=True)
+    frozen = model.Flash.ReadBytes(0, len(storage))
+    model.FaultFlashSnapshot = frozen
+    storage[-1] ^= 0xff
+    boot_memory = {}
+
+    class Bus:
+        def ReadBytes(self, address, count):
+            return bytes(boot_memory.get(address + offset, 0) for offset in range(count))
+
+        def ReadDoubleWord(self, address):
+            return struct.unpack('<I', self.ReadBytes(address, 4))[0]
+
+        def WriteDoubleWord(self, address, value):
+            boot_memory.update(enumerate(struct.pack('<I', value), address))
+
+        def WriteWord(self, address, value):
+            boot_memory.update(enumerate(struct.pack('<H', value), address))
+
+    class Machine(dict):
+        SystemBus = Bus()
+
+    cpu = SimpleNamespace(IsHalted=False, SP=SimpleNamespace(RawValue=0),
+                          PC=SimpleNamespace(RawValue=0))
+
+    def parse(command):
+        if command.startswith('emulation RunFor'):
+            assert storage == frozen
+            raise BootReached
+        if command == 'machine Reset':
+            storage[:] = bytes(len(storage))
+        words = command.split()
+        if len(words) == 3 and words[1] in ('SP', 'PC'):
+            setattr(cpu, words[1], SimpleNamespace(RawValue=int(words[2], 0)))
+
+    monitor = SimpleNamespace(Machine=Machine({'sysbus.cpu': cpu}), Parse=parse)
+    probe = runpy.run_path(str(ROOT / 'tests/fixtures/power_cut_capture/recovery.py'),
+                           init_globals={'monitor': monitor})
+    with pytest.raises(BootReached):
+        probe['restore_and_read_cut'](str(ROOT), model, 'flash', 0x10000000, frozen)
 
 
 def test_computed_source_and_live_recovery_boots_share_identical_hook_sequence_and_boot_role() -> None:

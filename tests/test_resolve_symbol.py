@@ -14,6 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from test_runtime_fault_sweep_loader import with_provisioning
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -190,13 +192,14 @@ def _load_runtime_symbol_helpers(
         "setup_once_per_machine": False,
         "_phase_setup_runs": set(),
         "bus": _NoBus(),
+        'backend': {'data': object()},
         "monitor": _Monitor(),
         "stimulus": None,
         "setup_args": {},
         "log": lambda _msg: None,
     }
     exec(
-        compile(ast.Module(body=nodes, type_ignores=[]), "run_runtime_fault_sweep.py", "exec"),
+        compile(ast.Module(body=with_provisioning(nodes), type_ignores=[]), "run_runtime_fault_sweep.py", "exec"),
         namespace,
         namespace,
     )

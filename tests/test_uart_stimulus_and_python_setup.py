@@ -11,6 +11,8 @@ from typing import Any, Dict, List
 import pytest
 import yaml
 
+from test_runtime_fault_sweep_loader import with_provisioning
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
@@ -508,7 +510,7 @@ def _load_include_phase_setup(namespace: Dict[str, Any]) -> None:
         if isinstance(n, ast.FunctionDef)
         and n.name in ("_publish_setup_hook_context", "_include_phase_setup")
     ]
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
+    exec(compile(ast.Module(body=with_provisioning(nodes), type_ignores=[]), str(path), "exec"), namespace)
 
 
 def test_python_setup_script_native_exec_sys_path_and_phase_filters(
@@ -586,6 +588,7 @@ def test_python_setup_script_native_exec_sys_path_and_phase_filters(
         "repo_root": str(ROOT),
         "setup_args": {"prefix": "hello"},
         "monitor": DummyMonitor(),
+        'backend': {'data': object()},
         "bus": object(),
         "stimulus": None,
         "recorded": recorded,
@@ -1713,7 +1716,7 @@ class _RuntimeBootTree:
             "_current_boot_reset_kind": "power_on",
             "collect_semantic_state": lambda _context: None,
         }
-        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), self.runtime)
+        exec(compile(ast.Module(body=with_provisioning(nodes), type_ignores=[]), str(path), "exec"), self.runtime)
 
     def firmware_reset(self) -> None:
         """The firmware requests a reset inside the running cycle."""

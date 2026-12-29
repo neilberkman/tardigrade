@@ -27,6 +27,14 @@ Run Mapped Flash Recovery Probe
     Execute Command    include "${ROOT}/peripherals/${model}.cs"
     Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/post_cut.py'); probe_other_models('${CAPTURE_OUTPUT}.${model}.json', '${ROOT}', '${model}')"
 
+Check Second Point Storage Provisioning
+    [Arguments]    ${backend}
+    Load MRAM Peripherals
+    FOR    ${model}    IN    STM32F4FlashController    STM32F4FlashInterceptor    STM32H7FlashController    SPINORFlash    I2CEEPROM
+        Execute Command    include "${ROOT}/peripherals/${model}.cs"
+    END
+    Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/post_cut.py'); execfile('${ROOT}/tests/fixtures/power_cut_capture/provisioning.py'); probe_two_point_provisioning('${ROOT}', '${backend}')"
+
 *** Test Cases ***
 NVMemory Cut Snapshot Matches Post Segment Memory And ECC Marks
     Load MRAM Peripherals
@@ -69,6 +77,24 @@ NVMemory Stops Programs And Erases At Power Cuts And Continues Other Faults
     Execute Command    machine LoadPlatformDescription @${ROOT}/platforms/cortex_m0_mram.repl
     Execute Command    machine LoadPlatformDescriptionFromString 'alias: Memory.NVMemory @ sysbus 0x10200000 { size: 0x4000; AliasTarget: mram }; ctl: NVMemoryController @ sysbus 0x40000000 { Nvm: mram; NvmBaseAddress: 0x10100000; NvReadOffset: 0 }'
     Execute Command    python "execfile('${ROOT}/tests/fixtures/power_cut_capture/post_cut.py'); probe_mram_paths('${CAPTURE_OUTPUT}.mram-paths.json')"
+
+NVM Controller Provisions The Second Point Before Boot After A Power Cut
+    Check Second Point Storage Provisioning    nvm_ctrl
+
+MRAM Tracker Provisions The Second Point Before Boot After A Power Cut
+    Check Second Point Storage Provisioning    mramTracker
+
+SPI NOR Provisions The Second Point Before Boot After A Power Cut
+    Check Second Point Storage Provisioning    SPINORFlash
+
+I2C EEPROM Provisions The Second Point Before Boot After A Power Cut
+    Check Second Point Storage Provisioning    I2CEEPROM
+
+Intercepted Flash Provisions The Second Point Before Boot After A Power Cut
+    Check Second Point Storage Provisioning    STM32F4FlashInterceptor
+
+H7 Flash Provisions The Second Point Before Boot After A Power Cut
+    Check Second Point Storage Provisioning    STM32H7FlashController
 
 Intercepted Flash Stops Programs After A Power Cut And Continues Corruption
     Load MRAM Peripherals

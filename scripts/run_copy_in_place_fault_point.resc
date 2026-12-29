@@ -63,6 +63,8 @@ def read_chunk(addr, size):
 def write_chunk(addr, chunk):
     array_data = Array[Byte]([int(b) & 0xFF for b in bytearray(chunk)])
     bus.WriteBytes(addr, array_data, 0, len(array_data))
+    if bytearray(bus.ReadBytes(addr, len(array_data))) != bytearray(chunk):
+        raise RuntimeError('copy-in-place write verification failed at 0x{:X}'.format(addr))
 
 def maybe_write_chunk(addr, chunk):
     if state['faulted']:

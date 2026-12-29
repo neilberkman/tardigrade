@@ -12,6 +12,8 @@ from types import SimpleNamespace
 import pytest
 
 
+from test_runtime_fault_sweep_loader import with_provisioning
+
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "scripts" / "run_runtime_fault_sweep.py"
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -47,7 +49,7 @@ def _load_phase2_fault(namespace: dict) -> None:
         }
     ]
     exec(
-        compile(ast.Module(body=functions, type_ignores=[]), str(RUNNER), "exec"),
+        compile(ast.Module(body=with_provisioning(functions), type_ignores=[]), str(RUNNER), "exec"),
         namespace,
         namespace,
     )
@@ -82,7 +84,7 @@ def _load_phase2_fault_chain(namespace: dict) -> None:
         if isinstance(node, ast.FunctionDef) and node.name in names
     ]
     exec(
-        compile(ast.Module(body=functions, type_ignores=[]), str(RUNNER), "exec"),
+        compile(ast.Module(body=with_provisioning(functions), type_ignores=[]), str(RUNNER), "exec"),
         namespace,
         namespace,
     )
@@ -97,7 +99,7 @@ def _load_phase2_state_fault(namespace: dict) -> None:
         if isinstance(node, ast.FunctionDef) and node.name in names
     ]
     exec(
-        compile(ast.Module(body=functions, type_ignores=[]), str(RUNNER), "exec"),
+        compile(ast.Module(body=with_provisioning(functions), type_ignores=[]), str(RUNNER), "exec"),
         namespace,
         namespace,
     )
@@ -114,7 +116,7 @@ def _load_state_search_preflight(namespace: dict) -> None:
         if isinstance(node, ast.FunctionDef) and node.name in names
     ]
     exec(
-        compile(ast.Module(body=functions, type_ignores=[]), str(RUNNER), "exec"),
+        compile(ast.Module(body=with_provisioning(functions), type_ignores=[]), str(RUNNER), "exec"),
         namespace,
         namespace,
     )
@@ -129,7 +131,7 @@ def _load_state_search_live_cross_check(namespace: dict) -> None:
         and node.name == "_state_search_live_cross_check"
     )
     exec(
-        compile(ast.Module(body=[function], type_ignores=[]), str(RUNNER), "exec"),
+        compile(ast.Module(body=with_provisioning([function]), type_ignores=[]), str(RUNNER), "exec"),
         namespace,
         namespace,
     )
@@ -545,6 +547,37 @@ def test_cascade_rejects_a_missing_frozen_cut_snapshot(cut):
     assert len(runtime.restored_flash) == 2 * (cut - 1)
 
 
+def test_cascade_captures_frozen_marks_before_clearing_the_cut_flags():
+    from test_mram_fault_evidence import _MarkedMram
+    from test_runtime_fault_sweep_loader import load_runtime_symbols
+
+    class LaterStoresClearMarks(_Phase2Runtime):
+        def _apply_cut(self, offset):
+            super()._apply_cut(offset)
+            self.nvm.FaultFired = True
+            self.nvm.marks.clear()
+
+    runtime = LaterStoresClearMarks(backend_kind='fast')
+    runtime.nvm.WriteFaultMode = 0
+    runtime.nvm.MarkWordUncorrectable = runtime.nvm.marks.add
+    runtime.nvm.UncorrectableWordsToString = lambda: _MarkedMram(
+        0x10000000, runtime.nvm.marks).UncorrectableWordsToString()
+    runtime.nvm.FaultUncorrectableWordsToString = lambda: _MarkedMram(
+        0x10000000, runtime.nvm.fault_marks).UncorrectableWordsToString()
+    runtime.ns = load_runtime_symbols({
+        'run_cascading_fault',
+        '_begin_boot_tree', '_snapshot_mram_fault_uncorrectable_offsets',
+        '_snapshot_mram_fault_uncorrectable_entries', '_mram_uncorrectable_target',
+        '_parse_uncorrectable_words_table',
+    }, dict(runtime.ns, _phase_setup_runs=set()))
+    runtime.ns['mram_torn_word'] = 'uncorrectable'
+    runtime.measurement_erases = 2
+    result = runtime.ns['run_cascading_fault'](0, 1)
+    assert not result.get('infrastructure_error')
+    assert runtime.marks_seen_by_boot['cascade_w0_e1_p2'] == {8}
+    assert runtime.marks_seen_by_boot['cascade_w0_e1_p3'] == {16}
+
+
 @pytest.mark.parametrize("exact_stop", [False, True])
 @pytest.mark.parametrize("code", ["w", "e"])
 def test_debug_replay_refuses_a_fired_cut_without_a_frozen_snapshot(exact_stop, code):
@@ -633,7 +666,7 @@ def test_live_pair_restores_cut_snapshots_and_keeps_continuing_recovery_writes(r
     tree = ast.parse(RUNNER.read_text())
     nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef)
              and node.name == "_encode_pre_recovery_state"]
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(RUNNER), "exec"), runtime.ns)
+    exec(compile(ast.Module(body=with_provisioning(nodes), type_ignores=[]), str(RUNNER), "exec"), runtime.ns)
     result = runtime.ns["run_phase2_fault"](0, 1, p2_fault_type=recovery_fault)
     expected = second if recovery_fault == "w" else PersistentState.from_bytes(
         post_segment, base_address=0x10000000,
@@ -1661,7 +1694,7 @@ def test_erase_first_capability_check_names_missing_injection_and_trace() -> Non
     )
     namespace = {"backend": {"kind": "fast", "data": SimpleNamespace()}}
     exec(
-        compile(ast.Module(body=[function], type_ignores=[]), str(RUNNER), "exec"),
+        compile(ast.Module(body=with_provisioning([function]), type_ignores=[]), str(RUNNER), "exec"),
         namespace,
     )
     check = namespace["_erase_fault_capability_error"]

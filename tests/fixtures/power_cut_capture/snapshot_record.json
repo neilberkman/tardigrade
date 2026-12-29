@@ -1,0 +1,11 @@
+{
+  "boot_entry_hits": 0,
+  "capture_wall_s": 1,
+  "instructions": 0,
+  "mode": "auto",
+  "ok": true,
+  "path": "pre_first_read_followup_4f53cda18c2b",
+  "pc": "0x10000310",
+  "target_pc": "0x10000310",
+  "virtual_us": 0.0
+}

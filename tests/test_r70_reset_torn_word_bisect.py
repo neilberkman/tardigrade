@@ -14,6 +14,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from test_runtime_fault_sweep_loader import with_provisioning
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 if str(ROOT) not in sys.path:
@@ -79,12 +81,13 @@ def test_item_442_prepare_cold_reset_reads_slow_backend_via_nvm() -> None:
             ("reset", apply_tracking_gate)
         ),
     }
-    exec(segment, ns)
+    exec(compile(ast.Module(body=with_provisioning([node]), type_ignores=[]), '<sweep>', 'exec'), ns)
     ns["prepare_cold_reset"](apply_tracking_gate=False)
     assert events == [
         ("read", 0, 4),
         ("reset", False),
         ("write", 0, b"\xAA\xBB\xCC\xDD"),
+        ("read", 0, 4),
     ]
 
 

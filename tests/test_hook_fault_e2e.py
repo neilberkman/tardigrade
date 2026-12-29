@@ -245,8 +245,8 @@ def measure_hook_stage(directory, writes, family):
     }
     runtime = load_runtime_symbols(names, {
         "_time": time, "boot_cycles": 3, "boot_cycle_hook": str(hook),
-        "backend": {"kind": "fast"}, "as_int": int,
-        "monitor": SimpleNamespace(Machine={"sysbus.cpu": cpu}),
+        "backend": {"kind": "fast", "data": SimpleNamespace()}, "as_int": int,
+        "monitor": SimpleNamespace(Machine={"sysbus.cpu": cpu}, Parse=lambda command: None),
         "bus": mock.Mock(ReadDoubleWord=lambda address: 0),
         "get_effective_criteria": lambda code: {}, "log": lambda message: None,
         "restore_phase1_baseline": lambda: None, "reset_nvmc_for_recovery": lambda: None,

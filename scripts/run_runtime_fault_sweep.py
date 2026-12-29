@@ -25,6 +25,12 @@ from stage_measurements import (
 )
 
 from script_notices import NoticeRecorder, merge_notices, read_notices
+from storage_provisioning import (
+    ProvisioningError, ScriptProvisioning, clear_storage_faults, monitor_path_token,
+    verify_bytes as verify_provisioned_bytes,
+    write_memory as write_provisioned_memory,
+    restore_otp as restore_provisioned_otp,
+)
 
 from thumb_instructions import build_instruction_skip_patch_plan
 from read_fault_translation import (
@@ -1077,6 +1083,8 @@ def _bus_load_elf(path):
         for _val in _words:
             _write_word(_cursor, _val)
             _cursor += 4
+        verify_provisioned_bytes('ELF load {}'.format(path), _bus.ReadBytes,
+                                 _addr, struct.pack('<{}I'.format(len(_words)), *_words))
 
     for _i in range(_e_phnum):
         _off = _e_phoff + _i * _e_phentsize
@@ -1122,43 +1130,18 @@ def _read_bus_bytes(addr, size):
         return out
 
 
-def _verify_loaded_binary_samples(path, addr):
-    try:
-        with open(str(path), 'rb') as _f:
-            payload = _f.read()
-    except Exception:
-        return
-    payload_len = len(payload)
-    if payload_len <= 0:
-        return
-
-    sample_offsets = [0]
-    if payload_len > 8:
-        sample_offsets.append(max(0, (payload_len // 2) - 2))
-    if payload_len > 4:
-        sample_offsets.append(payload_len - 4)
-
-    for sample_off in sorted(set(int(off) for off in sample_offsets)):
-        expected = payload[sample_off:sample_off + min(4, payload_len - sample_off)]
-        actual = _read_bus_bytes(int(addr) + sample_off, len(expected))
-        if _to_byte_list(actual) != _to_byte_list(expected):
-            raise RuntimeError(
-                '_bus_load_binary verification failed for {} at 0x{:X}+0x{:X}: expected {} got {}'.format(
-                    path,
-                    int(addr),
-                    int(sample_off),
-                    [hex(b) for b in _to_byte_list(expected)],
-                    [hex(b) for b in (_to_byte_list(actual) or [])],
-                )
-            )
+def _verify_loaded_binary(path, addr):
+    with open(str(path), 'rb') as _f:
+        payload = _f.read()
+    verify_provisioned_bytes('image load {}'.format(path), _read_bus_bytes, addr, payload)
 
 
 def _bus_load_binary(path, addr, slot):
-    """Load binary via inline python and verify sampled bytes landed in memory."""
-    _p = str(path).replace("'", "\\'").replace('\\', '/')
+    """Load binary through the monitor and verify every byte landed in memory."""
     _a = int(addr)
-    monitor.Parse("python \"bus=monitor.Machine.SystemBus; bus.LoadBinary(r'{}', {})\"".format(_p, _a))
-    _verify_loaded_binary_samples(path, _a)
+    if monitor.Parse('sysbus LoadBinary {} 0x{:X}'.format(monitor_path_token(path), _a)) is False:
+        raise ProvisioningError('image load failed for {}'.format(path))
+    _verify_loaded_binary(path, _a)
     observed_image_loads.add((slot, str(path), _a))
 
 
@@ -2245,6 +2228,8 @@ def _clear_mram_uncorrectable_words():
     target = _mram_uncorrectable_target()
     if target is not None and hasattr(target, 'ClearUncorrectableWords'):
         target.ClearUncorrectableWords()
+        if str(target.UncorrectableWordsToString()).strip():
+            raise ProvisioningError('clear uncorrectable marks verification failed')
 
 def _clear_mram_uncorrectable_read_log():
     target = _mram_uncorrectable_target()
@@ -2370,6 +2355,9 @@ def _restore_mram_uncorrectable_offsets(offsets):
         target.ClearUncorrectableWords()
     for off in offsets:
         target.MarkWordUncorrectable(int(off))
+    actual = _parse_uncorrectable_words_table(target.UncorrectableWordsToString())
+    if set(int(entry['offset']) for entry in actual) != set(int(off) for off in offsets):
+        raise ProvisioningError('restore uncorrectable marks verification failed')
 
 def _mram_address_is_uncorrectable(bus_address):
     target = _mram_uncorrectable_target()
@@ -2671,6 +2659,7 @@ def _machine_reset(apply_tracking_gate=True):
         _before_reset_fn()
     monitor.Parse('machine Reset')
     refresh_runtime_handles()
+    clear_storage_faults(backend, monitor)
     _after_reset_fn = globals().get('_after_machine_reset')
     if callable(_after_reset_fn):
         _after_reset_fn()
@@ -5127,15 +5116,18 @@ def _include_phase_setup(path, phase_key):
     _setup_t0 = _time_mod.time() if _time_mod is not None else 0.0
     _stim_fn = globals().get('_stimulus_wall_time_s')
     _stim_before = _stim_fn() if callable(_stim_fn) else 0.0
+    _access = ScriptProvisioning(monitor, bus, backend, 'setup script {}'.format(script_path),
+                                 globals().get('_tardigrade_monitor_globals'))
+    _access.__enter__()
     try:
         if script_path.lower().endswith('.py'):
             _exec_globals = dict(globals())
             _exec_globals.update({
                 '__name__': '__tardigrade_setup_script__',
                 '__file__': script_path,
-                'monitor': monitor,
-                'machine': getattr(monitor, 'Machine', None),
-                'bus': globals().get('bus'),
+                'monitor': _access.monitor,
+                'machine': _access.machine,
+                'bus': _access.bus,
                 'stimulus': globals().get('stimulus'),
                 'stimulus_api': globals().get('stimulus'),
                 'resolve_symbol': globals().get('resolve_symbol'),
@@ -5172,6 +5164,7 @@ def _include_phase_setup(path, phase_key):
             # configured firmware-reset symbol.  Resolve it only after include.
             _install_reset_hook(required=True)
     finally:
+        _access.__exit__(None, None, None)
         _setup_dt = max(0.0, (_time_mod.time() - _setup_t0) if _time_mod is not None else 0.0)
         _stim_dt = max(0.0, (_stim_fn() if callable(_stim_fn) else 0.0) - _stim_before)
         _counters = globals().get('_TIMING_COUNTERS')
@@ -5189,6 +5182,7 @@ def _include_phase_setup(path, phase_key):
 
 def _begin_boot_tree(hold_delivery=False):
     """Reset setup and stimulus state before an independent machine life."""
+    clear_storage_faults(backend, monitor)
     _phase_setup_runs.clear()
     api = globals().get('stimulus')
     if api is not None and hasattr(api, 'clear'):
@@ -6773,7 +6767,7 @@ def _capture_hash_bypass_original_words():
 
 def restore_hash_bypass_original():
     for addr, orig_word in _hash_bypass_original_words:
-        bus.WriteDoubleWord(addr, orig_word)
+        _write_pre_boot_value(addr, orig_word, 'restore hash bypass')
 
 
 def apply_hash_bypass():
@@ -6782,7 +6776,7 @@ def apply_hash_bypass():
     # (boot_rom vs nvm flash).
     _capture_hash_bypass_original_words()
     for addr, sym_name in _hash_bypass_patches:
-        bus.WriteDoubleWord(addr, 0x47702000)
+        _write_pre_boot_value(addr, 0x47702000, 'hash bypass {}'.format(sym_name))
 
 
 _audit_session_mode_early = bool(get_optional_var('audit_session_dir', '').strip())
@@ -9167,6 +9161,7 @@ def run_boot_cycle_hook(next_cycle_index, cycle_records):
     hook_path = str(boot_cycle_hook).strip()
     if not hook_path:
         return
+    clear_storage_faults(backend, monitor)
     _set_monitor_hook_var('boot_cycle_index', int(next_cycle_index))
     _set_monitor_hook_var('boot_cycle_previous_index', int(next_cycle_index) - 1)
     _set_monitor_hook_var('boot_cycle_previous_slot', previous_record.get('boot_slot'))
@@ -9180,15 +9175,17 @@ def run_boot_cycle_hook(next_cycle_index, cycle_records):
         else int(next_cycle_index)
     )
     if hook_path.lower().endswith('.py'):
-        _hook_bus = bus
+        _access = ScriptProvisioning(monitor, bus, backend, 'boot cycle hook {}'.format(hook_path),
+                                     globals().get('_tardigrade_monitor_globals'))
+        _hook_bus = _access.bus
         if globals().get('_ACTIVE_READ_SET_TRACKER') is not None:
             _proxy_cls = globals().get('_ReadSetRecordingBusProxy')
             if _proxy_cls is not None:
-                _hook_bus = _proxy_cls(bus)
+                _hook_bus = _proxy_cls(_hook_bus)
         hook_globals = {
             '__name__': '__tardigrade_boot_cycle_hook__',
             '__file__': hook_path,
-            'monitor': monitor,
+            'monitor': _access.monitor,
             'bus': _hook_bus,
             'cycle_records': cycle_records,
             'previous_record': previous_record,
@@ -9224,7 +9221,8 @@ def run_boot_cycle_hook(next_cycle_index, cycle_records):
         _hook_stim_fn = globals().get('_stimulus_wall_time_s')
         _hook_stim_before = _hook_stim_fn() if callable(_hook_stim_fn) else 0.0
         try:
-            exec(compile(source, hook_path, 'exec'), hook_globals, hook_globals)
+            with _access:
+                exec(compile(source, hook_path, 'exec'), hook_globals, hook_globals)
         finally:
             _hook_dt = max(0.0, (_time_mod.time() - _hook_t0) if _time_mod is not None else 0.0)
             _hook_stim_dt = max(0.0, (_hook_stim_fn() if callable(_hook_stim_fn) else 0.0) - _hook_stim_before)
@@ -9242,7 +9240,9 @@ def run_boot_cycle_hook(next_cycle_index, cycle_records):
     _hook_stim_fn = globals().get('_stimulus_wall_time_s')
     _hook_stim_before = _hook_stim_fn() if callable(_hook_stim_fn) else 0.0
     try:
-        monitor.Parse('include @{}'.format(hook_path))
+        with ScriptProvisioning(monitor, bus, backend, 'boot cycle hook {}'.format(hook_path),
+                                globals().get('_tardigrade_monitor_globals')):
+            monitor.Parse('include @{}'.format(hook_path))
     finally:
         _hook_dt = max(0.0, (_time_mod.time() - _hook_t0) if _time_mod is not None else 0.0)
         _hook_stim_dt = max(0.0, (_hook_stim_fn() if callable(_hook_stim_fn) else 0.0) - _hook_stim_before)
@@ -9342,11 +9342,16 @@ def run_boot_cycle_hook_fault(next_cycle_index, cycle_records, hook_fault_at, ho
     _set_monitor_hook_var('boot_cycle_previous_outcome', previous_record.get('boot_outcome'))
     _export_role_fn = globals().get('_export_boot_role_to_monitor')
     active_role = _export_role_fn() if callable(_export_role_fn) else None
-    hook_bus = _FaultInjectingHookBus(bus, hook_fault_at, hook_fault_type)
+    clear_storage_faults(backend, monitor)
+    _access = ScriptProvisioning(monitor, bus, backend, 'faulted boot cycle hook {}'.format(hook_path),
+                                 globals().get('_tardigrade_monitor_globals'))
+    hook_bus = _FaultInjectingHookBus(
+        _access.bus,
+        hook_fault_at, hook_fault_type)
     hook_globals = {
         '__name__': '__tardigrade_boot_cycle_hook__',
         '__file__': hook_path,
-        'monitor': monitor,
+        'monitor': _access.monitor,
         'bus': hook_bus,
         'cycle_records': cycle_records,
         'previous_record': previous_record,
@@ -9378,7 +9383,8 @@ def run_boot_cycle_hook_fault(next_cycle_index, cycle_records, hook_fault_at, ho
     with open(hook_path, 'r') as hook_file:
         source = hook_file.read()
     try:
-        exec(compile(source, hook_path, 'exec'), hook_globals, hook_globals)
+        with _access:
+            exec(compile(source, hook_path, 'exec'), hook_globals, hook_globals)
     except _HookFaultStop:
         pass
     except Exception:
@@ -10102,6 +10108,8 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
                         )
                         _post_snap_bt = _save_boot_tree_runtime_state()
                     except Exception as _fu_exc:
+                        if getattr(_fu_exc, 'fatal_provisioning', False):
+                            raise
                         _snap_fu_exc = _fu_exc
                         if callable(_drain_rs_fn):
                             _drain_rs_fn(cycle_label=int(cycle_index), commit=False)
@@ -10206,6 +10214,8 @@ def _continue_followup_boot_cycles(cycle_records, start_cycle_index, fault_injec
                             _cyc_counters0,
                         )
                     except Exception as _fu_fast_exc:
+                        if getattr(_fu_fast_exc, 'fatal_provisioning', False):
+                            raise
                         if callable(_drain_rs_fn):
                             _drain_rs_fn(cycle_label=int(cycle_index), commit=False)
                         _fu_mgr.note_followup_load_failure(
@@ -12731,7 +12741,7 @@ def apply_pre_boot_state():
             pbs_data = f.read()
         for i in range(0, len(pbs_data), 8):
             addr, val = struct.unpack_from('<II', pbs_data, i)
-            bus.WriteDoubleWord(addr, val)
+            _write_pre_boot_value(addr, val, 'pre_boot_state[{}]'.format(i // 8))
             try:
                 readback = as_int(bus.ReadDoubleWord(addr))
                 _pre_boot_state_debug.append({
@@ -12813,14 +12823,20 @@ def capture_slot_header_debug(slot_base):
         return {'base': fmt_u32(base), 'error': str(exc)}
 
 
+def _write_pre_boot_value(address, value, label):
+    bus.WriteDoubleWord(int(address), int(value))
+    verify_provisioned_bytes(label, bus.ReadBytes, int(address), struct.pack('<I', int(value)))
+
+
 def _apply_pre_boot_entries(entries):
     if not entries:
         prime_bootloader_entry()
         return
-    for entry in entries:
+    for index, entry in enumerate(entries):
         if not isinstance(entry, dict):
             continue
-        bus.WriteDoubleWord(int(entry.get('address', 0)), int(entry.get('u32', 0)))
+        _write_pre_boot_value(int(entry.get('address', 0)), int(entry.get('u32', 0)),
+                              'update pre_boot_state[{}]'.format(index))
     prime_bootloader_entry()
 
 def apply_partial_pre_boot_state(max_writes, fault_type='w'):
@@ -12837,7 +12853,7 @@ def apply_partial_pre_boot_state(max_writes, fault_type='w'):
     for i in range(total_entries):
         addr, val = struct.unpack_from('<II', pbs_data, i * 8)
         if i < max_writes:
-            bus.WriteDoubleWord(addr, val)
+            _write_pre_boot_value(addr, val, 'partial pre_boot_state[{}]'.format(i))
             try:
                 readback = as_int(bus.ReadDoubleWord(addr))
                 _pre_boot_state_debug.append({
@@ -12862,7 +12878,7 @@ def apply_partial_pre_boot_state(max_writes, fault_type='w'):
             fault_injected = True
             if fault_type == 'b':
                 corrupted = (val & 0xFFFF0000) | ((val ^ 0xA5A5) & 0x0000FFFF)
-                bus.WriteDoubleWord(addr, corrupted)
+                _write_pre_boot_value(addr, corrupted, 'corrupted pre_boot_state[{}]'.format(i))
                 applied += 1
             break
         else:
@@ -13173,13 +13189,26 @@ def _resume_cpu_interrupt_begin_hooks(saved):
         pass
 
 
+def _provisioning_storage_identity():
+    target = _mram_uncorrectable_target()
+    marks = str(target.UncorrectableWordsToString()) if target is not None else ''
+    otp = backend.get('otp')
+    return (hashlib.sha256(bytearray(_snapshot_current_flash())).hexdigest(), marks,
+            bytearray(otp.TestSnapshot()) if otp is not None else None)
+
+
+_provisioning_snapshot_identities = {}
+
+
 def save_machine_snapshot(path):
     _remove_hooks_fn = globals().get('_remove_tardigrade_boot_hooks')
     if callable(_remove_hooks_fn):
         _remove_hooks_fn()
     _saved_irq_hooks = _suspend_cpu_interrupt_begin_hooks()
     try:
+        identity = _provisioning_storage_identity()
         monitor.Parse('Save @{}'.format(path))
+        _provisioning_snapshot_identities[str(path)] = identity
     finally:
         _resume_cpu_interrupt_begin_hooks(_saved_irq_hooks)
         _restore_hooks_fn = globals().get('_restore_tardigrade_boot_hooks')
@@ -13199,6 +13228,12 @@ def load_machine_snapshot(path):
         if callable(_apply_adv_fn):
             _apply_adv_fn()
         refresh_runtime_handles()
+        expected_identity = _provisioning_snapshot_identities.get(str(path))
+        if expected_identity is None:
+            raise ProvisioningError('machine snapshot restore has no storage identity for {}'.format(path))
+        if (_provisioning_storage_identity()
+                != expected_identity):
+            raise ProvisioningError('machine snapshot restore verification failed for {}'.format(path))
         _enable_th_fn = globals().get('_enable_released_cpu_time_handles')
         if callable(_enable_th_fn):
             _enable_th_fn()
@@ -13379,19 +13414,20 @@ def _recreate_clean_cold_machine(reason='snapshot_fallback', disable_machine_sna
 
 
 def restore_initial_flash_cache():
+    clear_storage_faults(backend, monitor)
     try:
         monitor.Parse('machine Pause')
     except:
         pass
     b = backend
     if _cached_initial_flash is not None and b['kind'] == 'mram':
-        b['data'].WriteBytes(0, _cached_initial_flash, 0, len(_cached_initial_flash))
+        write_provisioned_memory('restore_initial_flash_cache', b['data'], 0, _cached_initial_flash, 0, len(_cached_initial_flash))
         return True
     if _cached_initial_flash is not None and b['kind'] == 'fast':
-        b['data'].Flash.WriteBytes(0, _cached_initial_flash)
+        write_provisioned_memory('restore_initial_flash_cache', b['data'].Flash, 0, _cached_initial_flash)
         return True
     if _cached_initial_flash is not None and b['kind'] == 'slow':
-        b['data'].Nvm.WriteBytes(
+        write_provisioned_memory('restore_initial_flash_cache', b['data'].Nvm,
             0, _cached_initial_flash, 0, len(_cached_initial_flash)
         )
         return True
@@ -13413,7 +13449,7 @@ def restore_initial_otp_cache():
     """Isolate fault points by restoring the profile's clean OTP baseline."""
     otp_dev = backend.get('otp')
     if otp_dev is not None and _cached_initial_otp is not None:
-        otp_dev.TestRestore(_cached_initial_otp)
+        restore_provisioned_otp('restore_initial_otp_cache', otp_dev, _cached_initial_otp)
 
 
 def prepare_clean_phase1_state():
@@ -13629,12 +13665,12 @@ def prepare_cold_reset(apply_tracking_gate=True):
         _wear_check_fn()
     # Restore the NVM contents that were saved before reset.
     if b['kind'] == 'mram':
-        b['data'].WriteBytes(0, nvm_snapshot, 0, len(nvm_snapshot))
+        write_provisioned_memory('prepare_cold_reset', b['data'], 0, nvm_snapshot, 0, len(nvm_snapshot))
     elif b['kind'] == 'slow':
-        b['data'].Nvm.WriteBytes(0, nvm_snapshot, 0, len(nvm_snapshot))
+        write_provisioned_memory('prepare_cold_reset', b['data'].Nvm, 0, nvm_snapshot, 0, len(nvm_snapshot))
     else:
         flash_ref = b['data'].Flash
-        flash_ref.WriteBytes(0, nvm_snapshot)
+        write_provisioned_memory('prepare_cold_reset', flash_ref, 0, nvm_snapshot)
 
 
 def _restore_flash_and_boot_contents(saved_flash):
@@ -13681,23 +13717,25 @@ def _restore_flash_and_boot_contents(saved_flash):
         restore_raw = getattr(b['data'], 'RestoreSnapshotRaw', None)
         if restore_raw is not None:
             restore_raw(saved_flash)
+            verify_provisioned_bytes('snapshot restore', _replay_storage_read_bytes, 0, saved_flash)
         else:
-            b['data'].WriteBytes(0, saved_flash, 0, len(saved_flash))
+            write_provisioned_memory('_restore_flash_and_boot_contents', b['data'], 0, saved_flash, 0, len(saved_flash))
     elif b['kind'] == 'slow':
         restore_raw = getattr(b['data'].Nvm, 'RestoreSnapshotRaw', None)
         if restore_raw is not None:
             restore_raw(saved_flash)
+            verify_provisioned_bytes('snapshot restore', _replay_storage_read_bytes, 0, saved_flash)
         else:
-            b['data'].Nvm.WriteBytes(0, saved_flash, 0, len(saved_flash))
+            write_provisioned_memory('_restore_flash_and_boot_contents', b['data'].Nvm, 0, saved_flash, 0, len(saved_flash))
     else:
         flash_ref = b['data'].Flash
-        flash_ref.WriteBytes(0, saved_flash)
+        write_provisioned_memory('_restore_flash_and_boot_contents', flash_ref, 0, saved_flash)
     _flash_overlay_s = max(0.0, _time.time() - _flash_overlay_started)
     _pending_otp = globals().pop('_pending_recovery_otp_snapshot', None)
     if _pending_otp is not None:
         _otp_dev = b.get('otp')
         if _otp_dev is not None and hasattr(_otp_dev, 'TestRestore'):
-            _otp_dev.TestRestore(_pending_otp)
+            restore_provisioned_otp('_restore_flash_and_boot_contents', _otp_dev, _pending_otp)
     _pending_uncorr = globals().pop('_pending_recovery_uncorrectable_offsets', None)
     if _pending_uncorr is not None:
         _clear_uncorr_fn = globals().get('_clear_mram_uncorrectable_words')
@@ -13790,6 +13828,7 @@ def reload_images_from_map(images_map):
         monitor.Parse('machine Pause')
     except:
         pass
+    clear_storage_faults(backend, monitor)
     b = backend
     if b['kind'] == 'mram':
         # MRAM erased state: fill with EraseFill byte (typically 0x00).
@@ -13801,7 +13840,7 @@ def reload_images_from_map(images_map):
         if erase_fill != 0:
             for i in range(mram_size):
                 erased[i] = erase_fill
-        b['data'].WriteBytes(0, erased, 0, mram_size)
+        write_provisioned_memory('reload_images_from_map', b['data'], 0, erased, 0, mram_size)
     elif b['kind'] == 'fast':
         # Fast path: fill MappedMemory with 0xFF (erased state).
         # Use page-size chunks via NVMC ERASEPAGE for efficient fill.
@@ -13821,12 +13860,12 @@ def reload_images_from_map(images_map):
         for offset in range(0, flash_size, page_size):
             remaining = min(page_size, flash_size - offset)
             if remaining == page_size:
-                flash_ref.WriteBytes(offset, erase_page)
+                write_provisioned_memory('reload_images_from_map', flash_ref, offset, erase_page)
             else:
                 partial = System.Array.CreateInstance(System.Byte, remaining)
                 for i in range(remaining):
                     partial[i] = 0xFF
-                flash_ref.WriteBytes(offset, partial)
+                write_provisioned_memory('reload_images_from_map', flash_ref, offset, partial)
     else:
         # Slow path: use raw NVMemory erase so host image reload never increments TotalPageErases.
         nvm_size = int(b['data'].Nvm.Size)
@@ -13838,6 +13877,8 @@ def reload_images_from_map(images_map):
                 erase_raw(offset, chunk)
             else:
                 b['data'].Nvm.EraseSector(offset, chunk)
+            verify_provisioned_bytes('initial storage fill', b['data'].Nvm.ReadBytes,
+                                     offset, bytearray([int(b['data'].Nvm.EraseFill)]) * chunk)
     _bus_load_elf(bootloader_elf)
     _load_images_mapping(images_map)
 
@@ -13852,15 +13893,16 @@ def _fill_slot_region(base, size, pattern):
     b = backend
     if b['kind'] == 'mram':
         periph_offset = base - b['bus_base']
-        b['data'].WriteBytes(periph_offset, fill_arr, 0, size)
+        write_provisioned_memory('_fill_slot_region', b['data'], periph_offset, fill_arr, 0, size)
     elif b['kind'] == 'fast':
         flash_ref = b['data'].Flash
         flash_off = base - int(b['data'].FlashBaseAddress)
-        flash_ref.WriteBytes(flash_off, fill_arr)
+        write_provisioned_memory('_fill_slot_region', flash_ref, flash_off, fill_arr)
     else:
         word = (pattern << 24) | (pattern << 16) | (pattern << 8) | pattern
         for off in range(0, size, 4):
             bus.WriteDoubleWord(base + off, word)
+        verify_provisioned_bytes('slot fill', bus.ReadBytes, base, fill_arr)
 
 
 def _apply_residual_image():
@@ -13934,6 +13976,7 @@ def reload_images():
 
 
 def _prepare_update_phase_start_state(phase, phase_index):
+    clear_storage_faults(backend, monitor)
     try:
         monitor.Parse('machine Pause')
     except:
@@ -14396,6 +14439,7 @@ def cache_initial_flash_with_runtime_patches():
 def reload_images_cached():
     # Restore flash from cached snapshot if available; otherwise fall back
     # to full reload_images + apply_pre_boot_state and cache the result.
+    clear_storage_faults(backend, monitor)
     if update_sequence_enabled:
         ensure_update_sequence_fault_baseline()
         try:
@@ -14408,9 +14452,9 @@ def reload_images_cached():
         if callable(_begin_wear_fn):
             _begin_wear_fn()
         if b['kind'] == 'mram':
-            b['data'].WriteBytes(0, _cached_update_sequence_fault_flash, 0, len(_cached_update_sequence_fault_flash))
+            write_provisioned_memory('reload_images_cached', b['data'], 0, _cached_update_sequence_fault_flash, 0, len(_cached_update_sequence_fault_flash))
         elif b['kind'] == 'fast':
-            b['data'].Flash.WriteBytes(0, _cached_update_sequence_fault_flash)
+            write_provisioned_memory('reload_images_cached', b['data'].Flash, 0, _cached_update_sequence_fault_flash)
         _apply_phase_context(update_sequence_fault_phase)
         return
     global _cached_initial_flash
@@ -14424,11 +14468,11 @@ def reload_images_cached():
     if callable(_begin_wear_fn):
         _begin_wear_fn()
     if _cached_initial_flash is not None and b['kind'] == 'mram':
-        b['data'].WriteBytes(0, _cached_initial_flash, 0, len(_cached_initial_flash))
+        write_provisioned_memory('reload_images_cached', b['data'], 0, _cached_initial_flash, 0, len(_cached_initial_flash))
     elif _cached_initial_flash is not None and b['kind'] == 'fast':
-        b['data'].Flash.WriteBytes(0, _cached_initial_flash)
+        write_provisioned_memory('reload_images_cached', b['data'].Flash, 0, _cached_initial_flash)
     elif _cached_initial_flash is not None and b['kind'] == 'slow':
-        b['data'].Nvm.WriteBytes(
+        write_provisioned_memory('reload_images_cached', b['data'].Nvm,
             0, _cached_initial_flash, 0, len(_cached_initial_flash)
         )
     else:
@@ -21104,17 +21148,19 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 if _snap_bytes is not None and isinstance(_b_rec, dict) and _b_rec.get('data') is not None:
                     _bk_rec = _b_rec.get('kind')
                     if _bk_rec == 'mram':
-                        _b_rec['data'].WriteBytes(0, _snap_bytes, 0, len(_snap_bytes))
+                        write_provisioned_memory('run_until_done', _b_rec['data'], 0, _snap_bytes, 0, len(_snap_bytes))
                     elif _bk_rec == 'slow' and getattr(_b_rec['data'], 'Nvm', None) is not None:
-                        _b_rec['data'].Nvm.WriteBytes(0, _snap_bytes, 0, len(_snap_bytes))
+                        write_provisioned_memory('run_until_done', _b_rec['data'].Nvm, 0, _snap_bytes, 0, len(_snap_bytes))
                     elif getattr(_b_rec['data'], 'Flash', None) is not None:
-                        _b_rec['data'].Flash.WriteBytes(0, _snap_bytes)
+                        write_provisioned_memory('run_until_done', _b_rec['data'].Flash, 0, _snap_bytes)
                 _new_cpu = monitor.Machine['sysbus.cpu']
                 _new_cpu.IsHalted = True
                 if _ab_obs.get('pc_int') is not None and 'RegisterValue' in globals():
                     _new_cpu.PC = RegisterValue.Create(int(_ab_obs['pc_int']), 32)
                 if 'cpu' in globals():
                     globals()['cpu'] = _new_cpu
+            except ProvisioningError:
+                raise
             except Exception as _rec_exc:
                 log('WARNING: machine recovery after unmapped fetch abort failed: {}'.format(_rec_exc))
         try:
@@ -21911,7 +21957,7 @@ def _run_wear_cycle_boot(wear, evidence, artifacts, phase, staged=None):
     restore_hw_init()
     if staged is not None:
         offset, payload = staged
-        backend['data'].Flash.WriteBytes(offset, payload, 0, len(payload))
+        write_provisioned_memory('_run_wear_cycle_boot', backend['data'].Flash, offset, payload, 0, len(payload))
     prime_bootloader_entry()
     reset_nvmc_for_recovery(tracking_start=None)
     cpu_ref = monitor.Machine['sysbus.cpu']
@@ -22972,6 +23018,7 @@ def run_nvs_corruption_fault(variant_idx):
 
     # Write corrupted NVS data to the region.
     bus.WriteBytes(to_clr_bytes(corrupted), nvs_region_addr)
+    verify_provisioned_bytes('NVS corruption', bus.ReadBytes, nvs_region_addr, corrupted)
     log('nvs_corruption: wrote {} bytes of mode={} to 0x{:08X}'.format(
         len(corrupted), mode, nvs_region_addr))
 
@@ -25859,11 +25906,11 @@ def run_execute_fault(
             phase2_t0 = _time.time()
             monitor.Parse('machine Pause')
             if backend['kind'] == 'mram':
-                backend['data'].WriteBytes(0, saved_flash, 0, len(saved_flash))
+                write_provisioned_memory('run_execute_fault', backend['data'], 0, saved_flash, 0, len(saved_flash))
                 backend['data'].LastFaultInjected = False
             else:
                 flash_ref = backend['data'].Flash
-                flash_ref.WriteBytes(0, saved_flash)
+                write_provisioned_memory('run_execute_fault', flash_ref, 0, saved_flash)
                 backend['data'].FaultFired = False
                 backend['data'].EraseFaultFired = False
             disarm_fault()
@@ -25927,8 +25974,9 @@ def run_execute_fault(
             restore_raw = getattr(backend['data'].Nvm, 'RestoreSnapshotRaw', None)
             if restore_raw is not None:
                 restore_raw(saved_flash)
+                verify_provisioned_bytes('snapshot restore', _replay_storage_read_bytes, 0, saved_flash)
             else:
-                backend['data'].Nvm.WriteBytes(0, saved_flash, 0, len(saved_flash))
+                write_provisioned_memory('run_execute_fault', backend['data'].Nvm, 0, saved_flash, 0, len(saved_flash))
         if fault_uncorrectable_offsets:
             _restore_mram_uncorrectable_offsets(fault_uncorrectable_offsets)
         if globals().get('setup_script') and not globals().get('update_sequence_enabled', False):
@@ -26243,6 +26291,7 @@ def run_cascading_fault(write_fault_at, erase_fault_at, measure_only=False):
         })
         return capture_error
 
+    cut_offsets = _snapshot_mram_fault_uncorrectable_offsets()
     _begin_tree_fn = globals().get('_begin_boot_tree')
     if callable(_begin_tree_fn):
         _begin_tree_fn()
@@ -26264,7 +26313,6 @@ def run_cascading_fault(write_fault_at, erase_fault_at, measure_only=False):
             reset_kind='power_loss',
             cycle=0,
         )
-    cut_offsets = _snapshot_mram_fault_uncorrectable_offsets()
     globals()['_pending_recovery_uncorrectable_offsets'] = list(cut_offsets)
     restore_flash_and_boot(saved_flash)
 
@@ -26318,6 +26366,7 @@ def run_cascading_fault(write_fault_at, erase_fault_at, measure_only=False):
             })
             return capture_error
 
+        cut_offsets = _snapshot_mram_fault_uncorrectable_offsets()
         _begin_tree_fn = globals().get('_begin_boot_tree')
         if callable(_begin_tree_fn):
             _begin_tree_fn()
@@ -26338,7 +26387,6 @@ def run_cascading_fault(write_fault_at, erase_fault_at, measure_only=False):
                 reset_kind='power_loss',
                 cycle=0,
             )
-        cut_offsets = _snapshot_mram_fault_uncorrectable_offsets()
         globals()['_pending_recovery_uncorrectable_offsets'] = list(cut_offsets)
         restore_flash_and_boot(saved_flash2)
         reset_nvmc_for_recovery()
@@ -26453,7 +26501,7 @@ def _phase2_chain_restore(snapshot):
     )
     restore_flash_and_boot(snapshot['flash'])
     if globals().pop('_pending_recovery_otp_snapshot', None) is not None and has_otp_snap:
-        otp.TestRestore(snapshot['persistent_values']['otp'])
+        restore_provisioned_otp('_phase2_chain_restore', otp, snapshot['persistent_values']['otp'])
     _clear_mram_uncorrectable_words()
     _restore_mram_uncorrectable_offsets(snapshot['uncorrectable_offsets'])
 
@@ -28466,12 +28514,12 @@ def _replay_storage_read_bytes(offset, count):
 
 def _replay_storage_write_bytes(offset, data):
     if backend['kind'] == 'mram':
-        backend['data'].WriteBytes(int(offset), data, 0, len(data))
+        write_provisioned_memory('_replay_storage_write_bytes', backend['data'], int(offset), data, 0, len(data))
         return
     if backend['kind'] == 'slow':
-        backend['data'].Nvm.WriteBytes(int(offset), data, 0, len(data))
+        write_provisioned_memory('_replay_storage_write_bytes', backend['data'].Nvm, int(offset), data, 0, len(data))
         return
-    backend['data'].Flash.WriteBytes(int(offset), data)
+    write_provisioned_memory('_replay_storage_write_bytes', backend['data'].Flash, int(offset), data)
 
 
 def _tracking_base_artifact_path(program_path=None):
@@ -30090,7 +30138,7 @@ def _build_trace_replay_erase_snapshot(
         if '_replay_storage_write_bytes' in globals():
             _replay_storage_write_bytes(0, faulted_flash)
         else:
-            backend['data'].Flash.WriteBytes(0, faulted_flash)
+            write_provisioned_memory('_build_trace_replay_erase_snapshot', backend['data'].Flash, 0, faulted_flash)
         mram_evidence = None
         if backend.get('kind') == 'mram':
             mram_evidence = _deferred_mram_erase_replay_fault_evidence(
@@ -30133,7 +30181,7 @@ def _build_trace_replay_erase_snapshot(
     if '_replay_storage_write_bytes' in globals():
         _replay_storage_write_bytes(0, faulted_flash)
     else:
-        backend['data'].Flash.WriteBytes(0, faulted_flash)
+        write_provisioned_memory('_build_trace_replay_erase_snapshot', backend['data'].Flash, 0, faulted_flash)
     return (
         faulted_flash,
         flash_bytes,
@@ -30345,7 +30393,7 @@ def _build_trace_replay_power_loss_snapshot(
     if '_replay_storage_write_bytes' in globals():
         _replay_storage_write_bytes(0, faulted_flash)
     else:
-        backend['data'].Flash.WriteBytes(0, faulted_flash)
+        write_provisioned_memory('_build_trace_replay_power_loss_snapshot', backend['data'].Flash, 0, faulted_flash)
     return (
         faulted_flash,
         flash_bytes,
@@ -32447,11 +32495,11 @@ def _overlay_persistent_state_on_loaded_machine(
             if ov_len <= 0:
                 continue
             if b['kind'] == 'mram':
-                b['data'].WriteBytes(
+                write_provisioned_memory('_overlay_persistent_state_on_loaded_machine', b['data'],
                     int(ov_off), state_restore_bytes, int(ov_off), int(ov_len)
                 )
             elif b['kind'] == 'slow':
-                b['data'].Nvm.WriteBytes(
+                write_provisioned_memory('_overlay_persistent_state_on_loaded_machine', b['data'].Nvm,
                     int(ov_off), state_restore_bytes, int(ov_off), int(ov_len)
                 )
             else:
@@ -32460,27 +32508,29 @@ def _overlay_persistent_state_on_loaded_machine(
                     if state_bytes is not None
                     else state_restore_bytes[int(ov_off):int(ov_off) + int(ov_len)]
                 )
-                b['data'].Flash.WriteBytes(int(ov_off), to_clr_bytes(slice_raw))
+                write_provisioned_memory('_overlay_persistent_state_on_loaded_machine', b['data'].Flash, int(ov_off), to_clr_bytes(slice_raw))
         if hasattr(b['data'], 'InvalidateShadow'):
             b['data'].InvalidateShadow()
     elif b['kind'] == 'mram':
         restore_raw = getattr(b['data'], 'RestoreSnapshotRaw', None)
         if restore_raw is not None:
             restore_raw(state_restore_bytes)
+            verify_provisioned_bytes('snapshot restore', _replay_storage_read_bytes, 0, state_restore_bytes)
         else:
-            b['data'].WriteBytes(0, state_restore_bytes, 0, len(state_restore_bytes))
+            write_provisioned_memory('_overlay_persistent_state_on_loaded_machine', b['data'], 0, state_restore_bytes, 0, len(state_restore_bytes))
         if hasattr(b['data'], 'InvalidateShadow'):
             b['data'].InvalidateShadow()
     elif b['kind'] == 'slow':
         restore_raw = getattr(b['data'].Nvm, 'RestoreSnapshotRaw', None)
         if restore_raw is not None:
             restore_raw(state_restore_bytes)
+            verify_provisioned_bytes('snapshot restore', _replay_storage_read_bytes, 0, state_restore_bytes)
         else:
-            b['data'].Nvm.WriteBytes(
+            write_provisioned_memory('_overlay_persistent_state_on_loaded_machine', b['data'].Nvm,
                 0, state_restore_bytes, 0, len(state_restore_bytes)
             )
     else:
-        b['data'].Flash.WriteBytes(0, state_restore_bytes)
+        write_provisioned_memory('_overlay_persistent_state_on_loaded_machine', b['data'].Flash, 0, state_restore_bytes)
         if hasattr(b['data'], 'InvalidateShadow'):
             b['data'].InvalidateShadow()
     _clear_mram_uncorrectable_words()
@@ -32490,7 +32540,7 @@ def _overlay_persistent_state_on_loaded_machine(
     if _pending_otp is not None:
         _otp_dev = b.get('otp')
         if _otp_dev is not None and hasattr(_otp_dev, 'TestRestore'):
-            _otp_dev.TestRestore(_pending_otp)
+            restore_provisioned_otp('_overlay_persistent_state_on_loaded_machine', _otp_dev, _pending_otp)
 
 
 def _resolve_snapshot_start_address(raw_addr):
@@ -33785,6 +33835,8 @@ def _run_verified_snapshot_boot(
                     True, use_point_budget=False
                 )
             except Exception as exc:
+                if getattr(exc, 'fatal_provisioning', False):
+                    raise
                 snap_exc = exc
         else:
             try:
@@ -33792,6 +33844,8 @@ def _run_verified_snapshot_boot(
                     True, use_point_budget=enforce_point_budget
                 )
             except Exception as exc:
+                if getattr(exc, 'fatal_provisioning', False):
+                    raise
                 snap_exc = exc
             if snap_exc is None and _is_pb_timeout(snap_res):
                 _strip_extra_final_state(snap_res)
@@ -33880,6 +33934,8 @@ def _run_verified_snapshot_boot(
         )
         return snap_res, snap_ops, snap_base
     except Exception as snap_exc:
+        if getattr(snap_exc, 'fatal_provisioning', False):
+            raise
         snapshot_mgr.note_load_failure(
             reason='snapshot_load_exception',
             detail=str(snap_exc),
@@ -35864,6 +35920,10 @@ if (not calibration_mode and not debug_mode
 
 _validate_image_pad_byte()
 
+# A persistent session can enter setup with the preceding cut latched.
+# Disarm and clear it before the first image, setup script or baseline write.
+clear_storage_faults(backend, monitor)
+
 if backend['kind'] in ('fast', 'mram') and _writeback_preflight_before_machine_writes is None:
     if update_sequence_enabled:
         # Don't apply phase context or reload images here —
@@ -36278,25 +36338,27 @@ def _debug_apply_snapshot_in_place(snapshot):
             restore_raw = getattr(backend['data'], 'RestoreSnapshotRaw', None)
             if restore_raw is not None:
                 restore_raw(flash_data)
+                verify_provisioned_bytes('snapshot restore', _replay_storage_read_bytes, 0, flash_data)
             else:
-                backend['data'].WriteBytes(0, flash_data, 0, len(flash_data))
+                write_provisioned_memory('_debug_apply_snapshot_in_place', backend['data'], 0, flash_data, 0, len(flash_data))
         elif backend['kind'] == 'slow':
             restore_raw = getattr(backend['data'].Nvm, 'RestoreSnapshotRaw', None)
             if restore_raw is not None:
                 restore_raw(flash_data)
+                verify_provisioned_bytes('snapshot restore', _replay_storage_read_bytes, 0, flash_data)
             else:
-                backend['data'].Nvm.WriteBytes(0, flash_data, 0, len(flash_data))
+                write_provisioned_memory('_debug_apply_snapshot_in_place', backend['data'].Nvm, 0, flash_data, 0, len(flash_data))
         elif backend['kind'] == 'otp':
             test_restore = getattr(backend['data'], 'TestRestore', None)
             if test_restore is not None:
-                test_restore(flash_data)
+                restore_provisioned_otp('_debug_apply_snapshot_in_place', backend['data'], flash_data)
             else:
-                backend['data'].WriteBytes(0, flash_data, 0, len(flash_data))
+                write_provisioned_memory('_debug_apply_snapshot_in_place', backend['data'], 0, flash_data, 0, len(flash_data))
         else:
-            backend['data'].Flash.WriteBytes(0, flash_data)
+            write_provisioned_memory('_debug_apply_snapshot_in_place', backend['data'].Flash, 0, flash_data)
     otp = backend.get('otp')
     if otp is not None and 'otp' in snapshot.get('persistent_values', {}):
-        otp.TestRestore(snapshot['persistent_values']['otp'])
+        restore_provisioned_otp('_debug_apply_snapshot_in_place', otp, snapshot['persistent_values']['otp'])
     _clear_mram_uncorrectable_words()
     if snapshot.get('uncorrectable_offsets'):
         _restore_mram_uncorrectable_offsets(snapshot['uncorrectable_offsets'])
@@ -36337,13 +36399,14 @@ def _debug_prepare_recovery_boot(
             restore_raw = getattr(backend['data'].Nvm, 'RestoreSnapshotRaw', None)
             if restore_raw is not None:
                 restore_raw(snapshot['flash'])
+                verify_provisioned_bytes('snapshot restore', _replay_storage_read_bytes, 0, snapshot['flash'])
             else:
-                backend['data'].Nvm.WriteBytes(
+                write_provisioned_memory('_debug_prepare_recovery_boot', backend['data'].Nvm,
                     0, snapshot['flash'], 0, len(snapshot['flash'])
                 )
         otp = backend.get('otp')
         if otp is not None and 'otp' in snapshot.get('persistent_values', {}):
-            otp.TestRestore(snapshot['persistent_values']['otp'])
+            restore_provisioned_otp('_debug_prepare_recovery_boot', otp, snapshot['persistent_values']['otp'])
         _clear_mram_uncorrectable_words()
         if snapshot.get('uncorrectable_offsets'):
             _restore_mram_uncorrectable_offsets(snapshot['uncorrectable_offsets'])
@@ -36428,6 +36491,7 @@ def _debug_prepare_and_arm_cut(
         if _hash_bypass_active:
             apply_hash_bypass()
         bus.WriteBytes(to_clr_bytes(corrupted), nvs_region_addr)
+        verify_provisioned_bytes('NVS corruption', bus.ReadBytes, nvs_region_addr, corrupted)
         prime_bootloader_entry()
         restore_hw_init()
         reset_nvmc_for_sweep()

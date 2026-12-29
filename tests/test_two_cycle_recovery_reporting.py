@@ -19,6 +19,8 @@ except ImportError:
 else:
     pytestmark = pytest.mark.requires_toolchain
 
+from test_runtime_fault_sweep_loader import with_provisioning
+
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
@@ -56,7 +58,7 @@ def _load_runtime_functions(*names: str, extra_ns: dict | None = None) -> dict:
         found = {node.name for node in nodes}
         raise AssertionError(f"Missing runtime functions: {wanted - found}")
     namespace = dict(extra_ns or {})
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(RUNTIME_PATH), "exec"), namespace)
+    exec(compile(ast.Module(body=with_provisioning(nodes), type_ignores=[]), str(RUNTIME_PATH), "exec"), namespace)
     return namespace
 
 
