@@ -67,12 +67,12 @@
     },
     "profiles/esp_idf_ota_upgrade_instruction_skip.yaml": {
       "mode": "quick",
-      "exit_status": 3,
+      "exit_status": 1,
       "verdict_status": "fail",
       "verdict_causes": [
-        "infrastructure:timeouts"
+        "sweep_findings"
       ],
-      "observed": "some fault points time out"
+      "observed": "findings where the profile expects none"
     },
     "profiles/fault_residual_image_naive.yaml": {
       "mode": "quick",

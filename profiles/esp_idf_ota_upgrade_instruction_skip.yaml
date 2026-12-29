@@ -52,7 +52,7 @@ fault_sweep:
   run_duration: "0.5"
   # Treat 0.5s emulated with no boot progress as no-boot (25x the 0.02s clean boot).
   progress_stall_timeout_s: 0.5
-  # The slow CRC loops reach the emulated stall period; three flash-write loops still end at the wall limit.
+  # Bound slow CRC and flash-write loops by the emulated stall period.
   phase1_wall_timeout_s: 120.0
   fault_types: [instruction_skip]
   instruction_skip_config:
