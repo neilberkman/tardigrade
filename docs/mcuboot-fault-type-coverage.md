@@ -90,6 +90,16 @@ timeout 2400 python3 scripts/audit_bootloader.py --profile profiles/mcuboot_head
 
 ## Per-Profile Quick Sweep Results
 
+The bounded `mcuboot_head_move_nrf52_upgrade_extended_selftest.yaml` profile
+is a recovery smoke test for power loss, interrupted erase, bit corruption
+and swap progress. It expects no findings, matching its full-size
+`mcuboot_head_move_nrf52_upgrade_extended.yaml` sibling. Both bypass
+`bootutil_img_validate` during faulted recovery. There is no documented
+failing upgrade cut for this combination that the 128-write bound could
+retain. The revert payload-corruption finding at `11907` below uses a
+different initial state and validation enabled; it does not establish an
+upgrade finding for this smoke test.
+
 Every profile below ran against `results/oss_validation/assets/oss_mcuboot_head_move_nrf52.elf`. The seven revert profiles calibrated at `23,815` flash writes and `42` sector erases. The upgrade multi-fault profile calibrated at `19,685` flash writes and `38` sector erases.
 
 | Profile | Verdict | `security_aggregate.status` | Points | Issue points | Bricks | Timeouts | Calibration s | Total wall s | Per-type point breakdown |

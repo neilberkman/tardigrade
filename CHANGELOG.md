@@ -1717,6 +1717,10 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Align the bounded nRF52840 extended move-upgrade smoke profile with its
+  full-size sibling's no-finding expectation. The bounded profile describes
+  recovery coverage rather than a defect regression.
+
 - Bound quick nRF52840 scratch writeback audits to 25 heuristic cuts,
   prioritizing the primary status, slot headers and trailer transitions
   that expose lost buffered swap state.

@@ -394,6 +394,33 @@ class SelfTestProfileDiscoveryTests(unittest.TestCase):
         self.assertIn("fault_no_meta_replication_selftest.yaml", discovered)
         self.assertIn("fault_no_vector_check_selftest.yaml", discovered)
 
+    def test_bounded_move_upgrade_smoke_matches_its_full_size_sibling(self):
+        profiles = [
+            load_profile(ROOT / "profiles" / f"mcuboot_head_move_nrf52_upgrade{suffix}.yaml")
+            for suffix in ("_extended", "_extended_selftest")
+        ]
+        full, bounded = profiles
+        self.assertEqual(bounded.bootloader_elf, full.bootloader_elf)
+        self.assertEqual(
+            {name: (slot.base, slot.size) for name, slot in bounded.memory.slots.items()},
+            {name: (slot.base, slot.size) for name, slot in full.memory.slots.items()},
+        )
+        self.assertEqual(bounded.images, full.images)
+        for field in ("vtor_in_slot", "marker_address", "marker_value", "image_hash"):
+            self.assertEqual(
+                getattr(bounded.success_criteria, field), getattr(full.success_criteria, field)
+            )
+        self.assertIsNone(bounded.update_trigger)
+        self.assertIsNone(full.update_trigger)
+        self.assertEqual(bounded.fault_sweep.fault_types, full.fault_sweep.fault_types)
+        self.assertEqual(
+            bounded.fault_sweep.sweep_hash_bypass_symbols,
+            full.fault_sweep.sweep_hash_bypass_symbols,
+        )
+        self.assertLess(bounded.fault_sweep.max_writes, full.fault_sweep.max_writes_cap)
+        self.assertFalse(expectation_requires_findings(full.expect))
+        self.assertEqual(bounded.expect.should_find_issues, full.expect.should_find_issues)
+
     def test_retroactive_negative_controls_expect_no_issues(self):
         negative_controls = [
             "mcuboot_head_move_nrf52_revert_rc_injection.yaml",

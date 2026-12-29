@@ -4,6 +4,8 @@ description: >
   Self-test smoke profile for MCUboot HEAD swap-move upgrade with extended
   fault coverage on nrf52840dk. Keeps the generic discovery path and fault
   mix, but bounds the execute sweep for routine self-test runtime.
+  This is a recovery smoke test with no required finding, matching the
+  full-size extended upgrade profile.
 
 platform: platforms/cortex_m4_flash_fast.repl
 flash_backend: faultFlash
@@ -34,5 +36,5 @@ fault_sweep:
   max_step_limit: 200000000
   sweep_hash_bypass_symbols: ["bootutil_img_validate"]
 expect:
-  should_find_issues: true
+  should_find_issues: false
 skip_self_test: true
