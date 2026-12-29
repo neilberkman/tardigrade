@@ -6,6 +6,10 @@ description: >
   MCUboot current-HEAD swap-scratch upgrade on nrf52840dk with a writeback
   durability model. Inherits the swap-scratch geometry and artifacts; only
   power-loss cutpoints are selected.
+memory:
+  # NVMC trace offsets start at writable flash, after the bootloader ROM.
+  trace_address_map:
+    - { offset_start: 0, offset_end: 0xF4000, address_addend: 0xC000 }
 update_trigger:
   type: mcuboot_trailer_magic
   slot: staging
@@ -21,6 +25,20 @@ fault_sweep:
   evaluation_mode: execute
   fault_types: [power_loss]
   durability_model: writeback
+  quick_use_heuristic: true
+  heuristic:
+    preserve_critical_tiers: false
+    target_points: 25
+    critical_regions:
+      # Primary status, swap metadata and final magic/header transition.
+      - { start: 0x00076FD0, end: 0x00076FD4 }
+      - { start: 0x00079FD0, end: 0x00079FE4 }
+      - { start: 0x00079FF0, end: 0x0007A004 }
+      # Scratch status, metadata and magic; first copied image words.
+      - { start: 0x000F7FC4, end: 0x000F7FE4 }
+      - { start: 0x000F7FF0, end: 0x000F8000 }
+      - { start: 0x000E8000, end: 0x000E8004 }
+      - { start: 0x0000C000, end: 0x0000C004 }
   writeback:
     buffer_capacity: auto
     erase_flushes_domain: false

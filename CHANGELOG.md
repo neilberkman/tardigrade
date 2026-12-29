@@ -1717,6 +1717,10 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Bound quick nRF52840 scratch writeback audits to 25 heuristic cuts,
+  prioritizing the primary status, slot headers and trailer transitions
+  that expose lost buffered swap state.
+
 - Remove the two scratch erase-direction defect fixtures whose six-sector
   images never reach the vulnerable erase. No tracked image both fits their
   compiled slots and spans more than one scratch pass.
