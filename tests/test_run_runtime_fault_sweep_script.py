@@ -13,6 +13,71 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 
+
+
+def test_cross_check_failure_retains_the_live_fault_address():
+    names = {'_replay_cross_check_failure_result', '_trace_replay_recovery_decision'}
+    functions = [node for node in ast.parse(SCRIPT_PATH.read_text()).body
+                 if isinstance(node, ast.FunctionDef) and node.name in names]
+    namespace = {'fmt_u32': lambda v: '0x{:08X}'.format(v)}
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(SCRIPT_PATH), 'exec'), namespace)
+    row, _ = namespace['_trace_replay_recovery_decision'](0, 'w',
+        {'checked': True, 'matched': False, 'live_fault_injected': True,
+         'first_difference': {'offset': 4}}, fault_address=0x10000004)
+    assert row['fault_address'] == '0x10000004'
+
+
+def test_runtime_replay_preserves_nonprogram_store_prefix(tmp_path):
+    import io
+    import os
+    from compact_trace import CompactTrace
+    from recovery_state import iter_merged_operation_traces
+    from writeback_reconstruction import PersistentStore, export_write_trace
+    stream = io.StringIO()
+    export_write_trace(stream, [PersistentStore(0, 4, 0x10000013, 4),
+                               (1, 4, 0x10000015, 4, 0x20000012)])
+    path = tmp_path / "trace.csv"
+    path.write_text(stream.getvalue())
+    import functools
+    from writeback_reconstruction import validate_write_trace_width, validate_erase_trace_data
+    names = {'load_trace_data', 'load_trace_pc_map', 'load_trace_call_context_map',
+             '_state_search_load_calibration_operations', '_state_search_erases_from_map',
+             '_build_trace_replay_power_loss_snapshot', '_trace_replay_read_value'}
+    tree = ast.parse(SCRIPT_PATH.read_text())
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    initial = bytearray(16)
+    initial[4:8] = (0x10000015).to_bytes(4, 'little')
+    namespace = dict(_validated_writeback_trace=validate_write_trace_width,
+        os=os, CompactTrace=CompactTrace, iter_merged_operation_traces=iter_merged_operation_traces,
+        phase2_state_search={}, trace_file_path=str(path), erase_trace_file_path=None,
+        fmt_u32=lambda v: '0x{:08X}'.format(v),
+        _validated_erase_trace=lambda entries, **kwargs: entries,
+        to_py_bytes=bytes, to_clr_bytes=bytearray,
+        _trace_replay_write_value=lambda image, off, value, width: image.__setitem__(slice(off, off+width), value.to_bytes(width,'little')),
+        _replay_storage_read_bytes=lambda off, size: initial[off:off+size],
+        _replay_storage_write_bytes=lambda off,data: None,
+        backend={'kind': 'fast'}, trace_data_loaded=None, erase_trace_loaded=[],
+        _snapshot_mram_uncorrectable_offsets=lambda: [],
+        _trace_replay_flash_torn_value=lambda previous, *args: previous,
+        torn_word_explicit=True, torn_word='untouched', torn_word_seed=0,
+        completed_writes_before_cut=lambda kind,index: index)
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(SCRIPT_PATH), 'exec'), namespace)
+    events = namespace['load_trace_data'](str(path))
+    assert len(events) == 2 and events[0][0] < 0
+    operations, programs, erases = namespace['_state_search_load_calibration_operations']()
+    assert (programs, erases) == (1, 0)
+    assert [operation['kind'] for operation in operations] == ['store', 'write']
+    namespace['trace_data_loaded'] = events
+    replay = namespace['_build_trace_replay_power_loss_snapshot'](0, 'w', 0x10000000, 16, 16, 0xFF)
+    assert replay[1][4:8] == (0x10000013).to_bytes(4, 'little')
+    assert replay[2] is True and replay[3] == 0x10000004
+    # Both the runner and host share the width and chronology validator.
+    from writeback_reconstruction import reconstruct_committed_snapshot
+    image, _ = reconstruct_committed_snapshot(initial, validate_write_trace_width(events), [], 0,
+        0x10000000, 16, 0, torn_word_mode='untouched')
+    assert image[4:8] == (0x10000013).to_bytes(4, 'little')
+
+
 def test_apply_pre_boot_state_runs_setup_script_before_pre_boot_state() -> None:
     source = SCRIPT_PATH.read_text(encoding="utf-8")
     start = source.index("def apply_pre_boot_state():")

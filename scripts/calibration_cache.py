@@ -37,7 +37,7 @@ from writeback_reconstruction import (
 )
 
 
-CACHE_VERSION = 9
+CACHE_VERSION = 10
 MAX_CACHE_BYTES = 256 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
 MAX_COUNTER = 100_000_000
@@ -46,6 +46,7 @@ CACHE_FIELDS = {
     "cache_key",
     "version",
     "total_writes",
+    "calibration_capped",
     "total_erases",
     "calibration_exec_hash",
     "calibration_matched_image",
@@ -242,6 +243,7 @@ def _parse_trace_csv(
     return [
         tuple(row.get(field) for field in header)
         for row in decode(io.StringIO(text, newline=""), expected_header=header)
+        if row.get("kind") != "store"
     ]
 
 
@@ -267,6 +269,10 @@ def _validate_trace_pair(
     except StopIteration as exc:
         raise ValueError("{} is empty".format(name)) from exc
     rows = _parse_trace_csv(csv_data, name=name, header=header)
+    if bin_data is not None and not erase and any(
+        row.get('kind') == 'store' for row in decode_write_trace_rows(io.StringIO(csv_data.decode('utf-8')))
+    ):
+        raise ValueError('native binary traces cannot represent persistent stores')
     if bin_data is None:
         return len(rows)
     if not erase and "width" in header:
@@ -369,6 +375,8 @@ def _validate_cache_payload(payload: Any) -> Dict[str, Any]:
     ):
         raise ValueError("cache_key must be a short non-empty string")
 
+    if type(payload["calibration_capped"]) is not bool:
+        raise ValueError("calibration_capped must be a boolean")
     total_writes = _counter(payload, "total_writes")
     total_erases = _counter(payload, "total_erases")
     capacity = payload["writeback_capacity"]
@@ -831,6 +839,7 @@ def save_calibration(
         "cache_key": cache_key,
         "version": CACHE_VERSION,
         "total_writes": cal.total_writes,
+        "calibration_capped": cal.calibration_capped,
         "writeback_capacity": cal.writeback_capacity,
         "total_erases": cal.total_erases,
         "calibration_exec_hash": cal.calibration_exec_hash,
@@ -1052,6 +1061,7 @@ def load_calibration(
 
     return CalibrationResult(
         total_writes=payload["total_writes"],
+        calibration_capped=payload["calibration_capped"],
         writeback_capacity=payload["writeback_capacity"],
         total_erases=payload["total_erases"],
         trace_file=trace_file,

@@ -210,9 +210,12 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         public bool PreserveCountersAcrossReset { get => tracker.PreserveCountersAcrossReset; set => tracker.PreserveCountersAcrossReset = value; }
 
-        public bool WriteTraceEnabled { get => tracker.WriteTraceEnabled; set => tracker.WriteTraceEnabled = value; }
+        public bool WriteTraceEnabled { get => tracker.WriteTraceEnabled; set { tracker.WriteTraceEnabled = value; UpdateMemoryProgramHooks(banks.Any(bank => bank.WriteEnabled)); } }
+
+        public bool MemoryProgramHookInstalled => memoryProgramHooksInstalled;
 
         public int WriteTraceCount => tracker.WriteTraceCount;
+        public int PersistentStoreCount => tracker.PersistentStoreCount;
 
         public string WriteTraceToString() => tracker.WriteTraceToString();
 
@@ -433,7 +436,15 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 return;
             }
-            if(timing == FlashTiming.Off || bank.WriteEnabled)
+            if(!bank.WriteEnabled)
+            {
+                tracker.RecordPersistentStore(checked((int)(addr - FlashBaseAddress)), value, checked((int)width), pc, (ulong)addr);
+            }
+            // Tracing alone records stores; bank handling requires a PG, timing
+            // or pending read-observation reason that also installs the untraced hook.
+            var observePrograms = banks.Any(b => b.WriteEnabled) || timing != FlashTiming.Off
+                || (readObserver.Enabled && !readObserver.Observed);
+            if(observePrograms && (timing == FlashTiming.Off || bank.WriteEnabled))
             {
                 bank.HandleMemoryProgramWrite(localOffset, width, value, pc);
             }
@@ -441,7 +452,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void UpdateMemoryProgramHooks(bool enabled)
         {
-            enabled |= timing != FlashTiming.Off || (readObserver.Enabled && !readObserver.Observed);
+            enabled |= WriteTraceEnabled || timing != FlashTiming.Off || (readObserver.Enabled && !readObserver.Observed);
             if(memoryProgramHooksInstalled == enabled)
             {
                 return;

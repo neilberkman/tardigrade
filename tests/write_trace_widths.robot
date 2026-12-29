@@ -192,6 +192,7 @@ Create STM32L4 Machine
     Execute Command    machine LoadPlatformDescription @${root}/platforms/stm32l476.repl
 
 Create NRF52 Fast Machine
+    [Arguments]    ${platform}=cortex_m4_flash_fast.repl
     ${root}=    Set Variable    ${CURDIR}/..
     Execute Command    include "${root}/peripherals/ITardigradeFaultInjectable.cs"
     Execute Command    include "${root}/peripherals/FlashTiming.cs"
@@ -203,7 +204,7 @@ Create NRF52 Fast Machine
     Execute Command    include "${root}/peripherals/SPINORFlash.cs"
     Execute Command    include "${root}/peripherals/I2CEEPROM.cs"
     Execute Command    mach create
-    Execute Command    machine LoadPlatformDescription @${root}/platforms/cortex_m4_flash_fast.repl
+    Execute Command    machine LoadPlatformDescription @${root}/platforms/${platform}
 
 Create AN521 Machine
     ${root}=    Set Variable    ${CURDIR}/..
@@ -459,6 +460,64 @@ NRF52 Trace Carries Reconstructed Word Width
     ${value}=    Execute Command    sysbus ReadDoubleWord 0x0000C000
     Should Contain    ${trace}    1:0:1144201745:4
     Should Be Equal As Numbers    ${value}    0x44332211
+
+NRF52 Replays A Store Outside WEN Without Counting Or Cutting It
+    FOR    ${trace}    ${fault}    IN    false    0    true    0    false    1
+        Execute Command    mach clear
+        Create NRF52 Fast Machine    cortex_m0_mapped_faultctrl.repl
+        # Restore the original vector inside WEN after corrupting it outside WEN.
+        # Load CONFIG, vector, corrupt value and restored value into r0..r3.
+        # str r2,[r1]; movs r4,#1; str r4,[r0]; str r3,[r1];
+        # movs r4,#0; str r4,[r0]; b .
+        Execute Command    sysbus WriteDoubleWord 0x20000000 0x49064805
+        Execute Command    sysbus WriteDoubleWord 0x20000004 0x4B074A06
+        Execute Command    sysbus WriteDoubleWord 0x20000008 0x2401600A
+        Execute Command    sysbus WriteDoubleWord 0x2000000C 0x600B6004
+        Execute Command    sysbus WriteDoubleWord 0x20000010 0x60042400
+        Execute Command    sysbus WriteDoubleWord 0x20000014 0xBF00E7FE
+        Execute Command    sysbus WriteDoubleWord 0x20000018 0x4001E504
+        Execute Command    sysbus WriteDoubleWord 0x2000001C 0x10000004
+        Execute Command    sysbus WriteDoubleWord 0x20000020 0x10000201
+        Execute Command    sysbus WriteDoubleWord 0x20000024 0x10000101
+        Execute Command    sysbus WriteDoubleWord 0x10000004 0x10000101
+        Execute Command    faultFlash TotalWordWrites 0
+        Execute Command    faultFlash WriteTraceClear
+        IF    '${trace}' == 'true'
+            Execute Command    faultFlash OperationTraceFastMode true
+            Execute Command    faultFlash DiffLookahead 32
+        ELSE
+            Execute Command    faultFlash DiffLookahead 2147483647
+        END
+        IF    ${fault} == 1
+            Execute Command    faultFlash FaultAtWordWrite 1
+            Execute Command    faultFlash TornWordMode "untouched"
+        END
+        Execute Command    faultFlash WriteTraceEnabled ${trace}
+        Execute Command    cpu PC 0x20000001
+        Execute Command    emulation RunFor "1us"
+        ${count}=    Execute Command    faultFlash TotalWordWrites
+        ${value}=    Execute Command    sysbus ReadDoubleWord 0x10000004
+        Should Be Equal As Integers    ${count}    1
+        IF    ${fault} == 0
+            Should Be Equal As Numbers    ${value}    0x10000101
+        ELSE
+            ${live}=    Execute Command    python "c=monitor.Machine['sysbus.faultFlash']; b=c.FaultFlashSnapshot; print(sum(int(b[4+i]) << (8*i) for i in range(4)))"
+            Should Be Equal    ${live.strip()}    ${replayed.strip()}
+            ${address}=    Execute Command    faultFlash LastFaultAddress
+            Should Be Equal As Numbers    ${address}    0x10000004
+        END
+        ${rows}=    Execute Command    faultFlash WriteTraceCount
+        IF    '${trace}' == 'true'
+            Should Be Equal As Integers    ${rows}    2
+            ${record}=    Execute Command    faultFlash WriteTraceToString
+            Should Contain    ${record}    store:0:0:4:268435969:4:536870920
+            Should Contain    ${record}    1:4:268435713:4:0x2000000E
+            # The clean loop restores its initial flash, so this is also its baseline.
+            ${replayed}=    Execute Command    python "import sys; sys.path.insert(0, '${CURDIR}/../scripts'); import writeback_reconstruction as w; c=monitor.Machine['sysbus.faultFlash']; f=monitor.Machine['sysbus.flash']; es=[w.parse_write_trace_record(x) for x in c.WriteTraceToString().splitlines()]; es=[e if isinstance(e,w.PersistentStore) else e[:4] for e in es]; b,_=w.reconstruct_committed_snapshot(bytearray(f.ReadBytes(0,int(c.FlashSize))),es,[],0,int(c.FlashBaseAddress),int(c.PageSize),0,torn_word_mode='untouched'); print(sum(int(b[4+i]) << (8*i) for i in range(4)))"
+        ELSE
+            Should Be Equal As Integers    ${rows}    0
+        END
+    END
 
 NRF52 Ready Poll Flushes Consecutive WEN Writes Without REN Toggle
     Create NRF52 Fast Machine

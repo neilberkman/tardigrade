@@ -2399,24 +2399,26 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
         self.assertIn("'status': 'not_required'", text)
 
     def test_calibration_export_preserves_width_column_and_legacy_records(self) -> None:
-        text = PY_PATH.read_text(encoding="utf-8")
-        helper_text = (ROOT / "scripts" / "writeback_reconstruction.py").read_text(
-            encoding="utf-8"
+        import io
+        from writeback_reconstruction import (
+            decode_write_trace_rows, export_write_trace, parse_write_trace_record,
         )
-        self.assertIn("parse_write_trace_record(line)", text)
-        self.assertIn("if len(parts) >= 4 and parts[3] != '':", helper_text)
-        self.assertIn("write_trace_csv_header(", text)
-        self.assertIn(
-            'WRITE_TRACE_BASE_FIELDS = ("write_index", "flash_offset", "value")',
-            helper_text,
+        cases = (
+            (['1:4:17', '2:8:34'], [None, None], ['write', 'write']),
+            (['1:4:17:1', '2:8:34:4:0x20000012'], [1, 4], ['write', 'write']),
+            (['store:0:0:4:268435475:4:0x20000008',
+              '1:4:268435477:4:0x20000012'], [4, 4], ['store', 'write']),
         )
-        self.assertIn("width_field = '' if width is None else str(width)", text)
-        self.assertIn("native_trace_safe = bool(parsed_trace) and all(", text)
-        self.assertIn("calibration: mixed-width trace; native binary replay disabled", text)
-        self.assertIn("write_idx = int(event[0])", text)
-        self.assertIn("flash_off = int(event[1])", text)
-        self.assertNotIn("int(event[0]) & 0xFFFFFFFF", text)
-        self.assertNotIn("int(event[1]) & 0xFFFFFFFF", text)
+        for records, widths, kinds in cases:
+            with self.subTest(records=records):
+                events = [parse_write_trace_record(record) for record in records]
+                stream = io.StringIO()
+                export_write_trace(stream, events)
+                rows = list(decode_write_trace_rows(io.StringIO(stream.getvalue())))
+                self.assertEqual([row.get('width') for row in rows], widths)
+                self.assertEqual([row.get('kind', 'write') for row in rows], kinds)
+                self.assertEqual([row['value'] for row in rows], [event[2] for event in events])
+                self.assertEqual([row['flash_offset'] for row in rows], [event[1] for event in events])
 
     def test_native_replay_validates_write_provenance_alignment_and_order(self) -> None:
         text = PY_PATH.read_text(encoding="utf-8")

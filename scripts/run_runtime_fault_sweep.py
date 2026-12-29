@@ -8130,13 +8130,13 @@ def writeback_apply_to_trace_snapshot(flash_ref, trace_data, erase_trace, fault_
 
     def apply_operation(state, operation):
         offset = int(operation['offset'])
-        if operation['kind'] == 'write':
+        if operation['kind'] in ('write', 'store'):
             width = int(operation['width'])
-            value = int(operation['completed_value'])
+            value = int(operation.get('completed_value', operation['value']))
             data = System.Array.CreateInstance(System.Byte, width)
             for index in range(width):
                 data[index] = (value >> (8 * index)) & 0xFF
-            writes_applied[0] += 1
+            writes_applied[0] += int(operation["kind"] == "write")
         else:
             size = int(operation['erase_size'])
             data = System.Array.CreateInstance(System.Byte, size)
@@ -24121,6 +24121,9 @@ def parse_write_trace_map(trace_text, call_context_text=None):
             continue
         if len(event) < 3:
             raise ValueError('write trace map record has fewer than three fields')
+        from writeback_reconstruction import PersistentStore
+        if isinstance(event, PersistentStore):
+            continue
         write_idx, flash_off, value = int(event[0]), int(event[1]), int(event[2])
         if write_idx < 0 or flash_off < 0:
             raise ValueError('write trace map contains a negative index or offset')
@@ -24613,6 +24616,9 @@ def _computed_erase_cross_check_state(fault_at, fault_type):
         }
         for index, item in enumerate(erases, start=1)
     ]
+    from writeback_reconstruction import PersistentStore, trace_event_operation
+    if any(isinstance(event, PersistentStore) for event in writes):
+        write_operations = [trace_event_operation(event) for event in writes]
     operations = merge_operation_traces(write_operations, erase_operations)
     reload_images_cached()
     if _hash_bypass_active:
@@ -24810,8 +24816,24 @@ def _marginal_trace_target(initial_snapshot, fault_at, operation_kind):
             'writes_at': int(writes_at),
         }))
     events.sort(key=lambda item: (item[0], item[1], item[2]))
+    from writeback_reconstruction import PersistentStore, trace_event_operation
+    if any(isinstance(event, PersistentStore) for event in writes):
+        merged = iter_merged_operation_traces(
+            (trace_event_operation(event) for event in writes),
+            (dict(erase_index=i+1, offset=off, writes_at_this_point=wap,
+                  erase_size=size or page_size) for i,(off,wap,size) in enumerate(erases)))
+        events = []
+        for position, op in enumerate(merged):
+            kind = 'program' if op['kind'] == 'write' else op['kind']
+            item = dict(op, index=op['operation_index'],
+                        backend_index=op['operation_index']+1,
+                        width=op['erase_size'] if kind == 'erase' else op['width'])
+            events.append((position, 0, 0, kind, item))
     selected = None
     for _order, _priority, _source_index, kind, event in events:
+        if kind == 'store':
+            _trace_replay_write_value(image, event['offset'], event['value'], event['width'])
+            continue
         offset = int(event['offset'])
         width = int(event['width'])
         if offset < 0 or width <= 0 or offset + width > len(image):
@@ -28948,12 +28970,15 @@ def ensure_trace_replay_engine():
         return None
 
 def load_trace_data(path):
-    from writeback_reconstruction import decode_write_trace_rows
+    from writeback_reconstruction import decode_write_trace_rows, write_trace_event
     entries = []
     with open(path, 'r') as f:
         for row in decode_write_trace_rows(
             f, allow_width_aliases=True, allow_zero_index=True,
         ):
+            if row.get('kind') == 'store':
+                entries.append(write_trace_event(row))
+                continue
             event = (row['write_index'], row['flash_offset'], row['value'])
             if 'width' in row:
                 event += (row['width'],)
@@ -29011,6 +29036,8 @@ def load_trace_pc_map(path):
             if 'pc' not in (reader.fieldnames or ()):
                 return pc_map
             for row in reader:
+                if row.get('kind') == 'store':
+                    continue
                 pc_text = str(row.get('pc') or '').strip()
                 if not pc_text:
                     continue
@@ -29961,8 +29988,15 @@ def _build_trace_replay_write_fault_snapshot(fault_at, fault_type, flash_base_ad
         trace_events = []
         for raw_event in trace_data_loaded:
             write_idx, flash_off, value, width = normalise_write_event(raw_event)
-            trace_events.append((write_idx, flash_off, value, width))
-    for write_idx, flash_off, value, width in trace_events:
+            trace_events.append(normalise_write_event(raw_event))
+    for event in trace_events:
+        write_idx, flash_off, value, width = event
+        if write_idx < 0:
+            from writeback_reconstruction import apply_persistent_store_prefix
+            erase_idx = apply_persistent_store_prefix(flash_bytes, event,
+                [(off, wap, size) for wap, off, size in pending_erases], erase_idx, page_size, erase_fill)
+            total_page_erases = erase_idx
+            continue
         while erase_idx < len(pending_erases) and pending_erases[erase_idx][0] < write_idx:
             _e_wap, e_off, e_sz = pending_erases[erase_idx]
             _trace_replay_erase_region(flash_bytes, e_off, e_sz, erase_fill)
@@ -30039,6 +30073,8 @@ def _erase_cut_write_trace_shortfall(erases, trace_events, erase_index):
         needed = int(erases[-1][1])
     held = 0
     for event in trace_events or ():
+        if int(event[0]) < 0:
+            continue
         if held >= needed or int(event[0]) != held + 1:
             break
         held += 1
@@ -30177,7 +30213,16 @@ def _build_trace_replay_erase_snapshot(
         )
         target_sz = int(target_raw_sz) if int(target_raw_sz) > 0 else int(page_size)
 
-        for write_idx, flash_off, value, width in trace_events:
+        for event in trace_events:
+            write_idx, flash_off, value, width = event
+            if write_idx < 0:
+                if event.erases_at > target_erase_idx:
+                    break
+                from writeback_reconstruction import apply_persistent_store_prefix
+                if -write_idx - 1 > target_wap:
+                    break
+                erase_cursor = apply_persistent_store_prefix(flash_bytes, event, erases, erase_cursor, page_size, fill_byte)
+                continue
             if write_idx > target_wap:
                 break
             while erase_cursor < target_erase_idx and int(erases[erase_cursor][1]) < write_idx:
@@ -30297,7 +30342,12 @@ def _build_trace_replay_erase_snapshot(
         )
 
     # Erase index out of range: replay all completed operations cleanly.
-    for write_idx, flash_off, value, width in trace_events:
+    for event in trace_events:
+        write_idx, flash_off, value, width = event
+        if write_idx < 0:
+            from writeback_reconstruction import apply_persistent_store_prefix
+            erase_cursor = apply_persistent_store_prefix(flash_bytes, event, erases, erase_cursor, page_size, fill_byte)
+            continue
         while erase_cursor < len(erases) and int(erases[erase_cursor][1]) < write_idx:
             e_off, _e_wap, e_raw_sz = erases[erase_cursor]
             e_sz = int(e_raw_sz) if int(e_raw_sz) > 0 else int(page_size)
@@ -30391,7 +30441,14 @@ def _build_trace_replay_power_loss_snapshot(
     # for fault_sweep.mram_torn_word_adjacent.
     adjacent_previous_bytes = None
 
-    for write_idx, flash_off, value, width in trace_events:
+    for event in trace_events:
+        write_idx, flash_off, value, width = event
+        if write_idx < 0:
+            from writeback_reconstruction import apply_persistent_store_prefix
+            if -write_idx - 1 > target_cut:
+                break
+            erase_idx = apply_persistent_store_prefix(flash_bytes, event, [(off, wap, size) for wap, off, size in pending_erases], erase_idx, page_size, fill_byte)
+            continue
         if write_idx > target_cut + 1:
             break
 
@@ -30543,16 +30600,17 @@ def _build_trace_replay_power_loss_snapshot(
     )
 
 
-def _trace_replay_recovery_decision(fault_at, fault_type, replay_cross_check):
+def _trace_replay_recovery_decision(fault_at, fault_type, replay_cross_check, fault_address=None):
     """Return a failed check's row or decide whether the point can run recovery."""
     if (
         replay_cross_check is not None
         and replay_cross_check.get('checked') is not False
         and not replay_cross_check.get('matched')
     ):
-        return _replay_cross_check_failure_result(
-            fault_at, fault_type, replay_cross_check
-        ), False
+        row = _replay_cross_check_failure_result(fault_at, fault_type, replay_cross_check)
+        if fault_address is not None:
+            row['fault_address'] = fmt_u32(int(fault_address))
+        return row, False
 
     budget_exceeded = bool(
         (
@@ -30627,6 +30685,7 @@ def _evaluate_trace_replay_recovery(
             expect_writes=False,
             zero_writes_is_brick=False,
             wall_timeout=phase2_wall_timeout_s,
+            stop_on_fault=False,
             time_slice=phase2_time_slice,
             reset_already_observed=True,
             effective_criteria=eff_criteria,
@@ -30819,7 +30878,7 @@ def run_trace_replay_fault_native(fault_at, fault_type='w'):
         'native',
     )
     failure, budget_exceeded = _trace_replay_recovery_decision(
-        fault_at, fault_type, replay_cross_check
+        fault_at, fault_type, replay_cross_check, fault_address=fault_address
     )
     if failure is not None:
         return failure
@@ -31196,7 +31255,30 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
         completed_writes = completed_writes_before_cut('write', fault_at)
 
         trace_events = _validated_writeback_trace(trace_data_loaded)
-        for write_idx, flash_off, value, width in trace_events:
+        for event in trace_events:
+            write_idx, flash_off, value, width = event
+            if write_idx < 0:
+                from writeback_reconstruction import PersistentStore
+                if not isinstance(event, PersistentStore):
+                    raise ValueError('invalid non-program event')
+                if -write_idx - 1 > completed_writes:
+                    break
+                if event.erases_at < erase_idx:
+                    raise ValueError("store erase order disagrees with trace")
+                while erase_idx < event.erases_at:
+                    if erase_idx >= len(pending_erases):
+                        raise ValueError('store references an unavailable erase')
+                    _wap, e_off, e_sz = pending_erases[erase_idx]
+                    fill = System.Array.CreateInstance(System.Byte, int(e_sz))
+                    for bi in range(int(e_sz)):
+                        fill[bi] = int(erase_fill) & 0xFF
+                    _replay_storage_write_bytes(int(e_off), fill)
+                    erase_idx += 1
+                b = System.Array.CreateInstance(System.Byte, width)
+                for bi in range(width):
+                    b[bi] = (value >> (8 * bi)) & 0xFF
+                _replay_storage_write_bytes(flash_off, b)
+                continue
             if write_idx > completed_writes + 1:
                 break
 
@@ -31358,7 +31440,7 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
         'python',
     )
     failure, budget_exceeded = _trace_replay_recovery_decision(
-        fault_at, fault_type, replay_cross_check
+        fault_at, fault_type, replay_cross_check, fault_address=fault_address
     )
     if failure is not None:
         return failure
@@ -31882,8 +31964,15 @@ def _state_search_load_calibration_operations():
     writes = _validated_writeback_trace(raw_writes) if raw_writes else []
     write_pcs = load_trace_pc_map(trace_file_path)
     write_ctxs = load_trace_call_context_map(trace_file_path)
+    from writeback_reconstruction import PersistentStore, trace_event_operation
     def write_operations():
-        for expected, (write_index, flash_offset, value, width) in enumerate(writes, 1):
+        expected = 0
+        for event in writes:
+            if isinstance(event, PersistentStore):
+                yield trace_event_operation(event)
+                continue
+            expected += 1
+            write_index, flash_offset, value, width = event
             if write_index != expected:
                 raise RuntimeError('recovery state search requires contiguous width-explicit write records')
             yield {
@@ -31915,7 +32004,7 @@ def _state_search_load_calibration_operations():
         CompactTrace(iter_merged_operation_traces(
             write_operations(), _state_search_erases_from_map(erase_map)
         )),
-        len(writes),
+        sum(not isinstance(event, PersistentStore) for event in writes),
         len(erase_map),
     )
 
@@ -32071,6 +32160,14 @@ def _state_search_capture_trace(allow_faulted=False):
         if hasattr(target, 'WriteCallContextToString')
         else None
     )
+    from writeback_reconstruction import PersistentStore, trace_event_operation
+    events = [parse_write_trace_record(line) for line in write_text.splitlines() if line.strip()]
+    if any(isinstance(event, PersistentStore) for event in events):
+        normalized = validate_write_trace_width([event if isinstance(event, PersistentStore) else event[:4] for event in events])
+        if len(events) != int(target.WriteTraceCount):
+            raise RuntimeError('recovery trace length disagrees')
+        return merge_operation_traces((trace_event_operation(event) for event in normalized),
+                                      _state_search_erases_from_map(erase_map))
     write_map = parse_write_trace_map(write_text, call_context_text=write_ctx_text)
     if len(write_map) != int(target.WriteTraceCount):
         raise RuntimeError('recovery write trace count disagrees with exported trace')
@@ -32134,6 +32231,8 @@ def _state_search_begin_observation(prior_elapsed_us=0.0):
 
 
 def _state_search_timestamp_operation(operation, clock):
+    if operation["kind"] == "store":
+        return
     elapsed = clock.Microseconds(operation['kind'] == 'erase', operation['operation_index'] + 1)
     if elapsed >= 0:
         operation['virtual_us_since_reset'] = round(float(elapsed), 6)
@@ -33659,7 +33758,7 @@ def _state_search_boot_state(
                 )
             trace_export_started = _time.time()
             if (capture_recovery_trace and backend['kind'] == 'fast' and not observe_trace
-                    and hasattr(target, 'DrainWriteTraceContexts') and chain_corpus is None
+                    and hasattr(target, 'DrainWriteTraceContexts') and not getattr(target, 'PersistentStoreCount', 0) and chain_corpus is None
                     and not _write_site_order_active()):
                 recovery_operations = _state_search_compact_native_trace(target, trace_clock)
                 recovery_trace_base, deferred_tracking_gate_reached = state, None
@@ -38361,6 +38460,7 @@ def _reset_machine_for_calibration_phase():
 
 
 def _execute_main_dispatch():
+    from writeback_reconstruction import PersistentStore, export_write_trace
     global progress_stall_timeout_s
     validate_runtime_observation_path()
     if calibration_mode:
@@ -38370,6 +38470,7 @@ def _execute_main_dispatch():
             result = {
                 'calibration': True,
                 'total_writes': total_copy_writes,
+                'calibration_capped': False,
                 'base_writes': get_total_writes(),
                 'setup_writes': pre_boot_write_count,
                 'durability_model': durability_model,
@@ -38458,6 +38559,9 @@ def _execute_main_dispatch():
             _record_boot_run_end(_cal_boot_ctx)
             phase1_reason = phase1_status.get('reason', 'unknown')
             phase1_emulated_s = phase1_status.get('emulated_time_s', coarse_budget_s)
+            count_only_writes = _calibration_counter_at_stop(
+                'writes', get_total_writes(), base_writes
+            )
             log('calibration phase 1: reason={}, emulated={}s, writes={}'.format(
                 phase1_reason, phase1_emulated_s, get_total_writes() - base_writes))
 
@@ -38601,23 +38705,23 @@ def _execute_main_dispatch():
                         # events must not be truncated to the legacy word mask.
                         value = int(event[2])
                         width = int(event[3]) if len(event) >= 4 else None
-                        pc = int(event[4]) if len(event) >= 5 and int(event[4]) > 0 else None
+                        pc = event.pc if isinstance(event, PersistentStore) else (int(event[4]) if len(event) >= 5 and int(event[4]) > 0 else None)
                         if not _calibration_event_within_stop(
-                            write_index=write_idx
+                            write_index=(-write_idx-1 if isinstance(event, PersistentStore) else write_idx)
                         ):
                             continue
                         if width is not None:
                             trace_has_width = True
                         if pc is not None:
                             trace_has_pc = True
-                        parsed_trace.append((write_idx, flash_off, value, width, pc))
+                        parsed_trace.append(event if isinstance(event, PersistentStore) else (write_idx, flash_off, value, width, pc))
 
                     # The native replay format has no width field.  Emit it only
                     # when every event is demonstrably a four-byte write; a
                     # partial binary made by silently dropping narrow/wide rows
                     # is not a faithful companion to the CSV trace.
                     legacy_trace_width = _writeback_legacy_trace_width()
-                    native_trace_safe = bool(parsed_trace) and all(
+                    native_trace_safe = not any(isinstance(event, PersistentStore) for event in parsed_trace) and bool(parsed_trace) and all(
                         width == 4 or (width is None and legacy_trace_width == 4)
                         for _write_idx, _flash_off, _value, width, _pc in parsed_trace
                     )
@@ -38625,28 +38729,7 @@ def _execute_main_dispatch():
                         trace_file_bin = result_file.replace('.json', '_trace.bin')
 
                     with open(trace_file, 'w') as tf:
-                        tf.write(
-                            write_trace_csv_header(
-                                has_width=trace_has_width,
-                                has_pc=trace_has_pc,
-                            ) + '\n'
-                        )
-                        for write_idx, flash_off, value, width, pc in parsed_trace:
-                            pc_field = '' if pc is None else fmt_u32(pc)
-                            if trace_has_width and trace_has_pc:
-                                width_field = '' if width is None else str(width)
-                                tf.write('{},{},{},{},{}\n'.format(
-                                    write_idx, flash_off, value, width_field, pc_field
-                                ))
-                            elif trace_has_width:
-                                width_field = '' if width is None else str(width)
-                                tf.write('{},{},{},{}\n'.format(
-                                    write_idx, flash_off, value, width_field
-                                ))
-                            elif trace_has_pc:
-                                tf.write('{},{},{},{}\n'.format(write_idx, flash_off, value, pc_field))
-                            else:
-                                tf.write('{},{},{}\n'.format(write_idx, flash_off, value))
+                        export_write_trace(tf, parsed_trace)
                     log('calibration: wrote {} trace entries to {}'.format(
                         len(parsed_trace), trace_file
                     ))
@@ -38875,6 +38958,8 @@ def _execute_main_dispatch():
             result = {
                 'calibration': True,
                 'total_writes': int(total_writes),
+                'count_only_writes': int(count_only_writes),
+                'calibration_capped': bool(total_writes > max_writes_cap),
                 'total_erases': int(total_erases),
                 'total_i2c_transactions': int(total_i2c_transactions),
                 'total_otp_blows': int(total_otp_blows),

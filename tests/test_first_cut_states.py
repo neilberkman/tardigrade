@@ -57,6 +57,26 @@ def _make_base_state(size: int = 0x4000, fill: int = 0xFF, base_address: int = 0
     )
 
 
+def test_nonprogram_stores_affect_identity_without_becoming_cuts(tmp_path):
+    import io
+    from writeback_reconstruction import PersistentStore, export_write_trace
+    stream = io.StringIO()
+    export_write_trace(stream, [PersistentStore(0, 4, 0x10000013, 4),
+                               (1, 4, 0x10000015, 4, 0x20000012)])
+    path = tmp_path / "trace.csv"
+    path.write_text(stream.getvalue())
+    from trace_utils import load_clean_write_trace, build_clean_operation_trace
+    from recovery_state import normalize_trace
+    operations = normalize_trace(build_clean_operation_trace(load_clean_write_trace(str(path)), [], 0x10000000))
+    state = PersistentState.from_bytes(bytearray(16), base_address=0x10000000)
+    result = compute_first_cut_states(state, operations, flash_base=0x10000000,
+                                      torn_word_mode='untouched')
+    assert len(result['cut_to_state']) == 1
+    expected = state.write('nvm', 4, (0x10000013).to_bytes(4, 'little'))
+    assert result['cut_to_state']['w:0'] == expected.identity_hex()
+    assert [op['kind'] for op, _ in RecoveryStateComputer(state, operations).iter_cut_states()] == ['write']
+
+
 @pytest.mark.parametrize("repeat_position", ["middle", "end", "only"])
 def test_quick_selection_does_not_move_when_programs_repeat_a_value(
     tmp_path: Path, repeat_position: str, monkeypatch,

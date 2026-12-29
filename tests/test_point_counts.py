@@ -39,6 +39,8 @@ from point_counts import (  # noqa: E402
 )
 from render_results_html import render_point_counts_panel  # noqa: E402
 from profile_loader import load_profile  # noqa: E402
+from renode_runner import CalibrationResult, build_calibration_result  # noqa: E402
+from write_trace_heuristic import load_trace, summarize_classification  # noqa: E402
 from test_modes_profiles_and_platforms import copy_guard_boot  # noqa: F401
 from zero_day_results import format_profile_cell  # noqa: E402
 from zero_day_summary import format_console_summary, format_step_summary  # noqa: E402
@@ -860,18 +862,55 @@ def test_calibration_plan_scope_distinguishes_pairs_state_search_and_heuristic()
 
 
 def test_active_heuristic_uses_complete_trace_as_calibrated_program_domain() -> None:
-    capped_calibration = type("CappedCalibration", (), {"total_writes": 512})()
+    measured_calibration = CalibrationResult(512, 0, None, None, None, None)
 
     assert _calibrated_program_operation_count(
-        calibration=capped_calibration,
+        calibration=None,
         planned_program_operations=256,
         heuristic_summary={"total_writes": 23815},
     ) == 23815
     assert _calibrated_program_operation_count(
-        calibration=capped_calibration,
+        calibration=measured_calibration,
         planned_program_operations=256,
         heuristic_summary=None,
     ) == 512
+
+
+def test_measured_program_domain_includes_untraced_windows(tmp_path) -> None:
+    from test_runtime_fault_sweep_calibration import RuntimeFaultSweepCalibrationTests
+
+    harness = RuntimeFaultSweepCalibrationTests()
+    raw, artifacts = harness._run_dispatch_calibration_update_sequence(
+        on_run_phase=lambda *_: (8, 0),
+        backend_kind="fast",
+        trace_write_indices=(2, 3, 4),
+    )
+    profile = load_profile(
+        SCRIPTS.parent / "profiles/mcuboot_head_offset_stm32f4_upgrade.yaml"
+    )
+    trace_file = tmp_path / "trace.csv"
+    trace_file.write_text(artifacts["write_trace_csv"], encoding="utf-8")
+    raw["trace_file"] = str(trace_file)
+    binary = tmp_path / "trace.bin"
+    binary.write_bytes(artifacts["write_trace_bin"])
+    raw["trace_file_bin"] = str(binary)
+    calibration = build_calibration_result(profile, raw)
+    trace = load_trace(str(trace_file))
+    heuristic = summarize_classification(
+        trace=trace,
+        fault_points=[index - 1 for index, _offset in trace],
+        slot_ranges={
+            name: (slot.base, slot.base + slot.size)
+            for name, slot in profile.memory.slots.items()
+        },
+        flash_base=0x08000000,
+    )
+    assert heuristic["total_writes"] == 3
+    assert _calibrated_program_operation_count(
+        calibration=calibration,
+        planned_program_operations=8,
+        heuristic_summary=heuristic,
+    ) == 8
 
 
 def test_sampled_coverage_requires_each_representative_to_be_evaluated() -> None:
@@ -943,6 +982,53 @@ def test_calibration_coverage_emits_representative_groups_for_quick_plan() -> No
         "5": 5,
         "9": 2,
     }
+
+
+def test_calibration_reports_cut_and_uncut_ranges_including_sampled_writes(
+    copy_guard_boot,
+) -> None:
+    profile, _, point = copy_guard_boot
+    selected = [0, 3, 4, 7]
+    coverage = _calibration_point_coverage(
+        profile=profile,
+        fault_points=selected,
+        planned_fault_types=["w"] * len(selected),
+        calibrated_program_operations=10,
+        planned_program_operations=8,
+        calibrated_erases=0,
+        fault_start=None,
+        fault_end=None,
+        quick=True,
+        heuristic_used=False,
+    )
+    rows = []
+    for index in selected:
+        row = point("exec", "w", "staging")
+        row["fault_at"] = index
+        rows.append(row)
+    counts = build_point_counts(
+        rows, planned_fault_types=["w"] * len(rows), calibration=coverage,
+    )
+    program = counts["calibration"]["program"]
+    assert program["cut_ranges"] == [[0, 1], [3, 5], [7, 8]]
+    assert program["not_cut_ranges"] == [[1, 3], [5, 7], [8, 10]]
+    assert program["cut_directly"] == 4
+    assert program["represented_without_cut"] == 4
+
+
+def test_merged_calibration_ranges_retain_the_first_campaign(copy_guard_boot) -> None:
+    _, _, point = copy_guard_boot
+    blocks = []
+    for selected in ([0, 1], [1, 4]):
+        rows = []
+        for index in selected:
+            row = point("exec", "w", "staging")
+            row["fault_at"] = index
+            rows.append(row)
+        blocks.append(build_point_counts(rows, calibration={"program": {"calibrated": 6}}))
+    merged = merge_point_counts(*blocks)
+    assert merged["calibration"]["program"]["cut_ranges"] == [[0, 2]]
+    assert merged["calibration"]["program"]["not_cut_ranges"] == [[2, 6]]
 
 
 def test_mixed_campaign_accounts_every_kind_and_status() -> None:
@@ -1155,6 +1241,8 @@ def test_mixed_campaign_accounts_every_kind_and_status() -> None:
             "outside_planned_range": 2,
             "not_cut_or_represented": 4,
             "representation": ["quick"],
+            "cut_ranges": [[1, 2], [3, 4], [5, 7]],
+            "not_cut_ranges": [[0, 1], [2, 3], [4, 5], [7, 10]],
         },
         "erase": {
             "calibrated": 4,
@@ -1164,6 +1252,8 @@ def test_mixed_campaign_accounts_every_kind_and_status() -> None:
             "outside_planned_range": 0,
             "not_cut_or_represented": 3,
             "representation": ["heuristic"],
+            "cut_ranges": [[2, 3]],
+            "not_cut_ranges": [[0, 2], [3, 4]],
         },
     }
 

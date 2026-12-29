@@ -89,6 +89,10 @@ def cut_keys(operations, frames, flash_base, ranges, driver_functions=()):
     groups = []
     keys = []
     for operation, raw_names in zip(operations, frames):
+        if operation.get('kind') == 'store':
+            keys.append(None)
+            groups.append(None)
+            continue
         names = strip_driver_frames(raw_names, driver_functions)
         if not names:
             keys.append(None)

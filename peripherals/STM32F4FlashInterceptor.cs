@@ -55,6 +55,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         public void WriteDoubleWord(long offset, uint value)
         {
+            Controller?.CheckUnprogrammedCpuStore(offset);
             if(Controller != null && Controller.FaultRequiresImmediateStop)
             {
                 return;
@@ -71,6 +72,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         public void WriteWord(long offset, ushort value)
         {
+            Controller?.CheckUnprogrammedCpuStore(offset);
             if(Controller != null && Controller.FaultRequiresImmediateStop)
             {
                 return;
@@ -87,6 +89,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         public void WriteByte(long offset, byte value)
         {
+            Controller?.CheckUnprogrammedCpuStore(offset);
             if(Controller != null && Controller.FaultRequiresImmediateStop)
             {
                 return;
@@ -111,6 +114,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public void WriteBytes(long offset, byte[] array, int startingIndex, int count,
                                IPeripheral context = null)
         {
+            Controller?.CheckUnprogrammedCpuStore(offset);
             BackingMemory.WriteBytes(offset, array, startingIndex, count);
         }
 
@@ -125,6 +129,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         public void WriteQuadWord(long offset, ulong value)
         {
+            Controller?.CheckUnprogrammedCpuStore(offset);
             if(Controller != null && Controller.FaultRequiresImmediateStop)
             {
                 return;

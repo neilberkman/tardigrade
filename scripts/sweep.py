@@ -851,6 +851,9 @@ class _MCUbootTraceCursor:
             (
                 {
                     "write_index": int(entry["write_index"]),
+                    "kind": entry.get("kind", "write"),
+                    "width": int(entry.get("width", 4)),
+                    "erases_at": int(entry.get("erases_at", 0)),
                     "flash_offset": int(entry["flash_offset"]),
                     "value": int(entry["value"]),
                 }
@@ -886,8 +889,9 @@ class _MCUbootTraceCursor:
 
     def _apply_write(self, entry: Dict[str, int]) -> None:
         off = int(entry["flash_offset"])
-        self.flash[off:off + 4] = int(entry["value"]).to_bytes(4, "little")
-        self._committed_writes += 1
+        width = int(entry.get("width", 4))
+        self.flash[off:off + width] = int(entry["value"]).to_bytes(width, "little")
+        self._committed_writes += int(entry.get("kind") != "store")
 
     def _apply_erase(self, entry: Dict[str, Any]) -> None:
         off = int(entry["flash_offset"])
@@ -905,6 +909,13 @@ class _MCUbootTraceCursor:
             write_index = int(entry["write_index"])
             if write_index > int(fault_at):
                 break
+            if entry.get('kind') == 'store':
+                while self._erase_pos < entry['erases_at']:
+                    self._apply_erase(self.erase_entries[self._erase_pos])
+                    self._erase_pos += 1
+                self._apply_write(entry)
+                self._write_pos += 1
+                continue
             while self._erase_pos < len(self.erase_entries):
                 erase_entry = self.erase_entries[self._erase_pos]
                 writes_at = erase_entry["writes_at_this_point"]
@@ -931,13 +942,13 @@ class _MCUbootTraceCursor:
         entry_idx = self._write_pos
         while entry_idx < len(self.write_entries):
             entry = self.write_entries[entry_idx]
-            if int(entry["write_index"]) == target_write_index:
+            if entry.get("kind") != "store" and int(entry["write_index"]) == target_write_index:
                 return self.flash_base + int(entry["flash_offset"])
             if int(entry["write_index"]) > target_write_index:
                 break
             entry_idx += 1
         for entry in self.write_entries:
-            if int(entry["write_index"]) == target_write_index:
+            if entry.get("kind") != "store" and int(entry["write_index"]) == target_write_index:
                 return self.flash_base + int(entry["flash_offset"])
         return None
 
@@ -1265,6 +1276,8 @@ def _select_mcuboot_state_evaluator_points(
 
     target_addr_by_fault_at: Dict[int, int] = {}
     for entry in write_entries:
+        if entry.get("kind") == "store":
+            return None
         target_addr_by_fault_at[int(entry["write_index"]) - 1] = (
             int(slot_config["flash_base"]) + int(entry["flash_offset"])
         )

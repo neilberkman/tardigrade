@@ -336,9 +336,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 {
                     wenSnapshot = null;
                 }
+                UpdateMemoryAccessHook(configValue == 1);
             }
         }
         public int WriteTraceCount => tracker.WriteTraceCount;
+        public int PersistentStoreCount => tracker.PersistentStoreCount;
         public string WriteTraceToString() => tracker.WriteTraceToString();
         public IEnumerable<Tuple<ulong, int, ulong, int, ulong, string>> DrainWriteTraceContexts()
             => tracker.DrainWriteTraceContexts();
@@ -348,7 +350,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public void ClearCallContextRanges() => tracker.ClearCallContextRanges();
         public void WriteTraceClear() => tracker.WriteTraceClear();
         // WEN diffing reconstructs aligned four-byte word writes, so every
-        // trace row has an explicit, replay-safe width.
+        // program row has an explicit, replay-safe width. Stores carry CPU widths.
         public bool WriteTraceWidthExplicit => true;
 
         // CPU memory-write hooks record the exact chronological word order
@@ -382,6 +384,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 operationTraceShadow = value && Flash != null && FlashSize > 0
                     ? Flash.ReadBytes(0, checked((int)FlashSize))
                     : null;
+                UpdateMemoryAccessHook(configValue == 1);
             }
         }
         public void InvalidateShadow()
@@ -499,6 +502,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void UpdateMemoryAccessHook(bool enabled)
         {
+            if(WriteTraceEnabled && Flash != null && FlashSize > 0)
+            {
+                enabled = true;
+            }
             if(readObserver.Enabled && !readObserver.Observed && Flash != null && FlashSize > 0)
             {
                 enabled = true;
@@ -544,7 +551,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 }
                 return;
             }
-            if(configValue != 1 || operation != MemoryOperation.MemoryWrite || FlashSize <= 0)
+            if(operation != MemoryOperation.MemoryWrite || FlashSize <= 0)
             {
                 return;
             }
@@ -560,6 +567,19 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
             if(rel < 0)
             {
+                return;
+            }
+            if(configValue != 1)
+            {
+                tracker.RecordPersistentStore(checked((int)rel), value, checked((int)width), pc, (ulong)(FlashBaseAddress + rel));
+                // Mapped flash also accepts CPU stores outside WEN. Keep the
+                // comparison baseline current without counting those stores.
+                if(OperationTraceFastMode && WriteTraceEnabled && operationTraceShadow != null
+                   && width > 0 && rel <= FlashSize - width)
+                {
+                    var stored = Flash.ReadBytes(rel, checked((int)width));
+                    Array.Copy(stored, 0, operationTraceShadow, checked((int)rel), stored.Length);
+                }
                 return;
             }
             if(timing != FlashTiming.Off && rel <= FlashSize - width)

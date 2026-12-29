@@ -100,6 +100,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
     // memory-access hook runs. Keep committed bytes separately until expiry.
     public sealed class FlashProgramBuffer
     {
+        public bool IsPrepared => bytes != null;
+
         public void Prepare(IMemory memory, long size)
         {
             if(bytes == null)
@@ -204,7 +206,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 committed.UndoStore(memory, offset, width);
             }
-            else
+            else if(committed.IsPrepared)
             {
                 committed.RememberStore(offset, width, value);
             }

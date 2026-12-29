@@ -10,6 +10,11 @@ The triage used the following revisions:
 - MCUboot commit in `results/oss_validation/assets/mcuboot_head_commit.txt`: `f84b9d3fd019fb1945e532924bee7a9c03c77373`
 - Zephyr commit in `results/oss_validation/assets/zephyr_head_commit.txt`: `36940db938a8f4a1e919496793ed439850a221c2`
 
+The numeric cut indices below belong to these recorded runs. Mapped STM32F4
+calibration counts completed programming windows, including byte programs
+that leave the stored value intact. Select cut indices from a fresh
+calibration when reproducing a finding with another tool revision.
+
 Commands executed to rebuild the current-head matrix assets and run the writeback and write-through sweeps:
 
 ```bash

@@ -1488,6 +1488,22 @@ def _extract_shard_edge_points(points: list[Point]) -> list[Point]:
     return extra_points
 
 
+def _checkpoint_clean_trace(operations, flash_base, address_map):
+    from trace_utils import build_clean_operation_trace
+    writes = []
+    erases = []
+    for operation in operations:
+        entry = dict(operation, flash_offset=operation['offset'])
+        if operation['kind'] == 'store':
+            entry['write_index'] = operation['writes_at_this_point']
+            writes.append(entry)
+        elif operation['kind'] == 'write':
+            writes.append(entry)
+        else:
+            erases.append(entry)
+    return build_clean_operation_trace(writes, erases, flash_base, address_map)
+
+
 def _is_state_search_checkpoint(data: Any) -> bool:
     if not isinstance(data, dict) or "version" not in data:
         return False
@@ -1765,16 +1781,8 @@ def _resolve_target_from_checkpoint(
             write_spans = None
             recorded_ops = checkpoint_data.get("calibration_operations")
             if recorded_ops:
-                writes = []
-                erases = []
-                for operation in recorded_ops:
-                    entry = dict(operation, flash_offset=operation["offset"])
-                    if operation["kind"] == "write":
-                        writes.append(entry)
-                    else:
-                        erases.append(entry)
-                clean_ops = build_clean_operation_trace(
-                    writes, erases, flash_base_for_profile(loaded_profile, repo_root),
+                clean_ops = _checkpoint_clean_trace(
+                    recorded_ops, flash_base_for_profile(loaded_profile, repo_root),
                     loaded_profile.memory.trace_address_map,
                 )
                 annotate_fault_windows(booted_rows, clean_ops)

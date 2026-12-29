@@ -246,8 +246,18 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         // --- Write trace ---
 
-        public bool WriteTraceEnabled { get => tracker.WriteTraceEnabled; set => tracker.WriteTraceEnabled = value; }
+        public void CheckUnprogrammedCpuStore(long offset)
+        {
+            if(!WriteTraceEnabled || PgActive || !machine.IsRegistered(this)) return;
+            if(machine.GetSystemBus(this).TryGetCurrentCPU(out var cpu) && cpu != null)
+                throw new InvalidOperationException(string.Format(
+                    "Cannot trace STM32F4FlashInterceptor store outside PG at 0x{0:X8}, pc 0x{1:X8}; use mapped flash for traced CPU stores",
+                    FlashBaseAddress + offset, cpu.PC.RawValue));
+        }
+
+        public bool WriteTraceEnabled { get => tracker.WriteTraceEnabled; set { tracker.WriteTraceEnabled = value; UpdateMemoryAccessHook(PgActive); } }
         public int WriteTraceCount => tracker.WriteTraceCount;
+        public int PersistentStoreCount => tracker.PersistentStoreCount;
 
         public string WriteTraceToString() => tracker.WriteTraceToString();
 
@@ -664,6 +674,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void UpdateMemoryAccessHook(bool enabled)
         {
+            enabled |= WriteTraceEnabled;
             enabled |= !locked && NeedsCpuWriteHook;
             if(readObserver.Enabled && !readObserver.Observed && Flash != null && FlashSize > 0)
             {
@@ -710,7 +721,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 }
                 return;
             }
-            if(!PgActive || operation != MemoryOperation.MemoryWrite || FlashSize <= 0)
+            if(operation != MemoryOperation.MemoryWrite || FlashSize <= 0)
             {
                 return;
             }
@@ -723,6 +734,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             else if(addr >= 0 && addr < FlashSize)
             {
                 off = (int)addr;
+            }
+            if(off >= 0 && !PgActive)
+            {
+                tracker.RecordPersistentStore(off, value, checked((int)width), pc, (ulong)(FlashBaseAddress + off));
+                return;
             }
             if(off >= 0)
             {

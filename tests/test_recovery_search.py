@@ -35,6 +35,33 @@ from recovery_state import (  # noqa: E402
 )
 
 
+
+def test_persistent_stores_are_applied_but_never_indexed_as_cuts(tmp_path):
+    import io
+    from trace_utils import load_clean_write_trace, build_clean_operation_trace
+    from writeback_reconstruction import PersistentStore, export_write_trace
+    from recovery_state import normalize_trace
+    from chain_keys import cut_keys
+    from sweep import _MCUbootTraceCursor
+    stream = io.StringIO()
+    export_write_trace(stream, [PersistentStore(0, 4, 0x10000013, 4), (1, 4, 0x10000015, 4)])
+    path = tmp_path / 'trace.csv'
+    path.write_text(stream.getvalue())
+    entries = load_clean_write_trace(str(path))
+    ops = normalize_trace(build_clean_operation_trace(entries, [], 0x10000000))
+    initial = PersistentState.from_bytes(bytes(16), base_address=0x10000000, uncorrectable_words=(('nvm',4),))
+    state, erases = recovery_search._PrefixWalker(initial, ops, 0xFF).prefix_at(1)
+    assert state.identity() == initial.write('nvm',4,(0x10000013).to_bytes(4,'little'), clear_uncorrectable=False).identity()
+    selected, _ = select_first_cut_operations(ops, {'mode': 'all'})
+    assert selected == (('write', 0),)
+    keys = cut_keys(ops, [('restore',), ('restore',)], 0x10000000, [])
+    assert keys[0] is None and keys[1]['kind'] == 'write'
+    cursor = _MCUbootTraceCursor(bytearray(16), flash_base=0x10000000,
+        write_entries=entries, erase_entries=[], page_size=16)
+    assert cursor.advance_to_fault_point(0) == 0
+    assert cursor.flash[4] == 0x13 and cursor.target_fault_address(0) == 0x10000004
+
+
 def test_byte_value_accepts_ironpython_character_bytes():
     assert _byte_value("\xff") == 255
     assert _byte_value(255) == 255

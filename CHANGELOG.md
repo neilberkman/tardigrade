@@ -1725,6 +1725,11 @@ or a `Changelog: none` line in the PR description or commit message).
   `profiles/nxboot_style_instruction_skip_severity.yaml` completes and
   passes with `--quick`.
 
+- Apply recovery halt targets and stimulus early stops after replayed cuts,
+  matching live recovery classification and execution evidence. Validate model
+  trace records and retain PC metadata outside snapshot reconstruction
+  (`docs/writing-profiles.md`).
+
 - Remove thirteen synthetic copy-firmware profiles that described metadata,
   slot overlap, rollback, OTP or destination-erase operations absent from
   their firmware. Their copy-loss findings did not exercise those defects.
@@ -1759,6 +1764,28 @@ or a `Changelog: none` line in the PR description or commit message).
   without adding filename quotes.
   Capture frozen cascade ECC marks before clearing the cut state for the
   next recovery boot, and check the recovery probe's provisioning writes.
+
+- Record CPU stores that change mapped flash outside a programming window as
+  non-program trace entries. Replay and state reconstruction apply them in
+  order without adding cut points or program counts. Traced CPU writes through
+  the optional STM32F4 interceptor outside PG are refused with address and PC.
+  STM32H7 tracing alone records these stores without extending controller
+  status handling beyond its PG, timing or read-observation conditions.
+  Cross-check failure rows retain the selected cut address instead of zero
+  (`docs/writing-profiles.md`, `docs/report-formats.md`).
+
+- Automatic calibration refuses unequal count-only and traced program totals
+  and counts explicitly limited by `fault_sweep.max_writes_cap`. Completed
+  updates equal to the cap are accepted. Calibration output and cache schema
+  version 10 retain `calibration_capped`, distinguishing completed counts from
+  cap-limited ones, including trigger-discovery truncation. Automatic and fixed
+  bounds use separate calibration cache identities. Reports list actual
+  first-cut and uncut index ranges and use measured calibration totals when
+  heuristic traces have fewer rows. Document cap warnings for explicit bounds
+  and geometry-derived state counts separately from automatic refusals
+  (`docs/writing-profiles.md`, `docs/report-formats.md`).
+
+- CFI flash trace indices start at one, matching live program cut targets.
 
 - Default quick power-loss selection samples distinct first-cut states, keeping
   repeated programs from diluting the smoke subset. It ranks states at
