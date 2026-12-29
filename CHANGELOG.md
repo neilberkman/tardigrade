@@ -1765,6 +1765,12 @@ or a `Changelog: none` line in the PR description or commit message).
   Capture frozen cascade ECC marks before clearing the cut state for the
   next recovery boot, and check the recovery probe's provisioning writes.
 
+- Fast STM32H7 count-only runs count every changed aligned word in a
+  programming window, matching traced and armed runs. CPU program windows
+  reuse a baseline and read their touched range instead of reading the
+  whole flash per program. CPU stores are observed from bank unlock until
+  relock (`docs/writing-profiles.md`).
+
 - Record CPU stores that change mapped flash outside a programming window as
   non-program trace entries. Replay and state reconstruction apply them in
   order without adding cut points or program counts. Traced CPU writes through

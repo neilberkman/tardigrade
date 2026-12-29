@@ -10,7 +10,7 @@
 //
 // When WriteTraceEnabled or fault snapshot is needed, captures flash
 // on PG 0->1 and diffs on PG 1->0 to find every changed aligned word.
-// Otherwise just increments the counter.
+// Count-only CPU windows reuse a shadow and read only their touched words.
 //
 // STM32H743 uniform sector geometry:
 //   Bank 1: 8 sectors × 128 KB at 0x08000000
@@ -117,6 +117,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         public void InvalidateShadow()
         {
+            countShadow = null;
+            cpuStoresObserved = false;
             bank1State.Timing.RefreshCommittedBytes();
             bank2State.Timing.RefreshCommittedBytes();
         }
@@ -316,6 +318,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             UpdateTimedHook();
             bank1State.WearStatus = bank2State.WearStatus = 0;
             preFaultSnapshot = null;
+            countShadow = null;
+            cpuStoresObserved = false;
             dualView = null;
         }
 
@@ -349,6 +353,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public bool MemoryProgramHookInstalled => timedHookInstalled;
 
         private bool timedHookInstalled;
+        private byte[] countShadow;
+        private bool cpuStoresObserved;
+        private int programStart = int.MaxValue;
+        private int programEnd = -1;
 
         public PersistentReadObserver ReadObserver => readObserver;
         private readonly PersistentReadObserver readObserver = new PersistentReadObserver();
@@ -401,9 +409,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             var bank = offset >= Bank2BaseOffset ? bank2State : bank1State;
             if(!bank.pgActive)
             {
+                countShadow = null;
+                cpuStoresObserved = false;
                 tracker.RecordPersistentStore(checked((int)offset), value, checked((int)width), pc, (ulong)(FlashBaseAddress + offset));
                 return;
             }
+            cpuStoresObserved = true;
+            programStart = Math.Min(programStart, checked((int)offset));
+            programEnd = Math.Max(programEnd, checked((int)(offset + width)));
             long localOffset = offset % Bank2BaseOffset;
             bool reject = Wear.FailureEnabled && Wear.RejectProgram(offset, (int)width, pc);
             if(OperationTiming == FlashTiming.Off || reject)
@@ -427,6 +440,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             bool needHook = (WriteTraceEnabled || !bank1State.locked || !bank2State.locked
                 || OperationTiming != FlashTiming.Off || Wear.FailureEnabled
                 || (readObserver.Enabled && !readObserver.Observed)) && machine.IsRegistered(this);
+            if(!needHook)
+            {
+                countShadow = null;
+                cpuStoresObserved = false;
+            }
             if(needHook == timedHookInstalled) return;
             FlashDurations.SetCpuWriteHook(machine, this, needHook ? (Antmicro.Renode.Peripherals.CPU.MemoryAccessHook)OnCpuStore : null);
             timedHookInstalled = needHook;
@@ -523,6 +541,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private void HandlePgActivation()
         {
             preFaultSnapshot = null;
+            programStart = int.MaxValue;
+            programEnd = -1;
+            UpdateTimedHook();
 
             var flash = GetDualView();
             if(AnyFaultFired || flash == null || FlashSize <= 0)
@@ -530,18 +551,17 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 return;
             }
 
-            // A PG transaction can contain several words, so the next fault
-            // may be any one of them. Keep a pre-state snapshot while the
-            // armed write point is still ahead, not only when it appears to
-            // be the very next word.
-            bool needSnapshot = WriteTraceEnabled
-                || (FaultAtWordWrite != ulong.MaxValue
-                    && TotalWordWrites < FaultAtWordWrite);
-
-            if(needSnapshot)
+            bool countOnly = !WriteTraceEnabled
+                && (FaultAtWordWrite == ulong.MaxValue || FaultAtWordWrite == 0);
+            if(countOnly && countShadow != null && cpuStoresObserved)
+            {
+                preFaultSnapshot = countShadow;
+            }
+            else
             {
                 preFaultSnapshot = flash.ReadBytes(0, checked((int)FlashSize));
             }
+            countShadow = countOnly ? preFaultSnapshot : null;
         }
 
         // ---------------------------------------------------------------
@@ -561,7 +581,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             if(preFaultSnapshot != null)
             {
                 int flashLen = checked((int)FlashSize);
-                byte[] current = flash.ReadBytes(0, flashLen);
+                bool boundedCount = countShadow != null && programEnd > programStart;
+                int start = boundedCount ? programStart & ~3 : 0;
+                int end = boundedCount ? (programEnd + 3) & ~3 : flashLen;
+                byte[] changed = flash.ReadBytes(start, end - start);
+                // Keep the existing full-state fault reconstruction for armed
+                // and traced runs. Count-only windows update their shadow below.
+                byte[] current = boundedCount ? null : changed;
+                if(!boundedCount) cpuStoresObserved = false;
                 var faultOffset = -1;
                 ulong faultWriteIndex = 0;
 
@@ -569,17 +596,18 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 // Walk the complete diff in address order: every changed word is
                 // a separate replay event, while untouched words must not enter
                 // the trace or write counter.
-                for(int off = 0; off <= flashLen - 4; off += 4)
+                for(int off = start; off <= end - 4; off += 4)
                 {
-                    if(current[off]     == preFaultSnapshot[off]
-                    && current[off + 1] == preFaultSnapshot[off + 1]
-                    && current[off + 2] == preFaultSnapshot[off + 2]
-                    && current[off + 3] == preFaultSnapshot[off + 3])
+                    int local = off - start;
+                    if(changed[local]     == preFaultSnapshot[off]
+                    && changed[local + 1] == preFaultSnapshot[off + 1]
+                    && changed[local + 2] == preFaultSnapshot[off + 2]
+                    && changed[local + 3] == preFaultSnapshot[off + 3])
                     {
                         continue;
                     }
 
-                    uint wordValue = FaultTracker.ReadU32(current, off);
+                    uint wordValue = FaultTracker.ReadU32(changed, local);
                     if(tracker.RecordWriteAndCheckFault(off, wordValue, 4, writePc)
                         && faultOffset < 0)
                     {
@@ -591,6 +619,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     }
                 }
 
+                if(countShadow != null)
+                {
+                    Array.Copy(changed, 0, countShadow, start, changed.Length);
+                }
                 if(faultOffset >= 0)
                 {
                     FaultFired = true;
@@ -782,6 +814,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 return;
             }
 
+            countShadow = null;
+            cpuStoresObserved = false;
             var pc = CurrentCpuPc();
             bool worn = Wear.RecordErase(offset, SectorSize, wearPc);
             if(tracker.RecordEraseAndCheckFault(offset, SectorSize, pc))

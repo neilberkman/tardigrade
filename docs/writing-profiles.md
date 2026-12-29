@@ -1517,6 +1517,12 @@ not produce this single-profile warning field.
 Set `max_writes_cap` at or above the complete calibrated program count
 when an automatic plan must span the whole update.
 
+The bundled STM32F4 updates that exceeded their former limits use a safety
+cap of 1000000 operations, leaving room for copy and metadata programs.
+The move-revert self-test intentionally uses a 512-operation cap with a
+256-operation explicit bound to keep its smoke campaign bounded; it does
+not claim whole-update fault coverage.
+
 `max_writes` and `max_writes_cap` bound the write indices the sweep enumerates. A cut that `swap_progress` or `security_state_erase` takes from the clean trace, or that a multi-fault stage names, can lie past both. It interrupts the write its index names all the same: cut `N` lets writes `1..N` of that boot complete and interrupts write `N + 1`, in trace replay and in a live run alike. A cut index past the last write of the boot does not fire.
 
 On mapped STM32F4 platforms, calibration and live cuts count each completed
@@ -1557,6 +1563,10 @@ The fast STM32H7 controller also observes stores from the first bank unlock
 until both banks are locked again, so count-only programs remain observable
 across programming windows. A read-only boot with both banks locked, tracing
 and timing disabled, and no pending read observation runs without this hook.
+On fast STM32H7 platforms, each changed aligned word in a programming window
+counts separately in calibration and live execution. Count-only CPU programs
+reuse a flash baseline and read the aligned range touched by the window.
+Monitor-driven windows use a full diff.
 CFI flash counts each four-byte program, including repeated values. Its
 trace indices start at one; zero-based cut `N` interrupts trace write `N + 1`.
 
