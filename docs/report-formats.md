@@ -68,6 +68,23 @@ lies elsewhere.
 
 ## Instruction-skip budget telemetry
 
+Instruction-limit timeouts name `fault_sweep.max_step_limit` in the verdict
+warning. `signals.<phase>_last_slice_operation_counts` records `program` and
+`erase` counter deltas during the final execution slice, including a settling
+slice when one runs. An empty object means no exact delta is available because
+the counters reset or the machine aborted. A missing object means this
+telemetry was not captured. Cumulative operation counts alone do not establish
+activity at the limit.
+
+`summary.runtime_sweep.instruction_limit_timeout_points` counts timeout points
+with an instruction-limit stop, excluding point-budget timeouts.
+`storage_active_instruction_limit_timeout_points` counts those with positive
+program or erase deltas in the final slice of a limited boot. Each count includes
+a point at most once across its boots. The verdict states how many such points
+performed storage operations in their final execution slice. These observations
+do not establish that a boot cannot finish; repeating erases with identical
+storage bytes remain an unfinished `timeout` at an execution limit.
+
 `signals.phase1_instruction_skip_control_measurement` records the campaign
 control's instruction count, elapsed host seconds and instruction rate. The
 `source` in this object and `signals.instruction_skip_budget.control` is

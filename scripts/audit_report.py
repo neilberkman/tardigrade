@@ -633,6 +633,35 @@ def _result_is_point_budget_timeout(result: Dict[str, Any]) -> bool:
     return False
 
 
+def _instruction_limit_timeout_evidence(result: Dict[str, Any]) -> Tuple[bool, bool]:
+    """Read instruction stops and final-slice activity from boot telemetry."""
+    containers = [result]
+    containers.extend(
+        cycle for cycle in result.get("boot_cycles") or ()
+        if isinstance(cycle, dict) and cycle.get("boot_outcome") == "timeout"
+    )
+    limited = False
+    storage_active = False
+    for container in containers:
+        signals = container.get("signals")
+        if not isinstance(signals, dict):
+            continue
+        for key, reason in signals.items():
+            if not key.endswith("_stop_reason"):
+                continue
+            if str(reason or "").partition("(")[0] != "instruction_limit":
+                continue
+            limited = True
+            prefix = key[:-len("_stop_reason")]
+            counts = signals.get(prefix + "_last_slice_operation_counts")
+            if isinstance(counts, dict):
+                storage_active |= any(
+                    type(counts.get(kind)) is int and counts[kind] > 0
+                    for kind in ("program", "erase")
+                )
+    return limited, storage_active
+
+
 def describe_hard_fault_signal(signals: Any) -> str:
     """Return a concise description of the signal(s) that caused a hard_fault outcome."""
     if not isinstance(signals, dict):
@@ -3208,6 +3237,14 @@ def summarize_runtime_sweep(
     point_budget_timeout_points = sum(
         1 for r in timeout_results if _result_is_point_budget_timeout(r)
     )
+    instruction_limit_evidence = [
+        _instruction_limit_timeout_evidence(r) for r in timeout_results
+        if not _result_is_point_budget_timeout(r)
+    ]
+    instruction_limit_timeout_points = sum(limited for limited, _ in instruction_limit_evidence)
+    storage_active_instruction_limit_timeout_points = sum(
+        active for _, active in instruction_limit_evidence
+    )
     protocol_error_points = sum(
         1 for r in infrastructure_errors
         if str(r.get("error_kind") or "") == "protocol_error"
@@ -3481,6 +3518,8 @@ def summarize_runtime_sweep(
         "bus_fault_points": bus_fault_points,
         "timeout_points": timeout_points,
         "point_budget_timeout_points": point_budget_timeout_points,
+        "instruction_limit_timeout_points": instruction_limit_timeout_points,
+        "storage_active_instruction_limit_timeout_points": storage_active_instruction_limit_timeout_points,
         "infrastructure_error_points": len(infrastructure_errors),
         "uncorrectable_read_of_cut_word_points": uncorrectable_cut_word_points,
         "skipped_fault_points": len(skipped_results),
@@ -5305,8 +5344,26 @@ def _base_verdict(
     point_budget_timeouts = int(
         sweep_summary.get("point_budget_timeout_points", 0) or 0
     )
+    instruction_timeouts = int(sweep_summary.get("instruction_limit_timeout_points", 0) or 0)
+    storage_active_timeouts = int(
+        sweep_summary.get("storage_active_instruction_limit_timeout_points", 0) or 0
+    )
     if timeouts > 0:
-        if point_budget_timeouts > 0 and point_budget_timeouts >= timeouts:
+        if instruction_timeouts > 0:
+            detail = "{} reached the instruction limit".format(instruction_timeouts)
+            if storage_active_timeouts > 0:
+                detail += "; {} performed storage operations in the final execution slice".format(
+                    storage_active_timeouts
+                )
+            limits = ["fault_sweep.max_step_limit"]
+            if point_budget_timeouts > 0:
+                limits.append("--point-budget-s")
+            if timeouts > instruction_timeouts + point_budget_timeouts:
+                limits.append("run_duration")
+            warnings += " (WARNING: {} points timed out ({}); check {})".format(
+                timeouts, detail, " or ".join(limits)
+            )
+        elif point_budget_timeouts > 0 and point_budget_timeouts >= timeouts:
             warnings += (
                 " (WARNING: {} points exceeded point budget — consider "
                 "increasing --point-budget-s)".format(timeouts)

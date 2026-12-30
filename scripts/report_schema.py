@@ -507,6 +507,8 @@ def _runtime_sweep_summary_schema() -> Dict[str, Any]:
             "missing_result_points": _nonneg_int("Planned points missing from returned results.", stability="stable"),
             "timeout_points": _nonneg_int("Non-control points that hit execution or requested follow-up timeouts; excludes unresolved automatic persistence retries with boot_cycles: 1.", stability="stable"),
             "point_budget_timeout_points": _nonneg_int("Timeout points caused specifically by --point-budget-s (drives verdict timeout hint).", stability="stable"),
+            "instruction_limit_timeout_points": _nonneg_int("Timeout points with an instruction-limit stop in boot telemetry, excluding point-budget timeouts.", stability="stable"),
+            "storage_active_instruction_limit_timeout_points": _nonneg_int("Instruction-limit timeout points with programs or erases observed in the final execution slice of a limited boot.", stability="stable"),
             "skipped_fault_points": _nonneg_int("Non-control points skipped without fault evaluation.", stability="stable"),
             "intentionally_skipped_fault_points": _nonneg_int("Points skipped by intentional configuration (for example probability gate or range limit).", stability="diagnostic"),
             "oom_kill_points": _nonneg_int("Points lost to kernel OOM-killer termination.", stability="stable"),
@@ -1151,7 +1153,7 @@ def _result_row_schema() -> Dict[str, Any]:
             "failure_explanation": {"$ref": "#/definitions/failure_explanation"},
             "corpus_replay": _prop("object", "Chain-corpus replay resolution record for this row.", stability="stable", nullable=True, additionalProperties=True),
             "corpus_replay_step": _prop("boolean", "True when the row is a recovery boot of a chain-corpus replay (a prefix step or the final cut of an entry).", stability="diagnostic", nullable=True),
-            "signals": _prop("object", "Raw evaluator/emulator signals; pc_slot and vtor_slot identify each register's slot, pc_expected_slot records the PC slot criterion, vector_table_relocated states whether VTOR is in a declared slot, and <phase>_operation_counts records observed program and erase counts with the phase stop reason.", stability="diagnostic", additionalProperties=True),
+            "signals": _prop("object", "Raw evaluator/emulator signals; pc_slot and vtor_slot identify each register's slot, pc_expected_slot records the PC slot criterion, vector_table_relocated states whether VTOR is in a declared slot, <phase>_operation_counts records observed program and erase counts with the phase stop reason, and <phase>_last_slice_operation_counts records their deltas in the final execution slice (empty when counters reset or the machine aborted).", stability="diagnostic", additionalProperties=True),
             "boot_cycles": _prop("array", "Per-boot-cycle observation list, including unresolved automatic persistence retries.", stability="diagnostic", items={"type": "object", "additionalProperties": True, "properties": {
                 "automatic_followup": _prop("boolean", "True for a persistence retry added to boot_cycles: 1. An unresolved timeout on this cycle retains the initial judgment and supplies no persistence or point-timeout evidence.", stability="diagnostic"),
             }}),

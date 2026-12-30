@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 
 from test_runtime_fault_sweep_loader import with_provisioning
 
@@ -508,6 +509,124 @@ def _summarize_single_instruction_skip_row(row: dict, severity_model: str = "sec
         expected_fault_points=1,
     )
     return compute_verdict(summary, profile.expect), summary
+
+
+@pytest.mark.parametrize("timed", [False, True], ids=["instant-erases", "timed-erases"])
+@pytest.mark.parametrize("finishes", [False, True], ids=["repeating", "finishing"])
+def test_repeated_erases_preserve_boot_completion_and_identify_instruction_limit(
+    tmp_path, timed, finishes,
+) -> None:
+    import yaml
+    from profile_loader import load_profile
+
+    raw = yaml.safe_load((ROOT / "profiles/mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_full.yaml").read_text())
+    raw["memory"]["flash_timing"] = {"program_us": 10, "erase_us": 10000} if timed else "off"
+    path = tmp_path / "erases.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    profile = load_profile(path)
+    timing_vars = [v for v in profile.robot_vars(ROOT) if v.startswith("FLASH_TIMING:")]
+    assert timing_vars == (["FLASH_TIMING:10,10000"] if timed else [])
+
+    # Model the CPU's finite RAM counter and, for timed erases, busy polling.
+    # The persistent bytes and the erase address repeat throughout both boots.
+    clock = _FakeClock()
+    erased = bytearray(b"\xff" * 4096)
+    operations = []
+    remaining = [600]
+    slices_per_erase = 2 if timed else 1
+    calls = [0]
+
+    def runner(state, duration, watchdog_s, label):
+        calls[0] += 1
+        clock.advance(0.001)
+        state["insns"] += 100
+        if calls[0] % slices_per_erase == 0 and not state["vtor"]:
+            erased[:] = b"\xff" * len(erased)
+            operations.append(0x82000)
+            remaining[0] -= 1
+        if finishes and remaining[0] == 0:
+            state["vtor"] = 0xC000
+            state["regs"][15] = 0xC040
+        return None
+
+    ns, cpu, state = _build_instruction_skip_runtime_env(
+        read_halfword=lambda _a: 0xBF00, is_mapped=lambda _a: True,
+        runfor_handler=runner, clock=clock, regs={15: 0xE54},
+        slot_ranges={"exec": (0xC000, 0x82000), "staging": (0x82000, 0xF8000)},
+        memory_words={0xC000: 0x20001000, 0xC004: 0xC041},
+    )
+    ns["get_total_erases"] = lambda: len(operations)
+    ns["max_step_limit"] = 140000
+    ns["progress_stall_timeout_s"] = 0.04
+    status = ns["run_until_done"](
+        cpu, time_slice="0.01", max_iters=2000, wall_timeout=60,
+        stop_on_fault=False, detect_instruction_skip_hang=True,
+        wall_timeout_clamp_runfor=True,
+    )
+    outcome, slot, signals = ns["evaluate_boot_outcome"](
+        0, state["regs"][15], fault_injected=True, p2_status=status,
+    )
+    ns["merge_stop_status_signals"](signals, "phase1", status)
+    assert erased == b"\xff" * len(erased)
+    assert set(operations) == {0x82000}
+    assert not status["progress_stall"]["stalled"]
+    if finishes:
+        assert outcome == "success"
+        assert len(operations) == 600
+        assert signals["phase1_last_slice_operation_counts"] == {"program": 0, "erase": 0}
+    else:
+        assert signals["phase1_last_slice_operation_counts"] == {"program": 0, "erase": 1}
+        assert status["reason"] == "instruction_limit(140000)"
+        assert outcome == "timeout"
+        row = dict(fault_at=0xE50, fault_type="i", fault_injected=True,
+                   boot_outcome=outcome, boot_slot=slot, signals=signals)
+        verdict, summary = _summarize_single_instruction_skip_row(row)
+        assert summary["timeout_points"] == 1
+        assert summary["instruction_limit_timeout_points"] == 1
+        assert summary["storage_active_instruction_limit_timeout_points"] == 1
+        assert "fault_sweep.max_step_limit" in verdict
+        assert "run_duration" not in verdict
+        assert "performed storage operations in the final execution slice" in verdict
+
+
+@pytest.mark.parametrize("active_kind", ["program", "erase", None])
+def test_instruction_limit_activity_uses_only_the_last_execution_slice(active_kind) -> None:
+    clock = _FakeClock()
+    counts = {"program": 0, "erase": 0}
+    calls = [0]
+
+    def runner(state, duration, watchdog_s, label):
+        calls[0] += 1
+        clock.advance(0.001)
+        state["insns"] += 100
+        if calls[0] == 1:
+            counts["erase"] += 1
+        elif active_kind:
+            counts[active_kind] += 1
+        return None
+
+    ns, cpu, state = _build_instruction_skip_runtime_env(
+        read_halfword=lambda _a: 0xBF00, is_mapped=lambda _a: True,
+        runfor_handler=runner, clock=clock, writes_fn=lambda: counts["program"],
+    )
+    ns["get_total_erases"] = lambda: counts["erase"]
+    ns["max_step_limit"] = 300
+    status = ns["run_until_done"](
+        cpu, time_slice="0.02", max_iters=100, stop_on_fault=False,
+        detect_instruction_skip_hang=True, wall_timeout_clamp_runfor=True,
+    )
+    outcome, slot, signals = ns["evaluate_boot_outcome"](
+        0, state["regs"][15], fault_injected=True, p2_status=status,
+    )
+    ns["merge_stop_status_signals"](signals, "phase1", status)
+    row = dict(fault_at=0xE88, fault_type="i", fault_injected=True,
+               boot_outcome=outcome, boot_slot=slot, signals=signals)
+    verdict, summary = _summarize_single_instruction_skip_row(row)
+    assert summary["instruction_limit_timeout_points"] == 1
+    assert summary["storage_active_instruction_limit_timeout_points"] == int(active_kind is not None)
+    assert ("performed storage operations" in verdict) == (active_kind is not None)
+    assert "fault_sweep.max_step_limit" in verdict
+    assert "run_duration" not in verdict
 
 
 def test_instruction_skip_slow_bus_loops_reach_stall_and_keep_working_limits() -> None:

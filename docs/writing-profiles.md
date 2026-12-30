@@ -1915,6 +1915,14 @@ on the CPU before the first instruction-skip point. The refusal names both
 budgets and the CPU rate. A point that continues making progress at an
 instruction, emulation or wall limit remains an incomplete `timeout`.
 
+An instruction-limit timeout names `fault_sweep.max_step_limit` in the verdict
+warning, with any observed storage activity in the final execution slice.
+Repeated erases of erased pages count as progress even when the persistent
+bytes do not change. Finite erase loops and timed flash operations can exhibit
+that behaviour. Neither a repeated operation sequence nor an unchanged flash
+snapshot proves a nonterminating boot. Increasing an execution limit gives
+more observation time without establishing that a repeating boot will finish.
+
 The instruction-skip Phase-1 wall allowance covers `max_step_limit` instructions
 at the clean control boot's measured instructions per host second, with
 four-times headroom. The campaign's control measurement is reused by its batches and workers;

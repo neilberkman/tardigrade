@@ -492,6 +492,18 @@
           "x-stability": "stable",
           "minimum": 0
         },
+        "instruction_limit_timeout_points": {
+          "type": "integer",
+          "description": "Timeout points with an instruction-limit stop in boot telemetry, excluding point-budget timeouts.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
+        "storage_active_instruction_limit_timeout_points": {
+          "type": "integer",
+          "description": "Instruction-limit timeout points with programs or erases observed in the final execution slice of a limited boot.",
+          "x-stability": "stable",
+          "minimum": 0
+        },
         "skipped_fault_points": {
           "type": "integer",
           "description": "Non-control points skipped without fault evaluation.",
@@ -2615,7 +2627,7 @@
         },
         "signals": {
           "type": "object",
-          "description": "Raw evaluator/emulator signals; pc_slot and vtor_slot identify each register's slot, pc_expected_slot records the PC slot criterion, vector_table_relocated states whether VTOR is in a declared slot, and <phase>_operation_counts records observed program and erase counts with the phase stop reason.",
+          "description": "Raw evaluator/emulator signals; pc_slot and vtor_slot identify each register's slot, pc_expected_slot records the PC slot criterion, vector_table_relocated states whether VTOR is in a declared slot, <phase>_operation_counts records observed program and erase counts with the phase stop reason, and <phase>_last_slice_operation_counts records their deltas in the final execution slice (empty when counters reset or the machine aborted).",
           "x-stability": "diagnostic",
           "additionalProperties": true
         },

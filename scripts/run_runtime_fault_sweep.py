@@ -9147,6 +9147,9 @@ def merge_stop_status_signals(signals, prefix, status):
         signals[prefix + '_instruction_skip_control_measurement'] = dict(status['instruction_skip_control_measurement'])
     if status.get('progress_stall') is not None:
         signals[prefix + '_progress_stall'] = dict(status['progress_stall'])
+    if status.get('last_slice_operation_counts') is not None:
+        signals[prefix + '_last_slice_operation_counts'] = dict(
+            status['last_slice_operation_counts'])
     signals[prefix + '_stop_reason'] = status.get('reason')
     signals[prefix + '_emulated_s'] = status.get('emulated_s')
     signals[prefix + '_executed_instructions'] = status.get(
@@ -19927,6 +19930,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         _active_pc_expected_range = (_s_lo_r + int(_eff_vec_off_run or 0), _s_hi_r)
 
     terminal_runfor_observation = {}
+    last_slice_operation_counts = {}
 
     def _run_for_tracked(duration, call_label, is_settle=False):
         _stim0 = _stim_time_fn() if callable(_stim_time_fn) else 0.0
@@ -20009,6 +20013,8 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         _prev_pc_range = globals().get('_active_runfor_pc_expected_range')
         globals()['_active_runfor_pc_expected_range'] = _active_pc_expected_range
         _rf_t0 = _time.time()
+        _writes_before_run = get_total_writes()
+        _erases_before_run = get_total_erases()
         try:
             _err = runfor_guard(
                 cpu_ref,
@@ -20025,6 +20031,17 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                     _fpr_observer.ExitRunFor()
                 except Exception:
                     pass
+        last_slice_operation_counts.clear()
+        if _err is None or not _err.get('machine_aborted'):
+            _writes_after_run = get_total_writes()
+            _erases_after_run = get_total_erases()
+            # A reset can clear the counters. Such a slice has no exact delta.
+            if (_writes_after_run >= _writes_before_run
+                    and _erases_after_run >= _erases_before_run):
+                last_slice_operation_counts.update({
+                    'program': int(_writes_after_run - _writes_before_run),
+                    'erase': int(_erases_after_run - _erases_before_run),
+                })
         if _err is not None and _err.get('firmware_boot_fault'):
             if _err.get('stuck_lockup'):
                 lockup_state['detected'] = True
@@ -21612,6 +21629,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         },
         'first_persistent_read': _fpr_snapshot,
         'executed_instructions': instructions_executed,
+        'last_slice_operation_counts': last_slice_operation_counts,
         'instruction_limit': max_step_limit,
         'instruction_limit_configured': limit_resolution.get(
             'configured'
