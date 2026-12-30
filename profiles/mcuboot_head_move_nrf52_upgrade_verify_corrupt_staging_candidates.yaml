@@ -59,4 +59,6 @@ fault_sweep:
   max_writes: auto
   max_writes_cap: 200000
   run_duration: "20.0"
+  # One second fits the two-second instruction ceiling.
+  progress_stall_timeout_s: 1.0
   max_step_limit: 200000000

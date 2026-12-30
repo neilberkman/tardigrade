@@ -54,7 +54,7 @@ from thumb_instructions import (  # noqa: E402
 class InstructionSkipFollowupTest(unittest.TestCase):
     def runtime(self, persistent_bus_fault=False, followup_wall_s=0,
                 followup_emulated_s=0, followup_stop_reason=None,
-                followup_point_budget=False):
+                followup_point_budget=False, measure_control=True):
         from types import SimpleNamespace
         from boot_cycle_analysis import analyze_boot_cycles
         from boot_outcomes import count_followup_boot_cycles
@@ -64,7 +64,8 @@ class InstructionSkipFollowupTest(unittest.TestCase):
 
         ns = SeverityClassificationTests()._build_runtime_evaluator_env()
         cpu = ns['monitor'].Machine['sysbus.cpu']
-        state = {'instruction': 0x6001, 'persistent': b'baseline', 'vtor': 0, 'pc': 0x100, 'bus_fault': False}
+        state = {'instruction': 0x6001, 'persistent': b'baseline', 'vtor': 0, 'pc': 0x100, 'bus_fault': False, 'wall_s': 0.0}
+        cpu.PerformanceInMips = 100.0
         cpu.GetRegisterUnsafe = lambda index: state['pc'] if index == 15 else (0x20000100 if index == 13 else 0)
         boots, resets = [], []
 
@@ -85,7 +86,11 @@ class InstructionSkipFollowupTest(unittest.TestCase):
                         0x4000: 0x20000100, 0x4004: 0x4041}.get(addr, 0)
 
         def run_cpu(_cpu, **kwargs):
-            boots.append((state['instruction'], state['persistent'], kwargs))
+            control = kwargs.get('label') in ('control_p1', 'instruction_skip_control')
+            if not control:
+                boots.append((state['instruction'], state['persistent'], kwargs))
+            else:
+                state.setdefault('controls', []).append(dict(kwargs))
             skipped = state['instruction'] == 0xBF00
             timed_out = False
             if kwargs.get('followup_cycle'):
@@ -108,10 +113,14 @@ class InstructionSkipFollowupTest(unittest.TestCase):
             reason = 'fault_handler_early_stop' if bus_fault else ('no_boot_stall' if stalled else 'vtor_captured')
             if timed_out:
                 reason = followup_stop_reason or 'wall_timeout(profile_budget)'
+            state['wall_s'] += 0.2 if control else (followup_wall_s if kwargs.get('followup_cycle') else 2.0)
+            if control and ns.get('_TIMING_COUNTERS') is not None:
+                ns['_TIMING_COUNTERS']['state_probe_calls'] += 1
             return {'reason': reason,
                     'point_budget_exceeded': state.get('point_budget_exceeded', False),
-                    'elapsed_s': followup_wall_s if kwargs.get('followup_cycle') else 0,
-                    'emulated_s': followup_emulated_s if kwargs.get('followup_cycle') else 0,
+                    'elapsed_s': 0.2 if control else (followup_wall_s if kwargs.get('followup_cycle') else 2.0),
+                    'emulated_s': 0.02 if control else (followup_emulated_s if kwargs.get('followup_cycle') else 0.51),
+                    'executed_instructions': 2000000 if control else 51000000,
                     'instruction_skip_mode': skipped, 'writes': 1, 'erases': 0}
 
         def restore(snapshot):
@@ -124,17 +133,19 @@ class InstructionSkipFollowupTest(unittest.TestCase):
         ns.update({
             'bus': Bus(), 'monitor': SimpleNamespace(Machine={'sysbus.cpu': cpu}, Parse=lambda _cmd: None),
             'backend': {'kind': 'mram', 'data': SimpleNamespace(Size=64, ReadBytes=lambda *_args: state['persistent'])},
-            '_time': SimpleNamespace(time=lambda: 0.0),
+            '_time': SimpleNamespace(time=lambda: state['wall_s']),
             'build_instruction_skip_patch_plan': build_instruction_skip_patch_plan,
             '_instruction_skip_count': 1, 'progress_stall_timeout_s': 0.5,
             'phase1_wall_timeout_s': 3, 'phase1_time_slice': '0.01',
             'phase2_wall_timeout_s': 3, 'phase2_time_slice': '0.01',
-            'parse_duration_seconds': lambda default: default,
+            'run_duration': '0.5', 'progress_stall_timeout_configured': True,
+            'max_step_limit': 200000000, 'zero_point_execute_control': False,
+            'get_optional_var': lambda *_args: '',
             '_copy_on_boot_vtor_settle_iters': lambda: 0,
             'get_effective_criteria': lambda _kind: {'vtor_slot': 'any'},
             'reset_verification_probes': lambda **_kwargs: None,
-            'restore_phase1_baseline': lambda: None,
-            'reset_nvmc_for_sweep': lambda: None, 'reset_nvmc_for_recovery': lambda: None,
+            'restore_phase1_baseline': lambda: (state.update(persistent=b'baseline', vtor=0, bus_fault=False), ns['sticky_vtor'].update(captured=False), ns['sticky_pc'].update(captured=False)),
+            'reset_nvmc_for_sweep': lambda: None, 'reset_nvmc_for_recovery': lambda **_kw: None,
             'disarm_fault': lambda: None,
             'arm_vtor_watchpoint': lambda: None, 'disarm_vtor_watchpoint': lambda: None,
             'run_until_done': run_cpu,
@@ -163,18 +174,85 @@ class InstructionSkipFollowupTest(unittest.TestCase):
             'run_instruction_skip_fault', '_build_fault_result', 'run_followup_boot_cycles',
             '_continue_followup_boot_cycles', '_boot_followup_cycle', 'build_cycle_record',
             'set_multiboot_cycles_run', '_instruction_skip_phase1_wall_timeout',
+            '_instruction_skip_budgets', '_validate_instruction_skip_stall_budget',
+            '_instruction_skip_control_rate', '_instruction_skip_control_measurement',
+            '_measure_instruction_skip_control', 'run_control_phase1',
+            'phase1_budget_duration', 'phase1_max_iters', 'phase1_wall_timeout',
+            'parse_duration_seconds', 'merge_stop_status_signals',
             '_instruction_skip_stall_timeout', '_instruction_skip_phase1_max_iters',
             'annotate_boot_span_result', '_instruction_skip_execution_outcome',
             '_is_unrecoverable_terminal_fault_for_followup_skip',
         }, ns)
         # All loaded functions must share the evaluator's state dictionary.
         ns = loaded
+        if measure_control:
+            ns['run_control_phase1'](cpu)
         return ns, state, boots, resets
+
+    def assert_skip_budgets(self, runtime, row, boots):
+        budget = row['signals']['instruction_skip_budget']
+        self.assertEqual(budget['stall_s'], 0.5)
+        self.assertEqual(budget['instruction_limit'], 200000000)
+        self.assertEqual(budget['control']['executed_instructions'], 2000000)
+        self.assertEqual(budget['control']['elapsed_s'], 0.2)
+        self.assertEqual(budget['control']['instructions_per_second'], 10000000)
+        self.assertEqual(budget['wall_timeout_s'], 80)
+        self.assertEqual(boots[0][2]['wall_timeout'], budget['wall_timeout_s'])
+        self.assertEqual(boots[0][2]['max_iters'], budget['max_iters'])
+        self.assertEqual(budget['max_iters'], 400)
+        self.assertEqual(row['signals']['phase1_stop_reason'], row['boot_cycles'][0]['stop_reason'])
+        self.assertEqual(row['signals']['phase1_emulated_s'], 0.51)
+        self.assertEqual(row['boot_cycles'][0]['emulated_s'], 0.51)
+
+    def test_campaign_control_measurement_reaches_fresh_skip_sessions(self):
+        import base64
+        import json
+        from audit_session import _extract_var_overrides
+        producer, state, _boots, _resets = self.runtime(measure_control=False)
+        producer['get_optional_var'] = lambda name, *_args: 'configured' if name == 'instruction_skip_regions' else ''
+        status = producer['run_control_phase1'](producer['monitor'].Machine['sysbus.cpu'])
+        signals = {}
+        producer['merge_stop_status_signals'](signals, 'phase1', status)
+        measurement = signals['phase1_instruction_skip_control_measurement']
+        encoded = base64.b64encode(json.dumps(measurement).encode()).decode()
+        overrides = _extract_var_overrides(['INSTRUCTION_SKIP_CONTROL_B64:' + encoded])
+        for _ in range(2):
+            runtime, fresh, boots, resets = self.runtime(measure_control=False)
+            runtime['get_optional_var'] = lambda name, *_args: overrides.get(name, '')
+            row = runtime['run_instruction_skip_fault'](0x100)
+            self.assert_skip_budgets(runtime, row, boots)
+            self.assertNotIn('controls', fresh)
+            control = row['signals']['instruction_skip_budget']['control']
+            self.assertEqual(control['source'], 'campaign_control')
+            self.assertFalse(control['additional_boot'])
+            self.assertEqual(control['additional_boot_wall_s'], 0)
+
+    def test_rate_measurement_is_one_boot_outside_point_counters(self):
+        ns, state, boots, resets = self.runtime(measure_control=False, followup_wall_s=1)
+        ns.update(_active_point_start_t=0.0, _active_point_deadline=10.0,
+                  _active_point_budget_exceeded=False,
+                  _TIMING_COUNTERS={'state_probe_calls': 0, 'state_probe_stages': {}})
+        row = ns['annotate_boot_span_result'](ns['run_instruction_skip_fault'](0x100))
+        self.assert_skip_budgets(ns, row, boots)
+        control = row['signals']['instruction_skip_budget']['control']
+        self.assertTrue(control['additional_boot'])
+        self.assertAlmostEqual(control['additional_boot_wall_s'], 0.2)
+        self.assertEqual(len(state['controls']), 1)
+        self.assertEqual(len(boots), 2)
+        self.assertEqual(len(row['boot_cycles']), 2)
+        self.assertEqual(row['signals']['multiboot_cycles_run'], 1)
+        self.assertEqual(row['signals']['phase1_ms'], 2000)
+        self.assertEqual(ns['_TIMING_COUNTERS']['state_probe_calls'], 0)
+        self.assertAlmostEqual(ns['_active_point_start_t'], 0.2)
+        self.assertAlmostEqual(ns['_active_point_deadline'], 10.2)
+        ns['run_instruction_skip_fault'](0x100)
+        self.assertEqual(len(state['controls']), 1)
 
     def test_failed_skip_reboots_with_original_code_and_faulted_storage(self):
         ns, state, boots, resets = self.runtime()
         row = ns['annotate_boot_span_result'](ns['run_instruction_skip_fault'](0x100))
         self.assertEqual(len(boots), 2)
+        self.assert_skip_budgets(ns, row, boots)
         self.assertEqual(boots[0][:2], (0xBF00, b'baseline'))
         self.assertEqual(boots[1][:2], (0x6001, b'faulted storage'))
         self.assertEqual(resets, [(0x6001, b'faulted storage')])
@@ -223,6 +301,7 @@ class InstructionSkipFollowupTest(unittest.TestCase):
         runtime, _state, boots, resets = self.runtime(persistent_bus_fault=True)
         row = runtime['annotate_boot_span_result'](runtime['run_instruction_skip_fault'](0x100))
         self.assertEqual(len(boots), 2)
+        self.assert_skip_budgets(runtime, row, boots)
         self.assertEqual([boot['boot_outcome'] for boot in row['boot_cycles']], ['bus_fault', 'hard_fault'])
         self.assertEqual(resets, [(0x6001, b'faulted storage')])
         summary = summarize_runtime_sweep([row])
@@ -278,6 +357,7 @@ class InstructionSkipFollowupTest(unittest.TestCase):
         runtime['phase2_time_slice'] = '0.02'
         row = runtime['annotate_boot_span_result'](runtime['run_instruction_skip_fault'](0x100))
         self.assertEqual(len(boots), 2)
+        self.assert_skip_budgets(runtime, row, boots)
         self.assertEqual(boots[1][2]['wall_timeout'], 9)
         self.assertEqual(boots[1][2]['time_slice'], '0.02')
         self.assertNotIn('max_iters', boots[1][2])
@@ -330,6 +410,7 @@ class InstructionSkipFollowupTest(unittest.TestCase):
                 runtime['analyze_boot_cycles'] = lambda records: analyze_boot_cycles(records, requested)
                 row = runtime['annotate_boot_span_result'](runtime['run_instruction_skip_fault'](0x100))
                 self.assertEqual(len(boots), 2)
+                self.assert_skip_budgets(runtime, row, boots)
                 retry = row['boot_cycles'][1]
                 self.assertEqual(retry['boot_outcome'], 'timeout')
                 self.assertEqual(retry['stop_reason'], stop)
@@ -1645,7 +1726,7 @@ class TrackedInstructionSkipProfileTest(unittest.TestCase):
         self.assertEqual(profile.fault_sweep.progress_stall_timeout_s, 0.5)
         self.assertEqual(profile.fault_sweep.phase1_wall_timeout_s, 120.0)
 
-    def test_tracked_instruction_skip_profiles_declare_explicit_stall_timeouts(self) -> None:
+    def test_tracked_instruction_skip_stalls_fit_the_instruction_ceiling(self) -> None:
         expected_stalls = {
             "nxboot_style_instruction_skip.yaml": 0.5,
             "nxboot_style_instruction_skip_bad_image.yaml": 0.5,
@@ -1654,12 +1735,13 @@ class TrackedInstructionSkipProfileTest(unittest.TestCase):
             "nxboot_style_instruction_skip_severity.yaml": 0.5,
             "examples/instruction_skip_symbols.yaml": 0.5,
             "esp_idf_ota_upgrade_instruction_skip.yaml": 0.5,
-            "mcuboot_head_move_nrf52_revert_instruction_skip.yaml": 20.0,
-            "mcuboot_head_move_nrf52_verify_instruction_skip.yaml": 20.0,
-            "mcuboot_head_move_nrf52_verify_instruction_skip_probe.yaml": 20.0,
-            "resilient_instruction_skip_severity.yaml": 20.0,
-            "mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_critical.yaml": 20.0,
-            "mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_full.yaml": 20.0,
+            "mcuboot_head_move_nrf52_revert_instruction_skip.yaml": 1.0,
+            "mcuboot_head_move_nrf52_verify_instruction_skip.yaml": 1.0,
+            "mcuboot_head_move_nrf52_verify_instruction_skip_probe.yaml": 1.0,
+            "resilient_instruction_skip_severity.yaml": 1.0,
+            "mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_candidates.yaml": 1.0,
+            "mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_critical.yaml": 2.0,
+            "mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_full.yaml": 2.0,
         }
         for rel_path, expected_stall_s in expected_stalls.items():
             with self.subTest(profile=rel_path):
@@ -1669,9 +1751,15 @@ class TrackedInstructionSkipProfileTest(unittest.TestCase):
                 self.assertEqual(
                     profile.fault_sweep.progress_stall_timeout_s, expected_stall_s
                 )
-                self.assertGreaterEqual(
-                    expected_stall_s, float(profile.fault_sweep.run_duration)
-                )
+                if profile.fault_sweep.max_step_limit is not None:
+                    self.assertLess(
+                        expected_stall_s,
+                        profile.fault_sweep.max_step_limit / 100000000,
+                    )
+                else:
+                    self.assertGreaterEqual(
+                        expected_stall_s, float(profile.fault_sweep.run_duration)
+                    )
                 rvars = profile.robot_vars(ROOT)
                 self.assertIn(f"PROGRESS_STALL_TIMEOUT_S:{expected_stall_s}", rvars)
                 self.assertIn("PROGRESS_STALL_TIMEOUT_CONFIGURED:true", rvars)

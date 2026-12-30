@@ -1,6 +1,7 @@
 """Names owned by the Robot/RESC boundary harness."""
 
 BOUNDARY_RESERVED_VARIABLES = frozenset((
+    "INSTRUCTION_SKIP_CONTROL_B64",
     "VOLATILE_REGIONS_B64",
     "VOLATILE_REGIONS_AUTO",
     "RETAINED_REGIONS_B64",

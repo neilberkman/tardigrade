@@ -1074,6 +1074,16 @@ def test_multi_fault_manifest_expects_a_complete_quick_campaign(profile):
     assert expectation.outcomes == (tracked.PASS_OUTCOME,)
 
 
+def test_revert_instruction_skip_requires_complete_sampling_for_findings():
+    from profile_loader import load_profile
+    profile = load_profile(ROOT / 'profiles/mcuboot_head_move_nrf52_revert_instruction_skip.yaml')
+    assert profile.expect.should_find_issues is True
+    manifest = tracked.load_manifest(MANIFEST_PATH)
+    expectation = tracked.expectation_for(manifest, 'profiles/mcuboot_head_move_nrf52_revert_instruction_skip.yaml')
+    assert expectation.mode == 'full'
+    assert expectation.outcomes == (tracked.PASS_OUTCOME,)
+
+
 def test_repository_manifest_is_valid_and_names_only_profiles_the_sweep_runs() -> None:
     raw = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     manifest = tracked.load_manifest(MANIFEST_PATH)

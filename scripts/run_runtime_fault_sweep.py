@@ -1238,53 +1238,11 @@ def resolve_runtime_step_limit(configured_value, duration_value, cpu_ref):
         performance_mips = 100.0
         performance_source = 'fallback_100_mips'
 
+    from instruction_budget import resolve_instruction_limit
     active_timing = globals().get('get_optional_var', lambda *_a: '')('flash_timing', '').strip().lower()
-    if configured > 0 and active_timing in ('', 'off'):
-        return {
-            'value': configured,
-            'configured': configured,
-            'source': 'profile',
-            'performance_mips': performance_mips,
-            'performance_source': performance_source,
-        }
-
-    try:
-        duration_s = max(0.02, float(duration_value))
-    except Exception:
-        duration_s = 0.5
-    # Execute-mode controls can use a four-second default budget even when
-    # run_duration is shorter. Keep the implicit ceiling above both that
-    # floor and the requested run, with two-times headroom for scheduler and
-    # emulator accounting variance.
-    budget_s = max(4.0, duration_s)
-    derived = int(
-        (budget_s * performance_mips * 1000000.0 * 2.0) + 0.999999
+    return resolve_instruction_limit(
+        configured, duration_value, performance_mips, active_timing, performance_source
     )
-    if active_timing in ('', 'off'):
-        derived = min(2000000000, derived)
-    derived = max(1, derived)
-    if configured > 0:
-        effective = max(configured, derived)
-        return {
-            'value': effective,
-            'configured': configured,
-            'source': 'flash_timing_scaled_profile' if effective > configured else 'profile',
-            'duration_s': duration_s,
-            'budget_s': budget_s,
-            'headroom': 2.0,
-            'performance_mips': performance_mips,
-            'performance_source': performance_source,
-        }
-    return {
-        'value': derived,
-        'configured': None,
-        'source': 'derived_run_duration_and_cpu_rate',
-        'duration_s': duration_s,
-        'budget_s': budget_s,
-        'headroom': 2.0,
-        'performance_mips': performance_mips,
-        'performance_source': performance_source,
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -6046,23 +6004,135 @@ def _read_halfword_safe(address):
     return None
 
 
-def _instruction_skip_phase1_wall_timeout(configured_wall_s, duration_s):
+def _instruction_skip_phase1_wall_timeout(
+    configured_wall_s, duration_s, instruction_limit, instructions_per_second
+):
     """Return Phase-1 wall-clock timeout for an instruction-skip point.
 
-    Honors an explicit profile ``phase1_wall_timeout_s`` when configured;
-    otherwise scales from ``run_duration`` so healthy boots and full
-    ``run_duration`` stall windows finish while runaway points stay bounded.
+    Cover the instruction ceiling at the session's measured control rate,
+    with four-times headroom for faulted execution and host scheduling.
+    Profile wall budgets are floors; the automatic allowance is bounded.
     """
     if configured_wall_s is not None:
         try:
-            return max(0.05, float(configured_wall_s))
+            floor_s = max(0.05, float(configured_wall_s))
         except Exception:
-            pass
+            floor_s = 10.0
+    else:
+        floor_s = 10.0
     try:
         dur = max(0.0, float(duration_s))
     except Exception:
         dur = 2.0
-    return min(90.0, max(10.0, dur * 10.0))
+    measured_s = float(instruction_limit) / float(instructions_per_second) * 4.0
+    return max(floor_s, min(600.0, max(10.0, dur * 10.0, measured_s)))
+
+
+def _validate_instruction_skip_stall_budget(instruction_limit, stall_s, cpu_mips):
+    if stall_s > 0 and instruction_limit <= stall_s * cpu_mips * 1000000.0:
+        raise RuntimeError(
+            'instruction_skip: fault_sweep.max_step_limit={} must exceed '
+            'fault_sweep.progress_stall_timeout_s={} at CPU PerformanceInMips={}'.format(
+                instruction_limit, stall_s, cpu_mips
+            )
+        )
+
+
+_instruction_skip_control_rate = None
+_instruction_skip_control_measurement = None
+
+
+def _measure_instruction_skip_control():
+    """Measure one clean boot without creating a control row or follow-ups."""
+    started = _time.time()
+    timing = globals().get('_TIMING_COUNTERS')
+    saved_timing = dict((k, dict(v) if isinstance(v, dict) else v)
+                        for k, v in (timing or {}).items())
+    budget_names = ('_active_point_start_t', '_active_point_deadline',
+                    '_active_point_budget_exceeded')
+    saved_budget = dict((k, globals().get(k)) for k in budget_names)
+    globals()['_active_point_deadline'] = None
+    globals()['_active_point_budget_exceeded'] = False
+    armed = False
+    try:
+        reset_verification_probes()
+        restore_phase1_baseline()
+        cpu_ref = monitor.Machine['sysbus.cpu']
+        cpu_ref.IsHalted = False
+        reset_nvmc_for_recovery(tracking_start=None)
+        disarm_fault()
+        arm_vtor_watchpoint()
+        armed = True
+        run_control_phase1(cpu_ref, label='instruction_skip_control')
+    finally:
+        if armed:
+            disarm_vtor_watchpoint()
+        elapsed = max(0.0, _time.time() - started)
+        if timing is not None:
+            timing.clear()
+            timing.update(saved_timing)
+        for key, value in saved_budget.items():
+            globals()[key] = (
+                value + elapsed if value is not None and key != '_active_point_budget_exceeded'
+                else value
+            )
+    if _instruction_skip_control_measurement is not None:
+        _instruction_skip_control_measurement['additional_boot'] = True
+        _instruction_skip_control_measurement['additional_boot_wall_s'] = elapsed
+
+
+def _instruction_skip_budgets(cpu_ref):
+    stall_s = _instruction_skip_stall_timeout(
+        progress_stall_timeout_s,
+        configured=progress_stall_timeout_configured,
+    )
+    _validate_instruction_skip_stall_budget(
+        max_step_limit, stall_s, float(cpu_ref.PerformanceInMips)
+    )
+    if _instruction_skip_control_rate is None:
+        raw = get_optional_var('instruction_skip_control_b64', '')
+        if raw:
+            import base64
+            import json
+            import math
+            measurement = json.loads(base64.b64decode(raw))
+            instructions = int(measurement['executed_instructions'])
+            elapsed = float(measurement['elapsed_s'])
+            rate = instructions / elapsed if elapsed > 0 else 0.0
+            if instructions <= 0 or rate <= 0 or math.isnan(rate) or math.isinf(rate):
+                raise RuntimeError('instruction_skip: invalid campaign control measurement')
+            globals()['_instruction_skip_control_rate'] = rate
+            measurement.update(instructions_per_second=rate, additional_boot=False,
+                               additional_boot_wall_s=0.0, source='campaign_control')
+            globals()['_instruction_skip_control_measurement'] = measurement
+    if _instruction_skip_control_rate is None:
+        # Standalone batches and additional workers need their own clean
+        # measurement; persistent sessions reuse their observed control.
+        _measure_instruction_skip_control()
+    if _instruction_skip_control_rate is None:
+        raise RuntimeError('instruction_skip: clean control measured no instruction rate')
+    duration_s = parse_duration_seconds(default=2.0)
+    wall_s = _instruction_skip_phase1_wall_timeout(
+        phase1_wall_timeout_s, duration_s, max_step_limit,
+        _instruction_skip_control_rate,
+    )
+    stall_wall_s = (
+        (stall_s + float(phase1_time_slice)) * float(cpu_ref.PerformanceInMips)
+        * 1000000.0 / _instruction_skip_control_rate
+    )
+    if stall_s > 0 and stall_wall_s >= wall_s:
+        raise RuntimeError(
+            'instruction_skip: phase1 wall budget={}s cannot cover '
+            'progress_stall_timeout_s={} at measured control rate={} instructions/s'.format(
+                wall_s, stall_s, _instruction_skip_control_rate
+            )
+        )
+    return (
+        stall_s, wall_s,
+        _instruction_skip_phase1_max_iters(
+            duration_s, stall_s, phase1_time_slice, stall_configured=True
+        ),
+    )
 
 
 def _instruction_skip_stall_timeout(saved_stall_s, configured=False, default_stall_s=20.0):
@@ -9073,6 +9143,10 @@ def merge_stop_status_signals(signals, prefix, status):
         signals[prefix + '_operation_counts'] = {
             'program': status['writes'], 'erase': status['erases'],
         }
+    if status.get('instruction_skip_control_measurement') is not None:
+        signals[prefix + '_instruction_skip_control_measurement'] = dict(status['instruction_skip_control_measurement'])
+    if status.get('progress_stall') is not None:
+        signals[prefix + '_progress_stall'] = dict(status['progress_stall'])
     signals[prefix + '_stop_reason'] = status.get('reason')
     signals[prefix + '_emulated_s'] = status.get('emulated_s')
     signals[prefix + '_executed_instructions'] = status.get(
@@ -18343,6 +18417,8 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
     prev_progress_key = None
     last_progress_t = t0
     last_progress_emulated_s = 0.0
+    longest_silent_s = 0.0
+    progress_stalled = False
     vtor_settle_remaining = -1
     try:
         slice_s = max(0.001, float(time_slice))
@@ -20157,6 +20233,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
             else:
                 _slice_emulated_added = active_slice_s
             emulated_s += _slice_emulated_added
+            longest_silent_s = max(longest_silent_s, emulated_s - last_progress_emulated_s)
             timing_counters['emulated_s'] = emulated_s
             native_stop_sync = globals().get('_sync_native_calibration_stop')
             if native_stop_sync is not None:
@@ -21068,6 +21145,7 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                         )
                         break
                 if emulated_stall >= progress_stall_timeout_s:
+                    progress_stalled = True
                     if cur_writes == 0:
                         reason = 'no_boot_stall({:.2f}s_emulated)'.format(emulated_stall)
                     else:
@@ -21086,6 +21164,8 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                 and progress_stall_timeout_s > 0
                 and emulated_s >= progress_stall_timeout_s
             ):
+                progress_stalled = True
+                longest_silent_s = max(longest_silent_s, emulated_s)
                 reason = 'no_boot_stall({:.2f}s_emulated)'.format(emulated_s)
                 break
             if (
@@ -21487,6 +21567,11 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
     status = {
         'iters': iters + 1,
         'reason': reason,
+        'progress_stall': {
+            'limit_s': float(progress_stall_timeout_s),
+            'longest_silent_s': round(longest_silent_s, 6),
+            'stalled': progress_stalled,
+        },
         'elapsed_s': round(elapsed, 6),
         'emulated_s': round(emulated_s, 6),
         'wall_time_breakdown': {
@@ -22262,6 +22347,8 @@ def _complete_flash_wear(wear, evidence, inputs, initial_status):
 
 def run_control_phase1(cpu_ref, label='control_p1', vtor_settle_iters=0):
     global progress_stall_timeout_s
+    global _instruction_skip_control_rate
+    global _instruction_skip_control_measurement
     timing = get_optional_var('flash_timing', '')
     if timing:
         configure_control_flash_timing(timing)
@@ -22300,7 +22387,7 @@ def run_control_phase1(cpu_ref, label='control_p1', vtor_settle_iters=0):
         )
     )
     try:
-        return run_until_done(
+        status = run_until_done(
             cpu_ref,
             label=label,
             stop_on_fault=False,
@@ -22311,6 +22398,21 @@ def run_control_phase1(cpu_ref, label='control_p1', vtor_settle_iters=0):
             time_slice=control_time_slice,
             vtor_settle_iters=vtor_settle_iters,
         )
+        instructions = status.get('executed_instructions', 0)
+        elapsed_s = status.get('elapsed_s', 0)
+        if instructions > 0 and elapsed_s > 0:
+            _instruction_skip_control_rate = float(instructions) / float(elapsed_s)
+            _instruction_skip_control_measurement = {
+                'executed_instructions': int(instructions),
+                'elapsed_s': float(elapsed_s),
+                'instructions_per_second': _instruction_skip_control_rate,
+                'additional_boot': False,
+                'additional_boot_wall_s': 0.0,
+                'source': 'session_control',
+            }
+        if get_optional_var('instruction_skip_regions', '') and _instruction_skip_control_measurement is not None:
+            status['instruction_skip_control_measurement'] = dict(_instruction_skip_control_measurement)
+        return status
     finally:
         progress_stall_timeout_s = saved_stall_timeout_s
 
@@ -22825,6 +22927,10 @@ def run_instruction_skip_fault(skip_addr, skip_count=None, patch_model='nop'):
     # points in the same Renode session see unmodified code even in boot_rom.
     global progress_stall_timeout_s
     globals()['_nvic_priority_write_guard_enabled'] = True
+
+    _skip_stall_s, _skip_p1_wall_s, p1_max_iters = _instruction_skip_budgets(
+        monitor.Machine['sysbus.cpu']
+    )
     if skip_count is None:
         skip_count = _instruction_skip_count
     skip_addr = int(skip_addr)
@@ -22891,30 +22997,10 @@ def run_instruction_skip_fault(skip_addr, skip_count=None, patch_model='nop'):
             pass
 
         saved_stall_s = progress_stall_timeout_s
-        _skip_stall_configured = bool(
-            globals().get('progress_stall_timeout_configured', False)
-        )
         vtor_watchpoint_armed = False
         try:
             arm_vtor_watchpoint()
             vtor_watchpoint_armed = True
-            _skip_duration_s = parse_duration_seconds(default=2.0)
-            # Instruction-skip phase 1: honor explicit phase1_wall_timeout_s
-            # when set, otherwise scale from run_duration so healthy boots and
-            # configured stall checks finish while runaway loops remain bounded
-            # by clamped RunFor watchdogs.
-            _skip_p1_wall_s = _instruction_skip_phase1_wall_timeout(
-                phase1_wall_timeout_s, _skip_duration_s
-            )
-            _skip_stall_s = _instruction_skip_stall_timeout(
-                saved_stall_s, configured=_skip_stall_configured
-            )
-            p1_max_iters = _instruction_skip_phase1_max_iters(
-                _skip_duration_s,
-                _skip_stall_s,
-                phase1_time_slice,
-                stall_configured=_skip_stall_configured,
-            )
             progress_stall_timeout_s = _skip_stall_s
             phase1_status = globals().get('_run_recovery_boot_until_done', run_until_done)(
                 cpu_ref,
@@ -23031,6 +23117,13 @@ def run_instruction_skip_fault(skip_addr, skip_count=None, patch_model='nop'):
         signals['phase2_ms'] = 0
         signals['trace_replay_mode'] = 'execute'
         signals['skip_address'] = '0x{:08X}'.format(skip_addr & 0xFFFFFFFF)
+        signals['instruction_skip_budget'] = {
+            'stall_s': _skip_stall_s,
+            'wall_timeout_s': _skip_p1_wall_s,
+            'max_iters': p1_max_iters,
+            'instruction_limit': max_step_limit,
+            'control': dict(_instruction_skip_control_measurement),
+        }
         signals['skip_count'] = skip_count
         signals['instruction_patch_model'] = patch_meta.get('model') or str(patch_model or 'nop')
         signals['instruction_patch_supported'] = True

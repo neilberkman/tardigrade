@@ -56,6 +56,7 @@ from renode_runner import (
     prepare_renode_command,
     prepare_run_environment,
     profile_robot_timeout_minutes,
+    instruction_skip_batch_budget_seconds,
     remaining_deadline_seconds,
     timed_suite_minutes,
     without_recovery_symbols,
@@ -63,6 +64,7 @@ from renode_runner import (
 
 
 _SESSION_BATCH_OVERRIDE_KEYS = frozenset((
+    "INSTRUCTION_SKIP_CONTROL_B64",
     "STATE_SEARCH_CHECKPOINT",
     "STATE_SEARCH_PARTIAL_REPORT",
     "STATE_SEARCH_RESUME",
@@ -945,6 +947,10 @@ class PersistentAuditSession:
             else:
                 effective_timeout_s = max(
                     600.0, float(per_point or 120.0) * max(1, len(fault_points))
+                )
+                effective_timeout_s = max(
+                    effective_timeout_s,
+                    120.0 + instruction_skip_batch_budget_seconds(self.profile, normalized_fault_types),
                 )
                 profile_m = profile_robot_timeout_minutes(
                     self.profile, include_state_search=False

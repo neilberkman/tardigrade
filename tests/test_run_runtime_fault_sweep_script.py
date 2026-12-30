@@ -510,6 +510,106 @@ def _summarize_single_instruction_skip_row(row: dict, severity_model: str = "sec
     return compute_verdict(summary, profile.expect), summary
 
 
+def test_instruction_skip_wall_budget_covers_measured_control_instructions() -> None:
+    from profile_loader import load_profile
+
+    ns = _load_runtime_functions("_instruction_skip_phase1_wall_timeout")
+    for name, rate in (
+        ("mcuboot_head_move_nrf52_revert_instruction_skip", 11.9e6),
+        ("mcuboot_head_move_nrf52_upgrade_verify_corrupt_staging_full", 8.8e6),
+        ("mcuboot_head_move_nrf52_verify_instruction_skip", 7.0e6),
+        ("mcuboot_head_move_nrf52_verify_instruction_skip_probe", 10.7e6),
+        ("resilient_instruction_skip_severity", 6.5e6),
+        ("nxboot_style_instruction_skip_bad_image", 18.4e6),
+        ("nxboot_style_instruction_skip_probe", 29.3e6),
+    ):
+        fs = load_profile(ROOT / "profiles" / (name + ".yaml")).fault_sweep
+        limit = fs.max_step_limit or 800000000
+        wall = ns["_instruction_skip_phase1_wall_timeout"](
+            fs.phase1_wall_timeout_s, float(fs.run_duration), limit, rate
+        )
+        assert wall >= limit / rate * 4.0
+    wall = ns["_instruction_skip_phase1_wall_timeout"]
+    assert wall(None, 0.5, 800000000, 1e9) == 10.0
+    assert wall(None, 20.0, 200000000, 1.0) == 600.0
+    assert wall(900.0, 20.0, 200000000, 1.0) == 900.0
+
+
+def test_instruction_skip_runtime_refuses_unreachable_stall_before_control() -> None:
+    import pytest
+
+    ns = _load_runtime_functions(
+        "_instruction_skip_budgets", "_instruction_skip_stall_timeout",
+        "_validate_instruction_skip_stall_budget",
+        "_instruction_skip_phase1_wall_timeout", "parse_duration_seconds",
+        "_instruction_skip_phase1_max_iters", "phase1_max_iters",
+        "phase1_budget_duration",
+        globals_dict={
+            "progress_stall_timeout_s": 20.0,
+            "progress_stall_timeout_configured": True,
+            "max_step_limit": 200000000,
+            "run_duration": "20.0", "phase1_time_slice": "0.02",
+            "phase1_wall_timeout_s": None, "_instruction_skip_control_rate": 1.0,
+        },
+    )
+    with pytest.raises(RuntimeError, match=r"max_step_limit=200000000.*progress_stall_timeout_s=20.0"):
+        ns["_instruction_skip_budgets"](SimpleNamespace(PerformanceInMips=100.0))
+    ns["progress_stall_timeout_s"] = 1.0
+    with pytest.raises(RuntimeError, match=r"wall budget=600.0s.*progress_stall_timeout_s=1.0"):
+        ns["_instruction_skip_budgets"](SimpleNamespace(PerformanceInMips=100.0))
+    ns.update(
+        progress_stall_timeout_configured=False, _instruction_skip_control_rate=1e6,
+        run_duration="0.5",
+    )
+    stall, wall, iters = ns["_instruction_skip_budgets"](SimpleNamespace(PerformanceInMips=1.0))
+    assert stall == 20.0
+    assert iters * 0.02 > stall
+
+
+def test_instruction_skip_control_measures_rate_and_supplies_point_budgets() -> None:
+    clock = _FakeClock()
+
+    def runner(state, duration, watchdog_s, label):
+        clock.advance(0.1)
+        state["insns"] += int(float(duration) * 100000000)
+        return None
+
+    ns, cpu, _ = _build_instruction_skip_runtime_env(
+        read_halfword=lambda _a: 0xBF00,
+        is_mapped=lambda _a: True,
+        runfor_handler=runner,
+        regs={15: 0x100}, clock=clock,
+    )
+    ns.update(_load_runtime_functions(
+        "run_control_phase1", "phase1_wall_timeout", "phase1_max_iters",
+        "phase1_budget_duration", "parse_duration_seconds",
+        "_instruction_skip_budgets", "_validate_instruction_skip_stall_budget",
+        globals_dict=ns,
+    ))
+    for value in list(ns.values()):
+        if callable(value) and getattr(value, "__globals__", None) is not None:
+            value.__globals__.update(ns)
+    ns["run_control_phase1"].__globals__.update(
+        get_optional_var=lambda *_a: "", zero_point_execute_control=False,
+        run_duration="20.0", progress_stall_timeout_s=1.0,
+    )
+    status = ns["run_control_phase1"](cpu)
+    control_ns = ns["run_control_phase1"].__globals__
+    rate = control_ns["_instruction_skip_control_rate"]
+    assert rate == status["executed_instructions"] / status["elapsed_s"]
+    cpu.PerformanceInMips = 100.0
+    budget_ns = ns["_instruction_skip_budgets"].__globals__
+    budget_ns.update(
+        _instruction_skip_control_rate=rate, max_step_limit=200000000,
+        progress_stall_timeout_s=1.0, progress_stall_timeout_configured=True,
+        phase1_wall_timeout_s=30.0, run_duration="20.0",
+    )
+    stall, wall, iters = ns["_instruction_skip_budgets"](cpu)
+    assert stall == 1.0
+    assert wall >= 200000000 / rate * 4
+    assert iters * 0.02 > stall
+
+
 def test_instruction_skip_wall_and_stall_budget_scaling() -> None:
     ns = _load_runtime_functions(
         "parse_duration_seconds",
@@ -523,10 +623,10 @@ def test_instruction_skip_wall_and_stall_budget_scaling() -> None:
             "phase1_time_slice": "0.02",
         },
     )
-    assert ns["_instruction_skip_phase1_wall_timeout"](None, 0.5) == 10.0
-    assert ns["_instruction_skip_phase1_wall_timeout"](None, 2.0) == 20.0
-    assert ns["_instruction_skip_phase1_wall_timeout"](None, 20.0) == 90.0
-    assert ns["_instruction_skip_phase1_wall_timeout"](45.0, 0.5) == 45.0
+    assert ns["_instruction_skip_phase1_wall_timeout"](None, 0.5, 0, 1) == 10.0
+    assert ns["_instruction_skip_phase1_wall_timeout"](None, 2.0, 0, 1) == 20.0
+    assert ns["_instruction_skip_phase1_wall_timeout"](None, 20.0, 0, 1) == 200.0
+    assert ns["_instruction_skip_phase1_wall_timeout"](45.0, 0.5, 0, 1) == 45.0
 
     # Unconfigured stall keeps the single global 20.0s default (no run_duration
     # derivation, no magic-number check); configured values are used as given.
@@ -734,7 +834,7 @@ def test_null_emulator_lookups_never_raise_in_halt_and_budget_helpers() -> None:
     assert ns["_read_cpu_executed_instructions_safe"](None) is None
     assert ns["_slot_containing_pc"](None, ns["slot_ranges"], 0) is None
     assert ns["_slot_containing_pc"](0x100, None, 0) is None
-    assert ns["_instruction_skip_phase1_wall_timeout"](None, None) == 20.0
+    assert ns["_instruction_skip_phase1_wall_timeout"](None, None, 0, 1) == 20.0
     assert ns["_instruction_skip_stall_timeout"](None, False) == 20.0
     assert ns["_instruction_skip_stall_timeout"](None, True) == 20.0
     assert ns["_instruction_skip_stall_timeout"](None, None) == 20.0
@@ -804,7 +904,7 @@ def test_long_cpu_work_inside_profile_stall_period_reaches_wrong_slot_verdict() 
         max_iters=ns["_instruction_skip_phase1_max_iters"](
             20.0, stall_s, "0.02", stall_configured=True
         ),
-        wall_timeout=ns["_instruction_skip_phase1_wall_timeout"](None, 20.0),
+        wall_timeout=ns["_instruction_skip_phase1_wall_timeout"](None, 20.0, 0, 1),
         stop_on_fault=False,
         detect_instruction_skip_hang=True,
         wall_timeout_clamp_runfor=True,
@@ -901,7 +1001,7 @@ def test_explicit_twenty_second_stall_on_short_run_duration_reaches_wrong_slot_v
         label="cpu_work_explicit_20",
         time_slice="0.02",
         max_iters=max_iters,
-        wall_timeout=ns["_instruction_skip_phase1_wall_timeout"](None, 0.5),
+        wall_timeout=ns["_instruction_skip_phase1_wall_timeout"](None, 0.5, 0, 1),
         stop_on_fault=False,
         detect_instruction_skip_hang=True,
         wall_timeout_clamp_runfor=True,
@@ -1002,7 +1102,7 @@ def test_instruction_skip_non_booting_stall_parity_with_power_loss() -> None:
             )
             wall_s = ns["_instruction_skip_phase1_wall_timeout"](
                 configured_wall_s, run_duration_s
-            )
+            , 0, 1)
             max_iters = ns["_instruction_skip_phase1_max_iters"](
                 run_duration_s, stall_s, phase1_slice, stall_configured=stall_configured
             )

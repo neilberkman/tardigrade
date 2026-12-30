@@ -9678,14 +9678,47 @@ def _effective_operation_timing(profile: ProfileConfig, parsed: ParsedPlatformRe
     return profile.memory.flash_timing or timing
 
 
+def _validate_instruction_skip_stall_budget(profile, parsed, stall_timeout_s=None):
+    fs = profile.fault_sweep
+    if "instruction_skip" not in fs.fault_types:
+        return
+    stall = fs.progress_stall_timeout_s if stall_timeout_s is None else stall_timeout_s
+    stall = 20.0 if stall is None else float(stall)
+    cpu = parsed.peripherals.get("cpu")
+    rate = cpu.properties.get("performanceinmips") if cpu else None
+    for name, properties in profile.machine_properties.items():
+        if name.removeprefix("sysbus.") == "cpu":
+            rate = properties.get("PerformanceInMips", rate)
+    # A platform default or a rate assigned by setup is resolved on the CPU
+    # before the first instruction-skip point instead of guessing it here.
+    if rate is None:
+        return
+    try:
+        mips = float(rate)
+    except (TypeError, ValueError):
+        return
+    from instruction_budget import resolve_instruction_limit
+    timing = str(_effective_operation_timing(profile, parsed) or '').strip().lower()
+    ceiling = resolve_instruction_limit(fs.max_step_limit or 0, fs.run_duration, mips, timing)['value']
+    if mips > 0 and stall > 0 and ceiling <= stall * mips * 1000000:
+        raise ProfileError(
+            "instruction_skip: fault_sweep.max_step_limit={} must exceed "
+            "fault_sweep.progress_stall_timeout_s={} at CPU PerformanceInMips={}".format(
+                ceiling, stall, mips
+            )
+        )
+
+
 def validate_effective_fault_settings(profile: ProfileConfig, repo_root: Path | str,
-                                      *, evaluation_mode: Optional[str] = None) -> None:
+                                      *, evaluation_mode: Optional[str] = None,
+                                      progress_stall_timeout_s: Optional[float] = None) -> None:
     """Validate effective selections after inheritance, phase and CLI overrides."""
     root = Path(repo_root)
     if profile.is_multi_component:
         for component in profile.multi_component.components:
             validate_effective_fault_settings(component.to_profile_config(profile), root,
-                                              evaluation_mode=evaluation_mode)
+                                              evaluation_mode=evaluation_mode,
+                                              progress_stall_timeout_s=progress_stall_timeout_s)
         return
     if profile.fault_sweep.metadata_delta.enabled and profile.fault_sweep.metadata_delta.fields:
         validate_runtime_observation_compat(profile, evaluation_mode)
@@ -9698,6 +9731,7 @@ def validate_effective_fault_settings(profile: ProfileConfig, repo_root: Path | 
             )
         )
     parsed = parse_platform_repl(repl, root)
+    _validate_instruction_skip_stall_budget(profile, parsed, progress_stall_timeout_s)
     for i, phase in enumerate(profile.update_sequence):
         for ft in phase.fault_types if phase.fault_injection else ():
             missing = _fault_type_missing_peripheral(

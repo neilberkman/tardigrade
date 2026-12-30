@@ -3128,6 +3128,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
             observed_timeouts = []
 
             def fake_run(cmd, *, cwd, env, timeout_s):
+                self.assertIn("POINT_BUDGET_S:40.0", cmd)
                 observed_timeouts.append(timeout_s)
                 rf_results = Path(cmd[cmd.index("--results-dir") + 1])
                 rf_results.mkdir(parents=True, exist_ok=True)
@@ -3155,9 +3156,9 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                     )
 
             self.assertEqual(results, [])
-            # The profile's default execute budget still supplies the healthy
-            # single-point floor, so the process guard is 1.5x two minutes.
-            self.assertEqual(observed_timeouts, [180.0])
+            # Reserve measurement, faulted execution, recovery and startup
+            # outside the guest's explicit 40-second point budget.
+            self.assertEqual(observed_timeouts, [870.0])
 
     def test_run_batch_single_point_robot_timeout_matches_process_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -3195,7 +3196,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
             observed_timeouts = []
 
             def fake_run(cmd, *, cwd, env, timeout_s):
-                self.assertIn("TEST_TIMEOUT:8 minutes", cmd)
+                self.assertIn("TEST_TIMEOUT:15 minutes", cmd)
                 observed_timeouts.append(timeout_s)
                 rf_results = Path(cmd[cmd.index("--results-dir") + 1])
                 rf_results.mkdir(parents=True, exist_ok=True)
@@ -3222,7 +3223,7 @@ class DiscoveryFeaturesTest(unittest.TestCase):
                 )
 
             self.assertEqual(results, [])
-            self.assertEqual(observed_timeouts, [450.0])
+            self.assertEqual(observed_timeouts, [870.0])
 
 
 class Phase2FaultTest(unittest.TestCase):

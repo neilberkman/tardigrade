@@ -385,6 +385,17 @@ def _validate_runtime_control_result(
     observed_outcome = str(observed_outcome or "unknown").strip().lower()
     observed_slot_name = str(observed_slot or "").strip().lower()
 
+    for prefix in ('phase1', 'phase2'):
+        stall = (result.get('signals') or {}).get(prefix + '_progress_stall')
+        if isinstance(stall, dict) and stall.get('stalled') is True:
+            raise CleanControlFailedError(
+                'Profile budget error: fault_sweep.progress_stall_timeout_s={} stopped '
+                'the clean control after {}s observed silent time; raise '
+                'fault_sweep.progress_stall_timeout_s. Fault dispatch was aborted.'.format(
+                    stall.get('limit_s'), stall.get('longest_silent_s')),
+                control_result=result, expected_outcome=expected_outcome,
+                observed_outcome=observed_outcome,
+            )
     if observed_outcome != expected_outcome:
         limit_detail = ""
         observations = [("control", result.get("signals"))]
@@ -2497,6 +2508,14 @@ def _run_runtime_sweep_body(
                 control_result,
                 control_budget_s=effective_control_budget_s,
                 point_budget_s=active_point_budget_s,
+            )
+
+    if control_result is not None and 'instruction_skip' in getattr(profile.fault_sweep, 'fault_types', ()):
+        measurement = (control_result.get('signals') or {}).get('phase1_instruction_skip_control_measurement')
+        if isinstance(measurement, dict):
+            encoded = base64.b64encode(json.dumps(measurement).encode('utf-8')).decode('ascii')
+            fault_robot_vars = merge_robot_vars(
+                fault_robot_vars, ['INSTRUCTION_SKIP_CONTROL_B64:' + encoded]
             )
 
     hybrid_eval_results: List[Dict[str, Any]] = []
