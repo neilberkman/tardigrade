@@ -1904,7 +1904,53 @@ The `instruction_skip` fault type models a voltage-glitch attack that causes the
 
 For instruction\_skip testing, the tool automatically suppresses sysbus warnings from wild-pointer dereferences caused by NOP'd instructions. NOP'd crypto or big-number code often corrupts pointer registers, causing reads/writes to unmapped addresses. These are expected denial-of-service outcomes (HardFault on real silicon) and do not require platform REPL changes. `sweep_hash_bypass_symbols` is also automatically disabled when `instruction_skip` is in `fault_types`, since hash bypass patches break image validation and make instruction-skip findings meaningless.
 
-Instruction-skip execute-mode sweeps scale their Phase-1 wall-clock budget from `run_duration` (`min(90s, max(10s, 10 * run_duration))` unless `phase1_wall_timeout_s` is explicitly configured; profiles with slow non-booting points can set `phase1_wall_timeout_s` explicitly so those points reach the emulated stall period). They apply the same emulated-time progress-stall rule, progress signals, and default stall timeout (`20` s when unconfigured) as other fault types, and honor any explicitly configured `progress_stall_timeout_s` as given (including `0` to disable or `20` on a short-duration profile); profiles that rely on a shorter no-boot stall threshold set `progress_stall_timeout_s` explicitly. Every `emulation RunFor` slice—including post-VTOR settling slices—is clamped to the remaining wall budget, and any expired wall deadline or instruction-step limit ends immediately as an incomplete `timeout` observation rather than running extra slices or misclassifying a truncated boot as `hard_fault`. Instruction-skip runs do not stop early on `b .` or `wfi` loops: points run to the emulated stall period so delayed interrupts, resets, or long computations inside the profile's period are observed, and `no_boot_stall` halts inside an application slot evaluate full slot and content criteria from the current PC rather than historic PC samples.
+Instruction-skip execute-mode sweeps retain the configured emulated-time
+`progress_stall_timeout_s` (`20` seconds when omitted, `0` to disable). Choose
+it above the longest silent computation of a correct boot. A positive stall
+period must be strictly shorter than `max_step_limit / (PerformanceInMips *
+1000000)`. An instruction ceiling that cannot reach the stall period
+is refused at profile load when the CPU rate is declared in the platform or
+`machine_properties`; platform defaults and setup-script rates are checked
+on the CPU before the first instruction-skip point. The refusal names both
+budgets and the CPU rate. A point that continues making progress at an
+instruction, emulation or wall limit remains an incomplete `timeout`.
+
+The instruction-skip Phase-1 wall allowance covers `max_step_limit` instructions
+at the clean control boot's measured instructions per host second, with
+four-times headroom. The campaign's control measurement is reused by its batches and workers;
+a session without a campaign measurement runs a clean control before its first
+instruction-skip point. The automatic allowance is the larger
+of that estimate and `10 * run_duration`, bounded to 10–600 host seconds.
+`phase1_wall_timeout_s` sets a minimum and can exceed the automatic ceiling.
+The runner refuses a wall allowance that cannot cover the stall period plus
+one Phase-1 slice at the measured control rate. Slice counts include the stall
+period and startup headroom, including when the stall timeout is omitted.
+
+A clean control stopped by its own stall rule is a profile budget error. Raise
+`progress_stall_timeout_s` above that control's reported longest silent interval,
+then choose `max_step_limit` to cover the stall period with instruction headroom.
+An omitted instruction ceiling uses the same CPU-rate and runtime derivation at
+profile load and in the emulator. Declared CPU rates permit rejection before
+calibration even when both budgets are omitted.
+
+The campaign's clean control supplies its measured rate to standalone batches,
+additional workers and retries. These runs reuse that measurement without an
+additional boot. Rate variation during a faulted boot can extend its allowance
+within the automatic ceiling. Without a campaign measurement, a new session
+measures one clean boot locally and reuses it within that session.
+
+A failed skipped boot is followed by original-code recovery using
+`phase2_wall_timeout_s` and `phase2_time_slice`. The outer batch and single-point
+runner guards reserve the faulted boot's maximum wall allowance, the requested
+recovery boots (at least one), one clean measurement boot per new session and
+startup overhead. The measurement reservation covers the Phase-2 wall floor
+used by clean controls with flash timing. Explicit point and campaign deadlines
+retain their limits.
+A missing control rate adds one clean Phase-1 boot, without declared follow-up
+cycles, before patching the instruction. Its baseline is discarded before the
+faulted boot, and its elapsed time is excluded from the point budget and counters.
+`signals.instruction_skip_budget` records the budgets and control measurement.
+Every `emulation RunFor` slice—including post-VTOR settling slices—is clamped to the remaining wall budget, and any expired wall deadline or instruction-step limit ends immediately as an incomplete `timeout` observation rather than running extra slices or misclassifying a truncated boot as `hard_fault`. Instruction-skip runs do not stop early on `b .` or `wfi` loops: points run to the emulated stall period so delayed interrupts, resets, or long computations inside the profile's period are observed, and `no_boot_stall` halts inside an application slot evaluate full slot and content criteria from the current PC rather than historic PC samples.
 
 `driver_error` is a non-halting write fault. The target write does not land, and the backend reports the error. How the error reaches firmware depends on the backend. On `NRF52NVMC` and `STM32F4FastFlash`, `DriverErrorRequiresReturnHook` is true, because the Zephyr drivers on those parts never see the peripheral flag in time (the nRF52 driver polls only READY; the STM32F4 driver polls `FLASH_SR` before write tracking fires). There the sweep reuses the `rc_injection` return hook and forces the configured return value from the wrapper whose write was dropped, recording `driver_error_model: software_return_code` and `rc_injection_model: software_return_code`. On other backends the error stays a peripheral status flag (`driver_error_model: peripheral_status_flag`) that software may or may not read.
 

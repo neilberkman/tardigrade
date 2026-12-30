@@ -84,6 +84,13 @@
       ],
       "observed": "state search stops at its configured max_new_states bound; findings where the profile expects none"
     },
+    "profiles/mcuboot_head_move_nrf52_revert_instruction_skip.yaml": {
+      "mode": "full",
+      "exit_status": 0,
+      "verdict_status": "pass",
+      "verdict_causes": [],
+      "observed": "complete sweep finds marker-policy violations; quick sampling finds none"
+    },
     "profiles/mcuboot_head_move_nrf52_revert_state_search.yaml": {
       "mode": "quick",
       "exit_status": 3,

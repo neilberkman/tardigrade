@@ -1094,10 +1094,12 @@ def test_failed_commands_keep_the_campaign_and_its_error(tmp_path, mode, session
 
 
 def test_completed_single_point_command_failure_is_an_infrastructure_row(tmp_path):
+    from profile_loader import load_profile
     worker = command_failure_worker(tmp_path, 'point')
+    profile = load_profile(command_campaign_profile(tmp_path))
     row = run_single_point(
         repo_root=ROOT, renode_test=str(worker), robot_suite='tests/ota_fault_point.robot',
-        profile=SimpleNamespace(name='isolated'), fault_at=2, robot_vars=[],
+        profile=profile, fault_at=2, robot_vars=[],
         work_dir=tmp_path / 'run', renode_remote_server_dir='')
     assert row['infrastructure_error'] is True
     assert 'fault point exception' in row['error']

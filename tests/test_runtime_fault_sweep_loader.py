@@ -1580,6 +1580,7 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
             text,
             re.compile(
                 r"if emulated_stall >= progress_stall_timeout_s:\n"
+                r"\s+progress_stalled = True\n"
                 r"\s+if cur_writes == 0:\n"
                 r"\s+reason = 'no_boot_stall\(\{:\.2f\}s_emulated\)'\.format\(emulated_stall\)\n"
                 r"\s+else:\n"
@@ -1885,7 +1886,7 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
         self.assertRegex(
             text,
             re.compile(
-                r"return run_until_done\(\n"
+                r"status = run_until_done\(\n"
                 r"\s+cpu_ref,\n"
                 r"\s+label=label,\n"
                 r"\s+stop_on_fault=False,\n"

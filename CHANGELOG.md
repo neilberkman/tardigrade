@@ -1726,6 +1726,23 @@ or a `Changelog: none` line in the PR description or commit message).
   per emulator session, at its first instruction-skip point
   ([execution observations](docs/writing-profiles.md)).
 
+- Order instruction-skip budgets so that a boot making no progress ends at
+  the emulated stall period. The instruction ceiling or the wall allowance
+  (at most 90 host seconds) could expire first, which left such points as
+  `timeout` and the complete campaign incomplete. A stall period that
+  `max_step_limit` cannot reach is refused, at profile load when the CPU rate
+  is declared and before the first point otherwise. The Phase-1 wall
+  allowance follows the clean control's measured instruction rate (10–600
+  host seconds, `phase1_wall_timeout_s` as a floor), and batches, workers and
+  retries reuse the campaign control's measurement. A clean control stopped
+  by its own stall rule is a profile budget error that names the observed
+  silent time. Rows record the budgets in `signals.instruction_skip_budget`.
+  The MCUboot nRF52 instruction-skip profiles declare stall periods their
+  ceilings reach; the revert profile expects the skips that lose the revert
+  and runs completely in the tracked sweep
+  ([writing profiles](docs/writing-profiles.md#instruction-skip-voltage-glitch),
+  [report formats](docs/report-formats.md#instruction-skip-budget-telemetry)).
+
 - Accept wall-time-capped corpus replay in bounded-search report checks when
   the recorded replay-cap reason, effective caps and entry counts agree.
   Reject unexplained deferral, zero completed replays at a wall-time stop,

@@ -94,6 +94,61 @@ def _write_minimal_working_profile(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("rate_source", ["machine_properties", "platform"])
+def test_instruction_skip_check_refuses_instruction_ceiling_before_stall(tmp_path, rate_source):
+    import subprocess
+    import yaml
+
+    data = yaml.safe_load((ROOT / "profiles/mcuboot_head_move_nrf52_verify_instruction_skip.yaml").read_text())
+    data["fault_sweep"]["progress_stall_timeout_s"] = 20.0
+    if rate_source == "machine_properties":
+        data["machine_properties"] = {"sysbus.cpu": {"PerformanceInMips": 100}}
+    else:
+        repl = tmp_path / "platform.repl"
+        repl.write_text((ROOT / data["platform"]).read_text().replace(
+            'cpuType: "cortex-m4"', 'cpuType: "cortex-m4"\n    PerformanceInMips: 100'
+        ))
+        data["platform"] = str(repl)
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump(data))
+    command = [sys.executable, str(ROOT / "scripts/audit_bootloader.py"),
+               "--repo-root", str(ROOT), "--profile", str(path), "--check-only"]
+    result = subprocess.run(command, capture_output=True, text=True)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "max_step_limit=200000000" in result.stderr
+    assert "progress_stall_timeout_s=20.0" in result.stderr
+    data["fault_sweep"]["progress_stall_timeout_s"] = 1.0
+    path.write_text(yaml.safe_dump(data))
+    assert subprocess.run(command, capture_output=True).returncode == 0
+    result = subprocess.run(command + ["--progress-stall-timeout-s", "20"], capture_output=True, text=True)
+    assert result.returncode == 2
+    assert "progress_stall_timeout_s=20.0" in result.stderr
+    data["fault_sweep"]["progress_stall_timeout_s"] = 0
+    path.write_text(yaml.safe_dump(data))
+    assert subprocess.run(command, capture_output=True).returncode == 0
+
+
+def test_instruction_skip_check_refuses_default_instruction_ceiling(tmp_path):
+    import subprocess
+    import yaml
+    data = yaml.safe_load((ROOT / 'profiles/mcuboot_head_move_nrf52_verify_instruction_skip.yaml').read_text())
+    data['fault_sweep'].pop('max_step_limit')
+    data['fault_sweep'].pop('progress_stall_timeout_s')
+    data['fault_sweep']['run_duration'] = '0.5'
+    data['machine_properties'] = {'sysbus.cpu': {'PerformanceInMips': 100}}
+    path = tmp_path / 'profile.yaml'
+    path.write_text(yaml.safe_dump(data))
+    command = [sys.executable, str(ROOT / 'scripts/audit_bootloader.py'), '--repo-root', str(ROOT),
+               '--profile', str(path), '--check-only']
+    result = subprocess.run(command, capture_output=True, text=True)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert 'max_step_limit=800000000' in result.stderr
+    assert 'progress_stall_timeout_s=20.0' in result.stderr
+    data['fault_sweep']['progress_stall_timeout_s'] = 1.0
+    path.write_text(yaml.safe_dump(data))
+    assert subprocess.run(command, capture_output=True).returncode == 0
+
+
 def test_unknown_top_level_key_rejected_with_suggestion(tmp_path: Path) -> None:
     path = tmp_path / "typo_top.yaml"
     path.write_text(

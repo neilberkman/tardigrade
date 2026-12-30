@@ -113,6 +113,47 @@ def _patch_audit_env_for_mock_run(
     return cal
 
 
+def test_control_stall_is_reported_as_a_profile_budget_error(tmp_path, monkeypatch):
+    from test_run_runtime_fault_sweep_script import _build_instruction_skip_runtime_env, _FakeClock
+    from test_instruction_skip import InstructionSkipFollowupTest
+    clock = _FakeClock()
+    def runfor(state, duration, _watchdog, _label):
+        state['insns'] += int(float(duration) * 100000000)
+        clock.advance(float(duration))
+    runtime, cpu, state = _build_instruction_skip_runtime_env(
+        read_halfword=lambda _addr: 0xBF00, is_mapped=lambda _addr: True,
+        runfor_handler=runfor, regs={15: 0x100}, clock=clock)
+    runtime['progress_stall_timeout_s'] = 1.0
+    status = runtime['run_until_done'](cpu, time_slice='0.02', stop_on_fault=False)
+    producer, _state, _boots, _resets = InstructionSkipFollowupTest().runtime()
+    outcome, slot, signals = runtime['evaluate_boot_outcome'](0, 0x100, fault_injected=False, p2_status=status)
+    runtime['merge_stop_status_signals'](signals, 'phase1', status)
+    row = producer['_build_fault_result'](-1, 'control', False, 0, 0, signals,
+        boot_outcome=outcome, boot_slot=slot, p2_status=status)
+    dispatched = []
+    def transport(**kwargs):
+        dispatched.append(kwargs.get('is_control'))
+        assert kwargs.get('is_control')
+        return row
+    profile_path = _write_repro_profile(tmp_path)
+    import yaml
+    profile_data = yaml.safe_load(profile_path.read_text())
+    profile_data['fault_sweep']['progress_stall_timeout_s'] = 1.0
+    profile_path.write_text(yaml.safe_dump(profile_data))
+    _patch_audit_env_for_mock_run(monkeypatch, tmp_path)
+    monkeypatch.setattr(sweep_mod, 'run_single_point', transport)
+    monkeypatch.setattr(audit_bootloader, '_should_reuse_single_worker_audit_session', lambda *_a, **_kw: False)
+    output = tmp_path / 'report.json'
+    monkeypatch.setattr(sys, 'argv', ['audit_bootloader.py', '--profile', str(profile_path),
+        '--output', str(output), '--workers', '1'])
+    assert audit_bootloader._main_single() == audit_bootloader.EXIT_INFRA_FAILURE
+    report = json.loads(output.read_text())
+    assert 'Profile budget error' in report['verdict']
+    assert 'fault_sweep.progress_stall_timeout_s' in report['verdict']
+    assert str(status['progress_stall']['longest_silent_s']) in report['verdict']
+    assert dispatched == [True]
+
+
 def test_control_point_budget_timeout_writes_error_report_without_traceback(
     tmp_path: Path, monkeypatch, capsys
 ):

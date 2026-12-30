@@ -20,6 +20,7 @@ ${WRITE_GRANULARITY}           8
 ${BACKEND_BUS_BASE}            ${EMPTY}
 ${BACKEND_BUS_SIZE}            ${EMPTY}
 ${RUN_DURATION}                0.005
+${INSTRUCTION_SKIP_CONTROL_B64}    ${EMPTY}
 ${MAX_STEP_LIMIT}              0
 ${MAX_WRITES_CAP}              512
 ${SLOT_EXEC_BASE}              0x10000000
@@ -336,6 +337,7 @@ Run Runtime Fault Point
     Execute Command    $evaluation_mode="${EVALUATION_MODE}"
     Execute Command    $emulation_advance_immediately="${EMULATION_ADVANCE_IMMEDIATELY}"
     Execute Command    $run_duration="${RUN_DURATION}"
+    Execute Command    $instruction_skip_control_b64="${INSTRUCTION_SKIP_CONTROL_B64}"
     Execute Command    $max_step_limit=${MAX_STEP_LIMIT}
     Execute Command    $max_writes_cap=${MAX_WRITES_CAP}
     Execute Command    $bootloader_elf="${BOOTLOADER_ELF}"

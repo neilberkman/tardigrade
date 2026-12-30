@@ -43,6 +43,78 @@ def test_dummy_profiles_have_independent_nested_state():
     assert second.success_criteria.image_hash is False
 
 
+def test_skip_batch_timeout_reserves_measurement_fault_and_followup(tmp_path):
+    from profile_loader import load_profile
+    session = PersistentAuditSession.__new__(PersistentAuditSession)
+    session.repo_root = ROOT
+    session.session_dir = tmp_path
+    session._seq = 0
+    session._env = {}
+    session.commands_run = []
+    session.profile = load_profile(ROOT / 'profiles/mcuboot_head_move_nrf52_verify_instruction_skip.yaml')
+    from test_instruction_skip import InstructionSkipFollowupTest
+    runtime, state, _boots, _resets = InstructionSkipFollowupTest().runtime()
+    status = runtime['run_until_done'](runtime['monitor'].Machine['sysbus.cpu'])
+    outcome, slot, signals = runtime['evaluate_boot_outcome'](
+        state['vtor'], state['pc'], fault_injected=True, p2_status=status,
+        effective_criteria={'vtor_slot': 'any'},
+    )
+    row = runtime['_build_fault_result'](
+        0x100, 'i', True, 0x100, 0, signals,
+        boot_outcome=outcome, boot_slot=slot, p2_status=status,
+        eff_criteria={'vtor_slot': 'any'},
+    )
+    observed = []
+
+    def send(req, *, timeout_s, progress_file=None):
+        observed.append(timeout_s)
+        Path(req['result_file']).write_text(json.dumps([row]))
+
+    session._send_and_wait = send
+    assert session.run_batch(fault_points=[0x100], fault_types=['i:0x100'], robot_vars=[]) == [row]
+    assert observed == [1350]
+
+
+def test_campaign_control_rate_is_forwarded_to_standalone_skip_batch(tmp_path, monkeypatch):
+    from profile_loader import load_profile
+    from test_instruction_skip import InstructionSkipFollowupTest
+    from sweep import run_runtime_sweep
+    fixture = InstructionSkipFollowupTest()
+    producer, state, _boots, _resets = fixture.runtime(measure_control=False)
+    producer['get_optional_var'] = lambda name, *_args: 'configured' if name == 'instruction_skip_regions' else ''
+    status = producer['run_control_phase1'](producer['monitor'].Machine['sysbus.cpu'])
+    outcome, slot, signals = producer['evaluate_boot_outcome'](state['vtor'], state['pc'], fault_injected=False, p2_status=status, effective_criteria={'vtor_slot': 'any'})
+    producer['merge_stop_status_signals'](signals, 'phase1', status)
+    control = producer['_build_fault_result'](-1, 'control', False, 0, 0, signals,
+        boot_outcome=outcome, boot_slot=slot, p2_status=status)
+    observed = []
+    def transport(cmd, **kwargs):
+        variables = dict(value.split(':', 1) for index, value in enumerate(cmd)
+                         if index and cmd[index - 1] == '--variable')
+        if variables['FAULT_AT'] == '-1':
+            row = control
+        else:
+            runtime, fresh, boots, _resets = fixture.runtime(measure_control=False)
+            runtime['get_optional_var'] = lambda name, *_args: variables.get(name.upper(), '')
+            row = runtime['run_instruction_skip_fault'](0x100)
+            assert 'controls' not in fresh
+            observed.append(row['signals']['instruction_skip_budget']['control'])
+            row = [row]
+        Path(variables['RESULT_FILE']).write_text(json.dumps(row))
+        return SimpleNamespace(returncode=0, stdout='', stderr='')
+    monkeypatch.setattr('renode_runner.run_renode_subprocess', transport)
+    profile = load_profile(ROOT / 'profiles/mcuboot_head_move_nrf52_verify_instruction_skip.yaml')
+    profile.success_criteria.vtor_in_slot = 'any'
+    rows = run_runtime_sweep(repo_root=ROOT, renode_test='renode-test',
+        robot_suite='tests/ota_fault_point.robot', profile=profile, fault_points=[0x100],
+        fault_types_list=['i:0x100'], robot_vars=[], work_dir=tmp_path,
+        renode_remote_server_dir='', include_control=True, evaluation_mode='execute')
+    assert len(rows) == 2
+    assert len(observed) == 1
+    assert observed[0]['source'] == 'campaign_control'
+    assert observed[0]['additional_boot'] is False
+
+
 def test_persistent_audit_session_runs_calibrate_control_batch_and_shutdown(tmp_path, monkeypatch):
     mock_worker = tmp_path / "mock_session_worker.py"
     mock_worker.write_text(

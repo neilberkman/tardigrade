@@ -5166,7 +5166,11 @@ def _prepare_audit_profile(args, repo_root, *, preloaded_profile=None):
 
     # Resolve evaluation mode: CLI override, else profile default.
     eval_mode = args.evaluation_mode or profile.fault_sweep.evaluation_mode or "state"
-    validate_effective_fault_settings(profile, repo_root, evaluation_mode=eval_mode)
+    effective_stall_s, _ = _resolve_progress_stall_timeout(args, profile)
+    validate_effective_fault_settings(
+        profile, repo_root, evaluation_mode=eval_mode,
+        progress_stall_timeout_s=effective_stall_s,
+    )
     for key in getattr(profile, "input_sha256", {}):
         if key.startswith("offset_image.") and (
             not should_auto_discover_trigger(profile, eval_mode)

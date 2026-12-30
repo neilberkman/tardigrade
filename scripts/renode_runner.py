@@ -790,6 +790,22 @@ def _is_trace_replay_batch(
     return all(_base_fault_type_code(ft) in TRACE_REPLAY_WIRE_CODES for ft in fault_types_list)
 
 
+def instruction_skip_batch_budget_seconds(profile, fault_types) -> float:
+    """Reserve a local measurement, faulted boots and fault-free retries."""
+    count = sum(_base_fault_type_code(ft) == "i" for ft in (fault_types or ()))
+    if not count:
+        return 0.0
+    fs = profile.fault_sweep
+    duration = max(4.0, float(getattr(fs, "run_duration", "0.5")))
+    stall = getattr(fs, "progress_stall_timeout_s", None)
+    stall = 20.0 if stall is None else float(stall)
+    recovery = float(getattr(fs, "phase2_wall_timeout_s", 30.0))
+    measurement = max(120.0, duration * 30.0, stall * 3.0, recovery)
+    faulted = max(600.0, float(getattr(fs, "phase1_wall_timeout_s", None) or 0))
+    retries = max(1, int(getattr(fs, "boot_cycles", 1) or 1) - 1)
+    return measurement + count * (faulted + retries * recovery)
+
+
 def _estimate_batch_runtime_seconds(
     *,
     profile: ProfileConfig,
@@ -1685,6 +1701,14 @@ def run_single_point(
         phase_count = 2 * wear["cycles"]
         profile_timeout_m = 2 + phase_count * max(2, profile_timeout_m or 0)
     profile_timeout_m = max(profile_timeout_m or 0, timed_suite_minutes(robot_vars, phase_count)) or None
+    if not calibration and not is_control:
+        skip_budget_s = instruction_skip_batch_budget_seconds(
+            profile, [expected_fault_type or (
+                'i' if 'instruction_skip' in getattr(profile.fault_sweep, 'fault_types', ()) else 'w'
+            )],
+        )
+        if skip_budget_s:
+            profile_timeout_m = max(profile_timeout_m or 0, int(math.ceil((120 + skip_budget_s) / 60.0)))
     if profile_timeout_m is not None:
         single_point_timeout_m = max(single_point_timeout_m, profile_timeout_m)
     robot_timeout_override_m = parse_renode_robot_timeout_minutes(env)
@@ -2297,6 +2321,8 @@ def run_batch(
         trace_replay=trace_replay_batch,
     )
     robot_test_timeout_s = max(120, 120 + estimated_s)
+    skip_budget_s = instruction_skip_batch_budget_seconds(profile, fault_types_list)
+    robot_test_timeout_s = max(robot_test_timeout_s, 120.0 + skip_budget_s)
     # A batch containing a small number of points can otherwise receive a
     # shorter Robot/renode-test budget than the same profile's healthy single
     # point.  Keep the outer suite timeout at least as long as the profile's
@@ -2441,6 +2467,8 @@ def run_batch(
     else:
         timeout_s = None
     process_timeout_s = _renode_process_timeout(timeout_s)
+    if skip_budget_s and process_timeout_s is not None:
+        process_timeout_s = max(float(process_timeout_s), 120.0 + skip_budget_s)
     if deadline_cap_s is not None:
         process_timeout_s = (
             min(float(process_timeout_s), deadline_cap_s)

@@ -49,10 +49,10 @@ fault_sweep:
   max_writes: auto
   max_writes_cap: 200000
   run_duration: "20.0"
-  # Treat 20.0s emulated with no boot progress after a skipped instruction as no-boot (>= run_duration 20.0s, >300x the 0.06s clean boot).
-  progress_stall_timeout_s: 20.0
+  # The clean control reaches handoff at 1.08 emulated seconds.
+  progress_stall_timeout_s: 2.0
   phase1_wall_timeout_s: 30.0
-  max_step_limit: 200000000
+  max_step_limit: 400000000
 skip_self_test: true
 expect:
   should_find_issues: false

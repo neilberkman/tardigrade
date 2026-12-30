@@ -66,6 +66,36 @@ the selected cut's `fault_address`, including when its first differing byte
 lies elsewhere.
 
 
+## Instruction-skip budget telemetry
+
+`signals.phase1_instruction_skip_control_measurement` records the campaign
+control's instruction count, elapsed host seconds and instruction rate. The
+`source` in this object and `signals.instruction_skip_budget.control` is
+`session_control` for a local control or `campaign_control` when reused from
+the campaign. Reused measurements have `additional_boot: false` and zero
+`additional_boot_wall_s`.
+
+`signals.<phase>_progress_stall` records `limit_s`, `longest_silent_s` and
+`stalled` for `phase1`, `phase2` and `phase_followup`. The longest silent interval
+is sampled in emulated seconds at slice boundaries. A true `stalled` identifies
+an exhausted stall period independently of the outcome label. A clean control
+with that flag fails as a profile budget error before fault dispatch.
+
+`signals.instruction_skip_budget` records `stall_s`, `wall_timeout_s` (the initial
+faulted-boot wall allowance), `max_iters` and `instruction_limit`. Its `control`
+object records `executed_instructions`, `elapsed_s`, `instructions_per_second`,
+`additional_boot` and `additional_boot_wall_s`. A true `additional_boot` identifies
+a dedicated clean measurement in that emulator session; its wall cost includes
+setup. The cached measurement can appear on multiple rows and is not a row or
+boot-cycle counter. A normal campaign control supplies the measurement with
+`additional_boot: false` and zero additional wall cost.
+
+The measurement does not add a result row, follow-up cycle, semantic observation
+or point-budget debit. The faulted boot's `phase1_stop_reason`, `phase1_emulated_s`
+and cycle-zero telemetry remain its own observations after original-code recovery.
+Recovery records use the profile's Phase-2 budgets. An unfinished automatic
+recovery retains the first-boot judgment when `boot_cycles: 1`.
+
 ## Recognizing a passing verdict
 
 Read the original `verdict` string and ignore only leading and trailing
