@@ -866,7 +866,12 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 // Always reconcile this hook, including the gated/reset
                 // state.  Leaving the old hook installed across Reset would
                 // count pre-boundary writes in a later calibration phase.
-                cpu.SetHookAtMemoryAccess(enabled && trackingStarted ? (MemoryAccessHook)OnMemoryWrite : null);
+                memoryAccessHooks.Set(cpu, enabled && trackingStarted ? (MemoryAccessHook)OnMemoryWrite : null,
+                    (first, last) => CpuMemoryAccessHook.Overlaps(first, last, 0, (ulong)FlashSize)
+                        || CpuMemoryAccessHook.Overlaps(first, last, 0x10000000, (ulong)FlashSize)
+                        || CpuMemoryAccessHook.Overlaps(first, last, 0x00400000, (ulong)FlashSize)
+                        || CpuMemoryAccessHook.Overlaps(first, last, 0x10400000, (ulong)FlashSize),
+                    () => readObserver.Enabled && !readObserver.Observed);
                 if(enabled && trackingStartAddress != 0 && !trackingStarted && !startHookInstalled && cpu is ICPUWithHooks hookCpu)
                 {
                     hookCpu.AddHook(trackingStartAddress, (CpuAddressHook)OnTrackingStart);
@@ -918,6 +923,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         }
 
         private readonly IMachine machine;
+        private readonly CpuMemoryAccessHook memoryAccessHooks = new CpuMemoryAccessHook();
         private bool memoryAccessHookInstalled;
         private bool startHookInstalled;
         private bool trackingStarted;

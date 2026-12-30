@@ -2015,7 +2015,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             var cpus = machine.GetSystemBus(this).GetCPUs().OfType<ICPUWithMemoryAccessHooks>();
             foreach(var cpu in cpus)
             {
-                cpu.SetHookAtMemoryAccess(hookNeeded ? (MemoryAccessHook)OnCpuMemoryAccess : null);
+                memoryAccessHooks.Set(cpu, hookNeeded ? (MemoryAccessHook)OnCpuMemoryAccess : null,
+                    (first, last) => CpuMemoryAccessHook.Overlaps(first, last, (ulong)flashBaseAddress, (ulong)flashSize)
+                        || CpuMemoryAccessHook.Overlaps(first, last, 0, (ulong)flashSize),
+                    () => (readObserver.Enabled && !readObserver.Observed)
+                        || uncorrectableWords.Count > 0 || correctableWords.Count > 0);
                 var hookCpu = cpu as ICPUWithHooks;
                 if(hookCpu == null)
                 {
@@ -2253,6 +2257,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private ulong trackingStartAddress;
         private bool trackingStarted = true;
         private bool startHookInstalled;
+        private readonly CpuMemoryAccessHook memoryAccessHooks = new CpuMemoryAccessHook();
         private bool memoryAccessHookInstalled;
         private ulong trackingStopAddress;
         private bool trackingStopHit;

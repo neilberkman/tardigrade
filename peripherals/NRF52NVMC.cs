@@ -450,6 +450,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private readonly Dictionary<int, string> wenWriteContexts = new Dictionary<int, string>();
         private bool wenFlushedAnyInWindow;
         private ICPU wenWriteCpu;
+        private readonly CpuMemoryAccessHook memoryAccessHooks = new CpuMemoryAccessHook();
         private bool memoryAccessHookInstalled;
 
         private ulong CurrentCpuPc()
@@ -533,7 +534,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
             if(timing != FlashTiming.Off && Flash != null && FlashSize > 0)
             {
-                if(memoryAccessHookInstalled) return;
+                if(memoryAccessHookInstalled && !(readObserver.Enabled && !readObserver.Observed)) return;
                 enabled = true;
             }
             if(!machine.IsRegistered(this))
@@ -549,18 +550,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             var cpus = machine.GetSystemBus(this).GetCPUs().OfType<ICPUWithMemoryAccessHooks>();
             foreach(var cpu in cpus)
             {
-                cpu.SetHookAtMemoryAccess(enabled ? (MemoryAccessHook)OnCpuMemoryWrite : null);
-                if(enabled && !memoryAccessHookInstalled && cpu is TranslationCPU translationCpu)
-                {
-                    // The hook flag affects the slow store helper at runtime,
-                    // but disabling the generated TLB fast path takes effect
-                    // only when code is translated. End the issuing MMIO block
-                    // after its current instruction and clear old translations
-                    // before executing again. Defer clearing so the restart
-                    // can locate the current block's instruction metadata.
-                    translationCpu.RequestTranslationBlockRestart(quiet: true);
-                    translationCpu.RequestTranslationCacheClearing();
-                }
+                memoryAccessHooks.Set(cpu, enabled ? (MemoryAccessHook)OnCpuMemoryWrite : null,
+                    (first, last) => CpuMemoryAccessHook.Overlaps(first, last, 0, (ulong)FlashSize)
+                        || CpuMemoryAccessHook.Overlaps(first, last, (ulong)FlashBaseAddress, (ulong)FlashSize),
+                    () => readObserver.Enabled && !readObserver.Observed);
             }
             memoryAccessHookInstalled = enabled;
         }

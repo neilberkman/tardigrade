@@ -554,6 +554,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
         }
 
+        private readonly CpuMemoryAccessHook memoryAccessHooks = new CpuMemoryAccessHook();
         private bool timedHookInstalled;
 
         private void UpdateTimedHook()
@@ -563,8 +564,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 || (!AnyFaultFired && FaultAtWordWrite != ulong.MaxValue
                     && TotalWordWrites < FaultAtWordWrite)
                 || (readObserver.Enabled && !readObserver.Observed)) && machine.IsRegistered(this);
-            if(enabled == timedHookInstalled) return;
-            FlashDurations.SetCpuWriteHook(machine, this, enabled ? (Antmicro.Renode.Peripherals.CPU.MemoryAccessHook)OnCpuStore : null);
+            if(enabled == timedHookInstalled && !(readObserver.Enabled && !readObserver.Observed)) return;
+            FlashDurations.SetCpuWriteHook(machine, this, memoryAccessHooks, enabled ? (Antmicro.Renode.Peripherals.CPU.MemoryAccessHook)OnCpuStore : null,
+                (first, last) => CpuMemoryAccessHook.Overlaps(first, last, 0, (ulong)FlashSize)
+                    || CpuMemoryAccessHook.Overlaps(first, last, (ulong)FlashBaseAddress, (ulong)FlashSize),
+                () => readObserver.Enabled && !readObserver.Observed);
             timedHookInstalled = enabled;
         }
 

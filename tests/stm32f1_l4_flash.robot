@@ -421,6 +421,16 @@ Defect 2 STM32F1 And STM32L4 Flash Alias At Zero Goes Through Controller And ECC
     Should Be Equal As Numbers    ${l4_eccr}    0x80001010
     Should Be Equal As Numbers    ${l4_pc}      0x08000200
 
+STM32F1 Warm Hook Unlock Counts And Traces Both Half Words
+    Create STM32F1 Machine
+    Execute Command    include @${CURDIR}/fixtures/memory_hook_windows.py
+    Execute Command    python "unlocked_hook_window('f1')"
+
+STM32L4 Warm Hook Unlock Completes A Double Word Without Sequence Errors
+    Create STM32L4 Machine
+    Execute Command    include @${CURDIR}/fixtures/memory_hook_windows.py
+    Execute Command    python "unlocked_hook_window('l4')"
+
 Defect 3 STM32F1 And STM32L4 Memory Access Hook Installed Only While Needed
     Create STM32F1 Machine
     ${f1_reset}=       Read Normalized Bool    faultFlash MemoryAccessHookInstalled

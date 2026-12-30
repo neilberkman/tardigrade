@@ -1780,6 +1780,17 @@ or a `Changelog: none` line in the PR description or commit message).
   caps and stop reason beside the corpus counts
   ([chain corpus](docs/chain-corpus.md)).
 
+- Observe stores made by code that was translated before a CPU memory-access
+  hook was installed, on the flash controllers, the fast flash models, AN521
+  and mapped MRAM. Such a store, for example one following the write-enable
+  access in the same block, was not counted, traced or cut. An installation
+  made by a monitor or script command now discards translated code once; one
+  made by a firmware register access keeps it and flushes cached address
+  mappings on data accesses to the observed memory instead. Read tracking,
+  first-read observation and read faults see reads from such code too. The
+  STM32H7 register controller applies a bank LOCK write when its stored bit
+  is already set ([how it works](docs/how-it-works.md#fault-injection-model)).
+
 - Stop unmapped instruction-fetch retries at the synchronous BusFault callback
   on Cortex-M0+ and Cortex-M4, retaining the address and observations as a
   `no_boot` outcome. Sample without a polling delay when callbacks are absent,

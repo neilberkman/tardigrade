@@ -444,6 +444,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private int pgWriteMaxOffset = -1;
         private ulong pgLastWritePc;
         private string pgLastWriteContext;
+        private readonly CpuMemoryAccessHook memoryAccessHooks = new CpuMemoryAccessHook();
         private bool memoryAccessHookInstalled;
 
         private ulong CurrentCpuPc()
@@ -682,7 +683,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
             if(timing != FlashTiming.Off && Flash != null && FlashSize > 0)
             {
-                if(memoryAccessHookInstalled) return;
+                if(memoryAccessHookInstalled && !(readObserver.Enabled && !readObserver.Observed)) return;
                 enabled = true;
             }
             if(!machine.IsRegistered(this))
@@ -693,7 +694,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             var cpus = machine.GetSystemBus(this).GetCPUs().OfType<ICPUWithMemoryAccessHooks>();
             foreach(var cpu in cpus)
             {
-                cpu.SetHookAtMemoryAccess(enabled ? (MemoryAccessHook)OnCpuMemoryWrite : null);
+                memoryAccessHooks.Set(cpu, enabled ? (MemoryAccessHook)OnCpuMemoryWrite : null,
+                    (first, last) => CpuMemoryAccessHook.Overlaps(first, last, 0, (ulong)FlashSize)
+                        || CpuMemoryAccessHook.Overlaps(first, last, (ulong)FlashBaseAddress, (ulong)FlashSize),
+                    () => readObserver.Enabled && !readObserver.Observed);
             }
             memoryAccessHookInstalled = enabled;
         }

@@ -453,7 +453,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private void UpdateMemoryProgramHooks(bool enabled)
         {
             enabled |= WriteTraceEnabled || timing != FlashTiming.Off || (readObserver.Enabled && !readObserver.Observed);
-            if(memoryProgramHooksInstalled == enabled)
+            if(memoryProgramHooksInstalled == enabled && !(readObserver.Enabled && !readObserver.Observed))
             {
                 return;
             }
@@ -466,7 +466,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             var cpus = machine.GetSystemBus(this).GetCPUs().OfType<ICPUWithMemoryAccessHooks>();
             foreach(var cpu in cpus)
             {
-                cpu.SetHookAtMemoryAccess(enabled ? (MemoryAccessHook)OnMemoryProgramWrite : null);
+                memoryAccessHooks.Set(cpu, enabled ? (MemoryAccessHook)OnMemoryProgramWrite : null,
+                    (first, last) => CpuMemoryAccessHook.Overlaps(first, last, (ulong)FlashBaseAddress, (ulong)FlashSize),
+                    () => readObserver.Enabled && !readObserver.Observed);
             }
             memoryProgramHooksInstalled = enabled;
         }
@@ -925,6 +927,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private readonly MappedMemory flash2;
         private readonly long flash1Size;
         private byte[] flashShadow;
+        private readonly CpuMemoryAccessHook memoryAccessHooks = new CpuMemoryAccessHook();
         private bool memoryProgramHooksInstalled;
 
         private static readonly uint[] ControlBankKey = { 0x45670123, 0xCDEF89AB };
@@ -1068,7 +1071,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 (Registers.ControlBank1 + bankOffset).Define(parent, 0x31)
                     .WithFlag(0, FieldMode.Read | FieldMode.Set, name: $"LOCK{Id}",
                         valueProviderCallback: _ => controlBankLock.IsLocked,
-                        changeCallback: (_, value) =>
+                        writeCallback: (_, value) =>
                         {
                             if(value)
                             {

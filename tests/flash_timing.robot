@@ -3,6 +3,7 @@ ${PERIPHERALS}    ${CURDIR}/../peripherals
 
 *** Keywords ***
 Create Timing Machine
+    [Arguments]    ${platform}=${CURDIR}/../platforms/cortex_m0_nvm_generic_ctrl.repl
     Execute Command    include "${PERIPHERALS}/ITardigradeFaultInjectable.cs"
     Execute Command    include "${PERIPHERALS}/FlashTiming.cs"
     Execute Command    include "${PERIPHERALS}/NVMemoryController.cs"
@@ -10,7 +11,7 @@ Create Timing Machine
     Execute Command    include "${PERIPHERALS}/FaultTracker.cs"
     Execute Command    include "${PERIPHERALS}/CFIFlash.cs"
     Execute Command    mach create
-    Execute Command    machine LoadPlatformDescription @${CURDIR}/../platforms/cortex_m0_nvm_generic_ctrl.repl
+    Execute Command    machine LoadPlatformDescription @${platform}
     Execute Command    machine LoadPlatformDescriptionFromString "nor: Tardigrade.CFIFlash @ sysbus 0x04000000 { size: 0x40000 }"
     # Thumb code in SRAM. Increment r2 on each busy poll and finish at a
     # distinct PC when register [r1] becomes nonzero.
@@ -23,12 +24,12 @@ Create Timing Machine
 Read Should Equal
     [Arguments]    ${command}    ${expected}
     ${raw}=    Execute Command    ${command}
-    Should Be Equal As Integers    ${raw.strip()}    ${expected}
+    Should Be Equal As Integers    ${raw.strip()}    ${expected}    ${command}: observed ${raw.strip()}, expected ${expected}
 
 Program Hook Should Be Installed
     [Arguments]    ${expected}
     ${actual}=    Execute Command    ctl MemoryProgramHookInstalled
-    Should Be Equal    ${actual.strip()}    ${expected}
+    Should Be Equal    ${actual.strip()}    ${expected}    hook installed ${actual.strip()}, expected ${expected}
 
 Run H7 CPU Store
     [Arguments]    ${address}    ${value}
@@ -345,8 +346,85 @@ STM32F4 Fast Controller Holds BSY Until Program And Erase Complete
 STM32H743 Controller Times One Flash Word And One Bank
     Check H7 Device    STM32H7FlashController    flash1: bankA; flash2: bankB
 
+H7 Warm Hook PG Window Counts Both Same Page Stores
+    Create Timing Machine
+    Load Flash Controller    STM32H7FlashController    0x52002000    flash1: bankA; flash2: bankB
+    Execute Command    include @${CURDIR}/fixtures/memory_hook_windows.py
+    Execute Command    python "h7_pg_hook_window()"
+
+STM32H743 Controller Observes Warm Stores After An Outside Execution Installation
+    Create Timing Machine    ${CURDIR}/fixtures/memory_hook_m7.repl
+    Load Flash Controller    STM32H7FlashController    0x52002000    flash1: bankA; flash2: bankB
+    Execute Command    include @${CURDIR}/fixtures/memory_hook_windows.py
+    Execute Command    python "h7_outside_execution_warm_store()"
+
+STM32H743 Controller Observes A Warm Read After An Outside Execution Installation
+    Create Timing Machine    ${CURDIR}/fixtures/memory_hook_m7.repl
+    Load Flash Controller    STM32H7FlashController    0x52002000    flash1: bankA; flash2: bankB
+    Execute Command    include @${CURDIR}/fixtures/memory_hook_windows.py
+    Execute Command    python "h7_outside_execution_warm_read()"
+
+STM32H743 Controller Observes The First Store After Removal Execution And Register Installation
+    Create Timing Machine    ${CURDIR}/fixtures/memory_hook_m7.repl
+    Load Flash Controller    STM32H7FlashController    0x52002000    flash1: bankA; flash2: bankB
+    Execute Command    include @${CURDIR}/fixtures/memory_hook_windows.py
+    Execute Command    python "h7_register_install_after_unobserved_execution()"
+
+STM32H743 Controller Observes A Warm Store After A Read Crossing Into Flash
+    Create Timing Machine    ${CURDIR}/fixtures/memory_hook_m7.repl
+    Load Flash Controller    STM32H7FlashController    0x52002000    flash1: bankA; flash2: bankB
+    Execute Command    include @${CURDIR}/fixtures/memory_hook_windows.py
+    Execute Command    python "h7_crossing_read_hook_window()"
+
+STM32H743 Controller Observes Warm Stores After Code And Data Page Reads
+    Create Timing Machine    ${CURDIR}/fixtures/memory_hook_m7.repl
+    Load Flash Controller    STM32H7FlashController    0x52002000    flash1: bankA; flash2: bankB
+    Execute Command    include @${CURDIR}/fixtures/memory_hook_windows.py
+    Execute Command    python "h7_code_and_data_read_hook_window()"
+
+STM32H743 Controller Observes A Warm Handler Store After A Faulted Crossing Fetch
+    Create Timing Machine    ${CURDIR}/fixtures/memory_hook_m7.repl
+    Load Flash Controller    STM32H7FlashController    0x52002000    flash1: bankA; flash2: bankB
+    Execute Command    include @${CURDIR}/fixtures/memory_hook_windows.py
+    Execute Command    python "h7_faulted_fetch_hook_window()"
+
+STM32H743 Controller Observes A Warm First Read During An Existing Trace Hook
+    Create Timing Machine    ${CURDIR}/fixtures/memory_hook_m7.repl
+    Load Flash Controller    STM32H7FlashController    0x52002000    flash1: bankA; flash2: bankB
+    Execute Command    include @${CURDIR}/fixtures/memory_hook_windows.py
+    Execute Command    python "h7_first_read_in_existing_hook()"
+
+STM32H743 Controller Relocks Both Banks After Repeated LOCK Writes
+    Create Timing Machine
+    Load Flash Controller    STM32H7FlashController    0x52002000    flash1: bankA; flash2: bankB
+    FOR    ${base}    IN    0x52002000    0x52002100
+        ${key}=    Evaluate    hex(int($base, 0) + 4)
+        ${control}=    Evaluate    hex(int($base, 0) + 12)
+        FOR    ${interval}    IN RANGE    2
+            Execute Command    sysbus WriteDoubleWord ${key} 0x45670123
+            Execute Command    sysbus WriteDoubleWord ${key} 0xcdef89ab
+            # Reading LOCK here would refresh its stored bit and mask a missed write.
+            Execute Command    sysbus WriteDoubleWord ${control} 1
+            ${raw}=    Execute Command    sysbus ReadDoubleWord ${control}
+            Should Be True    int($raw.strip(), 0) & 1 == 1    ${control} interval ${interval}: relocked control ${raw.strip()}
+        END
+    END
+
+STM32H743 Controller Reuses Translations Across Programming Windows
+    Create Timing Machine
+    Load Flash Controller    STM32H7FlashController    0x52002000    flash1: bankA; flash2: bankB
+    Execute Command    include @${CURDIR}/fixtures/memory_hook_windows.py
+    Execute Command    python "h7_pg_windows_reuse_translations()"
+
 STM32H743 Controller Reports The Same Store Outside PG With Either Trace Setting
-    FOR    ${setup}    IN    idle    other_bank_pg    read_observer    timed
+    FOR    ${locked}    IN    false    true
+        Check H7 Store Status With Either Trace Setting    ${locked}
+    END
+
+*** Keywords ***
+Check H7 Store Status With Either Trace Setting
+    [Arguments]    ${locked}
+    FOR    ${setup}    IN    idle    other_bank_unlocked    other_bank_pg    read_observer    timed
         FOR    ${trace}    IN    default    false    true
             Execute Command    mach clear
             Create Timing Machine
@@ -358,20 +436,25 @@ STM32H743 Controller Reports The Same Store Outside PG With Either Trace Setting
             Execute Command    sysbus WriteDoubleWord 0x52002004 0xCDEF89AB
             # Enable PGSERRIE without enabling PG in the bank receiving the store.
             Execute Command    sysbus WriteDoubleWord 0x5200200C 0x40000
+            IF    $locked == "true"
+                Execute Command    sysbus WriteDoubleWord 0x5200200C 0x40001
+            END
             ${expected}=    Set Variable    0x40000
             ${irq_expected}=    Set Variable    True
             ${hook_expected}=    Set Variable    True
-            IF    $setup == "idle"
+            IF    $setup in ("idle", "other_bank_unlocked")
                 ${expected}=    Set Variable    0
                 ${irq_expected}=    Set Variable    False
                 IF    $trace != "true"
                     ${hook_expected}=    Set Variable    False
                 END
             END
-            IF    $setup == "other_bank_pg"
+            IF    $setup in ("other_bank_unlocked", "other_bank_pg")
                 Execute Command    sysbus WriteDoubleWord 0x52002104 0x45670123
                 Execute Command    sysbus WriteDoubleWord 0x52002104 0xCDEF89AB
-                Execute Command    sysbus WriteDoubleWord 0x5200210C 2
+                IF    $setup == "other_bank_pg"
+                    Execute Command    sysbus WriteDoubleWord 0x5200210C 2
+                END
             ELSE IF    $setup == "read_observer"
                 Execute Command    ctl BeginFirstReadObservation
             ELSE IF    $setup == "timed"
@@ -390,7 +473,7 @@ STM32H743 Controller Reports The Same Store Outside PG With Either Trace Setting
             Read Should Equal    cpu GetRegister 3    ${expected}
             Read Should Equal    sysbus ReadDoubleWord 0x52002010    ${expected}
             ${irq}=    Execute Command    python "print monitor.Machine['sysbus.ctl'].IRQ.IsSet"
-            Should Be Equal    ${irq.strip()}    ${irq_expected}
+            Should Be Equal    ${irq.strip()}    ${irq_expected}    setup=${setup} locked=${locked} trace=${trace}: IRQ ${irq.strip()}, expected ${irq_expected}
             Read Should Equal    ctl TotalWordWrites    0
             Read Should Equal    ctl TotalPageErases    0
             Read Should Equal    sysbus ReadDoubleWord 0x08000000    0x11223344
@@ -403,6 +486,7 @@ STM32H743 Controller Reports The Same Store Outside PG With Either Trace Setting
         END
     END
 
+*** Test Cases ***
 STM32H743 Fast Controller Times One Flash Word And One Bank
     Check H7 Device    STM32H7FastFlash    Flash1: bankA; Flash2: bankB
 
