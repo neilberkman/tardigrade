@@ -182,6 +182,7 @@ ROW_ERROR_KINDS = (
     "infra_error",
     "instruction_fetch_non_executable_peripheral",
     "interrupted_operation_diverged",
+    "invalid_nvic_priority_write",
     "invariant_evaluation_error",
     "live_check_error",
     "live_cut_not_injected",

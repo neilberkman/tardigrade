@@ -20,13 +20,14 @@ def _runtime_namespace():
         "_runfor_error_status",
         "classify_fault_result",
         "recovery_failure_outcome",
+        "_is_unrecoverable_terminal_fault_for_followup_skip",
     }
     functions = [
         node
         for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name in wanted
+        if isinstance(node, ast.FunctionDef) and node.name in wanted | {"_nvic_priority_write_guard"}
     ]
-    assert {node.name for node in functions} == wanted
+    assert {node.name for node in functions} >= wanted
     namespace = {
         "as_int": int,
         "fmt_u32": lambda value: f"0x{int(value) & 0xFFFFFFFF:08X}",
@@ -255,6 +256,159 @@ def test_long_runfor_returns_to_the_guard_between_short_slices():
         Parse=calls.append, Machine=SimpleNamespace(Pause=lambda: None))
     assert namespace["_run_for_with_watchdog"](cpu, "0.1", 10.0) is None
     assert calls == ['emulation RunFor "0.020000000"'] * 5
+
+
+@pytest.mark.parametrize(('address', 'width'), [
+    (0xE000E608, 4), (0xE000E609, 1), (0xE000E60A, 2), (0xE000E7EC, 4),
+])
+def test_invalid_nvic_priority_store_keeps_evidence_and_reuses_session_hooks(
+    monkeypatch, address, width,
+):
+    import sys
+    import weakref
+    import report_enums
+    from tests.test_run_runtime_fault_sweep_script import _build_instruction_skip_runtime_env
+
+    runtime, cpu, state = _build_instruction_skip_runtime_env(
+        read_halfword=lambda address: 0x6011,
+        is_mapped=lambda address: True,
+        runfor_handler=lambda *args: None,
+        regs={15: 0x1000017C}, cpu_model='cortex-m0+',
+    )
+    # Only the emulator API is substituted; the guard, run loop, evidence
+    # collector and evaluator execute their production implementations.
+    hooks = {}
+    stores = []
+    installations = []
+
+    class WeakReference:
+        def __init__(self, value):
+            self.reference = weakref.ref(value)
+
+        @property
+        def Target(self):
+            return self.reference()
+
+        @property
+        def IsAlive(self):
+            return self.Target is not None
+
+    monkeypatch.setitem(sys.modules, 'System', SimpleNamespace(WeakReference=WeakReference))
+    native_bus = SimpleNamespace(
+        Access=SimpleNamespace(Write=2),
+        SysbusAccessWidth=SimpleNamespace(Byte=1, Word=2, DoubleWord=4),
+        BusHookDelegate=lambda callback: callback,
+    )
+    monkeypatch.setitem(sys.modules, 'Antmicro.Renode.Peripherals.Bus', native_bus)
+    bus = runtime['bus']
+    bus.WhatPeripheralIsAt = lambda addr: _Peripheral(
+        'Antmicro.Renode.Peripherals.IRQControllers.NVIC' if addr == 0xE000E000
+        else 'Antmicro.Renode.Peripherals.Memory.MappedMemory')
+
+    def add_hook(addr, widths, access, callback):
+        assert widths == 7 and access == 2
+        assert addr not in hooks
+        hooks[addr] = SimpleNamespace(
+            action=callback, Enabled=True,
+            ContainsAction=lambda action: action is callback)
+        installations.append(addr)
+
+    def remove_hook(addr, callback):
+        assert hooks.pop(addr).action is callback
+
+    bus.AddWatchpointHook = add_hook
+    bus.RemoveWatchpointHook = remove_hook
+    bus.TryGetWatchpointsAt = lambda addr, access: (addr in hooks, [hooks[addr]])
+    machine = type('Machine', (dict,), {})({'sysbus.cpu': cpu})
+    virtual = SimpleNamespace(TotalSeconds=0.0)
+    machine.ElapsedVirtualTime = SimpleNamespace(TimeElapsed=virtual)
+    destination = [address]
+    fail_after_access = [False]
+
+    def parse(command):
+        state['insns'] += 100
+        virtual.TotalSeconds += 0.001
+        handler = hooks.get(destination[0])
+        if handler is not None:
+            assert handler.Enabled, 'previous halted transaction left its hook disabled'
+            handler.Enabled = False
+            callback = handler.action
+            callback(None, destination[0], width, 0)
+            callback(object(), destination[0], width, 0)
+            assert not cpu.IsHalted
+            callback(cpu, destination[0], width, (1 << (width * 8)) - 1)
+        if fail_after_access[0]:
+            raise RuntimeError('unexpected emulator failure after access')
+        if not cpu.IsHalted:
+            stores.append(destination[0])
+            state['vtor'] = 0x10002000
+            state['regs'][15] = 0x10002040
+
+    monitor = SimpleNamespace(Machine=machine, Parse=parse)
+    guard = _runtime_namespace()
+    guard.update(bus=bus, monitor=monitor)
+    runtime.update(monitor=monitor, _run_for_with_watchdog=guard['_run_for_with_watchdog'])
+    # An ordinary session needs no NVIC hooks. Arm them through the real
+    # installer before the instruction-skip boot and reuse them thereafter.
+    destination[0] = 0xE000E400
+    assert guard['_run_for_with_watchdog'](cpu, '0.001', 1.0) is None
+    assert not installations
+    stores[:] = []
+    state.update(vtor=0, insns=0)
+    state['regs'][15] = 0x1000017C
+    virtual.TotalSeconds = 0.0
+    destination[0] = address
+    installer = guard.get('_nvic_priority_write_guard')
+    if installer is not None:
+        installer(install=True)
+    status = runtime['run_until_done'](
+        cpu, time_slice='0.02', max_iters=1, stop_on_fault=False,
+        wall_timeout_clamp_runfor=True,
+    )
+    assert status['reason'] == 'invalid_nvic_priority_write'
+    assert len(hooks) == len(installations) == 488 and not stores
+    observer = guard['_nvic_priority_write_guards'][0]
+    assert observer['observer'] is None and hooks[address].Enabled
+    hooks[address].action(cpu, address, width, 0)
+    assert observer['observer'] is None
+    assert 'unmapped_fetch' not in status
+    assert not status.get('infrastructure_error')
+    error = status['invalid_nvic_priority_write']
+    assert error['error_kind'] in report_enums.ROW_ERROR_KINDS
+    assert error['pc'] == '0x1000017C'
+    assert error['address'] == '0x%08X' % address
+    assert error['width'] == width
+    assert error['value'] == '0x%08X' % ((1 << (width * 8)) - 1)
+    assert status['emulated_s'] == 0.001
+    assert status['executed_instructions'] == 100
+    outcome, slot, signals = runtime['evaluate_boot_outcome'](
+        state['vtor'], state['regs'][15], fault_injected=True, p2_status=status)
+    assert outcome == 'no_boot'
+    assert signals['recovery_execution']['invalid_nvic_priority_write'] == error
+    assert not signals['recovery_execution'].get('unmapped_fetch_observed')
+    assert guard['_runfor_error_status'](error)['invalid_nvic_priority_write'] == error
+    assert guard['_is_unrecoverable_terminal_fault_for_followup_skip'](
+        outcome, 'unrecoverable', signals, status, 0)
+    assert not guard['_is_unrecoverable_terminal_fault_for_followup_skip'](
+        outcome, 'unrecoverable', signals, status, 1)
+
+    # A following boot can write an implemented priority without inheriting
+    # the earlier observation. The installed watchpoints are reused.
+    cpu.IsHalted = False
+    destination[0] = 0xE000E400
+    assert guard['_run_for_with_watchdog'](cpu, '0.001', 1.0) is None
+    assert len(installations) == 488 and stores == [0xE000E400]
+    assert guard['_nvic_priority_write_guard']() is observer
+    assert observer['observer'] is None
+
+    cpu.IsHalted = False
+    destination[0] = address
+    fail_after_access[0] = True
+    error = guard['_run_for_with_watchdog'](cpu, '0.001', 1.0)
+    assert error['error_kind'] == 'runfor_exception'
+    assert guard['_runfor_error_status'](error)['infrastructure_error']
+    assert len(installations) == 488 and observer['observer'] is None
+    assert hooks[address].Enabled
 
 
 def _run_mid_slice_stop(monkeypatch, *, pc, cpu_model, advancing=False, settle=False, direct=False, callback=False, waits=None):

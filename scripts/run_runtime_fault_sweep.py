@@ -6207,6 +6207,8 @@ def _is_unrecoverable_terminal_fault_for_followup_skip(
             return True
         if p2_status.get('unmapped_fetch') is not None:
             return True
+        if p2_status.get('invalid_nvic_priority_write') is not None:
+            return True
         if p2_status.get('terminal_self_branch_observation') is not None:
             return True
         fhes = p2_status.get('fault_handler_early_stop')
@@ -15466,6 +15468,9 @@ def collect_recovery_execution_evidence(
             if unmapped_obs.get('hardfault_vector') and 'hardfault_vector' not in evidence:
                 evidence['hardfault_vector'] = unmapped_obs['hardfault_vector']
 
+    if isinstance(p2_status, dict) and isinstance(p2_status.get('invalid_nvic_priority_write'), dict):
+        evidence['invalid_nvic_priority_write'] = dict(p2_status['invalid_nvic_priority_write'])
+
     fault_timing = (
         p2_status.get('fault_timing')
         if isinstance(p2_status, dict)
@@ -15716,6 +15721,8 @@ def recovery_failure_outcome(
         return None
     if execution_evidence.get('infrastructure_error'):
         return 'infra_error'
+    if execution_evidence.get('invalid_nvic_priority_write') is not None:
+        return 'no_boot'
     reason = str(execution_evidence.get('stop_reason', '') or '').lower()
     if (
         execution_evidence.get('unmapped_fetch_observed')
@@ -17273,6 +17280,52 @@ def _ensure_interrupt_begin_hook(cpu_ref):
         return False
 
 
+def _nvic_priority_write_guard(install=False):
+    """Install one persistent write dispatcher per live bus in this session."""
+    if install:
+        globals()['_nvic_priority_write_guard_enabled'] = True
+    if not globals().get('_nvic_priority_write_guard_enabled', False):
+        return None
+    if not hasattr(bus, 'AddWatchpointHook'):
+        return None
+    nvic = bus.WhatPeripheralIsAt(0xE000E000)
+    if nvic is None or str(nvic.GetType().FullName) != 'Antmicro.Renode.Peripherals.IRQControllers.NVIC':
+        return None
+    guards = globals().setdefault('_nvic_priority_write_guards', [])
+    guards[:] = [entry for entry in guards if entry['bus'].IsAlive]
+    for entry in guards:
+        if entry['bus'].Target == bus:
+            return entry
+
+    from System import WeakReference
+    from Antmicro.Renode.Peripherals.Bus import Access, BusHookDelegate, SysbusAccessWidth
+    entry = {'bus': WeakReference(bus), 'observer': None}
+
+    def dispatch(access_cpu, address, width, value):
+        callback = entry['observer']
+        if callback is not None:
+            callback(access_cpu, address, width, value)
+
+    hook = BusHookDelegate(dispatch)
+    entry['hook'] = hook
+    widths = SysbusAccessWidth.Byte | SysbusAccessWidth.Word | SysbusAccessWidth.DoubleWord
+    installed = []
+    try:
+        # Renode 1.17.1 maps external priorities to exception index
+        # (offset - 0x400) + 16 in a 536-element array. Offsets
+        # 0x608..0x7EF overrun it and abort the process. Watchpoints
+        # halt before the store, including translated byte/word stores.
+        for address in range(0xE000E608, 0xE000E7F0):
+            bus.AddWatchpointHook(address, widths, Access.Write, hook)
+            installed.append(address)
+    except Exception:
+        for address in installed:
+            bus.RemoveWatchpointHook(address, hook)
+        raise
+    guards.append(entry)
+    return entry
+
+
 def _runfor_fetch_preflight(cpu_ref):
     """Reject instruction fetches from NVMemory, which causes a fetch fault and lockup."""
     pc = as_int(cpu_ref.GetRegisterUnsafe(15)) & ~1
@@ -17726,12 +17779,47 @@ def _run_for_with_watchdog(cpu_ref, duration, watchdog_timeout_s, label=''):
         irq_slot[0] = _on_fetch_fault
         fetch_hook_installed = True
 
+    invalid_nvic_write = [None]
+    nvic_guard = None
+    nvic_hit_address = [None]
+    previous_nvic_observer = None
+
+    def _on_invalid_nvic_write(access_cpu, address, width, value):
+        if access_cpu != cpu_ref or invalid_nvic_write[0] is not None:
+            return
+        nvic_hit_address[0] = as_int(address)
+        virtual_s = _capture_vtime_s_safe()
+        invalid_nvic_write[0] = {
+            'firmware_boot_fault': True,
+            'error_kind': 'invalid_nvic_priority_write',
+            'pc': fmt_u32(_capture_pc_aligned()),
+            'address': fmt_u32(as_int(address)),
+            'width': int(width),
+            'value': fmt_u32(as_int(value)),
+            'peripheral': 'Antmicro.Renode.Peripherals.IRQControllers.NVIC',
+            'instructions': _capture_insns_safe(),
+            'emulated_s': (
+                max(0.0, virtual_s - start_vtime)
+                if virtual_s is not None and start_vtime is not None else None
+            ),
+            'source': 'nvic_priority_write_watchpoint',
+            'message': 'Write outside the NVIC priority array at {}'.format(fmt_u32(as_int(address))),
+        }
+        access_cpu.IsHalted = True
+        _request_early_pause()
+
     watchdog = _runfor_threading.Thread(target=_watchdog_loop)
     watchdog.daemon = True
     watchdog.start()
     started = _time.time()
     runfor_exception = None
     try:
+        ensure_nvic_guard = globals().get('_nvic_priority_write_guard')
+        if callable(ensure_nvic_guard):
+            nvic_guard = ensure_nvic_guard()
+        if nvic_guard is not None:
+            previous_nvic_observer = nvic_guard['observer']
+            nvic_guard['observer'] = _on_invalid_nvic_write
         remaining_s = float(duration)
         previous_fetch = _fetch_sample() if not fetch_hook_installed else None
         while remaining_s > 1e-12:
@@ -17762,6 +17850,19 @@ def _run_for_with_watchdog(cpu_ref, duration, watchdog_timeout_s, label=''):
         globals()['_active_runfor_early_pause'] = _prev_early_pause
         if fetch_hook_installed:
             irq_slot[0] = previous_irq
+        if nvic_guard is not None:
+            nvic_guard['observer'] = previous_nvic_observer
+            if nvic_hit_address[0] is not None:
+                from Antmicro.Renode.Peripherals.Bus import Access
+                found, handlers = bus.TryGetWatchpointsAt(nvic_hit_address[0], Access.Write)
+                if found:
+                    # Renode disables a watchpoint while restarting its
+                    # transaction. This CPU halted before the replay; rearm
+                    # only our hit handler for the next boot, without any
+                    # registration or page/TLB changes.
+                    for handler in handlers:
+                        if handler.ContainsAction(nvic_guard['hook']):
+                            handler.Enabled = True
         if _wd_fired:
             try:
                 watchdog.join(2.0)
@@ -17778,6 +17879,8 @@ def _run_for_with_watchdog(cpu_ref, duration, watchdog_timeout_s, label=''):
                 _rem_thread.join(5.0)
             except Exception:
                 pass
+    if invalid_nvic_write[0] is not None and runfor_exception is None and not abort_state['aborted']:
+        return invalid_nvic_write[0]
     if fetch_state['observation'] is not None and not abort_state['aborted']:
         return fetch_state['observation']
     if abort_state['aborted']:
@@ -17942,6 +18045,8 @@ def _runfor_error_status(error):
         }
         if error.get('stuck_lockup'):
             status['lockup_observation'] = dict(error, detected=True)
+        elif error.get('error_kind') == 'invalid_nvic_priority_write':
+            status['invalid_nvic_priority_write'] = dict(error)
         else:
             status['unmapped_fetch'] = dict(error)
         return status
@@ -21452,7 +21557,12 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
     ):
         status['stimulus_early_stop'] = dict(stimulus_early_stop_state)
     if unmapped_fetch_observation is not None:
-        status['unmapped_fetch'] = {
+        observation_key = (
+            'invalid_nvic_priority_write'
+            if unmapped_fetch_observation.get('error_kind') == 'invalid_nvic_priority_write'
+            else 'unmapped_fetch'
+        )
+        status[observation_key] = {
             k: v for k, v in unmapped_fetch_observation.items()
             if k != 'flash_snapshot'
         }
@@ -22698,6 +22808,8 @@ def _instruction_skip_execution_outcome(outcome, bus_fault, hardfault, status):
     # A fetch observation is independent of optional core fault registers.
     if isinstance(status, dict) and isinstance(status.get('unmapped_fetch'), dict):
         return 'no_boot'
+    if isinstance(status, dict) and isinstance(status.get('invalid_nvic_priority_write'), dict):
+        return 'no_boot'
     if (bus_fault or hardfault) and outcome != 'success':
         return 'bus_fault'
     return outcome
@@ -22712,6 +22824,7 @@ def run_instruction_skip_fault(skip_addr, skip_count=None, patch_model='nop'):
     # Original halfwords are restored in a finally block so subsequent fault
     # points in the same Renode session see unmodified code even in boot_rom.
     global progress_stall_timeout_s
+    globals()['_nvic_priority_write_guard_enabled'] = True
     if skip_count is None:
         skip_count = _instruction_skip_count
     skip_addr = int(skip_addr)
