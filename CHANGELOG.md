@@ -1726,6 +1726,13 @@ or a `Changelog: none` line in the PR description or commit message).
   per emulator session, at its first instruction-skip point
   ([execution observations](docs/writing-profiles.md)).
 
+- Extend an instruction-skip boot's wall allowance from its own measured
+  instruction rate, within the automatic 600-second ceiling and any larger
+  configured floor. Copy and clear loops that run past mapped memory execute
+  far slower than the clean control and used up the control-derived
+  allowance before the stall period. Rows record both allowances
+  ([writing profiles](docs/writing-profiles.md#instruction-skip-voltage-glitch)).
+
 - Order instruction-skip budgets so that a boot making no progress ends at
   the emulated stall period. The instruction ceiling or the wall allowance
   (at most 90 host seconds) could expire first, which left such points as

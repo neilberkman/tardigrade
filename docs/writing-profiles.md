@@ -1950,6 +1950,15 @@ A missing control rate adds one clean Phase-1 boot, without declared follow-up
 cycles, before patching the instruction. Its baseline is discarded before the
 faulted boot, and its elapsed time is excluded from the point budget and counters.
 `signals.instruction_skip_budget` records the budgets and control measurement.
+
+Faulted instruction-skip boots measure their own instruction rate after returning
+slices. A slower rate extends an unexpired wall allowance within the same
+600-second automatic ceiling and any larger configured floor. This covers copy
+and clear loops that run beyond mapped memory, where bus accesses execute much
+slower than direct memory accesses. Bus read values, write effects and tagged
+accesses retain their platform semantics. Instruction limits, emulation limits,
+point budgets and expired wall deadlines produce incomplete `timeout` outcomes.
+
 Every `emulation RunFor` slice—including post-VTOR settling slices—is clamped to the remaining wall budget, and any expired wall deadline or instruction-step limit ends immediately as an incomplete `timeout` observation rather than running extra slices or misclassifying a truncated boot as `hard_fault`. Instruction-skip runs do not stop early on `b .` or `wfi` loops: points run to the emulated stall period so delayed interrupts, resets, or long computations inside the profile's period are observed, and `no_boot_stall` halts inside an application slot evaluate full slot and content criteria from the current PC rather than historic PC samples.
 
 `driver_error` is a non-halting write fault. The target write does not land, and the backend reports the error. How the error reaches firmware depends on the backend. On `NRF52NVMC` and `STM32F4FastFlash`, `DriverErrorRequiresReturnHook` is true, because the Zephyr drivers on those parts never see the peripheral flag in time (the nRF52 driver polls only READY; the STM32F4 driver polls `FLASH_SR` before write tracking fires). There the sweep reuses the `rc_injection` return hook and forces the configured return value from the wrapper whose write was dropped, recording `driver_error_model: software_return_code` and `rc_injection_model: software_return_code`. On other backends the error stays a peripheral status flag (`driver_error_model: peripheral_status_flag`) that software may or may not read.
