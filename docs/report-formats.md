@@ -180,6 +180,19 @@ an issue when it was not checked against declared allowed images.
 
 ## Campaign integrity
 
+An attempted Cortex-M store beyond Renode 1.17.1's NVIC priority array
+ends the point as `no_boot` with stop reason `invalid_nvic_priority_write`.
+`signals.recovery_execution.invalid_nvic_priority_write` records the
+attempted `address`, `width` in bytes and `value`, the executing `pc`, the
+`peripheral` type, the absolute executed `instructions` count and the
+`emulated_s` elapsed within the emulator call before the CPU halted.
+`source: nvic_priority_write_watchpoint` identifies the observation, and
+`message` describes the rejected access. `firmware_boot_fault: true` and
+`error_kind: invalid_nvic_priority_write` identify the firmware stop.
+The store is stopped before
+delivery to the NVIC model. Instruction-skip severity follows the profile's
+`security` or `availability` policy.
+
 For a runtime sweep, check the counters in `summary.runtime_sweep` and in
 its `campaign_integrity` object independently. A zero in one column cannot
 cancel a failure in the other.

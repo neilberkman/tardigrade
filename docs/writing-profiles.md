@@ -2694,6 +2694,32 @@ are retained in `signals.recovery_execution.unmapped_fetch.progress_samples`
 (`pc`, `instructions`, `virtual_s`) together with the observation `source`.
 A mapped peripheral prevents this sampled rule from firing.
 
+Cortex-M writes to NVIC priority offsets `0x608..0x7EF` exceed the priority
+array in Renode 1.17.1. The tool halts the CPU before such a store reaches
+the emulator model and records `no_boot` with stop reason
+`invalid_nvic_priority_write`. This covers byte, halfword and word stores
+to the NVIC mapped at `0xE000E000`. The attempted access is retained under
+`signals.recovery_execution.invalid_nvic_priority_write`, including `pc`,
+`address`, `width` in bytes, `value`, `peripheral`, `instructions`,
+`emulated_s`, `source`, `message`, `firmware_boot_fault: true` and
+`error_kind: invalid_nvic_priority_write`. A skipped function return that falls
+into a copy loop can reach this range through a corrupted destination
+register. Under the instruction-skip `security` severity model, this
+`no_boot` is denial-of-service evidence; `availability` treats it as a finding.
+
+The first instruction-skip point enables the NVIC guard for the emulator
+session. It installs its 488 write watchpoints once per live bus and reuses
+them across boots and slices. Sessions without instruction skips install
+none of these watchpoints. An active emulator
+call supplies the CPU observation; accesses from other CPUs or tooling and
+accesses between calls do not produce an observation. The watchpoints cover
+the NVIC peripheral page; instruction fetches and mapped RAM or flash accesses
+outside that page retain their direct memory path.
+The protected addresses share one 1 KiB page on the pinned Arm emulator.
+Installed hooks add a check of the watched-page list when a TLB entry is
+filled, including for other pages. A hit handler is rearmed after the CPU
+halts, allowing later instruction-skip points to observe the same address.
+
 Individual emulator calls request at most 0.02 emulated seconds. The guard
 checks for fetch failures between calls and through its wall watchdog;
 longer profile slices retain their configured total emulated-time budget.

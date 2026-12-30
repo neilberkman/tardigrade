@@ -1717,6 +1717,15 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Stop Cortex-M stores beyond Renode 1.17.1's NVIC priority array before
+  they abort the emulator process. Record `no_boot` with stop reason
+  `invalid_nvic_priority_write` and the attempted access in
+  `signals.recovery_execution.invalid_nvic_priority_write`, so an
+  instruction-skip sweep whose skipped return corrupts a copy destination
+  judges the point under its severity policy. The guard is installed once
+  per emulator session, at its first instruction-skip point
+  ([execution observations](docs/writing-profiles.md)).
+
 - Accept wall-time-capped corpus replay in bounded-search report checks when
   the recorded replay-cap reason, effective caps and entry counts agree.
   Reject unexplained deferral, zero completed replays at a wall-time stop,
