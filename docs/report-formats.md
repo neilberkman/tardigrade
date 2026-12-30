@@ -117,6 +117,25 @@ expectations. A passing assertion alone does not establish campaign integrity.
 
 ## Boot observations and persistence
 
+In `summary.runtime_sweep`, `verification_bypass_points`, `full_bypass_points`
+and `success_implies_effect_points` are lists of the affected rows' `fault_at`
+values (integer indices, or `null` when the index is unavailable).
+`verification_bypass_points` identifies injected points that bypassed the
+first verification layer. `full_bypass_points` identifies full verification
+bypasses with reportable issues. Both lists accompany
+`verification_probe_classes`, including empty lists when no point qualifies.
+`success_implies_effect_points` identifies injected points with that invariant
+violation and is omitted when none qualifies. These lists exclude points
+with an initial timeout.
+
+`summary.runtime_sweep.mram_uncorrectable_reads` is an object emitted when an
+injected point marked an uncorrectable word or observed an uncorrectable-word
+read. It contains `marked_points` and `read_points`, plus `handled_points`,
+`faulted_points`, `stalled_points` and `other_failed_points` counters for the
+read outcomes. Its `observations` list contains one object per point with an
+observed read, recording the fault index, point label, operation kind, word
+addresses, read count, handling status and boot outcome.
+
 `boot_cycles` records boot attempts, starting at cycle zero. A later cycle
 supplies a follow-up observation unless it was skipped because the point
 budget was exhausted or is an unresolved automatic persistence retry.

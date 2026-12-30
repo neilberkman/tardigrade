@@ -10,6 +10,7 @@ import sys
 import textwrap
 from types import SimpleNamespace
 
+import fastjsonschema
 import pytest
 import yaml
 
@@ -212,6 +213,76 @@ def test_real_audit_rejudge_merge_and_early_error_reports_validate_against_schem
     err_report = json.loads(err_json.read_text(encoding="utf-8"))
     assert err_report["report_schema_version"] == report_enums.REPORT_SCHEMA_VERSION
     check_report_formats.validate_audit_report_schema(err_report)
+
+
+def _validate_runtime_summary_schema(summary: dict) -> None:
+    schema = json.loads((ROOT / "schemas/audit-report.schema.json").read_text())
+    fastjsonschema.compile({
+        "$ref": "#/definitions/runtime_sweep_summary",
+        "definitions": schema["definitions"],
+    })(summary)
+
+
+def test_verification_and_effect_point_lists_validate_against_schema() -> None:
+    from result_checks import _evaluate_invariants
+    from tests.test_success_implies_effect import _load_contract_profile
+
+    profile = _load_contract_profile(
+        "    - {label: persist_generation, symbol: persist_generation, capture: last}\n",
+        """    - name: generation_is_persisted
+      probe: persist_generation
+      success_values: [0]
+      require:
+        all: [{source: post, path: state.commit_generation, op: gt_pre}]
+""",
+    )
+    # Core fields and probe signals copied from a completed instruction-skip run.
+    row = {
+        "fault_at": 18174,
+        "fault_requested": 18174,
+        "fault_type": "i:0x46FE",
+        "fault_injected": True,
+        "is_control": False,
+        "boot_outcome": "hard_fault",
+        "boot_slot": None,
+        "fault_class": "unrecoverable",
+        "signals": {
+            "verification_probe_classification": "all_layers_breached",
+            "verification_defense_in_depth": "defeated",
+            "verification_bypass_detected": True,
+            "verification_full_bypass": True,
+            "semantic_state": {"state": {"commit_generation": 5}},
+            "function_return_probes": {
+                "persist_generation": {
+                    "call_count": 1, "capture": "last", "raw_values": [0],
+                },
+            },
+        },
+    }
+    row["invariant_violations"] = _evaluate_invariants(
+        row, profile, pre_state={"state": {"commit_generation": 5}}
+    )
+    assert row["invariant_violations"][0]["name"] == "success_implies_effect"
+    summary = audit_report.summarize_runtime_sweep(
+        [row], expected_fault_points=1, expected_control_points=0,
+        planned_fault_types=["i"],
+    )
+    for field in (
+        "verification_bypass_points", "success_implies_effect_points"
+    ):
+        assert summary[field] == [row["fault_at"]]
+    assert summary["full_bypass_points"] == []
+    _validate_runtime_summary_schema(summary)
+
+
+def test_uncorrectable_read_summary_validates_against_schema(tmp_path: Path) -> None:
+    from tests.test_fault_evidence_kind import _build_mixed_same_index_payload
+
+    _profile, report = _build_mixed_same_index_payload(tmp_path)
+    summary = report["summary"]["runtime_sweep"]["mram_uncorrectable_reads"]
+    assert summary["marked_points"] == 1
+    assert summary["read_points"] == len(summary["observations"]) == 2
+    _validate_runtime_summary_schema(report["summary"]["runtime_sweep"])
 
 
 def _write_corpus_audit_profile(
