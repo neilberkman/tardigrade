@@ -510,6 +510,71 @@ def _summarize_single_instruction_skip_row(row: dict, severity_model: str = "sec
     return compute_verdict(summary, profile.expect), summary
 
 
+def test_instruction_skip_slow_bus_loops_reach_stall_and_keep_working_limits() -> None:
+    from profile_loader import load_profile
+
+    for name, control_rate, point_rate, pc, model, terminal_outcome in (
+        ("nxboot_style_instruction_skip_bad_image", 29.3e6, 0.55e6, 0x10000066, "cortex-m0+", "no_boot"),
+        ("mcuboot_head_move_nrf52_verify_instruction_skip", 7.0e6, 1.3e6, 0x4EF4, "cortex-m4", "hard_fault"),
+    ):
+        profile = load_profile(ROOT / "profiles" / (name + ".yaml"))
+        fs = profile.fault_sweep
+        slots = {name: (slot.base, slot.base + slot.size)
+                 for name, slot in profile.memory.slots.items()}
+        memory_words = {}
+        for slot, path in profile.images.items():
+            data = (ROOT / path).read_bytes()
+            for offset in range(0, min(1024, len(data)), 4):
+                memory_words[slots[slot][0] + offset] = int.from_bytes(data[offset:offset + 4], "little")
+        for working in (False, True):
+            clock = _FakeClock()
+            writes = [0]
+
+            def runner(state, duration, watchdog_s, label):
+                instructions = int(float(duration) * 100000000)
+                elapsed = instructions / point_rate
+                if elapsed >= float(watchdog_s):
+                    clock.advance(float(watchdog_s))
+                    state["insns"] += int(float(watchdog_s) * point_rate)
+                    return {"error_kind": "runfor_watchdog", "pc": hex(pc)}
+                clock.advance(elapsed)
+                state["insns"] += instructions
+                if working:
+                    writes[0] += 1
+                return None
+
+            ns, cpu, state = _build_instruction_skip_runtime_env(
+                read_halfword=lambda _a: 0xBF00,
+                is_mapped=lambda _a: True,
+                runfor_handler=runner, regs={15: pc}, clock=clock,
+                writes_fn=lambda: writes[0],
+                cpu_model=model, slot_ranges=slots, memory_words=memory_words,
+            )
+            ns["success_vector_offset"] = profile.success_criteria.vector_table_offset
+            ns["progress_stall_timeout_s"] = fs.progress_stall_timeout_s
+            ns["max_step_limit"] = fs.max_step_limit or 800000000
+            status = ns["run_until_done"](
+                cpu, time_slice="0.02", max_iters=200, wall_timeout=10.0,
+                stop_on_fault=False, detect_instruction_skip_hang=True,
+                wall_timeout_clamp_runfor=True,
+                instruction_skip_control_rate=control_rate,
+            )
+            assert status['instruction_skip_wall_timeout_s'] == 600
+            outcome, slot, signals = ns["evaluate_boot_outcome"](
+                0, state["regs"][15], fault_injected=True, p2_status=status
+            )
+            if working:
+                expected_reason = ("instruction_limit(200000000)" if fs.max_step_limit
+                                   else "wall_timeout(600s)")
+                assert status["reason"] == expected_reason
+                assert outcome == "timeout"
+                assert ns["classify_fault_result"](outcome, slot, signals) == "incomplete"
+            else:
+                assert status["reason"].startswith("no_boot_stall(")
+                assert outcome == terminal_outcome
+                assert status["emulated_s"] >= fs.progress_stall_timeout_s
+
+
 def test_instruction_skip_wall_budget_covers_measured_control_instructions() -> None:
     from profile_loader import load_profile
 

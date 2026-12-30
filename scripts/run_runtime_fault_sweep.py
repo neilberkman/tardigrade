@@ -18147,7 +18147,8 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                    enforce_content_criteria=True, fault_injected=False,
                    followup_cycle=False, initial_boot_entry_hits=0,
                    detect_instruction_skip_hang=False,
-                   wall_timeout_clamp_runfor=False):
+                   wall_timeout_clamp_runfor=False,
+                   instruction_skip_control_rate=None):
     t0 = _time.time()
     # Run CPU in continuous mode until it settles or budget exhausted.
     #
@@ -20272,6 +20273,18 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
                     wall_timeout_clamped_stop = True
                     reason = 'wall_timeout({:.0f}s)'.format(max(0.0, _time.time() - t0))
                     break
+            if instruction_skip_control_rate is not None and instructions_executed > 0:
+                # Unmapped byte copies and clears cross the managed bus path
+                # on every access, even with warning output suppressed. Keep
+                # that path's read, write and tag semantics and budget its
+                # measured cost within the same automatic wall ceiling.
+                _skip_elapsed_s = max(0.0, _time.time() - t0)
+                if _skip_elapsed_s > 0:
+                    _skip_point_rate = float(instructions_executed) / _skip_elapsed_s
+                    if _skip_point_rate < instruction_skip_control_rate:
+                        wall_timeout = _instruction_skip_phase1_wall_timeout(
+                            wall_timeout, 0.0, max_step_limit, _skip_point_rate
+                        )
             if reset_observation.get('observed'):
                 if reset_observation['observed_at_iter'] is None:
                     reset_observation['observed_at_iter'] = iters + 1
@@ -21683,6 +21696,8 @@ def run_until_done(cpu_ref, time_slice=None, max_iters=200, wall_timeout=120, la
         status['point_budget_exceeded'] = True
     if _is_instruction_skip_mode:
         status['instruction_skip_mode'] = True
+    if instruction_skip_control_rate is not None:
+        status['instruction_skip_wall_timeout_s'] = wall_timeout
     if wall_timeout_clamped_stop:
         status['wall_timeout_clamped'] = True
     return status
@@ -23011,6 +23026,7 @@ def run_instruction_skip_fault(skip_addr, skip_count=None, patch_model='nop'):
                 vtor_settle_iters=_copy_on_boot_vtor_settle_iters(),
                 detect_instruction_skip_hang=True,
                 wall_timeout_clamp_runfor=True,
+                instruction_skip_control_rate=_instruction_skip_control_rate,
             )
         finally:
             progress_stall_timeout_s = saved_stall_s
@@ -23119,7 +23135,10 @@ def run_instruction_skip_fault(skip_addr, skip_count=None, patch_model='nop'):
         signals['skip_address'] = '0x{:08X}'.format(skip_addr & 0xFFFFFFFF)
         signals['instruction_skip_budget'] = {
             'stall_s': _skip_stall_s,
-            'wall_timeout_s': _skip_p1_wall_s,
+            'initial_wall_timeout_s': _skip_p1_wall_s,
+            'wall_timeout_s': (phase1_status or {}).get(
+                'instruction_skip_wall_timeout_s', _skip_p1_wall_s
+            ),
             'max_iters': p1_max_iters,
             'instruction_limit': max_step_limit,
             'control': dict(_instruction_skip_control_measurement),

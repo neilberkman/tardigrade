@@ -81,8 +81,9 @@ is sampled in emulated seconds at slice boundaries. A true `stalled` identifies
 an exhausted stall period independently of the outcome label. A clean control
 with that flag fails as a profile budget error before fault dispatch.
 
-`signals.instruction_skip_budget` records `stall_s`, `wall_timeout_s` (the initial
-faulted-boot wall allowance), `max_iters` and `instruction_limit`. Its `control`
+`signals.instruction_skip_budget` records `stall_s`, `initial_wall_timeout_s`
+(the control-derived faulted-boot allowance), `wall_timeout_s` (the effective
+allowance after extensions), `max_iters` and `instruction_limit`. Its `control`
 object records `executed_instructions`, `elapsed_s`, `instructions_per_second`,
 `additional_boot` and `additional_boot_wall_s`. A true `additional_boot` identifies
 a dedicated clean measurement in that emulator session; its wall cost includes
