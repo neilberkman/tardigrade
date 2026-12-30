@@ -1733,6 +1733,13 @@ or a `Changelog: none` line in the PR description or commit message).
   increase `run_duration`
   ([concurrent search](docs/writing-profiles.md#concurrent-multi-worker-search-workers)).
 
+- Name `fault_sweep.max_step_limit` in instruction-limit timeout warnings
+  and report storage operations observed in the final execution slice.
+  Warnings previously suggested increasing `run_duration` for every timeout.
+  Per-boot signals retain the final slice's program and erase deltas;
+  sweep summaries count instruction-limit stops and those with storage
+  activity ([report telemetry](docs/report-formats.md#instruction-skip-budget-telemetry)).
+
 - Stop Cortex-M stores beyond Renode 1.17.1's NVIC priority array before
   they abort the emulator process. Record `no_boot` with stop reason
   `invalid_nvic_priority_write` and the attempted access in

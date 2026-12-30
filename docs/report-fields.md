@@ -174,6 +174,8 @@ Aggregated fault-sweep counters, integrity checks, control baseline, and diagnos
 | `missing_result_points` | integer | `stable` | no | — | Planned points missing from returned results. |
 | `timeout_points` | integer | `stable` | no | — | Non-control points that hit execution or requested follow-up timeouts; excludes unresolved automatic persistence retries with boot_cycles: 1. |
 | `point_budget_timeout_points` | integer | `stable` | no | — | Timeout points caused specifically by --point-budget-s (drives verdict timeout hint). |
+| `instruction_limit_timeout_points` | integer | `stable` | no | — | Timeout points with an instruction-limit stop in boot telemetry, excluding point-budget timeouts. |
+| `storage_active_instruction_limit_timeout_points` | integer | `stable` | no | — | Instruction-limit timeout points with programs or erases observed in the final execution slice of a limited boot. |
 | `skipped_fault_points` | integer | `stable` | no | — | Non-control points skipped without fault evaluation. |
 | `intentionally_skipped_fault_points` | integer | `diagnostic` | no | — | Points skipped by intentional configuration (for example probability gate or range limit). |
 | `oom_kill_points` | integer | `stable` | no | — | Points lost to kernel OOM-killer termination. |
@@ -493,7 +495,7 @@ Core outcome, classification, check, and evidence fields emitted per fault or co
 | `failure_explanation` | object | `stable` | no | — | Structured root-cause explanation attached to failing rows. |
 | `corpus_replay` | object \\| null | `stable` | no | — | Chain-corpus replay resolution record for this row. |
 | `corpus_replay_step` | boolean \\| null | `diagnostic` | no | — | True when the row is a recovery boot of a chain-corpus replay (a prefix step or the final cut of an entry). |
-| `signals` | object | `diagnostic` | no | — | Raw evaluator/emulator signals; pc_slot and vtor_slot identify each register's slot, pc_expected_slot records the PC slot criterion, vector_table_relocated states whether VTOR is in a declared slot, and <phase>_operation_counts records observed program and erase counts with the phase stop reason. |
+| `signals` | object | `diagnostic` | no | — | Raw evaluator/emulator signals; pc_slot and vtor_slot identify each register's slot, pc_expected_slot records the PC slot criterion, vector_table_relocated states whether VTOR is in a declared slot, <phase>_operation_counts records observed program and erase counts with the phase stop reason, and <phase>_last_slice_operation_counts records their deltas in the final execution slice (empty when counters reset or the machine aborted). |
 | `boot_cycles` | array | `diagnostic` | no | — | Per-boot-cycle observation list, including unresolved automatic persistence retries. |
 
 ### `runtime_sweep_results[].failure_explanation`
