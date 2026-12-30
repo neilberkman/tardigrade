@@ -2633,6 +2633,8 @@ def _run_runtime_sweep_body(
             error_kind = (
                 "worker_oom_kill"
                 if is_oom_kill
+                else "worker_cross_check_timeout"
+                if getattr(exc, "error_kind", None) == "worker_cross_check_timeout"
                 else "wall_timeout"
                 if verified_timeout
                 else "protocol_error"
@@ -2652,12 +2654,18 @@ def _run_runtime_sweep_body(
                 error_kind=error_kind,
                 oom_kill_workers=num_workers if is_oom_kill else None,
             )
+            if error_kind == "worker_cross_check_timeout" and batch_results:
+                batch_results[0]["recovery_state_search_summary"] = {
+                    "complete": False,
+                    "stopped_reason": "worker_cross_check_timeout",
+                    "error": _relative_tool_diagnostic(str(exc)),
+                }
             worker_util = getattr(exc, "worker_utilization", None)
             if isinstance(worker_util, dict) and batch_results:
-                batch_results[0]["recovery_state_search_summary"] = {
+                batch_results[0].setdefault("recovery_state_search_summary", {}).update({
                     "workers": int(worker_util.get("workers", num_workers) or num_workers),
                     "worker_utilization": copy.deepcopy(worker_util),
-                }
+                })
     elif (
         audit_session is not None
         and execute_fault_points

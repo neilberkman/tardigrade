@@ -268,7 +268,7 @@ class _PolledWorker:
         self._events.append(("boot_delivered", self.worker_id, self.completed_boots))
         return payload
 
-    def submit_cross_check(self, *, state, chain, generation, operation, source_for=None) -> int:
+    def submit_cross_check(self, *, state, chain, generation, operation, source_for=None, timeout_s=None) -> int:
         self._seq += 1
         seq = self._seq
         self._busy = True
@@ -285,7 +285,7 @@ class _PolledWorker:
             return payload
         return None
 
-    def run_cross_check(self, *, state, chain, generation, operation, source_for=None, on_wait=None):
+    def run_cross_check(self, *, state, chain, generation, operation, source_for=None, on_wait=None, timeout_s=None):
         self.cross_checks_run += 1
         if on_wait is not None:
             on_wait()

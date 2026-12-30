@@ -220,6 +220,7 @@ ROW_ERROR_KINDS = (
     "worker_coverage_config_error",
     "worker_crash",
     "worker_cross_check_error",
+    "worker_cross_check_timeout",
     "worker_oom_kill",
     "worker_preflight_error",
     "worker_protocol_error",
