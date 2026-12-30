@@ -2113,6 +2113,9 @@ class RecoveryStateExplorer(object):
             "entries_approximate": 0,
             "entries_not_found": 0,
             "entries_deferred": 0,
+            "replay_max_entries": self.corpus_replay_max_entries,
+            "replay_max_wall_time_s": self.corpus_replay_max_wall_time_s,
+            "deferred_reason": None,
             "replay_boots": 0,
             "prefix_boots_reused": 0,
             "exploration_boots": 0,
@@ -2141,6 +2144,9 @@ class RecoveryStateExplorer(object):
                     deeper_point_prefixes.add(tuple(p_points[:depth]))
 
         def defer_entries(entries, reason):
+            # This also records a wall-time stop partway through the last
+            # entry, when there are no untouched entries left to defer.
+            self.summary["corpus"]["deferred_reason"] = reason
             for deferred in entries:
                 records.append({
                     "entry_id": str(deferred.get("id") or ""),

@@ -881,6 +881,56 @@ def test_corpus_replay_cap_preserves_independent_exploration_budget_and_split():
     assert summary["corpus"]["records"][1]["reason"] == "replay_entry_limit"
 
 
+@pytest.mark.parametrize(
+    "entry_cap,wall_cap,cuts,expected_replayed,expected_deferred,reason",
+    [
+        (1, None, (1, 1), 1, 1, "replay_entry_limit"),
+        (2, 1.0, (1, 1), 1, 1, "replay_wall_time_limit"),
+        (2, 1.5, (1, 1), 1, 1, "replay_wall_time_limit"),
+        (2, 2.5, (1, 2), 1, 1, "replay_wall_time_limit"),
+        (2, None, (1, 1), 2, 0, None),
+    ],
+    ids=["entry-cap", "wall-cap", "predicted-boot", "partial-last-entry", "complete"],
+)
+def test_corpus_replay_records_effective_caps_and_stop_reason(
+    entry_cap, wall_cap, cuts, expected_replayed, expected_deferred, reason
+):
+    operations, keys = _key_trace(
+        merge_operation_traces([_write(1, 0, 0x10), _write(2, 1, 0x20)], []),
+        ["first", "second"],
+    )
+    entries = [
+        {"id": entry_id([key] * count), "keys": [key] * count}
+        for key, count in zip(keys, cuts)
+    ]
+    clock = [0.0]
+
+    def boot(*_):
+        clock[0] += 1.0
+        return {"boot_outcome": "success", "signals": {}}, operations
+
+    explorer = RecoveryStateExplorer(
+        PersistentState.from_bytes(b"\xff\xff", base_address=0x1000),
+        operations,
+        first_cuts=(), max_cuts=2, max_new_states=0, max_wall_time_s=30,
+        clock=lambda: clock[0], boot_state=boot, flash_base=0x1000,
+        corpus_entries=entries, corpus_configured=True,
+        corpus_replay_max_entries=entry_cap,
+        corpus_replay_max_wall_time_s=wall_cap,
+    )
+    _rows, summary = explorer.run()
+    corpus = summary["corpus"]
+    assert corpus["entries_replayed"] == expected_replayed
+    assert corpus["entries_deferred"] == expected_deferred
+    assert corpus["replay_max_entries"] == entry_cap
+    assert corpus["replay_max_wall_time_s"] == wall_cap
+    assert corpus["deferred_reason"] == reason
+    assert corpus["replay_elapsed_s"] == clock[0]
+    if cuts[-1] == 2:
+        assert corpus["records"][-1]["status"] == "budget_exhausted"
+        assert len(corpus["records"][-1]["resolved_keys"]) == 2
+
+
 def test_plan_counts_identities_and_boots_in_full_search_order():
     # The first two calibration cuts alias. Each recovery's first cut
     # revisits its parent, then both traces converge on the same new state.

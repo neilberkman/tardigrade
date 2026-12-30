@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -569,15 +570,42 @@ def _require_corpus_replay_accounting(
     available = _required_int(corpus, "entries_available", path)
     replayed = _required_int(corpus, "entries_replayed", path)
     deferred = _required_int(corpus, "entries_deferred", path)
+    if replayed + deferred != available:
+        raise ValueError(
+            "{} replay accounting must cover entries_available".format(path)
+        )
+    reason = corpus.get("deferred_reason")
+    if deferred:
+        if reason not in ("replay_entry_limit", "replay_wall_time_limit"):
+            raise ValueError("{}.deferred_reason must name the replay cap reached".format(path))
+        recorded_cap = _required_int(corpus, "replay_max_entries", path)
+        if recorded_cap != expected_replay_max_entries:
+            raise ValueError("{}.replay_max_entries does not match replay cap".format(path))
+        if reason == "replay_wall_time_limit":
+            wall_cap = corpus.get("replay_max_wall_time_s")
+            if (
+                not isinstance(wall_cap, (int, float))
+                or isinstance(wall_cap, bool)
+                or not math.isfinite(wall_cap)
+                or wall_cap <= 0
+            ):
+                raise ValueError(
+                    "{}.replay_wall_time_limit requires a positive finite "
+                    "replay_max_wall_time_s".format(path)
+                )
+            if not 0 < replayed < min(available, expected_replay_max_entries):
+                raise ValueError(
+                    "{}.replay_wall_time_limit requires entries_replayed above zero "
+                    "and below both entries_available and replay cap".format(path)
+                )
+            return
+    elif reason is not None:
+        raise ValueError("{}.deferred_reason requires entries_deferred above zero".format(path))
     expected_replayed = min(available, expected_replay_max_entries)
     if replayed != expected_replayed:
         raise ValueError(
             "{}.entries_replayed must equal min(entries_available, replay cap), "
             "expected {}, got {}".format(path, expected_replayed, replayed)
-        )
-    if replayed + deferred != available:
-        raise ValueError(
-            "{} replay accounting must cover entries_available".format(path)
         )
 
 

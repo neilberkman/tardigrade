@@ -84,6 +84,28 @@ entry, any completed replay record supersedes a `deferred` or
 `budget_exhausted` record regardless of delta order; a budget-only shard cannot
 hide another shard's real replay result.
 
+Replay records its effective `replay_max_entries` and
+`replay_max_wall_time_s` beside the counts under
+`summary.runtime_sweep.recovery_state_search.corpus` and
+`summary.chain_corpus`. The wall-time cap is `null` when unset.
+`deferred_reason` identifies the replay cap that stopped the run:
+`replay_entry_limit` or `replay_wall_time_limit`, including a stop partway
+through the last entry. It is `null` when neither replay cap stopped replay.
+`replay_elapsed_s` records the time spent replaying. A wall-time stop can
+occur before the cap when another boot's estimated duration exceeds the
+remaining time. An entry stopped by the point budget has its own per-entry
+reason and does not establish a replay-cap stop.
+
+For bounded searches, `scripts/action_helpers.py
+require-bounded-state-search-report --corpus-replay-max-entries` accepts
+deferral only with a recorded replay-cap reason and a matching reported entry
+cap. `replay_entry_limit` requires the replayed count to equal the entry cap.
+`replay_wall_time_limit` requires a positive finite reported wall-time cap
+and at least one replayed entry, with the replayed count below both the entry
+cap and the available count. Both cases require replayed plus deferred to
+equal available. Missing or contradictory reasons fail the check. Deferred
+entries run before entries replayed in the preceding run.
+
 The audit serializes the replay envelope to a temporary JSON file and gives Renode only that file's path. Docker runners mount the containing directory and use the same path inside the container. Corpus size is therefore not constrained by Linux's per-argument limit; no application-specific envelope byte limit remains. The configured entry-count limits are validated when the profile loads.
 
 For a complete search, derive a profile with `first_cuts.mode: all`,
