@@ -232,7 +232,7 @@ Aggregated fault-sweep counters, integrity checks, control baseline, and diagnos
 | `finding_stages_summary` | string | `diagnostic` | no | — | Human-readable summary of staged finding counts. |
 | `finding_stages_total` | integer | `diagnostic` | no | — | Total findings accounted across stages. |
 | `validated_findings` | integer | `diagnostic` | no | — | Findings confirmed by finding validation. |
-| `full_bypass_points` | integer | `diagnostic` | no | — | Points achieving full security bypass. |
+| `full_bypass_points` | array | `diagnostic` | no | — | List of fault_at values (integer indices or null) for injected points with full verification bypass and reportable issues. |
 | `glitch_realism` | object \\| null | `diagnostic` | no | — | Glitch realism diagnostics. |
 | `hook_skip_reasons` | object | `diagnostic` | no | — | Reasons hook evaluations were skipped. |
 | `ignored_issue_fault_types` | array | `diagnostic` | no | — | Fault types configured in expect.ignored_issue_fault_types and excluded from verdict gating. |
@@ -245,7 +245,7 @@ Aggregated fault-sweep counters, integrity checks, control baseline, and diagnos
 | `malformed_control_points` | integer | `diagnostic` | no | — | Malformed control rows. |
 | `malformed_result_points` | integer | `diagnostic` | no | — | Malformed fault rows. |
 | `memory` | object \\| null | `diagnostic` | no | — | Peak memory usage telemetry for this sweep. |
-| `mram_uncorrectable_reads` | integer | `diagnostic` | no | — | Points triggering MRAM uncorrectable ECC reads. |
+| `mram_uncorrectable_reads` | object | `diagnostic` | no | — | MRAM uncorrectable-word mark and read counters, with a list of per-point read observations. |
 | `per_mode_coverage_error` | string \\| null | `diagnostic` | no | — | Error message when per-mode torn-word coverage failed. |
 | `per_mode_coverage_failures` | array | `diagnostic` | no | — | Per-mode coverage failure details. |
 | `per_mode_finding_failures` | array | `diagnostic` | no | — | Per-mode finding assertion failure details. |
@@ -263,7 +263,7 @@ Aggregated fault-sweep counters, integrity checks, control baseline, and diagnos
 | `skip_reasons` | object | `diagnostic` | no | — | Aggregated skip reasons across all kinds. |
 | `state_comparison` | object \\| null | `diagnostic` | no | — | Summary of persistent-state comparisons. |
 | `success_implies_effect_issue_points` | integer | `diagnostic` | no | — | Points failing success_implies_effect checks. |
-| `success_implies_effect_points` | integer | `diagnostic` | no | — | Points evaluated for success_implies_effect. |
+| `success_implies_effect_points` | array | `diagnostic` | no | — | List of fault_at values (integer indices or null) for injected points with a success_implies_effect invariant violation. |
 | `terminal_error_escape_points` | integer | `diagnostic` | no | — | Terminal-error points that escaped the expected terminal path. |
 | `terminal_error_unresolved_points` | integer | `diagnostic` | no | — | Terminal-error points with unresolved observations. |
 | `timing` | object \\| null | `diagnostic` | no | — | Aggregated per-step millisecond timing averages and maxima. |
@@ -277,7 +277,7 @@ Aggregated fault-sweep counters, integrity checks, control baseline, and diagnos
 | `truncated` | boolean | `diagnostic` | no | — | True when a diagnostic list was truncated. |
 | `uncorrectable_read_of_cut_word_points` | integer | `diagnostic` | no | — | Points hitting an uncorrectable ECC read on the cut word. |
 | `validation_dispositions` | object | `diagnostic` | no | — | Counts of finding validation dispositions. |
-| `verification_bypass_points` | integer | `diagnostic` | no | — | Points bypassing signature/hash verification. |
+| `verification_bypass_points` | array | `diagnostic` | no | — | List of fault_at values (integer indices or null) for injected points where the first verification layer was bypassed. |
 | `verification_probe_classes` | object | `diagnostic` | no | — | Counts of verification probe finding classes. |
 | `wall_time_s` | number \\| null | `diagnostic` | no | — | Total wall-clock seconds elapsed during the runtime sweep. |
 | `zero_evaluated_fault_kind_error` | string \\| null | `diagnostic` | no | — | Error when a configured fault kind evaluated zero points. |

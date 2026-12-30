@@ -1651,10 +1651,15 @@
           "minimum": 0
         },
         "full_bypass_points": {
-          "type": "integer",
-          "description": "Points achieving full security bypass.",
+          "type": "array",
+          "description": "List of fault_at values (integer indices or null) for injected points with full verification bypass and reportable issues.",
           "x-stability": "diagnostic",
-          "minimum": 0
+          "items": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
         },
         "glitch_realism": {
           "type": [
@@ -1743,10 +1748,57 @@
           "additionalProperties": true
         },
         "mram_uncorrectable_reads": {
-          "type": "integer",
-          "description": "Points triggering MRAM uncorrectable ECC reads.",
+          "type": "object",
+          "description": "MRAM uncorrectable-word mark and read counters, with a list of per-point read observations.",
           "x-stability": "diagnostic",
-          "minimum": 0
+          "additionalProperties": false,
+          "properties": {
+            "marked_points": {
+              "type": "integer",
+              "description": "Injected points with uncorrectable words marked at the fault.",
+              "x-stability": "diagnostic",
+              "minimum": 0
+            },
+            "read_points": {
+              "type": "integer",
+              "description": "Injected points with an observed uncorrectable-word read.",
+              "x-stability": "diagnostic",
+              "minimum": 0
+            },
+            "handled_points": {
+              "type": "integer",
+              "description": "Observed read points whose recovery boot succeeded.",
+              "x-stability": "diagnostic",
+              "minimum": 0
+            },
+            "faulted_points": {
+              "type": "integer",
+              "description": "Observed read points whose recovery boot faulted.",
+              "x-stability": "diagnostic",
+              "minimum": 0
+            },
+            "stalled_points": {
+              "type": "integer",
+              "description": "Observed read points whose recovery boot stalled.",
+              "x-stability": "diagnostic",
+              "minimum": 0
+            },
+            "other_failed_points": {
+              "type": "integer",
+              "description": "Observed read points with another failed recovery outcome.",
+              "x-stability": "diagnostic",
+              "minimum": 0
+            },
+            "observations": {
+              "type": "array",
+              "description": "Per-point uncorrectable-word read observations, including fault_at, point_id, operation_kind, word addresses, read count, handling status and boot outcome.",
+              "x-stability": "diagnostic",
+              "items": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
         },
         "per_mode_coverage_error": {
           "type": [
@@ -1892,10 +1944,15 @@
           "minimum": 0
         },
         "success_implies_effect_points": {
-          "type": "integer",
-          "description": "Points evaluated for success_implies_effect.",
+          "type": "array",
+          "description": "List of fault_at values (integer indices or null) for injected points with a success_implies_effect invariant violation.",
           "x-stability": "diagnostic",
-          "minimum": 0
+          "items": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
         },
         "terminal_error_escape_points": {
           "type": "integer",
@@ -2011,10 +2068,15 @@
           }
         },
         "verification_bypass_points": {
-          "type": "integer",
-          "description": "Points bypassing signature/hash verification.",
+          "type": "array",
+          "description": "List of fault_at values (integer indices or null) for injected points where the first verification layer was bypassed.",
           "x-stability": "diagnostic",
-          "minimum": 0
+          "items": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
         },
         "verification_probe_classes": {
           "type": "object",

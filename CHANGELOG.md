@@ -1717,6 +1717,13 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Declare `summary.runtime_sweep.verification_bypass_points`,
+  `full_bypass_points` and `success_implies_effect_points` as lists of
+  fault indices in the published report schema, and `mram_uncorrectable_reads`
+  as an object of counters and read observations. Reports carrying these
+  fields failed schema validation because they were declared as integers
+  ([report fields](docs/report-fields.md)).
+
 - Stop Cortex-M stores beyond Renode 1.17.1's NVIC priority array before
   they abort the emulator process. Record `no_boot` with stop reason
   `invalid_nvic_priority_write` and the attempted access in
