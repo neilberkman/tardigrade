@@ -15,6 +15,132 @@ using Antmicro.Renode.Time;
 
 namespace Antmicro.Renode.Peripherals.Miscellaneous
 {
+    public sealed class CpuMemoryAccessHook
+    {
+        public void Set(ICPUWithMemoryAccessHooks cpu, MemoryAccessHook hook,
+            Func<ulong, ulong, bool> observesRange, Func<bool> observesReads)
+        {
+            if(!(cpu is TranslationCPU translationCpu))
+            {
+                cpu.SetHookAtMemoryAccess(hook);
+                return;
+            }
+            if(translationCpu.OnPossessedThread)
+            {
+                Set(translationCpu, hook, observesRange, observesReads, outsideExecution: false);
+            }
+            else
+            {
+                var machine = translationCpu.GetMachine();
+                // A peer CPU can install this hook through a shared register.
+                // Keep its programming windows on the conservative path too.
+                var outsideExecution = !machine.SystemBus.GetCPUs().Any(otherCpu => otherCpu.OnPossessedThread);
+                // Quiesce this CPU before touching its native caches, including
+                // monitor commands received while the machine is running.
+                using(machine.ObtainPausedState(true))
+                {
+                    Set(translationCpu, hook, observesRange, observesReads, outsideExecution);
+                }
+            }
+        }
+
+        private void Set(TranslationCPU translationCpu, MemoryAccessHook hook,
+            Func<ulong, ulong, bool> observesRange, Func<bool> observesReads, bool outsideExecution)
+        {
+            if(!intervals.TryGetValue(translationCpu, out var interval))
+            {
+                interval = new Interval();
+                intervals.Add(translationCpu, interval);
+            }
+            if(hook == null)
+            {
+                interval.Installed = false;
+                translationCpu.SetHookAtMemoryAccess(null);
+                return;
+            }
+            var installing = !interval.Installed;
+            if(installing)
+            {
+                // An in-CPU installation must include the executing block.
+                // Keep this policy until the hook is removed.
+                interval.UnobservedBlocksPossible = !outsideExecution;
+                interval.Installed = true;
+            }
+            // Clean intervals use the model callback directly, just as a
+            // hook installed before the first translation does in the CPU.
+            var installedHook = hook;
+            if(interval.UnobservedBlocksPossible)
+            {
+                var pageMask = ~((ulong)translationCpu.PageSize - 1);
+                var protectsFetchedPages = translationCpu is CortexM;
+                installedHook = (pc, operation, virtualAddress, physicalAddress, width, value) =>
+                {
+                    // Cortex-M links fetched code pages with TLB_NOTDIRTY before
+                    // executing them, so their stores already take the slow path.
+                    // Keep eviction at a page's final halfword: a Thumb-2 fetch
+                    // can fault on its second page before the first is linked.
+                    // Other CPUs and address translations retain fetch eviction.
+                    var requiresInvalidation = operation != MemoryOperation.InsnFetch
+                        || !protectsFetchedPages || virtualAddress != physicalAddress
+                        // Code protection leaves fast reads enabled. Retain
+                        // eviction while data reads are tracked or faulted.
+                        || observesReads()
+                        || (virtualAddress & pageMask) != ((virtualAddress + width - 1) & pageMask)
+                        || ((virtualAddress + width - 1) & ~pageMask) >= ~pageMask - 1;
+                    // A data read can fill a fast-writable entry too, including
+                    // when code translated with a hook performs that read.
+                    // A crossing access can populate an observed page even when
+                    // its first byte lies outside the region. Check whole pages
+                    // so partial-page regions cannot retain a cached entry either.
+                    if(requiresInvalidation && (observesRange(physicalAddress & pageMask, (physicalAddress + width - 1) | ~pageMask)
+                        || (virtualAddress != physicalAddress
+                            && observesRange(virtualAddress & pageMask, (virtualAddress + width - 1) | ~pageMask))))
+                    {
+                        // The page API clears current_tb even on the CPU thread.
+                        // Keep the executing block available for read classification
+                        // and exception/restart handling. This also covers accesses
+                        // spanning multiple pages without retaining either entry.
+                        translationCpu.FlushTlb();
+                    }
+                    hook(pc, operation, virtualAddress, physicalAddress, width, value);
+                };
+            }
+            translationCpu.SetHookAtMemoryAccess(installedHook);
+            if(installing && outsideExecution)
+            {
+                // No block is executing while the machine is paused. Clear
+                // immediately after enabling hooked code generation, once
+                // for this interval, without a restart or deferred clearing.
+                translationCpu.ClearTranslationCache();
+            }
+            if(interval.UnobservedBlocksPossible && (installing || observesReads()))
+            {
+                // Existing fast-read entries must also be dropped when a
+                // conservative interval gains a read-observation reason.
+                translationCpu.FlushTlb();
+            }
+        }
+
+        private sealed class Interval
+        {
+            public bool Installed;
+            public bool UnobservedBlocksPossible = true;
+        }
+
+        private readonly Dictionary<TranslationCPU, Interval> intervals = new Dictionary<TranslationCPU, Interval>();
+
+        public static bool Overlaps(ulong first, ulong last, ulong regionStart, ulong regionSize)
+        {
+            if(first > last)
+            {
+                return Overlaps(first, ulong.MaxValue, regionStart, regionSize)
+                    || Overlaps(0, last, regionStart, regionSize);
+            }
+            return regionSize != 0 && regionStart <= last
+                && (first <= regionStart || first - regionStart < regionSize);
+        }
+    }
+
     // Device lifetime counters are independent of the fault-point counters and
     // their reset, tracking and trace gates.
     public sealed class FlashWear

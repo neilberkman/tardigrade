@@ -6,6 +6,36 @@ For installation, target guides, and historical results, see the
 
 ## Fault injection model
 
+CPU store observation covers code that ran before tracking was enabled,
+including stores that follow a write-enable register access in the same
+block. The emulator calls a memory-access hook from code it translates while
+the hook is installed; code translated earlier reaches the hook only when a
+cached address mapping misses. The models close that gap in one of two ways,
+depending on where the installation comes from.
+
+A monitor or script command (tracing, timing, arming a fault, a read request)
+pauses the machine and discards translated code once. Every block that runs
+in that installed interval has the hook, so nothing else is invalidated.
+
+A firmware register access (unlock, PG, write enable) keeps translated code
+and the executing block, because a driver can open thousands of programming
+windows in one update. The address-translation cache is flushed at
+installation and after each data access that touches a page of an observed
+region, including a read that starts outside the region and crosses into it.
+Ordinary Cortex-M instruction fetches are exempt while only stores are
+observed: a page holding translated code is write-protected, so a store to it
+already takes the hook's path. Fetches at a page's final halfword, other CPU
+types, translated addresses, and any interval with read tracking or read
+faults keep the flush.
+
+An interval keeps its kind until the hook is removed, across added
+observation reasons, CPU resets and restored snapshots.
+
+The STM32H7 register controller observes PG windows, tracing, operation
+timing and pending read observations. An unlock alone does not install a
+hook. Tracing alone records stores outside PG without adding programming-
+sequence errors. A boot without these observation requests needs no hook.
+
 At an immediate-stop program or erase fault, the emulated nRF52 NVMC halts
 the issuing CPU after applying the fault. The runner then observes the cut
 and can restore the persistent state for a recovery boot. Fault modes that

@@ -398,11 +398,12 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
         }
 
-        public static void SetCpuWriteHook(IMachine machine, IBusPeripheral controller, MemoryAccessHook hook)
+        public static void SetCpuWriteHook(IMachine machine, IBusPeripheral controller, CpuMemoryAccessHook hooks, MemoryAccessHook hook,
+            Func<ulong, ulong, bool> observesRange, Func<bool> observesReads)
         {
             foreach(var cpu in machine.GetSystemBus(controller).GetCPUs().OfType<ICPUWithMemoryAccessHooks>())
             {
-                cpu.SetHookAtMemoryAccess(hook);
+                hooks.Set(cpu, hook, observesRange, observesReads);
             }
         }
 

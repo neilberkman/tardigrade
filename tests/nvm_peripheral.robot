@@ -61,6 +61,16 @@ Create MRAM Tracker Machine With Triple Store Program
     Execute Command    cpu SP 0x20002000
     Execute Command    cpu PC 0x00000041
 
+Create MRAM Tracker Warm Read Machine
+    Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FlashTiming.cs"
+    Execute Command    include "${CURDIR}/../peripherals/FaultTracker.cs"
+    Execute Command    include "${CURDIR}/../peripherals/MappedMRAMTracker.cs"
+    Execute Command    mach create
+    Execute Command    machine LoadPlatformDescription @${CURDIR}/../platforms/cortex_m0_self_update.repl
+    Execute Command    mramTracker ProgramAddressBase 0x10100000
+    Execute Command    include @${CURDIR}/fixtures/memory_hook_windows.py
+
 Read Normalized Bool
     [Arguments]    ${command}
     ${raw}=             Execute Command    ${command}
@@ -562,6 +572,22 @@ NVMemory Read Set Tracker Captures Exact Spans And Ignores Tooling
     ${term_writes}=    Execute Command    python "print('|'.join(monitor.Machine['sysbus.mram'].ReadSetTracker.WriteSpansToString().strip().splitlines()))"
     ${term_writes}=    Strip String    ${term_writes}
     Should Be Equal As Strings    ${term_writes}    64:8
+
+MappedMRAMTracker Captures A Warm Read Set On Its Code Page
+    Create MRAM Tracker Warm Read Machine
+    Execute Command    python "mram_warm_read_from_code_page('read_set')"
+
+MappedMRAMTracker Captures A Warm First Read On Its Code Page
+    Create MRAM Tracker Warm Read Machine
+    Execute Command    python "mram_warm_read_from_code_page('first_read')"
+
+MappedMRAMTracker Counts A Warm Corrected Read On Its Code Page
+    Create MRAM Tracker Warm Read Machine
+    Execute Command    python "mram_warm_read_from_code_page('corrected_read')"
+
+MappedMRAMTracker Faults A Warm Uncorrectable Read On Its Code Page
+    Create MRAM Tracker Warm Read Machine
+    Execute Command    python "mram_warm_read_from_code_page('uncorrectable_read')"
 
 MappedMRAMTracker Read Set Tracker Captures Data Reads And Refuses XIP
     Execute Command    include "${CURDIR}/../peripherals/ITardigradeFaultInjectable.cs"

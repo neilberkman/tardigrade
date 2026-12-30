@@ -221,6 +221,16 @@ Create AN521 Machine
     Execute Command    machine LoadPlatformDescription @${root}/platforms/mps2_an521.repl
 
 *** Test Cases ***
+STM32F4 Controller Warm Hook Window Retains The Final Store PC
+    Create STM32F4 Controller Machine
+    Execute Command    include @${CURDIR}/fixtures/memory_hook_windows.py
+    Execute Command    python "unlocked_hook_window('f4')"
+
+STM32F4 Fast Warm Hook Windows Trace Both Unchanged Programs
+    Create STM32F4 Fast Machine
+    Execute Command    include @${CURDIR}/fixtures/memory_hook_windows.py
+    Execute Command    python "f4_fast_monitor_hook_windows()"
+
 STM32F4 Controller Clock Ready Bits Follow Enable Bits
     Create STM32F4 Controller Machine
     ${reset}=    Execute Command    sysbus ReadDoubleWord 0x40023800
@@ -449,6 +459,11 @@ STM32H7 Fast PG Trace Includes Every Changed Aligned Word
     Should Contain    ${trace}    1:0:1144201745:4
     Should Contain    ${trace}    2:4:2289526357:4
     Should Not Contain    ${trace}    3:
+
+STM32H7 Fast Warm Hook Window Counts Both Same Page Stores
+    Create STM32H7 Fast Machine
+    Execute Command    include @${CURDIR}/fixtures/memory_hook_windows.py
+    Execute Command    python "unlocked_hook_window('h7_fast')"
 
 STM32H7 Fast Calibration And Live Counts Include Every Word In A Window
     Create STM32H7 Fast Machine

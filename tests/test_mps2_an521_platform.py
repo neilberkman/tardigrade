@@ -167,7 +167,7 @@ class Mps2An521PlatformTest(unittest.TestCase):
             "case 6:",
             "DriverErrorFired = true",
             "WriteResult(aligned, offset, width, result)",
-            "SetHookAtMemoryAccess",
+            "memoryAccessHooks.Set",
             "TryResolveAlias",
             "TrackingStartAddress",
             "MemoryOperation.MemoryWrite",
@@ -189,7 +189,7 @@ class Mps2An521PlatformTest(unittest.TestCase):
     def test_nvm_uses_exact_instruction_gate_before_memory_hook(self):
         self.assertIn("AddHook(trackingStartAddress, (CpuAddressHook)OnTrackingStart)", self.nvm)
         self.assertIn(
-            "cpu.SetHookAtMemoryAccess(enabled && trackingStarted ? (MemoryAccessHook)OnMemoryWrite : null);",
+            "memoryAccessHooks.Set(cpu, enabled && trackingStarted ? (MemoryAccessHook)OnMemoryWrite : null,",
             self.nvm,
         )
         self.assertIn("RemoveTrackingStartHook", self.nvm)
