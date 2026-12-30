@@ -379,6 +379,8 @@ Recovery chain-corpus replay, policy, and update summary.
 | `entries_available` | integer | `stable` | no | — | Active corpus and seed entries available to replay. |
 | `entries_replayed` | integer | `stable` | no | — | Active corpus entries replayed in this run. |
 | `entries_deferred` | integer | `stable` | no | — | Active corpus entries without a complete replay in this run: deferred by replay limits, or stopped by the point budget before their last cut. |
+| `replay_max_entries` | integer | `stable` | no | — | Effective entry-count cap for this corpus replay. |
+| `replay_max_wall_time_s` | number \\| null | `stable` | no | — | Configured wall-clock budget in seconds for this corpus replay; null when unset. |
 | `entries_approximate` | integer | `stable` | no | — | Replayed entries resolved via approximate key matching, without the group_size-only replays that corpus.accept_group_size_change accepts as exact. |
 | `entries_not_found` | integer | `stable` | no | — | Replayed entries whose keys were not found. |
 | `entries_recorded` | integer | `diagnostic` | no | — | Entries recorded in merged shard corpus output. |
@@ -396,7 +398,7 @@ Recovery chain-corpus replay, policy, and update summary.
 | `summary` | object \\| null | `stable` | no | — | Update counter summary (known_failing, fixed, regressed, new, not_found, classifications, entries, discoveries, rekeyed, group_size_refreshed, retired). |
 | `candidates_without_keys` | integer | `diagnostic` | no | — | Discovery candidates lacking stable firmware keys. |
 | `entry_cut_counts` | object | `diagnostic` | no | — | Map of entry_id to cut count. |
-| `deferred_reason` | string \\| null | `stable` | no | `replay_entry_limit`, `replay_wall_time_limit`, `null` | Reason replay stopped early and deferred remaining entries. |
+| `deferred_reason` | string \\| null | `stable` | no | `replay_entry_limit`, `replay_wall_time_limit`, `null` | Replay cap that stopped replay and deferred remaining entries, including a partially replayed last entry; null when neither replay cap stopped replay. Also recorded beside the counts in summary.runtime_sweep.recovery_state_search.corpus. |
 | `deferred_reasons` | array | `stable` | no | — | Reasons replay deferred remaining entries. |
 | `deferred_entries` | array | `stable` | no | — | Entry IDs deferred by replay limits. |
 | `warnings` | array | `diagnostic` | no | — | Non-fatal corpus diagnostics. |

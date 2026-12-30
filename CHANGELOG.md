@@ -1717,6 +1717,13 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Accept wall-time-capped corpus replay in bounded-search report checks when
+  the recorded replay-cap reason, effective caps and entry counts agree.
+  Reject unexplained deferral, zero completed replays at a wall-time stop,
+  and contradictory replay accounting. Reports include the effective replay
+  caps and stop reason beside the corpus counts
+  ([chain corpus](docs/chain-corpus.md)).
+
 - Stop unmapped instruction-fetch retries at the synchronous BusFault callback
   on Cortex-M0+ and Cortex-M4, retaining the address and observations as a
   `no_boot` outcome. Sample without a polling delay when callbacks are absent,

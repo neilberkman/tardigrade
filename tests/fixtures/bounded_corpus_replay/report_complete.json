@@ -1,0 +1,281 @@
+{
+  "summary": {
+    "verdict_causes": [
+      {
+        "id": "coverage_incomplete",
+        "kind": "stopped",
+        "reason": "campaign result coverage is incomplete (stopped_reason=max_new_states; raise fault_sweep.phase2_fault.state_search.max_new_states)",
+        "stopped_reason": "max_new_states"
+      }
+    ],
+    "runtime_sweep": {
+      "bricks": 0,
+      "campaign_complete": false,
+      "control_infrastructure_error_points": 0,
+      "control_skipped_points": 0,
+      "control_timeout_points": 0,
+      "discarded_no_fault_fired": 0,
+      "extra_result_points": 0,
+      "faulted_control_points": 0,
+      "incomplete_fault_points": 0,
+      "infrastructure_error_points": 0,
+      "intentionally_skipped_fault_points": 0,
+      "issue_points": 0,
+      "malformed_control_points": 0,
+      "malformed_result_points": 0,
+      "missing_result_points": 0,
+      "oom_kill_points": 0,
+      "point_budget_timeout_points": 0,
+      "protocol_error_points": 0,
+      "runner_error_points": 0,
+      "skipped_fault_points": 0,
+      "terminal_error_unresolved_points": 0,
+      "timeout_points": 0,
+      "total_fault_points": 194,
+      "unclassified_findings": 0,
+      "campaign_integrity": {
+        "complete": false,
+        "control_infrastructure_errors": 0,
+        "control_points": 1,
+        "control_skipped": 0,
+        "control_timeouts": 0,
+        "expected_control_points": 1,
+        "extra_results": 0,
+        "faulted_controls": 0,
+        "incomplete": 0,
+        "infrastructure_errors": 0,
+        "injected": 194,
+        "intentional_control_only": false,
+        "intentionally_skipped": 0,
+        "malformed_controls": 0,
+        "malformed_results": 0,
+        "missing_results": 0,
+        "not_injected": 0,
+        "oom_kills": 0,
+        "planner_count_supplied": true,
+        "protocol_errors": 0,
+        "requested": 194,
+        "returned": 194,
+        "runner_errors": 0,
+        "skipped_results": 0,
+        "timeouts": 0
+      },
+      "control": {
+        "boot_outcome": "success",
+        "effective_outcome": "success",
+        "issue_count": 0,
+        "signals": {
+          "expectations_met": true
+        }
+      },
+      "recovery_state_search": {
+        "complete": false,
+        "cross_checks_passed": 1,
+        "cross_checks_run": 1,
+        "deeper_cut_states_booted": 108,
+        "first_cut_erases_out_of_range": 0,
+        "first_cut_programs_out_of_range": 0,
+        "first_cuts_out_of_range": 0,
+        "order": "best_first",
+        "recovery_operations_considered": 2556,
+        "recovery_operations_excluded_by_address": 2593339,
+        "recovery_operations_excluded_by_fault_type": 0,
+        "recovery_operations_excluded_by_max_cuts": 3348,
+        "recovery_operations_seen": 2595895,
+        "states_booted": 194,
+        "states_excluded_by_coverage_plateau": 0,
+        "states_excluded_by_max_new_states": 2777,
+        "states_excluded_by_wall_time": 0,
+        "stopped_reason": "max_new_states",
+        "unexpanded_states_at_coverage_plateau": 0,
+        "unexpanded_states_at_wall_time": 0,
+        "corpus": {
+          "entries_available": 73,
+          "entries_deferred": 0,
+          "entries_not_found": 0,
+          "entries_replayed": 73,
+          "replay_boots": 146,
+          "replay_boots_counted_in_states_booted": true,
+          "replayed_here": true,
+          "replay_max_entries": 128,
+          "replay_max_wall_time_s": 900.0,
+          "deferred_reason": null
+        }
+      },
+      "point_counts": {
+        "first_cut_states": {
+          "available": true,
+          "capped_states": 0,
+          "distinct_states": 2479,
+          "planned_states": 2479,
+          "tested_states": 55,
+          "program": {
+            "capped_states": 0,
+            "distinct_states": 2464,
+            "planned_states": 2464,
+            "tested_states": 45
+          },
+          "erase": {
+            "capped_states": 0,
+            "distinct_states": 15,
+            "planned_states": 15,
+            "tested_states": 10
+          }
+        },
+        "kinds": {
+          "cascading": {
+            "infrastructure_error": 0,
+            "issues": 0,
+            "missing": 0,
+            "skip_reasons": {},
+            "skipped": 0,
+            "timeout": 0
+          },
+          "control": {
+            "evaluated": 1,
+            "infrastructure_error": 0,
+            "issues": 0,
+            "missing": 0,
+            "requested": 1,
+            "run": 1,
+            "skip_reasons": {},
+            "skipped": 0,
+            "timeout": 0
+          },
+          "deeper_cut": {
+            "infrastructure_error": 0,
+            "issues": 0,
+            "missing": 0,
+            "skip_reasons": {},
+            "skipped": 0,
+            "timeout": 0
+          },
+          "glitch_instruction_skip": {
+            "infrastructure_error": 0,
+            "issues": 0,
+            "missing": 0,
+            "skip_reasons": {},
+            "skipped": 0,
+            "timeout": 0
+          },
+          "multi_fault": {
+            "infrastructure_error": 0,
+            "issues": 0,
+            "missing": 0,
+            "skip_reasons": {},
+            "skipped": 0,
+            "timeout": 0
+          },
+          "n_cut_explicit": {
+            "infrastructure_error": 0,
+            "issues": 0,
+            "missing": 0,
+            "skip_reasons": {},
+            "skipped": 0,
+            "timeout": 0
+          },
+          "other": {
+            "infrastructure_error": 0,
+            "issues": 0,
+            "missing": 0,
+            "skip_reasons": {},
+            "skipped": 0,
+            "timeout": 0
+          },
+          "read_fault": {
+            "infrastructure_error": 0,
+            "issues": 0,
+            "missing": 0,
+            "skip_reasons": {},
+            "skipped": 0,
+            "timeout": 0
+          },
+          "single_cut_erase": {
+            "infrastructure_error": 0,
+            "issues": 0,
+            "missing": 0,
+            "skip_reasons": {},
+            "skipped": 0,
+            "timeout": 0
+          },
+          "single_cut_program": {
+            "infrastructure_error": 0,
+            "issues": 0,
+            "missing": 0,
+            "skip_reasons": {},
+            "skipped": 0,
+            "timeout": 0
+          },
+          "state_search_single_cut": {
+            "infrastructure_error": 0,
+            "issues": 0,
+            "missing": 0,
+            "skip_reasons": {
+              "max_new_states": 2359
+            },
+            "skipped": 2359,
+            "timeout": 0
+          },
+          "state_search_single_cut_erase": {
+            "infrastructure_error": 0,
+            "issues": 0,
+            "missing": 0,
+            "skip_reasons": {},
+            "skipped": 0,
+            "timeout": 0
+          },
+          "two_cut_grid": {
+            "infrastructure_error": 0,
+            "issues": 0,
+            "missing": 0,
+            "skip_reasons": {},
+            "skipped": 0,
+            "timeout": 0
+          },
+          "two_cut_pairs": {
+            "infrastructure_error": 0,
+            "issues": 0,
+            "missing": 0,
+            "skip_reasons": {},
+            "skipped": 0,
+            "timeout": 0
+          },
+          "two_cut_state_search": {
+            "infrastructure_error": 0,
+            "issues": 0,
+            "missing": 0,
+            "skip_reasons": {
+              "max_new_states": 272
+            },
+            "skipped": 272,
+            "timeout": 0
+          }
+        },
+        "totals": {
+          "infrastructure_error": 0,
+          "issues": 0,
+          "missing": 0,
+          "skipped": 2631,
+          "timeout": 0
+        }
+      }
+    },
+    "chain_corpus": {
+      "entries_available": 73,
+      "entries_deferred": 0,
+      "entries_not_found": 0,
+      "entries_replayed": 73,
+      "replayed_here": true,
+      "replay_max_entries": 128,
+      "replay_max_wall_time_s": 900.0,
+      "deferred_reason": null,
+      "policy": {
+        "error_on_regression": true
+      },
+      "summary": {
+        "not_found": 0,
+        "regressed": 0
+      }
+    }
+  }
+}

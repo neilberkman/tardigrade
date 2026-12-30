@@ -3055,6 +3055,21 @@
               "x-stability": "stable",
               "minimum": 0
             },
+            "replay_max_entries": {
+              "type": "integer",
+              "description": "Effective entry-count cap for this corpus replay.",
+              "x-stability": "stable",
+              "minimum": 0
+            },
+            "replay_max_wall_time_s": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "description": "Configured wall-clock budget in seconds for this corpus replay; null when unset.",
+              "x-stability": "stable",
+              "exclusiveMinimum": 0.0
+            },
             "entries_approximate": {
               "type": "integer",
               "description": "Replayed entries resolved via approximate key matching, without the group_size-only replays that corpus.accept_group_size_change accepts as exact.",
@@ -3242,7 +3257,7 @@
                 "string",
                 "null"
               ],
-              "description": "Reason replay stopped early and deferred remaining entries.",
+              "description": "Replay cap that stopped replay and deferred remaining entries, including a partially replayed last entry; null when neither replay cap stopped replay. Also recorded beside the counts in summary.runtime_sweep.recovery_state_search.corpus.",
               "x-stability": "stable",
               "enum": [
                 "replay_entry_limit",

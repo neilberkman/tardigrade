@@ -90,6 +90,7 @@ def test_item_450_150_entry_corpus_rotates_replay_window_across_runs() -> None:
 
     # Run 2: previously deferred 50 entries (including all 30 failing entries) run FIRST.
     order2 = chain_corpus.replay_schedule_order(corpus2["entries"])
+    assert {e["id"] for e in order2[:len(deferred1)]} == deferred1_ids
     replayed2_ids = {e["id"] for e in order2[:100]}
     assert deferred1_ids <= replayed2_ids
     assert replayed2_ids != replayed1_ids

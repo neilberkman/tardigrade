@@ -487,8 +487,84 @@ class TestBoundedStateSearchPolicy(unittest.TestCase):
                 "entries_available": 167,
                 "entries_replayed": 32,
                 "entries_deferred": 135,
+                "replay_max_entries": 32,
+                "deferred_reason": "replay_entry_limit",
             })
         self._check(report)
+
+    def test_bounded_corpus_replay_requires_consistent_recorded_stop_reason(self):
+        # These fragments retain the evidence reports' values. Replay metadata
+        # beside the counts comes from the replay producer with the profile's
+        # entry and wall-time caps; older reports recorded only per-entry reasons.
+        fixtures = ROOT / "tests" / "fixtures" / "bounded_corpus_replay"
+
+        def check(report, *, cap=128, policy="best-first-zero-issue", bound=48):
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "report.json"
+                path.write_text(json.dumps(report), encoding="utf-8")
+                return subprocess.run(
+                    [
+                        sys.executable, str(SCRIPTS_DIR / "action_helpers.py"),
+                        "require-bounded-state-search-report", "--report", str(path),
+                        "--max-new-states", str(bound),
+                        "--corpus-replay-max-entries", str(cap),
+                        "--evidence-policy", policy,
+                    ],
+                    capture_output=True, text=True,
+                )
+
+        deferred = json.loads((fixtures / "report_deferred.json").read_text())
+        complete = json.loads((fixtures / "report_complete.json").read_text())
+        for report in (deferred, complete):
+            result = check(report)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        entry_limited = json.loads(json.dumps(deferred))
+        for corpus in (
+            entry_limited["summary"]["runtime_sweep"]["recovery_state_search"]["corpus"],
+            entry_limited["summary"]["chain_corpus"],
+        ):
+            corpus.update({"replay_max_entries": 69, "deferred_reason": "replay_entry_limit"})
+        result = check(entry_limited, cap=69)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        # Apply each contradiction independently to both accounting locations.
+        for location in ("search", "chain"):
+            for name, changes, field in (
+                ("missing_reason", {"deferred_reason": None}, "deferred_reason"),
+                ("entry_missing_reason", {"deferred_reason": None}, "deferred_reason"),
+                ("unknown_reason", {"deferred_reason": "other"}, "deferred_reason"),
+                ("entry_below_cap", {"deferred_reason": "replay_entry_limit"}, "entries_replayed"),
+                ("wall_zero_replayed", {"entries_replayed": 0, "entries_deferred": 73}, "entries_replayed"),
+                ("unbalanced", {"entries_deferred": 3}, "replay accounting"),
+                ("wall_at_cap", {"replay_max_entries": 69, "deferred_reason": "replay_wall_time_limit"}, "entries_replayed"),
+                ("wall_at_available", {"entries_replayed": 73, "entries_deferred": 0}, "deferred_reason"),
+                ("wrong_entry_cap", {"replay_max_entries": 127}, "replay_max_entries"),
+                ("missing_wall_cap", {"replay_max_wall_time_s": None}, "replay_max_wall_time_s"),
+                ("invalid_wall_cap", {"replay_max_wall_time_s": True}, "replay_max_wall_time_s"),
+            ):
+                report = json.loads(json.dumps(deferred))
+                summary = report["summary"]
+                corpora = {
+                    "search": summary["runtime_sweep"]["recovery_state_search"]["corpus"],
+                    "chain": summary["chain_corpus"],
+                }
+                cap = 69 if name in ("wall_at_cap", "entry_missing_reason") else 128
+                if cap == 69:
+                    for corpus in corpora.values():
+                        corpus.update({"replay_max_entries": cap, "deferred_reason": "replay_entry_limit"})
+                corpus = corpora[location]
+                corpus.update(changes)
+                if name in ("missing_reason", "entry_missing_reason"):
+                    corpus.pop("deferred_reason")
+                with self.subTest(location=location, case=name):
+                    result = check(report, cap=cap)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(field, result.stderr)
+                    self.assertIn(
+                        "recovery_state_search.corpus" if location == "search" else "chain_corpus",
+                        result.stderr,
+                    )
 
     def test_accepts_corpus_assigned_to_another_shard(self):
         report = _bounded_report()

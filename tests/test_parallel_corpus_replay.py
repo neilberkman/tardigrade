@@ -652,6 +652,8 @@ def test_peer_admitted_mid_replay_joins_parallel_corpus_replay_and_wall_cap_defe
     assert replay_clock() == 0.125
     corp_cap = rows_cap[0]["recovery_state_search_summary"]["corpus"]
     assert corp_cap["entries_deferred"] == len(entries)
+    assert corp_cap["deferred_reason"] == "replay_wall_time_limit"
+    assert corp_cap["replay_max_wall_time_s"] == 0.125
     assert len(corp_cap["records"]) == len(entries)
     assert all(r["reason"] == "replay_wall_time_limit" for r in corp_cap["records"])
 
