@@ -275,6 +275,16 @@ in `summary.per_component`. Check each child in `initial_state_results`
 the same way. Partial staging also has three flat failure counters,
 `infrastructure_error`, `timeout` and `complete_image_failed`.
 
+An unanswered state-search live cross-check records
+`error_kind: worker_cross_check_timeout`, `infrastructure_error: true` and
+`timeout: false` on its failed row. Its `error` includes the worker and request
+sequence, chain length, generation, cut, elapsed wait, process liveness and
+worker stdout/stderr tails. The search summary sets `complete: false` and
+`stopped_reason: worker_cross_check_timeout`. The verdict carries an
+`infrastructure` cause of kind `worker_cross_check_timeout` and identifies the
+unanswered worker. This failure contributes to `infrastructure_error_points`
+and leaves `timeout_points` for boot execution timeouts.
+
 A missing counter alone does not indicate failure. Each counter present
 must be a non-negative integer. Booleans, strings, floating-point numbers
 and `null` are invalid. Intentional probability skips do not count as

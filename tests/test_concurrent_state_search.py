@@ -160,6 +160,204 @@ def _make_deterministic_boot_fn(
     return boot
 
 
+def _worker_wire_payload(field, context, function_name="run_recovery_state_search_worker"):
+    """Evaluate the runner's wire dictionary with deterministic emulator inputs."""
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse((Path(SCRIPTS_DIR) / "run_runtime_fault_sweep.py").read_text())
+    worker = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                  and node.name == function_name)
+    payload = next(
+        node for node in ast.walk(worker)
+        if isinstance(node, ast.Dict)
+        and any(isinstance(key, ast.Constant) and key.value == field for key in node.keys)
+    )
+    return eval(compile(ast.Expression(payload), "worker_payload", "eval"), context)
+
+
+def _serve_unanswered_worker(ipc, port):
+    """Serve real IPC boots and release cross-check replies on test control."""
+    import socket
+    from pathlib import Path
+    from concurrent_state_search import _atomic_write_json
+
+    ipc = Path(ipc)
+    initial_state = _make_initial_state()
+    cal = _make_calibration_ops(2)
+    init_bin_path = str(ipc / "initial_state.bin")
+    Path(init_bin_path).write_bytes(initial_state.materialize()["nvm"])
+    cal_ops_path = str(ipc / "calibration_operations.json")
+    _atomic_write_json(Path(cal_ops_path), {"operations": cal})
+    context = dict(
+        initial_state=initial_state, init_bin_path=init_bin_path,
+        cal_ops_path=cal_ops_path, total_writes=len(cal), total_erases=0,
+        flash_base=0x10100000, flash_size=256, page_size=16, erase_fill=0,
+        effective_backend_kind="mram", effective_program_unit=4,
+        active_mode="corrupted", active_choices=[], active_seed=0,
+        serialized_point_modes=[], slot_ranges={}, _ss_metadata_regions=[],
+        _ss_bootloader_region=None, backend={"kind": "mram"},
+        tracking_start_address_config=0, recovery_tracking_start_address=None,
+        _recovery_tracking_start=lambda: 0, rs_complete=True,
+        rs_incomplete_reason=None, rs_untracked=[], _ss_obs_report=[],
+        _ss_obs_spans=[], _ss_imm_sha=None, static_stim_parts=[],
+        stim_gen_sensitive=False, renode_version="stub", image_load_provenance=lambda: [],
+        resolved_vol=None, _session_emulator_start_and_load_s=0,
+        cov_enabled=False, cov_candidates=[], phase2_wall_timeout_s=60,
+    )
+    _atomic_write_json(ipc / "ready.json", _worker_wire_payload("initial_state_file", context))
+    boot = _make_deterministic_boot_fn()
+    channel = socket.create_connection(("127.0.0.1", int(port))).makefile("rwb", buffering=0)
+    seq = 1
+    while channel.readline():
+        req_path = ipc / "req_{}.json".format(seq)
+        command = "idle"
+        if req_path.is_file():
+            req = json.loads(req_path.read_text())
+            command = req["cmd"]
+            if command == "cross_check":
+                print("stub emulator executing cross-check seq {}".format(seq), flush=True)
+                print("stub runner has not returned", file=sys.stderr, flush=True)
+                channel.write(json.dumps(req).encode() + b"\n")
+                # The response is released only by the test control channel.
+                while True:
+                    action = channel.readline()
+                    if not action:
+                        return
+                    if action == b"answer\n":
+                        expected = PersistentState.from_bytes(
+                            Path(req["state_file"]).read_bytes(), name="nvm", base_address=0x10100000
+                        )
+                        status = _worker_wire_payload("matched", dict(mismatch=None, expected=expected),
+                                                      "_phase2_chain_cross_check")
+                        payload = _worker_wire_payload("status", dict(
+                            next_seq=seq, status=status, _time=time, cc_t0=time.time(),
+                        ))
+                        _atomic_write_json(ipc / "resp_{}.json".format(seq), payload)
+                        req_path.unlink()
+                        seq += 1
+                        channel.write(b"answered\n")
+                        break
+                    channel.write(b"unanswered\n")
+                continue
+            if command == "shutdown":
+                from types import SimpleNamespace
+                payload = _worker_wire_payload("boots_executed", dict(
+                    next_seq=seq, boots_executed=seq - 1, snapshot_mgr=SimpleNamespace(requested=False),
+                ))
+                _atomic_write_json(ipc / "resp_{}.json".format(seq), payload)
+                channel.write(b"shutdown\n")
+                return
+            assert command == "boot", req
+            st = PersistentState.from_bytes(Path(req["state_file"]).read_bytes(),
+                                           name="nvm", base_address=0x10100000)
+            res, ops, _ = boot(st, req["chain"], req["generation"])
+            payload = _worker_wire_payload("trace_base_same_as_input", dict(
+                next_seq=seq, res=res, ops=ops, tb_same=True, tb_file=None,
+                tb_marks=[], ser_obs=None, _time=time, boot_t0=time.time(),
+            ))
+            _atomic_write_json(ipc / "resp_{}.json".format(seq), payload)
+            req_path.unlink()
+            seq += 1
+        channel.write(command.encode() + b"\n")
+
+
+def _run_unanswered_worker(wall_cap, pool_size=2, *, answer=False, idle_wait_events=None, answer_events=None):
+    """Drive the sweep, real pool and stub subprocesses with a controlled clock."""
+    import socket
+    from pathlib import Path
+    from profile_loader import load_profile
+    from sweep import run_runtime_sweep
+
+    repo = Path(SCRIPTS_DIR).parent
+    profile = load_profile(repo / "examples/phase2_mram_parity/profile_state_search.yaml")
+    config = profile.fault_sweep.phase2_fault.state_search
+    config.workers = pool_size
+    # Use the same long boot budget as the nRF52 revert search.
+    profile.fault_sweep.run_duration = "20.0"
+    config.max_wall_time_s = wall_cap
+    config.first_cut_mode = "all"
+    config.determinism_preflight = 0
+    clock = [0.0]
+    channels = []
+    commands = []
+    requests = []
+    waiting_cross_checks = set()
+    finished_channels = set()
+    with tempfile.TemporaryDirectory() as td, socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+
+        def stub_command(_runner, command, *_args):
+            ipc = next(command[index + 1].split(":", 1)[1]
+                       for index, value in enumerate(command)
+                       if value == "--variable" and command[index + 1].startswith("STATE_SEARCH_WORKER_DIR:"))
+            commands.append(ipc)
+            return [sys.executable, "-c",
+                    "import runpy, sys; runpy.run_path(sys.argv[1])['_serve_unanswered_worker'](*sys.argv[2:])",
+                    __file__, ipc, str(listener.getsockname()[1])]
+
+        def advance_workers(_interval):
+            while len(channels) < len(commands):
+                connection, _ = listener.accept()
+                channels.append(connection.makefile("rwb", buffering=0))
+                connection.close()
+            if idle_wait_events is not None and not idle_wait_events:
+                pending = [json.loads(path.read_text()) for ipc in commands
+                           for path in Path(ipc).glob("req_*.json")]
+                if len(pending) == pool_size and all(
+                    req["cmd"] == "boot" and req["generation"] >= 2 for req in pending
+                ):
+                    clock[0] = float(wall_cap) + 1
+                    idle_wait_events.append((len(pending), clock[0]))
+                    return
+            for channel in channels:
+                if channel in finished_channels:
+                    continue
+                channel.write(b"answer\n" if answer and channel in waiting_cross_checks else b"step\n")
+                reply = channel.readline().decode().strip()
+                if reply.startswith("{"):
+                    requests.append(json.loads(reply))
+                    waiting_cross_checks.add(channel)
+                    clock[0] = max(clock[0], float(wall_cap)) + 1 if answer else clock[0] + float(wall_cap)
+                elif reply == "answered":
+                    waiting_cross_checks.discard(channel)
+                    if answer_events is not None:
+                        answer_events.append(clock[0])
+                elif reply == "shutdown":
+                    finished_channels.add(channel)
+                elif reply == "unanswered":
+                    raise AssertionError("cross-check exceeded the search wall cap")
+                elif reply == "boot":
+                    clock[0] = max(clock[0], 6.0)
+
+        try:
+            with mock.patch("concurrent_state_search.prepare_renode_command", stub_command), mock.patch(
+                "concurrent_state_search.time.monotonic", lambda: clock[0]
+            ), mock.patch("concurrent_state_search.time.sleep", advance_workers):
+                if pool_size == 1:
+                    from concurrent_state_search import run_concurrent_state_search
+                    try:
+                        rows = run_concurrent_state_search(
+                            repo_root=repo, renode_test="stub-worker", robot_suite="tests/ota_fault_point.robot",
+                            profile=profile, robot_vars=profile.robot_vars(repo, materialize=False),
+                            work_dir=Path(td), renode_remote_server_dir="", num_workers=1,
+                        )
+                    except WorkerInfrastructureError as exc:
+                        rows = exc
+                else:
+                    rows = run_runtime_sweep(
+                        repo_root=repo, renode_test="stub-worker", robot_suite="tests/ota_fault_point.robot",
+                        profile=profile, fault_points=[0], robot_vars=profile.robot_vars(repo, materialize=False),
+                        work_dir=Path(td), renode_remote_server_dir="", include_control=False,
+                        num_workers=2, evaluation_mode="execute", fault_types_list=["rs"],
+                    )
+        finally:
+            for channel in channels:
+                channel.close()
+    return profile, rows, requests
+
+
 class _ThreadedFakeWorker(StateSearchWorkerInterface):
     """Threaded worker fake executing boots truly concurrently with crash injection.
 
@@ -745,6 +943,94 @@ class TestConcurrentStateSearch(unittest.TestCase):
         self.assertTrue(merged["fallback_to_cold"])
         self.assertFalse(merged["active"])
         self.assertEqual(merged["verifications_failed"], 1)
+
+    def test_cross_check_answer_after_search_wall_cap_is_a_budget_stop(self):
+        from audit_report import summarize_runtime_sweep
+
+        for pool_size in (1, 2):
+            with self.subTest(pool_size=pool_size):
+                answer_events = []
+                profile, rows, requests = _run_unanswered_worker(
+                    15, pool_size, answer=True, answer_events=answer_events
+                )
+                self.assertIsInstance(rows, list, str(rows))
+                summary = summarize_runtime_sweep(
+                    rows, profile=profile, expected_fault_points=1, expected_control_points=0,
+                    planned_fault_types=["rs"],
+                )
+                self.assertTrue(requests)
+                self.assertEqual(len(answer_events), len(requests))
+                self.assertTrue(all(t > 15 for t in answer_events))
+                self.assertEqual(summary["recovery_state_search"]["stopped_reason"], "max_wall_time_s")
+                self.assertEqual(summary["infrastructure_error_points"], 0)
+                self.assertEqual(summary["timeout_points"], 0)
+                self.assertTrue(all(row.get("error_kind") != "worker_cross_check_timeout" for row in rows))
+
+    def test_cross_check_wait_for_busy_boots_does_not_consume_request_allowance(self):
+        from audit_report import summarize_runtime_sweep
+
+        idle_wait_events = []
+        answer_events = []
+        profile, rows, requests = _run_unanswered_worker(
+            15, answer=True, idle_wait_events=idle_wait_events, answer_events=answer_events
+        )
+        summary = summarize_runtime_sweep(
+            rows, profile=profile, expected_fault_points=1, expected_control_points=0,
+            planned_fault_types=["rs"],
+        )
+        self.assertEqual(idle_wait_events, [(2, 16.0)])
+        self.assertEqual(summary["infrastructure_error_points"], 0)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(summary["recovery_state_search"]["stopped_reason"], "max_wall_time_s")
+        self.assertEqual(len(answer_events), len(requests))
+        self.assertEqual(summary["timeout_points"], 0)
+
+    def test_unanswered_cross_check_obeys_search_wall_cap_with_worker_diagnostics(self):
+        for wall_cap in (15, 900):
+            with self.subTest(wall_cap=wall_cap):
+                _, rows, requests = _run_unanswered_worker(wall_cap)
+                self.assertEqual(len(rows), 1)
+                row = rows[0]
+                self.assertEqual(row["error_kind"], "worker_cross_check_timeout")
+                self.assertEqual(len(requests), 1)
+                request = requests[0]
+                self.assertIn("seq {}".format(request["seq"]), row["error"])
+                self.assertIn("chain_length={}".format(len(request["chain"])), row["error"])
+                self.assertIn("generation={}".format(request["generation"]), row["error"])
+                self.assertIn(json.dumps(request["operation"], sort_keys=True), row["error"])
+                self.assertIn("after {:.1f}s".format(wall_cap), row["error"])
+                self.assertIn("emulator process alive=True", row["error"])
+                self.assertIn("STDOUT:", row["error"])
+                self.assertIn("stub emulator executing cross-check", row["error"])
+                self.assertIn("STDERR:\nstub runner has not returned", row["error"])
+
+    def test_unanswered_cross_check_in_single_worker_pool_keeps_infrastructure_cause(self):
+        _, error, requests = _run_unanswered_worker(900, pool_size=1)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(error.error_kind, "worker_cross_check_timeout")
+        self.assertIn("after 900.0s", str(error))
+        self.assertIn("emulator process alive=True", str(error))
+        self.assertIn("stub runner has not returned", str(error))
+
+    def test_unanswered_cross_check_fails_as_infrastructure_without_run_duration_advice(self):
+        from audit_report import assemble_audit_verdict, summarize_runtime_sweep
+
+        profile, rows, _ = _run_unanswered_worker(900)
+        summary = summarize_runtime_sweep(
+            rows, profile=profile, expected_fault_points=1, expected_control_points=0,
+            planned_fault_types=["rs"],
+        )
+        verdict, causes = assemble_audit_verdict(summary, profile.expect)
+        self.assertTrue(verdict.startswith("FAIL"), verdict)
+        self.assertIn("worker did not answer a cross-check", verdict)
+        self.assertNotIn("run_duration", verdict)
+        self.assertEqual(causes[0]["id"], "infrastructure")
+        self.assertEqual(causes[0]["kind"], "worker_cross_check_timeout")
+        self.assertEqual(summary["infrastructure_error_points"], 1)
+        self.assertEqual(summary["timeout_points"], 0)
+        self.assertFalse(summary["campaign_complete"])
+        self.assertFalse(summary["recovery_state_search"]["complete"])
+        self.assertEqual(summary["recovery_state_search"]["stopped_reason"], "worker_cross_check_timeout")
 
     def test_sweep_converts_worker_crash_and_timeout_like_serial_failure(self):
         """Acceptance Test 3c: sweep.py reports concurrent worker crashes identically to serial."""
@@ -1881,7 +2167,7 @@ class TestConcurrentStateSearch(unittest.TestCase):
                 self._fail_mismatch = fail_mismatch
                 self._cc_pending = None
 
-            def submit_cross_check(self, *, state, chain, generation, operation, source_for=None):
+            def submit_cross_check(self, *, state, chain, generation, operation, source_for=None, timeout_s=None):
                 self._seq += 1
                 self._cc_pending = (self._seq, state)
                 return self._seq

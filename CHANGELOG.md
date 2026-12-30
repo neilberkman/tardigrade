@@ -1724,6 +1724,15 @@ or a `Changelog: none` line in the PR description or commit message).
   fields failed schema validation because they were declared as integers
   ([report fields](docs/report-fields.md)).
 
+- Bound an unanswered state-search live cross-check by the smaller of its
+  chain-scaled worker timeout and the configured `max_wall_time_s`, counted
+  from request submission; the wait could exceed the search's whole wall cap.
+  Record `worker_cross_check_timeout` with request details, elapsed wait,
+  process liveness and worker log tails. Count it as an infrastructure error
+  and name the unanswered worker in the failure verdict, without advice to
+  increase `run_duration`
+  ([concurrent search](docs/writing-profiles.md#concurrent-multi-worker-search-workers)).
+
 - Stop Cortex-M stores beyond Renode 1.17.1's NVIC priority array before
   they abort the emulator process. Record `no_boot` with stop reason
   `invalid_nvic_priority_write` and the attempted access in

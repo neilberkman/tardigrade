@@ -5200,6 +5200,20 @@ fault_sweep:
   `worker_utilization.per_worker[]`; the search does not continue on the
   remaining workers. A search left without any live worker fails the same way
   instead of waiting for one.
+- **Unanswered live cross-checks**: Each worker request waits for at most the
+  smaller of its per-boot timeout multiplied by the chain length and the
+  configured `state_search.max_wall_time_s`, measured from request submission.
+  The remaining search budget controls admission of work and does not shorten
+  an admitted request's allowance. A healthy answer received after that budget
+  expires leads to the `max_wall_time_s` search stop. Waiting for an idle worker
+  consumes the pending boots' or cross-checks' existing timeouts; the new
+  request's allowance starts when a worker accepts it. An unanswered request
+  stops the search with the `worker_cross_check_timeout` infrastructure error;
+  it counts as an infrastructure error rather than a firmware boot timeout.
+  The diagnostic records the worker and request sequence, chain length,
+  generation, cut, elapsed wait, process liveness, and stdout/stderr tails.
+  The search remains incomplete and the verdict identifies the unanswered
+  worker. Requests are not retried.
 - **CLI precedence**: Passing an explicit integer `--workers N` on the CLI
   overrides `state_search.workers` from the profile (including `--workers 1` to
   force a serial run). Omitting `--workers` or passing `--workers=profile`

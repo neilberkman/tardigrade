@@ -1371,6 +1371,7 @@ class ConcurrentBootCoordinator:
         generation: int,
         operation: Dict[str, Any],
         source_for: Optional[Callable[[Sequence[Dict[str, Any]]], Tuple[Any, int, Any, Any]]] = None,
+        timeout_s: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Dispatch a live cross-check onto an idle worker.
 
@@ -1400,7 +1401,12 @@ class ConcurrentBootCoordinator:
                     generation=generation,
                     operation=operation,
                     source_for=source_for,
+                    timeout_s=timeout_s,
                 )
+            except BaseException as exc:
+                self._first_error = exc
+                self._abort_all_workers()
+                raise
             finally:
                 elapsed = max(0.0, self.clock() - t0)
                 self._per_worker[wid]["active_s"] += elapsed
@@ -1413,6 +1419,7 @@ class ConcurrentBootCoordinator:
                 generation=generation,
                 operation=operation,
                 source_for=source_for,
+                timeout_s=timeout_s,
             )
         except BaseException as exc:
             self._first_error = exc
@@ -2105,6 +2112,7 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
         generation: int,
         operation: Dict[str, Any],
         source_for: Optional[Callable[[Sequence[Dict[str, Any]]], Tuple[Any, int, Any, Any]]] = None,
+        timeout_s: Optional[float] = None,
     ) -> int:
         if self._pending_seq is not None or getattr(self, "_pending_cc_seq", None) is not None:
             raise RuntimeError("worker {} is busy".format(self.worker_id))
@@ -2127,7 +2135,16 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
         self._pending_cc_seq = seq
         self._pending_cc_chain = list(chain)
         self._pending_cc_source_for = source_for
-        self._pending_cc_deadline = time.monotonic() + self.boot_timeout_s * max(1, len(chain))
+        self._pending_cc_started_t = time.monotonic()
+        self._pending_cc_generation = int(generation)
+        self._pending_cc_operation = dict(operation)
+        self._pending_cc_deadline = (
+            self._pending_cc_started_t + self.boot_timeout_s * max(1, len(chain))
+        )
+        if timeout_s is not None:
+            self._pending_cc_deadline = min(
+                self._pending_cc_deadline, self._pending_cc_started_t + float(timeout_s)
+            )
         return seq
 
     def poll_cross_check(self) -> Optional[Tuple[int, Dict[str, Any], float]]:
@@ -2225,9 +2242,22 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
         if time.monotonic() >= self._pending_cc_deadline:
             self._pending_cc_seq = None
             raise WorkerInfrastructureError(
-                "worker {} timed out during cross-check".format(self.worker_id),
+                (
+                    "worker {} did not answer cross-check seq {} "
+                    "(chain_length={}, generation={}, cut={}) after {:.1f}s; "
+                    "emulator process alive={}\n{}"
+                ).format(
+                    self.worker_id,
+                    seq,
+                    len(self._pending_cc_chain),
+                    self._pending_cc_generation,
+                    json.dumps(self._pending_cc_operation, sort_keys=True),
+                    max(0.0, time.monotonic() - self._pending_cc_started_t),
+                    self._proc.poll() is None if self._proc is not None else "unknown",
+                    self._read_tail_logs(),
+                ),
                 worker_id=self.worker_id,
-                error_kind="worker_timeout",
+                error_kind="worker_cross_check_timeout",
             )
         return None
 
@@ -2240,6 +2270,7 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
         operation: Dict[str, Any],
         source_for: Optional[Callable[[Sequence[Dict[str, Any]]], Tuple[Any, int, Any, Any]]] = None,
         on_wait: Optional[Callable[[], None]] = None,
+        timeout_s: Optional[float] = None,
     ) -> Dict[str, Any]:
         self.submit_cross_check(
             state=state,
@@ -2247,6 +2278,7 @@ class RenodeStateSearchWorker(StateSearchWorkerInterface):
             generation=generation,
             operation=operation,
             source_for=source_for,
+            timeout_s=timeout_s,
         )
         while True:
             done = self.poll_cross_check()
@@ -2853,6 +2885,7 @@ def run_concurrent_state_search(
                 generation=generation,
                 operation=operation,
                 source_for=explorer.cross_check_source,
+                timeout_s=float(phase2_state_search.get("max_wall_time_s", 900)),
             )
 
         explorer_class: Any = RecoveryStateExplorer
@@ -3112,6 +3145,10 @@ def run_concurrent_state_search(
             poll_pending_peers()
         except RecoveryTraceMismatch as exc:
             return _mismatch_results(explorer, exc, preflight)
+        except RecoverySearchError as exc:
+            if isinstance(coordinator._first_error, WorkerInfrastructureError):
+                raise coordinator._first_error from exc
+            raise
         run_wall_s = max(0.0, time.monotonic() - run_started)
         worker_util = coordinator.drain_and_summarize(wall_time_s=run_wall_s)
         if coordinator.completed_cc_wall_s > 0.0:

@@ -4734,6 +4734,16 @@ def _campaign_integrity_gate(
             selection_error or "first-cut key selection failed",
             kind="first_cut_selection_error",
         )
+    if (
+        infra_errors
+        and isinstance(rs_summary, dict)
+        and rs_summary.get("stopped_reason") == "worker_cross_check_timeout"
+    ):
+        return _verdict_cause(
+            "infrastructure",
+            "campaign incomplete: state-search worker did not answer a cross-check",
+            kind="worker_cross_check_timeout",
+        )
     if infra_errors:
         return _verdict_cause(
             "infrastructure",
