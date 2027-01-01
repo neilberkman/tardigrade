@@ -114,12 +114,14 @@ def _build_swap_progress_erase_map(
     seen: set[Tuple[int, int]] = set()
     page_size = max(1, int(getattr(profile.memory, "page_size", 4096) or 4096))
     flash_base = flash_base_for_profile(profile)
+    from erase_geometry import erase_geometry_at
+    regions, _ = profile._slot_erase_geometry()
 
     for entry in erase_entries:
         start = int(entry.get("flash_offset", 0))
         size = int(entry.get("erase_size", 0) or 0)
         if size <= 0:
-            size = page_size
+            size = erase_geometry_at(flash_base + start, regions, page_size)[0]
         end = start + size
         key = (start, end)
         if end > start and key not in seen:
@@ -135,11 +137,12 @@ def _build_swap_progress_erase_map(
         end = start + int(slot.size)
         cursor = start
         while cursor < end:
-            sector = (cursor, min(end, cursor + page_size))
+            unit, origin = erase_geometry_at(flash_base + cursor, regions, page_size)
+            sector = (cursor, min(end, origin - flash_base + unit))
             if sector not in seen:
                 seen.add(sector)
                 erase_map.append(sector)
-            cursor += page_size
+            cursor = sector[1]
     erase_map.sort()
     return erase_map
 
@@ -272,6 +275,7 @@ def summarize_swap_progress_inference(
         }
 
     page_size = max(1, int(getattr(profile.memory, "page_size", 4096) or 4096))
+    flash_base = flash_base_for_profile(profile)
     slot_summaries: List[Dict[str, Any]] = []
     sector_sizes_seen: List[int] = []
 
@@ -307,9 +311,13 @@ def summarize_swap_progress_inference(
                     sector_starts.append(start)
                     inferred_sizes.append(end - start)
         else:
-            aligned = sorted({(offset // page_size) * page_size for offset in write_offsets_in_slot})
-            sector_starts = aligned
-            inferred_sizes = [page_size] * len(aligned)
+            from erase_geometry import erase_geometry_at
+            regions, _ = profile._slot_erase_geometry()
+            units = {erase_geometry_at(flash_base + offset, regions, page_size)[1] - flash_base:
+                     erase_geometry_at(flash_base + offset, regions, page_size)[0]
+                     for offset in write_offsets_in_slot}
+            sector_starts = sorted(units)
+            inferred_sizes = [units[start] for start in sector_starts]
 
         if not sector_starts:
             continue
@@ -1732,6 +1740,7 @@ def build_fault_plan(
                 slot_ranges=slot_ranges_for_heuristic,
                 flash_base=flash_base,
                 page_size=getattr(profile.memory, "page_size", 4096),
+                erase_regions=profile._slot_erase_geometry()[0],
                 bootloader_region=bl_region_for_heuristic,
                 return_details=True,
                 **heuristic_kwargs,
@@ -1745,6 +1754,8 @@ def build_fault_plan(
                 bootloader_region=bl_region_for_heuristic,
                 critical_regions=heuristic_kwargs.get("critical_regions"),
                 tier_details=classification,
+                page_size=profile.memory.page_size,
+                erase_regions=profile._slot_erase_geometry()[0],
             )
             if not point_ids_only:
                 shard_note = ""

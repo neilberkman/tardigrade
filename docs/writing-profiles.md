@@ -505,6 +505,30 @@ program operations.
 
 `page_size` is the effective erase unit used by state evaluation and as a fallback geometry hint for semantic cutpoints like `swap_progress`. On uniform flash, this is usually the real sector size. On non-uniform flash, calibration erase traces are preferred because they provide the actual per-sector map; `page_size` is only a fallback.
 
+The run uses the selected storage model's erase unit when it provides one,
+including values configured in the platform description or `machine_properties`.
+An explicit `memory.page_size` must equal that unit; loading a contradictory
+profile fails with both byte counts in the diagnostic. For non-uniform flash,
+declared or modeled erase regions determine the sector size at addresses they
+cover; `page_size` supplies the fallback outside those regions. The fallback
+on STM32F4 is the model's largest sector size. External EEPROM uses its modeled
+page buffer size as the persistence unit rather than a flash erase sector.
+
+MRAM has a program word and no modeled erase unit. Its run uses
+`memory.page_size`, with a default of 4096 bytes when omitted. `WordSize`
+continues to control the program word independently. An MRAM tracker with an
+enabled erase command port uses that port's configured erase size and requires
+agreement with an explicit `memory.page_size`. A live storage model that differs
+from the resolved run page size stops the audit before calibration, naming
+`memory.page_size` and both byte counts. The run page size sets automatic
+write-back capacity. Address-specific erase fallbacks, trailer boundaries,
+sector evidence, the staging offset-header probe and page-scoped corruption
+use declared regions first, modeled regions second, and the run page size
+where neither covers the address. Host tools retain the geometry resolved
+when the profile is loaded, including its repository root. Explicit erase sizes
+in traces take precedence. Headerless image hashing uses declared or modeled
+erase geometry; an omitted MRAM page size does not declare a reserved trailer.
+
 `erase_fill` is an optional single-byte value (`0x00`–`0xFF`) that overrides the default erased-memory byte used to pad short images for digest checks and writeback reconstruction. Set it when a backend erases to a non-default byte (for example, `memory.erase_fill: 0xFF` for an MRAM peripheral with `EraseFill: 0xFF`). At runtime, before images load, the sweep compares the padding byte in use against the live backend's `EraseFill` and stops with an error if they differ.
 
 ### Flash program and erase timing
@@ -1894,7 +1918,7 @@ Implementation details:
 
 - Calibration must run, because `swap_progress` is derived from the clean write/erase trace.
 - Tardigrade prefers calibration erase data to detect real sector boundaries.
-- If no erase trace is available, tardigrade falls back to uniform `memory.page_size` buckets.
+- If no erase trace is available, tardigrade uses declared or modeled erase regions, with `memory.page_size` buckets outside those regions.
 - On non-uniform flash such as STM32F4, the erase trace is the important source of truth; `page_size` fallback is only approximate.
 - A clean result also requires coverage. If calibration only touches slot trailers/metadata, only touches flash outside the declared slots, or performs no NVM activity at all, tardigrade fails the run instead of reporting a clean `PASS`.
 
@@ -2812,6 +2836,10 @@ fault_sweep:
 **`durability_model`**: `"direct"` (default) or `"writeback"`. Direct mode writes go straight to flash. Writeback mode interposes a volatile buffer — writes accumulate and are discarded on power loss unless committed by a configured barrier, capacity eviction, or enabled erase-domain flush.
 
 **`buffer_capacity`**: Number of write operations the buffer holds before evicting the oldest. `"auto"` (default) sets it to one erase sector worth of writes (`erase_size / write_granularity`). Set an explicit integer for a known buffer depth.
+
+The automatic capacity uses the run page size described under
+[Memory layout](#memory-layout). For MRAM with `memory.page_size: 4096` and
+`memory.write_granularity: 8`, it holds 512 writes.
 
 **`barriers`**: List of addresses that force a complete buffer flush when written. Models explicit `fsync()` / cache-flush instructions. Each entry has an `address` key (hex or decimal).
 
@@ -6615,7 +6643,7 @@ optional coverage that was not configured does not turn an otherwise complete
 security result inconclusive. Missing coverage for an enabled selector, and
 all runtime or infrastructure failures, remain fail-closed.
 
-For write/erase-style campaigns, a clean `PASS` also requires calibration coverage. If calibration shows undeclared trailer-only writes (`metadata_only`), traffic outside declared slots (`outside_slots_only`), or no NVM activity (`no_nvm_activity`), tardigrade treats the run as a failed setup rather than evidence that the bootloader is clean; explicitly declared `metadata_fault_regions` (`named_metadata_only`, used by partition-selection bootloaders such as ESP-IDF `otadata`) count as valid coverage for trace-coverage fault types. The report records the authoritative coverage representation in `calibration.coverage.write_trace_source`; exact-only MRAM calibration reports `exact_mram_program_trace` instead of declaring coverage unavailable.
+For write/erase-style campaigns, a clean `PASS` also requires calibration coverage. Trailer classification uses the erase sector containing each slot’s last byte, clipped to the slot, with declared regions ahead of modeled regions and the run page as fallback. If a slot has no area before that sector, operations in it count as slot data for the coverage summary; that summary cannot distinguish trailer-only activity in such a slot. Fault-point selection retains its trailer treatment for the whole slot. If calibration shows undeclared trailer-only writes (`metadata_only`), traffic outside declared slots (`outside_slots_only`), or no NVM activity (`no_nvm_activity`), tardigrade treats the run as a failed setup rather than evidence that the bootloader is clean; explicitly declared `metadata_fault_regions` (`named_metadata_only`, used by partition-selection bootloaders such as ESP-IDF `otadata`) count as valid coverage for trace-coverage fault types. The report records the authoritative coverage representation in `calibration.coverage.write_trace_source`; exact-only MRAM calibration reports `exact_mram_program_trace` instead of declaring coverage unavailable.
 
 ### Known finding classes
 
@@ -8276,7 +8304,7 @@ Renode emulation clock settings.
 | --- | --- | --- | --- | --- |
 | `sram` | mapping | required | always | SRAM address bounds (`start`, `end`). |
 | `write_granularity` | int | `4` | always | Minimum flash/NVM write alignment in bytes (must be `>= 1`). |
-| `page_size` | int | `4096` | always | Flash erase sector/page size in bytes. |
+| `page_size` | int | model unit, otherwise `4096` | always | Run erase sector/page fallback in bytes; an explicit value must agree with the storage model's unit. MRAM uses the declared value or 4096 independently of its program word. |
 | `erase_fill` | int (0..255) | `0xFF` (backend default) | always | Byte value produced by an erase operation. |
 | `slots` | mapping<name, mapping> | required | always | Named firmware image slots (`base`, `size`, optional `compiled_offset`). |
 | `flash_timing` | string \| bool \| mapping | `off` | `mode: runtime`, `evaluation_mode: execute` | Datasheet flash program/erase timing model (`off`, `typical`, `maximum`, or `{program_us, erase_us}`). |

@@ -754,26 +754,13 @@ def _build_mcuboot_state_slot_config(
         profile.success_criteria,
         profile.images,
     )
+    geometry_regions, declared_sector_size = profile._slot_erase_geometry()
     erase_regions = [
-        {
-            "base": int(region.base),
-            "size": int(region.size),
-            "sector_size": int(region.sector_size),
-        }
-        for region in getattr(profile.memory, "erase_regions", ()) or ()
-        if getattr(region, "sector_size", None) is not None
+        {"base": int(region.base), "size": int(region.size),
+         "sector_size": int(region.sector_size)}
+        if hasattr(region, "base") else region
+        for region in geometry_regions
     ]
-    declared_sector_size: Optional[int] = (
-        int(profile.memory.page_size)
-        if getattr(profile.memory, "page_size_explicit", False)
-        else None
-    )
-    if not erase_regions and declared_sector_size is None:
-        plat_fn = getattr(profile, "_platform_erase_geometry", None)
-        if callable(plat_fn):
-            plat_regions, plat_page_size = plat_fn(repo_root)
-            erase_regions = list(plat_regions or [])
-            declared_sector_size = plat_page_size
     return {
         "flash_base": int(flash_base),
         "flash_end": int(flash_end),
@@ -785,7 +772,8 @@ def _build_mcuboot_state_slot_config(
         "sram_end": int(profile.memory.sram_end),
         "vector_table_offset": int(profile.success_criteria.vector_table_offset),
         "trailer_align": 8,
-        "trailer_window": int(getattr(profile.memory, "page_size", 4096) or 4096),
+        # This is the evaluator's status-confidence window, not erase geometry.
+        "trailer_window": 4096,
         "page_size": int(getattr(profile.memory, "page_size", 4096) or 4096),
         "erase_regions": erase_regions,
         "declared_sector_size": declared_sector_size,
@@ -855,6 +843,7 @@ class _MCUbootTraceCursor:
         erase_entries: List[Dict[str, Any]],
         page_size: int,
         erase_fill: int = 0xFF,
+        erase_regions=None,
     ) -> None:
         self.flash = bytearray(base_flash)
         self.flash_base = int(flash_base)
@@ -892,6 +881,7 @@ class _MCUbootTraceCursor:
             ),
         )
         self.page_size = max(1, int(page_size))
+        self.erase_regions = erase_regions
         self.erase_fill = int(erase_fill) & 0xFF
         self._write_pos = 0
         self._erase_pos = 0
@@ -906,7 +896,11 @@ class _MCUbootTraceCursor:
 
     def _apply_erase(self, entry: Dict[str, Any]) -> None:
         off = int(entry["flash_offset"])
-        end = min(len(self.flash), off + self.page_size)
+        from erase_geometry import erase_geometry_at
+        size = int(entry.get("erase_size", 0) or 0)
+        if size <= 0:
+            size = erase_geometry_at(self.flash_base + off, self.erase_regions, self.page_size)[0]
+        end = min(len(self.flash), off + size)
         if off < 0 or off >= len(self.flash):
             return
         self.flash[off:end] = bytes([self.erase_fill]) * (end - off)
@@ -1342,6 +1336,7 @@ def _run_mcuboot_state_evaluator_points(
         erase_entries=load_clean_erase_trace(erase_trace_file),
         page_size=int(selection["slot_config"].get("page_size", 4096)),
         erase_fill=int(selection["slot_config"].get("pad_byte", 0xFF)),
+        erase_regions=selection["slot_config"].get("erase_regions"),
     )
     evaluator = selection["module"]
     results: List[Dict[str, Any]] = []

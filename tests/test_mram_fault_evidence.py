@@ -21,6 +21,10 @@ from recovery_state import _corrupt_torn_bytes, completed_writes_before_cut  # n
 
 
 def _runtime_functions(*names: str, globals_dict=None):
+    names = set(names)
+    if names & {'_validated_erase_trace', 'run_trace_replay_fault_native'}:
+        names.add('effective_page_size')
+    names = set(names)
     tree = ast.parse(RUNTIME.read_text(encoding="utf-8"), filename=str(RUNTIME))
     selected = [
         node
@@ -29,8 +33,10 @@ def _runtime_functions(*names: str, globals_dict=None):
     ]
     module = ast.Module(body=selected, type_ignores=[])
     namespace = dict(globals_dict or {})
+    namespace.setdefault('postmortem_layout', {})
     exec(compile(module, str(RUNTIME), "exec"), namespace, namespace)
-    return namespace
+    from test_runtime_fault_sweep_loader import bind_runtime_geometry
+    return bind_runtime_geometry(namespace)
 
 
 def _hex(byte: int, width: int = 16) -> str:

@@ -18,6 +18,8 @@ Usage as CLI (for debugging)::
 
 from __future__ import annotations
 
+from erase_geometry import erase_geometry_at, prepare_erase_regions
+
 import base64
 import difflib
 import fnmatch
@@ -1205,6 +1207,7 @@ class MemoryConfig:
         # Private so profiles without it keep their calibration cache
         # material; the setting reaches the key through its Robot variable.
         "_word_wear",
+        "_resolved_erase_geometry",
     )
 
     def __init__(
@@ -1241,6 +1244,7 @@ class MemoryConfig:
                 )
             )
         self.write_granularity = write_granularity
+        self._resolved_erase_geometry = None
         self.page_size = page_size
         self.page_size_explicit = (
             bool(page_size != 4096)
@@ -5005,47 +5009,16 @@ def last_erase_sector_reserve(
         return None
     slot_base = int(slot_base)
     slot_end = slot_base + slot_size
-    last_addr = slot_end - 1
-    for entry in erase_regions or ():
-        try:
-            if isinstance(entry, dict):
-                region_base = int(entry["base"])
-                region_size = int(entry["size"])
-                sector_size = int(entry.get("sector_size", entry.get("erase_size")))
-                region_end = region_base + region_size
-            elif hasattr(entry, "base") and hasattr(entry, "size"):
-                region_base = int(entry.base)
-                region_size = int(entry.size)
-                sector_size = int(entry.sector_size)
-                region_end = region_base + region_size
-            elif hasattr(entry, "start") and hasattr(entry, "end"):
-                region_base = int(entry.start)
-                region_end = int(entry.end)
-                sector_size = int(entry.sector_size)
-            else:
-                region_base, region_end, sector_size = (
-                    int(entry[0]),
-                    int(entry[1]),
-                    int(entry[2]),
-                )
-        except Exception:
-            continue
-        if region_base < 0 or region_end <= region_base or sector_size <= 0:
-            continue
-        if region_base <= last_addr < region_end:
-            sector_start = (
-                region_base + ((last_addr - region_base) // sector_size) * sector_size
-            )
-            last_sector = min(
-                sector_size,
-                slot_end - max(slot_base, sector_start),
-            )
-            if 0 < last_sector < slot_size:
-                return last_sector
-    if declared_sector_size is not None:
-        sector_sz = int(declared_sector_size)
-        if 0 < sector_sz < slot_size:
-            return sector_sz
+    if not erase_regions and declared_sector_size is None:
+        return None
+    _unit, start = erase_geometry_at(
+        slot_end - 1, erase_regions, declared_sector_size, slot_base
+    )
+    if start is None:
+        return None
+    reserve = slot_end - start
+    if 0 < reserve < slot_size:
+        return reserve
     return None
 
 
@@ -5568,6 +5541,15 @@ class ProfileConfig:
         self.firmware_elf: Optional[str] = firmware_elf
         self.symbols_elf: Optional[str] = symbols_elf
         self.persistent_state_layout: Optional[PersistentStateLayout] = persistent_state_layout
+        declared_regions = list(memory.erase_regions)
+        if not declared_regions and persistent_state_layout is not None:
+            declared_regions = [{"base": r.start, "size": r.end - r.start,
+                                 "sector_size": r.erase_size}
+                                for r in persistent_state_layout.erase_regions]
+        self._slot_geometry = memory._resolved_erase_geometry or (
+            prepare_erase_regions(declared_regions),
+            memory.page_size if memory.page_size_explicit else None,
+        )
         self.terminal_error_paths: List[TerminalErrorPathConfig] = terminal_error_paths or []
         self.boundary_campaigns: List[BoundaryCampaign] = boundary_campaigns or []
         self.boundary_campaign = boundary_campaign
@@ -5938,37 +5920,51 @@ class ProfileConfig:
     def _platform_erase_geometry(
         self,
         repo_root: Path,
+        parsed: Optional[ParsedPlatformRepl] = None,
     ) -> Tuple[List[Dict[str, int]], Optional[int]]:
-        """Extract declared erase-sector geometry from the platform REPL when available."""
-        if _is_mram_backend(
-            self.platform,
-            self.flash_backend,
-            self.extra_peripherals,
-            profile_path=self.profile_path,
-            repo_root=repo_root,
-        ):
-            return [], None
+        """Read the selected model's erase geometry, including constructor defaults."""
         if not self.platform:
             return [], None
-        try:
+        if parsed is None:
             repl_path = Path(self.resolve_path(repo_root, self.platform))
             if not repl_path.is_file():
                 return [], None
-            text = repl_path.read_text(encoding="utf-8", errors="ignore")
-        except Exception:
+            parsed = parse_platform_repl(repl_path, repo_root)
+        model = parsed.peripherals.get((self.flash_backend or "").removeprefix("sysbus."))
+        if model is None:
             return [], None
-
-        if "STM32F4FastFlash" in text or "STM32F4FlashController" in text:
-            base = 0x08000000
-            flash_size = 0x200000
-            base_match = re.search(r"FlashBaseAddress:\s*(0x[0-9a-fA-F]+|\d+)", text)
-            if base_match:
-                base = int(base_match.group(1), 0)
-            size_match = re.search(r"FlashSize:\s*(0x[0-9a-fA-F]+|\d+)", text)
-            if size_match:
-                flash_size = int(size_match.group(1), 0)
+        if model.short_type == "STM32F4FlashInterceptor":
+            model = parsed.peripherals.get(model.properties.get("controller", "").removeprefix("sysbus."))
+            if model is None:
+                return [], None
+        if model.short_type in {"NVMemory", "CustomMemoryFaultTracker", "OTPMemory"}:
+            # WordSize is a program unit, not an erase unit.
+            return [], None
+        properties = dict(model.properties)
+        for peripheral, overrides in self.machine_properties.items():
+            if peripheral.removeprefix("sysbus.") == model.name:
+                properties.update({key.lower(): value for key, value in overrides.items()})
+        if model.short_type == "MappedMRAMTracker" and _parse_int(
+            properties.get("eraseaddressregisteroffset", -1), "platform EraseAddressRegisterOffset"
+        ) < 0:
+            return [], None
+        defaults = {
+            "NRF52NVMC": 4096, "SPINORFlash": 4096, "I2CEEPROM": 64,
+            "MappedMRAMTracker": 4096,
+            "NVMemoryController": 4096, "GenericNvmController": 4096,
+            "STM32F1FlashController": 0x400, "STM32L4FlashController": 0x800,
+            "STM32F4FastFlash": 0x20000, "STM32F4FlashController": 0x20000,
+            "STM32H7FastFlash": 0x20000, "STM32H7FlashController": 0x20000,
+            "An521NvmInterceptor": 0x20000, "CFIFlash": 0x20000,
+        }
+        page_size = _parse_int(properties.get("pagesize", defaults.get(model.short_type, 0)), "platform PageSize")
+        if page_size <= 0:
+            page_size = defaults.get(model.short_type)
+        regions: List[Dict[str, int]] = []
+        if model.short_type in {"STM32F4FastFlash", "STM32F4FlashController"}:
+            base = _parse_int(properties.get("flashbaseaddress", 0x08000000), "platform FlashBaseAddress")
+            flash_size = _parse_int(properties.get("flashsize", 0x200000), "platform FlashSize")
             bank = [0x4000, 0x4000, 0x4000, 0x4000, 0x10000] + [0x20000] * 7
-            regions: List[Dict[str, int]] = []
             offset = 0
             for sector_size in bank + bank:
                 if offset >= flash_size:
@@ -5982,32 +5978,51 @@ class ProfileConfig:
                     }
                 )
                 offset += size
-            return regions, None
+        return regions, page_size
 
-        page_match = re.search(r"PageSize:\s*(0x[0-9a-fA-F]+|\d+)", text)
-        if page_match:
-            try:
-                parsed_page = int(page_match.group(1), 0)
-                if parsed_page > 0:
-                    return [], parsed_page
-            except ValueError:
-                pass
-        return [], None
+    def _resolve_page_size(self, repo_root: Path, parsed: ParsedPlatformRepl) -> None:
+        """Resolve the run's fallback erase unit once for all host tools."""
+        if self.memory._resolved_erase_geometry is not None:
+            self._slot_geometry = self.memory._resolved_erase_geometry
+            return
+        plat_regions, model_size = self._platform_erase_geometry(repo_root, parsed)
+        if model_size is not None:
+            if self.memory.page_size_explicit and self.memory.page_size != model_size:
+                raise ProfileError(
+                    "memory.page_size={} contradicts flash_backend {!r} model PageSize={}".format(
+                        self.memory.page_size, self.flash_backend, model_size
+                    )
+                )
+            self.memory.page_size = model_size
 
-    def _slot_erase_geometry(
-        self, repo_root: Path
-    ) -> Tuple[List[Any], Optional[int]]:
         erase_regions: List[Any] = list(self.memory.erase_regions)
         if not erase_regions and self.persistent_state_layout is not None:
-            erase_regions = list(self.persistent_state_layout.erase_regions)
+            erase_regions = [
+                {"base": region.start, "size": region.end - region.start,
+                 "sector_size": region.erase_size}
+                for region in self.persistent_state_layout.erase_regions
+            ]
         declared_sector_size: Optional[int] = (
             int(self.memory.page_size) if self.memory.page_size_explicit else None
         )
-        if not erase_regions and declared_sector_size is None:
-            plat_regions, plat_page_size = self._platform_erase_geometry(repo_root)
-            erase_regions = plat_regions
-            declared_sector_size = plat_page_size
-        return erase_regions, declared_sector_size
+        for modeled in plat_regions:
+            spans = [(modeled["base"], modeled["base"] + modeled["size"])]
+            for declared in erase_regions:
+                lo = int(declared["base"] if isinstance(declared, dict) else declared.base)
+                hi = lo + int(declared["size"] if isinstance(declared, dict) else declared.size)
+                spans = [(a, b) for start, end in spans
+                         for a, b in ((start, min(end, lo)), (max(start, hi), end)) if a < b]
+            erase_regions.extend({"base": lo, "size": hi - lo,
+                                  "sector_base": modeled["base"],
+                                  "sector_size": modeled["sector_size"]} for lo, hi in spans)
+        if declared_sector_size is None:
+            declared_sector_size = model_size
+        self._slot_geometry = (prepare_erase_regions(erase_regions), declared_sector_size)
+        self.memory._resolved_erase_geometry = self._slot_geometry
+
+    def _slot_erase_geometry(self, repo_root=None):
+        """Read the geometry resolved at load time; the root does not re-resolve it."""
+        return self._slot_geometry
 
     def _image_hash_target_slots(
         self, criteria: Optional["SuccessCriteria"]
@@ -7007,10 +7022,11 @@ class ProfileConfig:
 
         # Postmortem evidence layout.  Base64-encoded JSON keeps nested
         # geometry and optional non-image partitions safe across Robot and
-        # Renode command parsing.  Empty layouts are omitted for compatibility.
-        if mem.erase_regions or mem.postmortem_partitions or mem.page_size_explicit:
+        # Renode command parsing. Include the resolved fallback for every run.
+        if mem.page_size:
             layout: Dict[str, Any] = {
                 "contract_version": 1,
+                "effective_page_size": int(mem.page_size),
                 "erase_regions": [
                     {
                         "base": region.base,
@@ -7029,6 +7045,12 @@ class ProfileConfig:
                     for region in mem.postmortem_partitions
                 ],
             }
+            if not layout["erase_regions"] and self.persistent_state_layout is not None:
+                layout["erase_regions"] = [
+                    {"base": region.start, "size": region.end - region.start,
+                     "sector_size": region.erase_size}
+                    for region in self.persistent_state_layout.erase_regions
+                ]
             if mem.page_size_explicit:
                 layout["page_size"] = int(mem.page_size)
             encoded_layout = base64.b64encode(
@@ -9731,6 +9753,23 @@ def validate_effective_fault_settings(profile: ProfileConfig, repo_root: Path | 
             )
         )
     parsed = parse_platform_repl(repl, root)
+    profile._resolve_page_size(root, parsed)
+    if profile.fault_sweep.partial_staging is not None:
+        from partial_staging import parse_partial_staging_config
+
+        ps_images: Dict[str, str] = dict(profile.images)
+        for phase in profile.update_sequence:
+            ps_images.update(phase.images)
+            ps_images.update(phase.start_images)
+        try:
+            parse_partial_staging_config(
+                profile.fault_sweep.partial_staging,
+                ps_images,
+                profile.memory.slots,
+                sector_size=profile.memory.page_size,
+            )
+        except (ValueError, TypeError) as exc:
+            raise ProfileError("fault_sweep.{}".format(exc)) from exc
     _validate_instruction_skip_stall_budget(profile, parsed, progress_stall_timeout_s)
     for i, phase in enumerate(profile.update_sequence):
         for ft in phase.fault_types if phase.fault_injection else ():
@@ -18779,6 +18818,37 @@ def _validate_strict_profile_data(
     return []
 
 
+def storage_geometry_profile(profile_path, repo_root):
+    """Resolve saved profile geometry without opening unrelated firmware inputs."""
+    path = Path(profile_path)
+    with path.open(encoding="utf-8") as stream:
+        source = _load_yaml_document(stream, path)
+    field_sources, value_sources = {}, {}
+    raw = _resolve_base_profile(source, path, _repo_root=Path(repo_root),
+                                _field_sources=field_sources, _value_sources=value_sources)
+    if not raw.get("platform"):
+        return None
+    profile = ProfileConfig(
+        schema_version=1, name=str(raw.get("name", "saved")), description="",
+        platform=raw["platform"], bootloader_elf="",
+        bootloader_entry=_parse_int(raw.get("bootloader", {}).get("entry", 0), "bootloader.entry"),
+        memory=_parse_memory(raw["memory"]), images={}, pre_boot_state=[],
+        setup_script=None, extra_peripherals=[], success_criteria=SuccessCriteria(),
+        fault_sweep=FaultSweepConfig(evaluation_mode="execute"),
+        state_fuzzer=StateFuzzerConfig(), expect=ExpectConfig(),
+        profile_path=Path(profile_path), flash_backend=raw.get("flash_backend"),
+        machine_properties=_parse_machine_properties(raw.get("machine_properties"), "machine_properties"),
+        persistent_state_layout=parse_persistent_state_layout(raw.get("persistent_state_layout")),
+    )
+    profile._input_field_sources = field_sources
+    profile._input_value_sources = value_sources
+    platform = Path(profile.resolve_path(repo_root, profile.platform))
+    if not platform.is_file():
+        raise ProfileError("platform {!r}: cannot resolve platform description (file not found)".format(profile.platform))
+    profile._resolve_page_size(Path(repo_root), parse_platform_repl(platform, Path(repo_root)))
+    return profile
+
+
 def load_profile(
     path: str | Path,
     *,
@@ -19350,22 +19420,6 @@ def _load_profile_after_header(
                     success_criteria.expected_image
                 )
             )
-    if fault_sweep.partial_staging is not None:
-        from partial_staging import parse_partial_staging_config
-
-        ps_images: Dict[str, str] = dict(images)
-        for phase in update_sequence:
-            ps_images.update(phase.images)
-            ps_images.update(phase.start_images)
-        try:
-            parse_partial_staging_config(
-                fault_sweep.partial_staging,
-                ps_images,
-                memory.slots,
-                sector_size=memory.page_size,
-            )
-        except (ValueError, TypeError) as exc:
-            raise ProfileError("fault_sweep.{}".format(exc)) from exc
     resolve_image_check_symbols(
         success_criteria,
         images,

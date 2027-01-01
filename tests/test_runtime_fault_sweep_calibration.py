@@ -415,6 +415,7 @@ class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
         trace_write_indices=None,
         max_writes_cap=100000,
         trace_records=None,
+        legacy_erase_trace=False,
     ):
         from script_notices import merge_notices
         from profile_loader import FaultSweepConfig
@@ -431,6 +432,7 @@ class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
             "_calibration_trace_target",
             "_reset_machine_for_calibration_phase",
             "_execute_main_dispatch",
+            "_write_calibration_erase_trace_artifacts",
         }
         selected = [
             node
@@ -478,6 +480,8 @@ class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
             def EraseTraceToString(self):
                 return "\n".join(self.erase_entries)
 
+        from test_runtime_fault_sweep_loader import mram_page_runtime
+        _, page_namespace, _ = mram_page_runtime()
         tracker = _FakeTracker()
         state = {
             "baseline_restored": False,
@@ -511,7 +515,7 @@ class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
             if tracker.EraseTraceEnabled:
                 for idx in range(1, erases + 1):
                     tracker.erase_entries.append(
-                        "{}:{}:{}:4096:0x10000200".format(idx, (idx - 1) * 4096, idx)
+                        ("{}:{}:{}" if legacy_erase_trace else "{}:{}:{}:4096:0x10000200").format(idx, (idx - 1) * 4096, idx)
                     )
             return {
                 "reason": stop_reason,
@@ -601,11 +605,10 @@ class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
                 "_calibration_event_within_stop": lambda **_kw: True,
                 "_writeback_legacy_trace_width": lambda: 4,
                 "write_trace_csv_header": lambda has_width=False, has_pc=False: "write_index,flash_offset,value,width,pc",
-                "_write_calibration_erase_trace_artifacts": lambda path, rows, _has_pc: (
-                    Path(path).write_text("erase_index,offset,writes_at,erase_size\n", encoding="utf-8"),
-                    len(rows),
-                )[1] and (None, len(rows)),
-                "effective_page_size": lambda: 4096,
+                "erase_trace_csv_header": __import__('writeback_reconstruction').erase_trace_csv_header,
+                "effective_page_size": page_namespace['effective_page_size'],
+                "erase_geometry_at": page_namespace['erase_geometry_at'],
+                "flash_geometry": page_namespace['flash_geometry'],
                 "success_image_hash": False,
                 "approved_image_running_config": None,
                 "_snapshot_timing_counters": lambda: {},
@@ -628,7 +631,18 @@ class RuntimeFaultSweepCalibrationTests(unittest.TestCase):
                 )
             if result.get("trace_file_bin"):
                 state["write_trace_bin"] = Path(result["trace_file_bin"]).read_bytes()
+            if result.get('erase_trace_file'):
+                state['erase_trace_csv'] = Path(result['erase_trace_file']).read_text()
             return result, state
+
+    def test_mram_calibration_missing_erase_size_uses_declared_page(self):
+        import io
+        from writeback_reconstruction import decode_erase_trace_rows
+        _, state = self._run_dispatch_calibration_update_sequence(
+            on_run_phase=lambda _baseline, _label: (3, 1), legacy_erase_trace=True)
+        rows = list(decode_erase_trace_rows(io.StringIO(state['erase_trace_csv'])))
+        self.assertTrue(rows)
+        self.assertEqual({row['erase_size'] for row in rows}, {4096})
 
     def test_settled_no_boot_calibration_captures_program_trace_for_cross_checks(self) -> None:
         result, state = self._run_dispatch_calibration_update_sequence(

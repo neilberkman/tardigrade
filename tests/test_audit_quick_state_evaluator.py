@@ -52,6 +52,8 @@ class AuditQuickStateEvaluatorTests(unittest.TestCase):
                 name: quick_state_eval_profile
                 platform: platforms/cortex_m4_flash_fast.repl
                 flash_backend: faultFlash
+                machine_properties:
+                  sysbus.faultFlash: {PageSize: 0x100}
                 bootloader:
                   elf: examples/vulnerable_ota/firmware.elf
                   entry: 0x10000000

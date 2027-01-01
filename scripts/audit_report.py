@@ -61,6 +61,7 @@ from fault_types import (
     operation_kind_for_row,
 )
 from profile_loader import ExpectConfig, ProfileConfig
+from erase_geometry import erase_geometry_at
 from point_counts import (
     _result_torn_word_mode,
     build_point_counts,
@@ -1022,9 +1023,15 @@ def categorize_failure(
     # check trailer before data to get the more specific classification.
     region = "unknown"
     page_size = getattr(profile.memory, "page_size", 4096)
+    if isinstance(profile, ProfileConfig):
+        erase_regions, _ = profile._slot_erase_geometry()
+    else:
+        # Merged reports supply recorded memory geometry without a profile file.
+        erase_regions = getattr(profile.memory, "erase_regions", ())
     for slot_name, slot_info in profile.memory.slots.items():
         slot_end = slot_info.base + slot_info.size
-        if slot_end - page_size <= addr < slot_end:
+        _unit, trailer_start = erase_geometry_at(slot_end - 1, erase_regions, page_size, slot_info.base)
+        if trailer_start <= addr < slot_end:
             region = slot_name + "_trailer"
             break
         if slot_info.base <= addr < slot_end:

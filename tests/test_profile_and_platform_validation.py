@@ -89,6 +89,227 @@ def _write_minimal_working_profile(
     return profile_path
 
 
+
+
+def foreign_geometry_profile(tmp_path):
+    import yaml
+    from test_calibration_coverage import per_address_profile
+    original = per_address_profile(tmp_path)
+    root = tmp_path / "repository"
+    root.mkdir()
+    (root / "model.repl").write_text((ROOT / "platforms/stm32f4.repl").read_text())
+    raw = yaml.safe_load(original.profile_path.read_text())
+    raw["platform"] = "model.repl"
+    raw["bootloader"]["elf"] = str(ROOT / raw["bootloader"]["elf"])
+    raw["images"] = {k: str(ROOT / v) for k, v in raw["images"].items()}
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    return load_profile(path, repo_root=root), root
+
+
+def exercise_stored_geometry(profile, tmp_path, count):
+    import json
+    from types import SimpleNamespace
+    from trace_utils import summarize_calibration_coverage
+    from audit_report import categorize_failure
+    from fault_plan import _build_swap_progress_erase_map
+    from export_repro import _resolve_erase_size
+    path = tmp_path / "writes.csv"
+    path.write_text("write_index,flash_offset,value\n1,32768,1\n2,65536,1\n")
+    regions, fallback = profile._slot_erase_geometry(ROOT)
+    coverage = summarize_calibration_coverage(str(path), None, 0x08000000,
+        profile.memory.slots, profile.memory.page_size, erase_regions=regions)
+    assert coverage["status"] == "slot_activity"
+    assert coverage["slot_data_writes"] == coverage["slot_trailer_writes"] == 1
+    row = json.loads((ROOT / "tests/fixtures/report_formats_mram.json").read_text())["runtime_sweep_results"][1]
+    row["fault_address"] = "0x08008004"
+    for _ in range(count):
+        assert categorize_failure(row, 2, profile)["region"] == "exec_data"
+        assert _resolve_erase_size({}, rel_offset=0x8000, base_addr=0x08000000,
+            target=SimpleNamespace(profile=profile)) == 0x4000
+    entries = [{"flash_offset": 0x8000, "erase_size": 0} for _ in range(count)]
+    assert _build_swap_progress_erase_map(profile, entries) == [(0x8000, 0xc000)]
+
+
+def test_stored_geometry_honors_loaded_repository_root(tmp_path):
+    profile, _root = foreign_geometry_profile(tmp_path)
+    exercise_stored_geometry(profile, tmp_path, 1)
+
+
+def test_stored_geometry_component_keeps_resolved_regions(tmp_path):
+    import yaml
+    profile, root = foreign_geometry_profile(tmp_path)
+    raw = yaml.safe_load(profile.profile_path.read_text())
+    component = yaml.safe_load((ROOT / "profiles/examples/multi_component_dual_mcu.yaml").read_text())["multi_component"]["components"][0]
+    component.update({key: raw[key] for key in component if key in raw})
+    component["name"] = "application"
+    raw["multi_component"] = {"components": [component, dict(component, name="auxiliary")]}
+    profile.profile_path.write_text(yaml.safe_dump(raw))
+    loaded = load_profile(profile.profile_path, repo_root=root)
+    (root / "model.repl").unlink()
+    component = loaded.component_profiles()[0]
+    exercise_stored_geometry(component, tmp_path, 1)
+
+
+def test_stored_geometry_saved_profile_keeps_its_loaded_root(tmp_path):
+    from profile_loader import storage_geometry_profile
+    profile, root = foreign_geometry_profile(tmp_path)
+    saved = storage_geometry_profile(profile.profile_path, root)
+    (root / "model.repl").unlink()
+    exercise_stored_geometry(saved, tmp_path, 1)
+
+
+def test_stored_geometry_does_not_reparse_for_failures_or_erases(tmp_path):
+    import profile_loader
+    with mock.patch.object(profile_loader, "parse_platform_repl", wraps=profile_loader.parse_platform_repl) as parser:
+        from test_calibration_coverage import per_address_profile
+        profile = per_address_profile(tmp_path)
+        at_load = parser.call_count
+        assert at_load == 1
+        exercise_stored_geometry(profile, tmp_path, 100)
+        assert parser.call_count == at_load
+
+
+def test_per_address_declared_regions_leave_modeled_units_outside_them(tmp_path):
+    import yaml
+    from test_calibration_coverage import per_address_profile
+    from erase_geometry import erase_geometry_at
+    from profile_loader import load_profile
+    profile = per_address_profile(tmp_path)
+    raw = yaml.safe_load(profile.profile_path.read_text())
+    raw["persistent_state_layout"] = {"fields": [], "erase_regions": [
+        {"start": 0x08008000, "end": 0x0800a000, "erase_size": 0x2000}]}
+    profile.profile_path.write_text(yaml.safe_dump(raw))
+    profile = load_profile(profile.profile_path, repo_root=ROOT)
+    regions, page = profile._slot_erase_geometry(ROOT)
+    assert erase_geometry_at(0x08008000, regions, page)[0] == 0x2000
+    assert erase_geometry_at(0x0800a000, regions, page) == (0x4000, 0x08008000)
+    assert erase_geometry_at(0x0800c000, regions, page)[0] == 0x4000
+    assert erase_geometry_at(0x09000000, regions, page)[0] == 0x20000
+
+@pytest.mark.parametrize("platform, backend, expected", [
+    ("platforms/stm32f103.repl", "faultFlash", 0x400),
+    ("platforms/stm32l476.repl", "faultFlash", 0x800),
+    ("platforms/stm32h743_tardigrade.repl", "faultFlash", 0x20000),
+    ("platforms/stm32f4_fast.repl", "faultFlash", 0x20000),
+    ("platforms/nrf52840_external_nvm.repl", "i2cEeprom", 64),
+])
+def test_run_page_defaults_to_selected_model_unit(tmp_path, platform, backend, expected):
+    path = _write_minimal_working_profile(tmp_path, platform=platform, flash_backend=backend)
+    profile = load_profile(path)
+    assert profile.memory.page_size == expected
+    assert profile._platform_erase_geometry(ROOT)[1] == expected
+
+
+@pytest.mark.parametrize("platform, backend, model_size", [
+    ("platforms/cortex_m4_flash_fast.repl", "faultFlash", 4096),
+    ("platforms/stm32f103.repl", "faultFlash", 1024),
+    ("platforms/stm32l476.repl", "faultFlash", 2048),
+    ("platforms/stm32h753_tardigrade.repl", "faultFlash", 131072),
+    ("platforms/stm32f4_fast.repl", "faultFlash", 131072),
+    ("platforms/nrf52840_external_nvm.repl", "spiNor", 4096),
+    ("platforms/nrf52840_external_nvm.repl", "i2cEeprom", 64),
+    ("platforms/cortex_m0_hybrid_nvm.repl", "nvm_ctrl", 4096),
+    ("platforms/cortex_m0_nvm_generic_ctrl.repl", "nvm_ctrl", 4096),
+])
+def test_declared_page_refuses_model_contradiction_at_load(tmp_path, platform, backend, model_size):
+    import yaml
+    path = _write_minimal_working_profile(tmp_path, platform=platform, flash_backend=backend)
+    data = yaml.safe_load(path.read_text())
+    data['memory']['page_size'] = 8192
+    if platform == 'platforms/cortex_m0_nvm_generic_ctrl.repl':
+        data['fault_sweep']['evaluation_mode'] = 'state'
+    path.write_text(yaml.safe_dump(data))
+    with pytest.raises(ProfileError, match=rf"memory.page_size=8192.*{backend}.*PageSize={model_size}"):
+        load_profile(path)
+
+
+def test_declared_page_refuses_enabled_tracker_erase_unit_contradiction(tmp_path):
+    import yaml
+    data = yaml.safe_load((ROOT / 'examples/per_image_success/profile.yaml').read_text())
+    data['memory']['page_size'] = 4096
+    data['platform'] = str(ROOT / data['platform'])
+    path = tmp_path / 'profile.yaml'
+    path.write_text(yaml.safe_dump(data))
+    with pytest.raises(ProfileError, match='memory.page_size=4096.*PageSize=256'):
+        load_profile(path, repo_root=ROOT)
+
+
+def test_declared_page_refusal_runs_through_cli_check(tmp_path):
+    import subprocess
+    import yaml
+    path = _write_minimal_working_profile(tmp_path)
+    data = yaml.safe_load(path.read_text())
+    data['memory']['page_size'] = 8192
+    path.write_text(yaml.safe_dump(data))
+    result = subprocess.run([sys.executable, str(ROOT / 'scripts/audit_bootloader.py'),
+        '--repo-root', str(ROOT), '--profile', str(path), '--check-only'], capture_output=True, text=True)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "memory.page_size=8192" in result.stderr
+    assert "flash_backend 'faultFlash' model PageSize=4096" in result.stderr
+
+
+@pytest.mark.parametrize('platform, backend', [
+    ('platforms/cortex_m0_mapped_faultctrl.repl', 'faultFlash'),
+    ('platforms/cortex_m0_hybrid_nvm.repl', 'nvm_ctrl'),
+])
+def test_run_page_honors_selected_model_property_overrides(tmp_path, platform, backend):
+    import yaml
+    path = _write_minimal_working_profile(tmp_path, platform=platform, flash_backend=backend)
+    data = yaml.safe_load(path.read_text())
+    data['machine_properties'] = {'sysbus.' + backend: {'PageSize': 8192}}
+    path.write_text(yaml.safe_dump(data))
+    profile = load_profile(path)
+    assert profile.memory.page_size == 8192
+    data['memory']['page_size'] = 4096
+    path.write_text(yaml.safe_dump(data))
+    with pytest.raises(ProfileError, match='memory.page_size=4096.*PageSize=8192'):
+        load_profile(path)
+
+
+def test_declared_regions_leave_model_page_as_fallback_outside_the_region(tmp_path):
+    import yaml
+    from profile_loader import last_erase_sector_reserve
+    path = _write_minimal_working_profile(tmp_path)
+    data = yaml.safe_load(path.read_text())
+    data['persistent_state_layout'] = {
+        'erase_regions': [{'start': 0x10000000, 'end': 0x10001000, 'erase_size': 0x400}],
+        'fields': []}
+    path.write_text(yaml.safe_dump(data))
+    profile = load_profile(path)
+    regions, fallback = profile._slot_erase_geometry(ROOT)
+    assert fallback == 4096
+    assert last_erase_sector_reserve(0x10010000, 0x10000,
+        erase_regions=regions, declared_sector_size=fallback) == 4096
+    assert last_erase_sector_reserve(0x10000000, 0x1000,
+        erase_regions=regions, declared_sector_size=fallback) == 0x400
+
+
+def test_controller_default_page_is_shared_with_slot_geometry(tmp_path):
+    path = _write_minimal_working_profile(tmp_path,
+        platform='platforms/cortex_m0_hybrid_nvm.repl', flash_backend='nvm_ctrl')
+    profile = load_profile(path)
+    assert profile._slot_erase_geometry(ROOT)[1] == profile.memory.page_size == 4096
+
+
+def test_declared_page_preserves_modeled_regions_in_host_evaluators(tmp_path):
+    import yaml
+    from sweep import _build_mcuboot_state_slot_config
+    path = _write_minimal_working_profile(tmp_path, platform='platforms/stm32f4_fast.repl',
+        exec_slot='{ base: 0x08000000, size: 0x8000 }',
+        staging_slot='{ base: 0x08008000, size: 0x8000 }')
+    data = yaml.safe_load(path.read_text())
+    data['memory']['page_size'] = 0x20000
+    path.write_text(yaml.safe_dump(data))
+    profile = load_profile(path)
+    regions, fallback = profile._slot_erase_geometry(ROOT)
+    assert regions and regions[0]['sector_size'] == 0x4000
+    assert fallback == 0x20000
+    state_config = _build_mcuboot_state_slot_config(profile, ROOT)
+    assert state_config['erase_regions'] == regions
+    assert state_config['declared_sector_size'] == fallback
+
+
 # ---------------------------------------------------------------------------
 # Item 243: Unknown keys rejected by default with closest-key suggestions
 # ---------------------------------------------------------------------------

@@ -1274,6 +1274,7 @@ def merge_reports(reports):
     context = first["state_search_shard"]["report_context"]
     expect = ExpectConfig(**context["expect"])
     memory = SimpleNamespace(page_size=context["page_size"],
+                             erase_regions=context.get("erase_regions", []),
                              slots={k: SimpleNamespace(**v) for k, v in context["slots"].items()})
     profile_ns = SimpleNamespace(
         memory=memory,

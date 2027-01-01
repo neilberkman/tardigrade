@@ -511,6 +511,53 @@ def test_raw_batch_respects_supplied_profile_outcome_and_pair_selection(tmp_path
     assert sarif_report([report], tmp_path)["runs"][0]["results"] == []
 
 
+@pytest.mark.parametrize("reason,declared,expected", [("missing", None, 4096), ("missing", 8192, 8192), ("contradiction", 8192, 8192)])
+def test_saved_geometry_resolution_failure_uses_declared_fallback(tmp_path, monkeypatch, capsys, reason, declared, expected):
+    import yaml
+    import recovery_explanation
+    from test_calibration_coverage import per_address_profile
+    profile = per_address_profile(tmp_path)
+    raw = yaml.safe_load(profile.profile_path.read_text())
+    if reason == "missing":
+        raw["platform"] = "missing.repl"
+    if declared is not None:
+        raw["memory"]["page_size"] = declared
+    profile.profile_path.write_text(yaml.safe_dump(raw))
+    captured = {}
+    monkeypatch.setattr(recovery_explanation, "explain_recovery_failures",
+        lambda *args, **kwargs: captured.update(kwargs))
+    data = json.loads((ROOT / "tests/fixtures/report_formats_mram.json").read_text())
+    explain_saved_run(ReportRun(data, "saved", profile.profile_path), ROOT)
+    assert captured["page_size"] == expected
+    lines = capsys.readouterr().err.splitlines()
+    assert len(lines) == 1
+    assert "missing.repl" in lines[0] if reason == "missing" else "contradicts" in lines[0]
+    assert "memory.page_size={}".format(expected) in lines[0]
+
+
+@pytest.mark.parametrize("inherited", [False, True])
+def test_saved_explanation_uses_resolved_model_page(tmp_path, monkeypatch, inherited):
+    from test_calibration_coverage import per_address_profile
+    import recovery_explanation
+    profile = per_address_profile(tmp_path)
+    if inherited:
+        import yaml
+        base = tmp_path / "base"
+        base.mkdir()
+        (base / "platform.repl").write_text('using "platforms/stm32f4.repl"\n')
+        raw = yaml.safe_load(profile.profile_path.read_text())
+        raw["platform"] = "platform.repl"
+        (base / "profile.yaml").write_text(yaml.safe_dump(raw))
+        profile.profile_path.write_text("base_profile: base/profile.yaml\n")
+    captured = {}
+    monkeypatch.setattr(recovery_explanation, "explain_recovery_failures",
+                        lambda *args, **kwargs: captured.update(kwargs))
+    data = json.loads((ROOT / "tests/fixtures/report_formats_mram.json").read_text())
+    run = ReportRun(data, "saved", profile.profile_path)
+    explain_saved_run(run, ROOT)
+    assert captured["page_size"] == 0x20000
+
+
 def test_saved_explanation_prefers_embedded_probe_config(monkeypatch, tmp_path):
     import recovery_explanation
 

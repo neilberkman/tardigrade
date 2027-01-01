@@ -641,3 +641,17 @@ local file. Missing records do not prevent rejudging.
 
 Rejudge requires a `runtime_sweep_results` list. Multi-component reports
 contain `combined_results` instead and cannot be rejudged.
+
+Saved state-search shard reports retain resolved erase regions in
+`state_search_shard.report_context.erase_regions`. Merged failure annotations
+use those regions and the recorded page fallback to locate slot trailers.
+Each region records `base`, `size` and `sector_size`; `sector_base` preserves
+the modeled sector origin when a declared region clips its covered range.
+An empty region list uses the recorded page fallback.
+
+Saved-run explanations with a profile file resolve the page fallback from its
+storage model, `memory.page_size` declaration and `machine_properties`. Without
+a profile file, the fallback is 4096 bytes. If the named profile’s platform
+cannot be resolved or its page declaration contradicts the model, the
+explanation uses the declared page size, or 4096 when omitted, and prints one
+notice line naming the reason.

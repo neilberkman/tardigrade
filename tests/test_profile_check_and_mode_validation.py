@@ -1556,6 +1556,7 @@ def test_offset_image_pin_covers_the_base_image_only_for_offset_discovery(tmp_pa
     data = _base_profile()
     data["name"] = "mcuboot_offset"
     data["memory"]["page_size"] = 0x100
+    data["machine_properties"] = {"sysbus.faultFlash": {"PageSize": 0x100}}
     data["update_trigger"] = "auto"
     base = tmp_path / "update.bin"
     base.write_bytes((ROOT / data["images"]["staging"]).read_bytes())

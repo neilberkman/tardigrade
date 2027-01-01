@@ -42,6 +42,10 @@ RUNTIME_PATH = ROOT / "scripts" / "run_runtime_fault_sweep.py"
 
 
 def _runtime_functions(*names, namespace=None):
+    names = set(names)
+    names.discard("erase_geometry_at")
+    if names & {'_validated_erase_trace', 'run_trace_replay_fault_native'}:
+        names.add('effective_page_size')
     tree = ast.parse(RUNTIME_PATH.read_text(encoding="utf-8"))
     functions = [
         node
@@ -52,11 +56,13 @@ def _runtime_functions(*names, namespace=None):
         node.name for node in functions
     }
     namespace = {} if namespace is None else namespace
+    namespace.setdefault('postmortem_layout', {})
     exec(
         compile(ast.Module(body=with_provisioning(functions), type_ignores=[]), str(RUNTIME_PATH), "exec"),
         namespace,
     )
-    return namespace
+    from test_runtime_fault_sweep_loader import bind_runtime_geometry
+    return bind_runtime_geometry(namespace)
 
 
 def _runtime_helper_imports(*modules):

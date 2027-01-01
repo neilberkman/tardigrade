@@ -589,28 +589,21 @@ def _clone_with_compiled_flash_map(
 
 
 def _erase_geometry(profile: ProfileConfig) -> List[Tuple[int, int]]:
-    flash_base = _flash_base(profile)
-    platform_name = Path(str(profile.platform)).name.lower()
-    if platform_name in {"stm32f4.repl", "stm32f4_fast.repl"}:
-        return [
-            (flash_base + int(offset), flash_base + int(offset) + int(size))
-            for offset, size in STM32F4_ERASE_GEOMETRY
-        ]
-
+    from erase_geometry import erase_geometry_at
+    regions, _ = profile._slot_erase_geometry()
     slot_bases = [int(slot.base) for slot in profile.memory.slots.values()]
     slot_ends = [int(slot.base) + int(slot.size) for slot in profile.memory.slots.values()]
-    if not slot_bases or not slot_ends:
+    if not slot_bases:
         return []
-    region_start = min(slot_bases)
-    region_end = max(slot_ends)
-    page_size = int(getattr(profile.memory, "page_size", 0) or 0) or int(
-        getattr(profile.memory, "write_granularity", 0) or 0
-    ) or 4096
-    geometry: List[Tuple[int, int]] = []
-    cursor = region_start
-    while cursor < region_end:
-        geometry.append((cursor, min(region_end, cursor + page_size)))
-        cursor += page_size
+    starts = slot_bases + [int(r["base"] if isinstance(r, dict) else r.base) for r in regions]
+    ends = slot_ends + [int(r["base"] + r["size"] if isinstance(r, dict) else r.base + r.size) for r in regions]
+    cursor, end = min(starts), max(ends)
+    geometry = []
+    while cursor < end:
+        unit, start = erase_geometry_at(cursor, regions, profile.memory.page_size)
+        sector_end = min(end, start + unit)
+        geometry.append((cursor, sector_end))
+        cursor = sector_end
     return geometry
 
 
@@ -1898,6 +1891,7 @@ def discover_update_trigger(
                     candidate.memory, "trace_address_map", None
                 ),
                 program_trace_file=data.get("program_trace_file"),
+                erase_regions=candidate._slot_erase_geometry()[0],
             )
             if not isinstance(coverage, dict):
                 raise ValueError("coverage classifier returned a non-object result")

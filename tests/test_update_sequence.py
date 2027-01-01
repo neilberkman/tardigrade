@@ -489,7 +489,7 @@ class UpdateSequenceSchemaTest(unittest.TestCase):
                 },
             )
 
-    def test_control_execute_fault_uses_fault_entry_pc_instead_of_zero(self) -> None:
+    def test_control_execute_uses_declared_page_probe_and_fault_entry_pc(self) -> None:
         source = (ROOT / "scripts" / "run_runtime_fault_sweep.py").read_text(
             encoding="utf-8"
         )
@@ -499,6 +499,9 @@ class UpdateSequenceSchemaTest(unittest.TestCase):
             if isinstance(node, ast.FunctionDef)
             and node.name == "run_execute_fault"
         )
+        from test_runtime_fault_sweep_loader import mram_page_runtime
+        _, page_ns, _ = mram_page_runtime()
+        probes = []
         captured = {}
         cpu = SimpleNamespace(
             IsHalted=False,
@@ -515,10 +518,11 @@ class UpdateSequenceSchemaTest(unittest.TestCase):
             "log": lambda _msg: None,
             "restore_phase1_baseline": lambda: None,
             "capture_pre_boot_state_debug": lambda: None,
-            "capture_slot_header_debug": lambda _addr: None,
+            "capture_slot_header_debug": lambda addr: probes.append(addr),
             "slot_staging_base": 0x10101000,
-            "slot_staging_size": 0x1000,
-            "effective_page_size": lambda: 0x1000,
+            "slot_staging_size": 0x2000,
+            "effective_page_size": page_ns["effective_page_size"],
+            "erase_geometry_at": page_ns["erase_geometry_at"],
             "reset_rc_injection_state": lambda **_kw: None,
             "reset_nvmc_for_recovery": lambda **_kw: None,
             "disarm_fault": lambda: None,
@@ -576,6 +580,7 @@ class UpdateSequenceSchemaTest(unittest.TestCase):
 
         result = namespace["run_execute_fault"](-1, fault_type="control")
         self.assertEqual(result["fault_address"], "0x08012004")
+        self.assertEqual(probes, [0x10101000, 0x10102000])
 
     def test_control_baseline_phase_must_exist_in_update_sequence(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1500,6 +1505,7 @@ class UpdateSequenceSchemaTest(unittest.TestCase):
             "_after_machine_reset",
             "annotate_boot_span_result",
             "run_trace_replay_fault_native",
+            "effective_page_size",
             "_trace_replay_recovery_decision",
             "_evaluate_trace_replay_recovery",
             "run_trace_replay_fault",
@@ -1606,6 +1612,7 @@ class UpdateSequenceSchemaTest(unittest.TestCase):
                     "_reset_domain_boot_count_seen": 0,
                     "update_sequence_enabled": True,
                     "update_sequence_fault_phase": {"name": "faulted_second", "fault_injection": True},
+                    "postmortem_layout": {},
                     "backend": {
                         "kind": "mram",
                         "bus_base": bus_base,

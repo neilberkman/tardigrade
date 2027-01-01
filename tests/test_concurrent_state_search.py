@@ -166,6 +166,10 @@ def _worker_wire_payload(field, context, function_name="run_recovery_state_searc
     from pathlib import Path
 
     tree = ast.parse((Path(SCRIPTS_DIR) / "run_runtime_fault_sweep.py").read_text())
+    layout = next(node for node in tree.body if isinstance(node, ast.Assign)
+                  and any(isinstance(target, ast.Name) and target.id == "postmortem_layout"
+                          for target in node.targets))
+    context.setdefault("postmortem_layout", ast.literal_eval(layout.value))
     worker = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                   and node.name == function_name)
     payload = next(

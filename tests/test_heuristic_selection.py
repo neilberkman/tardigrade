@@ -43,6 +43,20 @@ def _bulk_offsets(base, count, word_size=4):
 # ---------------------------------------------------------------------------
 
 
+def test_per_address_heuristic_trailer_stays_inside_slot(tmp_path):
+    from test_calibration_coverage import per_address_profile
+    from write_trace_heuristic import summarize_classification, classify_trace
+    profile = per_address_profile(tmp_path)
+    regions, fallback = profile._slot_erase_geometry(__import__("pathlib").Path(__file__).resolve().parents[1])
+    slots = {name: (slot.base, slot.base + slot.size) for name, slot in profile.memory.slots.items()}
+    trace = [(1, 0x7ffc), (2, 0x8000), (3, 0x10000)]
+    classification = classify_trace(trace, slots, 0x08000000, fallback,
+                                    erase_regions=regions, return_details=True)
+    summary = summarize_classification(trace, classification["fault_points"], slots,
+        0x08000000, fallback, erase_regions=regions)
+    assert summary["trailer_writes"] == 1
+
+
 class TestSegmentRuns:
     """Tests for _segment_runs()."""
 

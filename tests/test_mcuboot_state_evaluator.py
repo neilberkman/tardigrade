@@ -57,6 +57,18 @@ def _make_headered_slot_image(
     return bytes(image)
 
 
+def test_per_address_state_evaluator_routes_the_full_last_sector_to_execute(tmp_path):
+    from test_calibration_coverage import per_address_profile
+    from sweep import _build_mcuboot_state_slot_config
+
+    profile = per_address_profile(tmp_path)
+    config = _build_mcuboot_state_slot_config(profile, ROOT)
+    evaluator = _load_state_evaluator()
+    assert not evaluator.should_use_execute_mode(0x08008004, config)
+    assert evaluator.should_use_execute_mode(0x08010004, config)
+    assert evaluator.should_use_execute_mode(0x0801fffc, config)
+
+
 class MCUbootStateEvaluatorModuleTest(unittest.TestCase):
     def test_bulk_point_predicts_successful_resume_into_staging_image(self) -> None:
         module = _load_state_evaluator()

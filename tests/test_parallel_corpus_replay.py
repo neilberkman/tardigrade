@@ -180,6 +180,7 @@ class _ParallelReplayWorker:
             "flash_base": FLASH_BASE,
             "flash_size": 512,
             "page_size": 256,
+            "erase_regions": [],
             "erase_fill": 0xFF,
             "effective_backend_kind": "mram",
             "effective_program_unit": 4,

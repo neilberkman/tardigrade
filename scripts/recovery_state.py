@@ -1005,6 +1005,7 @@ def _apply_write_fault(
     corruption_seed,
     total_erases,
     page_size,
+    erase_geometry=None,
 ):
     fault_name = _WRITE_FAULT_NAMES.get(str(fault_type).strip().lower())
     if fault_name is None:
@@ -1110,6 +1111,10 @@ def _apply_write_fault(
     if fault_name == "wear_leveling_corruption":
         page_size = max(width, int(page_size))
         page_start = (offset // page_size) * page_size
+        if erase_geometry is not None:
+            base = state.region(region_name).base_address
+            page_size, absolute_start = erase_geometry(base + offset)
+            page_start = absolute_start - base
         words_per_page = max(1, page_size // width)
         error_count = 2 + min(10, int(total_erases) // 8)
         seed = _fault_seed(offset, write_index, total_erases, corruption_seed)
@@ -1266,6 +1271,7 @@ def apply_interrupted_operation(
     total_erases=0,
     page_size=4096,
     program_unit=4,
+    erase_geometry=None,
 ):
     operation = _normalize_operation(operation, sequence=operation.get("sequence"))
     if operation["kind"] == "write":
@@ -1279,6 +1285,7 @@ def apply_interrupted_operation(
             corruption_seed,
             total_erases,
             page_size,
+            erase_geometry,
         )
     return _apply_erase_fault(
         state,

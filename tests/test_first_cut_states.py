@@ -57,6 +57,28 @@ def _make_base_state(size: int = 0x4000, fill: int = 0xFF, base_address: int = 0
     )
 
 
+
+def test_per_address_phase_and_state_corruption_use_profile_regions(tmp_path):
+    from test_calibration_coverage import per_address_profile
+    from first_cut_states import classify_operation_phase_region
+    from erase_geometry import erase_geometry_at
+    from recovery_state import PersistentState, apply_interrupted_operation
+    profile = per_address_profile(tmp_path)
+    regions, page = profile._slot_erase_geometry(ROOT)
+    lookup = lambda address: erase_geometry_at(address, regions, page)
+    slots = {name: (slot.base, slot.base + slot.size) for name, slot in profile.memory.slots.items()}
+    assert classify_operation_phase_region(0x08008000, slots=slots, page_size=page,
+        erase_geometry=lookup) == "exec_data"
+    assert classify_operation_phase_region(0x08010000, slots=slots, page_size=page,
+        erase_geometry=lookup) == "exec_trailer"
+    initial = PersistentState.from_bytes(b"\xff" * 0x40000, base_address=0x08000000)
+    operation = {"kind": "write", "region": "nvm", "offset": 0x8000,
+                 "width": 4, "value": 0xffffffff, "write_index": 1}
+    faulted = apply_interrupted_operation(initial, operation, fault_type="l",
+        page_size=page, erase_geometry=lookup)
+    changed = [i for i, value in enumerate(faulted.read("nvm", 0, 0x40000)) if value != 0xff]
+    assert changed and all(0x8000 <= i < 0xc000 for i in changed)
+
 def test_nonprogram_stores_affect_identity_without_becoming_cuts(tmp_path):
     import io
     from writeback_reconstruction import PersistentStore, export_write_trace
@@ -1476,6 +1498,7 @@ def test_bootloader_elf_pt_load_segments_in_initial_state(tmp_path: Path) -> Non
 faultFlash: Memory.STM32F4FastFlash @ sysbus
     FlashBaseAddress: 0x08000000
     FlashSize: 0x20000
+    PageSize: 4096
 """,
         encoding="utf-8",
     )

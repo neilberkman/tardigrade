@@ -6756,6 +6756,7 @@ def _main_single(
             metadata_regions=getattr(profile, "metadata_fault_regions", None),
             trace_address_map=getattr(profile.memory, "trace_address_map", None),
             program_trace_file=program_trace_file,
+            erase_regions=profile._slot_erase_geometry()[0],
         )
         if clean_trace_meta is not None:
             clean_trace_meta["coverage"] = calibration_coverage
@@ -7531,6 +7532,10 @@ def _main_single(
                         ),
                         "require_expected_points": bool(args.require_expected_points),
                         "page_size": profile.memory.page_size,
+                        "erase_regions": [
+                            region if isinstance(region, dict) else
+                            {"base": region.base, "size": region.size, "sector_size": region.sector_size}
+                            for region in profile._slot_erase_geometry()[0]],
                         "slots": {name: {"base": slot.base, "size": slot.size}
                                   for name, slot in profile.memory.slots.items()},
                         "planned_fault_types": planned_fault_types,

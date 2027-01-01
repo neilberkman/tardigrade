@@ -14,6 +14,7 @@ import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 from fault_inject import MetadataFaultRegion
+from erase_geometry import erase_geometry_at
 from writeback_reconstruction import (
     ERASE_TRACE_BASE_FIELDS,
     ERASE_TRACE_CSV_HEADERS,
@@ -165,6 +166,7 @@ def _classify_slot_region(
     address: int,
     slots: Dict[str, Any],
     page_size: int,
+    erase_regions=None,
 ) -> str:
     """Classify an absolute flash address relative to declared slots."""
     if page_size <= 0:
@@ -172,7 +174,10 @@ def _classify_slot_region(
     for slot_name, slot_info in slots.items():
         slot_base = int(slot_info.base)
         slot_end = slot_base + int(slot_info.size)
-        if slot_end - page_size <= address < slot_end:
+        _unit, trailer_start = erase_geometry_at(slot_end - 1, erase_regions, page_size, slot_base)
+        if slot_base <= address < slot_end and trailer_start == slot_base:
+            return "{}_data".format(slot_name)
+        if trailer_start <= address < slot_end:
             return "{}_trailer".format(slot_name)
         if slot_base <= address < slot_end:
             return "{}_data".format(slot_name)
@@ -321,6 +326,7 @@ def _classify_exact_program_regions(
     slots: Dict[str, Any],
     page_size: int,
     metadata_regions: Optional[List[MetadataFaultRegion]],
+    erase_regions=None,
 ) -> Tuple[set[str], set[str]]:
     """Return every classified region touched by one exact program span."""
     start = int(address)
@@ -332,7 +338,7 @@ def _classify_exact_program_regions(
     for slot_info in slots.values():
         slot_start = int(slot_info.base)
         slot_end = slot_start + int(slot_info.size)
-        trailer_start = max(slot_start, slot_end - effective_page_size)
+        _unit, trailer_start = erase_geometry_at(slot_end - 1, erase_regions, effective_page_size, slot_start)
         for boundary in (slot_start, trailer_start, slot_end):
             if start < boundary < end:
                 boundaries.add(boundary)
@@ -348,7 +354,7 @@ def _classify_exact_program_regions(
         if segment_start >= segment_end:
             continue
         slot_region = _classify_slot_region(
-            segment_start, slots, effective_page_size
+            segment_start, slots, effective_page_size, erase_regions
         )
         if slot_region.endswith("_data"):
             categories.add("data")
@@ -380,6 +386,7 @@ def _classify_trace_span_regions(
     page_size: int,
     metadata_regions: Optional[List[MetadataFaultRegion]],
     trace_address_map: Optional[List[Dict[str, int]]],
+    erase_regions=None,
 ) -> Tuple[set[str], set[str]]:
     """Classify every region touched by a relative trace operation span."""
     start = int(flash_offset)
@@ -414,6 +421,7 @@ def _classify_trace_span_regions(
             slots,
             page_size,
             metadata_regions,
+            erase_regions,
         )
         categories.update(segment_categories)
         metadata_names.update(segment_metadata)
@@ -470,6 +478,7 @@ def summarize_calibration_coverage(
     metadata_regions: Optional[List[MetadataFaultRegion]] = None,
     trace_address_map: Optional[List[Dict[str, int]]] = None,
     program_trace_file: Optional[str] = None,
+    erase_regions=None,
 ) -> Dict[str, Any]:
     """Summarize whether calibration exercised slot data movement."""
     has_write_trace = bool(trace_file)
@@ -535,6 +544,7 @@ def summarize_calibration_coverage(
                 page_size,
                 metadata_regions,
                 trace_address_map,
+                erase_regions,
             )
             if len(categories) > 1:
                 cross_region_writes += 1
@@ -549,6 +559,7 @@ def summarize_calibration_coverage(
                 slots,
                 page_size,
                 metadata_regions,
+                erase_regions,
             )
             if len(categories) > 1:
                 cross_region_programs += 1
@@ -560,7 +571,9 @@ def summarize_calibration_coverage(
 
     for entry in erase_entries:
         erase_size = int(entry.get("erase_size", 0))
-        effective_erase_size = erase_size if erase_size > 0 else max(1, int(page_size))
+        effective_erase_size = erase_size if erase_size > 0 else erase_geometry_at(
+            _trace_absolute_address(entry["flash_offset"], flash_base, trace_address_map),
+            erase_regions, page_size)[0]
         categories, metadata_names = _classify_trace_span_regions(
             entry["flash_offset"],
             effective_erase_size,
@@ -569,6 +582,7 @@ def summarize_calibration_coverage(
             page_size,
             metadata_regions,
             trace_address_map,
+            erase_regions,
         )
         if len(categories) > 1:
             cross_region_erases += 1

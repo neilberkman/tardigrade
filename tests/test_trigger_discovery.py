@@ -520,8 +520,33 @@ class TriggerDiscoveryTests(unittest.TestCase):
         self.assertTrue(names[1].startswith("trailer_magic_align"))
         self.assertEqual(names[-1], "no_trigger")
 
+    @staticmethod
+    def _geometry_profile(profile):
+        """Parse the model and memory used by geometry-only validation fixtures."""
+        import yaml
+        from profile_loader import storage_geometry_profile
+        memory = profile.memory
+        raw = {
+            "name": profile.name, "platform": profile.platform, "flash_backend": "faultFlash",
+            "bootloader": {"elf": profile.bootloader_elf, "entry": profile.bootloader_entry},
+            "memory": {
+                "sram": {"start": 0x20000000, "end": 0x20020000},
+                "write_granularity": getattr(memory, "write_granularity", 4),
+                "slots": {name: {"base": slot.base, "size": slot.size}
+                          for name, slot in memory.slots.items()},
+            },
+        }
+        if hasattr(memory, "page_size"):
+            raw["memory"]["page_size"] = memory.page_size
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "profile.yaml"
+            path.write_text(yaml.safe_dump(raw))
+            parsed = storage_geometry_profile(path, ROOT)
+        parsed.bootloader_algorithm = getattr(profile, "bootloader_algorithm", None)
+        return parsed
+
     def test_validate_swap_sector_geometry_detects_partial_sector_layout(self) -> None:
-        profile = SimpleNamespace(
+        profile = self._geometry_profile(SimpleNamespace(
             name="mcuboot_geom",
             bootloader_entry=0x08000000,
             bootloader_elf="mcuboot.elf",
@@ -532,7 +557,7 @@ class TriggerDiscoveryTests(unittest.TestCase):
                     "staging": SimpleNamespace(base=0x08082000, size=0x76000),
                 }
             ),
-        )
+        ))
         check = validate_swap_sector_geometry(profile)
         self.assertEqual(check["status"], "mismatch")
         self.assertIn("erase-sector layout", check["reason"])
@@ -540,7 +565,7 @@ class TriggerDiscoveryTests(unittest.TestCase):
         self.assertTrue(any(seg["partial"] for seg in check["staging_segments"]))
 
     def test_validate_swap_sector_geometry_accepts_uniform_layout(self) -> None:
-        profile = SimpleNamespace(
+        profile = self._geometry_profile(SimpleNamespace(
             name="mcuboot_uniform",
             bootloader_entry=0x10000000,
             bootloader_elf="mcuboot.elf",
@@ -553,7 +578,7 @@ class TriggerDiscoveryTests(unittest.TestCase):
                     "staging": SimpleNamespace(base=0x10004000, size=0x4000),
                 }
             ),
-        )
+        ))
         check = validate_swap_sector_geometry(profile)
         self.assertEqual(check["status"], "match")
         self.assertEqual(len(check["exec_segments"]), len(check["staging_segments"]))
@@ -561,7 +586,7 @@ class TriggerDiscoveryTests(unittest.TestCase):
     def test_validate_swap_sector_geometry_accepts_one_sector_larger_staging_for_swap_offset(self) -> None:
         for algorithm in ("swap-offset", "swap_offset"):
             with self.subTest(algorithm=algorithm):
-                profile = SimpleNamespace(
+                profile = self._geometry_profile(SimpleNamespace(
                     name="mcuboot_offset_asymmetric",
                     bootloader_entry=0x00000000,
                     bootloader_elf="mcuboot.elf",
@@ -575,7 +600,7 @@ class TriggerDiscoveryTests(unittest.TestCase):
                             "staging": SimpleNamespace(base=0x00081000, size=0x76000),
                         },
                     ),
-                )
+                ))
                 check = validate_swap_sector_geometry(profile)
                 self.assertEqual(check["status"], "match")
                 self.assertIn("swap-offset", check["reason"])
@@ -592,7 +617,7 @@ class TriggerDiscoveryTests(unittest.TestCase):
         )
         for label, algorithm, exec_size, staging_size, platform in cases:
             with self.subTest(case=label):
-                profile = SimpleNamespace(
+                profile = self._geometry_profile(SimpleNamespace(
                     name="mcuboot_{}".format(label),
                     bootloader_entry=0x00000000,
                     bootloader_elf="mcuboot.elf",
@@ -606,7 +631,7 @@ class TriggerDiscoveryTests(unittest.TestCase):
                             "staging": SimpleNamespace(base=0x0000C000 + exec_size, size=staging_size),
                         },
                     ),
-                )
+                ))
                 check = validate_swap_sector_geometry(profile)
                 self.assertEqual(check["status"], "mismatch")
 
