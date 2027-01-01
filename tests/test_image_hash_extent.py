@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import importlib.util
+import json
 import struct
 import sys
 from pathlib import Path
@@ -32,6 +33,16 @@ SLOT_SIZE = 0x6000
 MRAM_PLATFORM = "platforms/cortex_m0_self_update.repl"
 PAGED_PLATFORM = "platforms/cortex_m4_flash_fast.repl"
 
+
+def test_per_address_annotation_uses_last_modeled_sector(tmp_path):
+    from audit_report import categorize_failure
+    from test_calibration_coverage import per_address_profile
+    profile = per_address_profile(tmp_path)
+    row = json.loads((ROOT / "tests/fixtures/report_formats_mram.json").read_text())["runtime_sweep_results"][1]
+    row["fault_address"] = "0x08008004"
+    assert categorize_failure(row, 2, profile)["region"] == "exec_data"
+    row["fault_address"] = "0x08010004"
+    assert categorize_failure(row, 2, profile)["region"] == "exec_trailer"
 
 def _raw_image(length: int, seed: int) -> bytes:
     body = bytearray((seed + index * 7) % 251 + 1 for index in range(length))
@@ -95,6 +106,7 @@ def _profile(
 
 
 def _runtime_functions(*names: str, namespace: dict) -> dict:
+    names = (set(names) - {"erase_geometry_at"}) | {"effective_page_size"}
     tree = ast.parse(RUNTIME.read_text(encoding="utf-8"), filename=str(RUNTIME))
     selected = [
         node for node in tree.body
@@ -102,7 +114,8 @@ def _runtime_functions(*names: str, namespace: dict) -> dict:
     ]
     assert {node.name for node in selected} == set(names)
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(RUNTIME), "exec"), namespace, namespace)
-    return namespace
+    from test_runtime_fault_sweep_loader import bind_runtime_geometry
+    return bind_runtime_geometry(namespace)
 
 
 def _runtime_hasher(flash: bytearray, extents_var: str, *, backend=None, slot_size: int = SLOT_SIZE) -> dict:
@@ -129,13 +142,13 @@ def _runtime_hasher(flash: bytearray, extents_var: str, *, backend=None, slot_si
 def _reproducer_functions() -> dict:
     """`_resolve_slot_hash_extent` exactly as written into an exported bundle."""
     tree = ast.parse(export_repro._render_reproduce_recovery_py())
-    wanted = {"_read_nvm_bytes", "_resolve_slot_hash_extent"}
+    wanted = {"EraseRegions", "prepare_erase_regions", "_read_nvm_bytes", "_resolve_slot_hash_extent", "erase_geometry_at"}
     selected = [
         node for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name in wanted
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted
     ]
     assert {node.name for node in selected} == wanted
-    namespace = {"struct": struct}
+    namespace = {"struct": struct, "bisect_right": __import__("bisect").bisect_right}
     exec(compile(ast.Module(body=selected, type_ignores=[]), "reproduce_recovery.py", "exec"), namespace, namespace)
     return namespace
 
@@ -205,7 +218,13 @@ def _all_evaluator_digests(profile, flash: bytes, slot_size: int = SLOT_SIZE) ->
     "backend, page_size",
     [("mram", None), ("faultFlash", None), ("faultFlash", 0x1000), ("mram", 0x1000)],
 )
+
+
+
+
 @pytest.mark.parametrize("damaged_offset", [SLOT_SIZE - 4096, SLOT_SIZE - 2048, SLOT_SIZE - 1])
+
+
 def test_slot_filling_raw_image_damaged_in_last_4k_is_not_a_match(
     tmp_path: Path, backend: str, page_size: int | None, damaged_offset: int
 ) -> None:

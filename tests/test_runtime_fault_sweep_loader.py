@@ -28,6 +28,7 @@ RESC_PATH = ROOT / "scripts" / "run_runtime_fault_sweep.resc"
 PY_PATH = ROOT / "scripts" / "run_runtime_fault_sweep.py"
 ROBOT_PATH = ROOT / "tests" / "ota_fault_point.robot"
 IRONPYTHON_HELPERS = (
+    ROOT / "scripts" / "erase_geometry.py",
     ROOT / "scripts" / "fault_types.py",
     ROOT / "scripts" / "boot_outcomes.py",
     ROOT / "scripts" / "writeback_reconstruction.py",
@@ -57,8 +58,28 @@ def with_provisioning(nodes):
             if not isinstance(node, ast.FunctionDef) or node.name not in present] + list(nodes)
 
 
+def bind_runtime_geometry(namespace):
+    """Supply the actual runtime dependencies for extracted definitions."""
+    from erase_geometry import bind_erase_geometry
+    namespace["bind_erase_geometry"] = bind_erase_geometry
+    layout = namespace.setdefault("postmortem_layout", {})
+    backend = namespace.get("backend", {})
+    device = backend.get("data")
+    base = int(backend.get("bus_base", getattr(device, "FlashBaseAddress", 0)))
+    if backend or "_validated_erase_trace" in namespace or "_trace_replay_apply_write_fault" in namespace:
+        namespace.setdefault("flash_geometry", lambda: (base, int(getattr(device, "FlashSize", getattr(device, "Size", 0)))))
+    page = (namespace["effective_page_size"]() if device is not None and "effective_page_size" in namespace
+            else int(layout.get("effective_page_size", layout.get("page_size", 4096))))
+    namespace["erase_geometry_at"] = bind_erase_geometry(layout.get("erase_regions", []), page)
+    return namespace
+
+
 def load_runtime_symbols(names: set[str], extra_globals: dict) -> dict:
     """Load selected definitions without starting the Renode sweep."""
+    names = set(names)
+    names.discard("erase_geometry_at")
+    if names & {'_validated_erase_trace', 'run_trace_replay_fault_native'}:
+        names.add('effective_page_size')
     tree = ast.parse(PY_PATH.read_text(encoding="utf-8"), filename=str(PY_PATH))
     selected = [
         node
@@ -72,6 +93,7 @@ def load_runtime_symbols(names: set[str], extra_globals: dict) -> dict:
         )
     ]
     ns = dict(extra_globals)
+    ns.setdefault('postmortem_layout', {})
     selected = [node for node in tree.body if isinstance(node, ast.ImportFrom)
                 and node.module == 'storage_provisioning'] + selected
     exec(
@@ -79,7 +101,71 @@ def load_runtime_symbols(names: set[str], extra_globals: dict) -> dict:
         ns,
         ns,
     )
-    return ns
+    return bind_runtime_geometry(ns)
+
+
+def mram_page_runtime(page_size=4096, *, writeback=False):
+    """Load real profile transport and runtime geometry with an in-memory backend."""
+    import base64
+    import json
+    import yaml
+    from profile_loader import load_profile
+    from writeback_reconstruction import (
+        CommittedStateReplay, iter_committed_prefix, reconstruct_committed_snapshot,
+        validate_erase_trace_data, validate_write_trace_width,
+    )
+
+    data = yaml.safe_load((ROOT / 'examples/phase2_mram_parity/profile_followup.yaml').read_text())
+    if page_size is None:
+        data['memory'].pop('page_size')
+    else:
+        data['memory']['page_size'] = page_size
+    if writeback:
+        data['fault_sweep'].pop('mram_torn_word')
+        data['fault_sweep'].pop('phase2_fault')
+        data['fault_sweep']['durability_model'] = 'writeback'
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / 'profile.yaml'
+        path.write_text(yaml.safe_dump(data))
+        profile = load_profile(path, repo_root=ROOT)
+        variables = dict(v.split(':', 1) for v in profile.robot_vars(ROOT, materialize=False))
+    layout = json.loads(base64.b64decode(variables['POSTMORTEM_LAYOUT_B64'])) if 'POSTMORTEM_LAYOUT_B64' in variables else {}
+    image = bytearray(b'\xff' * 0x4000)
+    device = SimpleNamespace(WordSize=8, Size=len(image), EraseFill=0,
+        ReadBytes=lambda offset, size: image[offset:offset + size])
+    names = {'effective_page_size', '_recovery_model_program_unit', 'flash_geometry',
+        '_replay_storage_geometry', '_replay_storage_read_bytes', 'to_py_bytes',
+        '_validated_erase_trace', '_validated_writeback_trace', '_writeback_legacy_trace_width', '_writeback_flash_size',
+        'writeback_capacity', 'writeback_domain_for_address', 'writeback_simulate_buffer',
+        'writeback_dirty_state_at', 'writeback_strip_uncommitted_from_snapshot',
+        '_writeback_trace_width_is_safe', '_runtime_erase_fill_byte',
+        '_trace_replay_build_seed', '_trace_replay_read_value', '_trace_replay_write_value',
+        '_trace_replay_keep_one_to_zero_transitions', '_trace_replay_apply_write_fault',
+        '_trace_replay_erase_region', '_build_trace_replay_write_fault_snapshot'}
+    ns = load_runtime_symbols(names, dict(backend={'kind': 'mram', 'data': device},
+        postmortem_layout=layout, slot_exec_base=0x10100000, slot_exec_size=0x2000,
+        slot_staging_base=0x10102000, slot_staging_size=0x2000,
+        slot_tertiary_base=None, slot_tertiary_size=None,
+        slot_recovery_base=None, slot_recovery_size=None,
+        writeback_domains={}, _writeback_barriers=set(), _writeback_barrier_events=[],
+        durability_model='writeback' if writeback else 'direct',
+        writeback_buffer_capacity='auto', write_granularity=8,
+        slot_ranges={'exec': (0x10100000, 0x10102000), 'staging': (0x10102000, 0x10104000)},
+        writeback_barriers='', writeback_erase_flushes=False,
+        CommittedStateReplay=CommittedStateReplay, iter_committed_prefix=iter_committed_prefix,
+        reconstruct_committed_snapshot=reconstruct_committed_snapshot,
+        validate_erase_trace_data=validate_erase_trace_data,
+        validate_write_trace_width=validate_write_trace_width,
+        completed_writes_before_cut=completed_writes_before_cut, memory_erase_fill=None,
+        image_pad_byte=None, to_clr_bytes=bytearray, log=lambda _message: None))
+    if writeback:
+        tree = ast.parse(PY_PATH.read_text())
+        setup = next(node for node in tree.body if isinstance(node, ast.If)
+            and isinstance(node.test, ast.Compare)
+            and ast.unparse(node.test) == "durability_model == 'writeback'"
+            and any(isinstance(child, ast.Name) and child.id == '_erase_sz' for child in ast.walk(node)))
+        exec(compile(ast.Module(body=[setup], type_ignores=[]), str(PY_PATH), 'exec'), ns)
+    return profile, ns, image
 
 
 def provisioning_runtime(memory, kind, image, elf):
@@ -408,6 +494,173 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
         second = namespace["_validated_writeback_trace"](replacement)
         self.assertEqual(second, tuple(replacement))
         self.assertEqual(len(calls), 2)
+
+    def test_mram_run_page_uses_declaration_and_keeps_program_word(self):
+        profile, ns, _ = mram_page_runtime()
+        self.assertEqual(ns['effective_page_size'](), profile.memory.page_size)
+        self.assertEqual(ns['_replay_storage_geometry']()[2], 4096)
+        self.assertEqual(ns['_recovery_model_program_unit'](), 8)
+
+    def test_unknown_mram_geometry_host_does_not_reserve_an_unrelated_region(self):
+        self._check_unknown_mram_geometry("host")
+
+    def test_unknown_mram_geometry_runtime_does_not_reserve_an_unrelated_region(self):
+        self._check_unknown_mram_geometry("runtime")
+
+    def _check_unknown_mram_geometry(self, side):
+        import yaml
+        from profile_loader import load_profile, last_erase_sector_reserve
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "profile.yaml"
+            raw = yaml.safe_load((ROOT / "examples/phase2_mram_parity/profile_followup.yaml").read_text())
+            raw["memory"].pop("page_size")
+            raw["persistent_state_layout"] = {"fields": [], "erase_regions": [{"start": 0x101f0000, "end": 0x101f1000, "erase_size": 0x1000}]}
+            path.write_text(yaml.safe_dump(raw))
+            profile = load_profile(path, repo_root=ROOT)
+            regions, page = profile._slot_erase_geometry(ROOT)
+            slot = profile.memory.slots["exec"]
+            if side == "host":
+                self.assertIsNone(last_erase_sector_reserve(slot.base, slot.size, regions, page))
+                return
+            ns = load_runtime_symbols({"resolve_slot_hash_extent", "effective_page_size"}, {
+                "backend": {"kind": "mram", "data": SimpleNamespace(WordSize=8)},
+                "postmortem_layout": {"erase_regions": [{"base": 0x101f0000, "size": 0x1000, "sector_size": 0x1000}]},
+            })
+            self.assertEqual(ns["resolve_slot_hash_extent"](slot.base, slot.size,
+                slot_bytes=b"x" * slot.size, erase_regions=regions), (slot.size, "slot"))
+
+    def test_native_late_corruption_uses_native_only_for_matching_geometry(self):
+        import struct
+        class EngineReached(Exception):
+            pass
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "trace.bin"
+            for address, expected in ((0x08020000, True), (0x08008000, False)):
+                with self.subTest(address=address):
+                    offset = address - 0x08000000
+                    path.write_bytes(struct.pack("<III", 1, offset, 1))
+                    csv = Path(td) / "trace.csv"
+                    csv.write_text("write_index,flash_offset,value\n1,{},1\n".format(offset))
+                    def engine():
+                        raise EngineReached()
+                    ns = load_runtime_symbols({"run_trace_replay_fault_native", "_native_write_trace_is_safe",
+                        "_validate_native_write_trace_binary", "_validated_writeback_trace", "_writeback_legacy_trace_width", "_writeback_flash_size",
+                        "load_trace_data"}, {
+                        "backend": {"kind": "fast", "legacy_write_trace_width": 4, "data": SimpleNamespace(PageSize=0x20000, FlashSize=0x200000, FlashBaseAddress=0x08000000)},
+                        "postmortem_layout": {"effective_page_size": 0x20000, "erase_regions": [
+                            {"base": 0x08008000, "size": 0x4000, "sector_size": 0x4000},
+                            {"base": 0x08020000, "size": 0x20000, "sector_size": 0x20000}]},
+                        "torn_word_explicit": False, "_base_fault_type_code": lambda code: code,
+                        "_TRACE_REPLAY_SUPPORTED_FAULT_TYPES": {"l"}, "writeback_active": lambda: False,
+                        "trace_file_bin_path": str(path), "trace_file_path": str(csv),
+                        "erase_trace_file_path": "", "erase_trace_file_bin_path": "", "ensure_trace_replay_engine": engine,
+                        "completed_writes_before_cut": completed_writes_before_cut,
+                        "struct": struct, "validate_write_trace_width": __import__("writeback_reconstruction").validate_write_trace_width,
+                        "write_granularity": 4,
+                    })
+                    if expected:
+                        with self.assertRaises(EngineReached):
+                            ns["run_trace_replay_fault_native"](0, "l")
+                    else:
+                        self.assertIsNone(ns["run_trace_replay_fault_native"](0, "l"))
+
+    def test_per_address_startup_rejects_disagreement_before_points(self):
+        _, ns, _ = mram_page_runtime(8192)
+        ns['backend'] = {'kind': 'fast', 'data': SimpleNamespace(PageSize=4096)}
+        tree = ast.parse(PY_PATH.read_text())
+        startup = [node for node in tree.body if isinstance(node, ast.Expr)
+                   and isinstance(node.value, ast.Call)
+                   and isinstance(node.value.func, ast.Name)
+                   and node.value.func.id == 'effective_page_size']
+        self.assertEqual(len(startup), 1)
+        with self.assertRaisesRegex(RuntimeError, 'memory.page_size=8192.*PageSize=4096'):
+            exec(compile(ast.Module(startup, type_ignores=[]), str(PY_PATH), 'exec'), ns)
+
+    def test_per_address_runtime_probe_erase_and_corruption_units(self):
+        from test_calibration_coverage import per_address_profile
+        import base64, json
+        with tempfile.TemporaryDirectory() as td:
+            profile = per_address_profile(Path(td))
+            variables = dict(v.split(':', 1) for v in profile.robot_vars(ROOT, materialize=False))
+        _, ns, _ = mram_page_runtime()
+        ns['postmortem_layout'] = json.loads(base64.b64decode(variables['POSTMORTEM_LAYOUT_B64']))
+        ns['backend'] = {'kind': 'fast', 'data': SimpleNamespace(PageSize=0x20000,
+            FlashSize=0x200000, EraseFill=0xff), 'bus_base': 0x08000000}
+        ns['backend']['data'].FlashBaseAddress = 0x08000000
+        ns['backend']['data'].GetType = lambda: SimpleNamespace(FullName='STM32F4FastFlash')
+        ns.update(load_runtime_symbols({'known_erase_regions'}, ns))
+        tree = ast.parse(PY_PATH.read_text())
+        known = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name == 'known_erase_regions')
+        geometry = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                        and node.name == 'flash_geometry')
+        setup = [node for node in tree.body if known.end_lineno < node.lineno < geometry.lineno]
+        exec(compile(ast.Module(setup, type_ignores=[]), str(PY_PATH), 'exec'), ns)
+        ns['flash_geometry'] = lambda: (0x08000000, 0x200000)
+        for address, unit in [(0x08008000, 0x4000), (0x08020000, 0x20000)]:
+            with self.subTest(address=address):
+                ns['slot_staging_base'] = address
+                tree = ast.parse(PY_PATH.read_text())
+                control = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                               and node.name == 'run_execute_fault')
+                probe_offset = next(node for node in ast.walk(control) if isinstance(node, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == 'staging_offset' for t in node.targets))
+                exec(compile(ast.Module([probe_offset], type_ignores=[]), str(PY_PATH), 'exec'), ns)
+                self.assertEqual(ns['staging_offset'], unit)
+                erases = ns['_validated_erase_trace']([(address - 0x08000000, 0, 0)])
+                self.assertEqual(erases[0][2], 0)
+                ns['trace_data_loaded'] = [(1, address - 0x08000000, 0xffffffff, 4)]
+                ns['erase_trace_loaded'] = erases
+                ns['_replay_storage_read_bytes'] = lambda offset, count: b'\x00' * count
+                snapshot = ns['_build_trace_replay_write_fault_snapshot'](
+                    0, 'r', 0x08000000, 0x200000, 0x20000, 0xff)[0]
+                offset = address - 0x08000000
+                self.assertEqual(bytes(snapshot[offset:offset + unit]), b'\xff' * unit)
+                if offset + unit < len(snapshot):
+                    self.assertEqual(snapshot[offset + unit], 0)
+                image = bytearray(b'\xff' * 0x200000)
+                offset = address - 0x08000000
+                ns['_trace_replay_apply_write_fault'](image, offset, 0xffffffff,
+                    'l', 1, 0, 0x20000)
+                changed = [i for i, value in enumerate(image) if value != 0xff]
+                self.assertTrue(changed)
+                self.assertTrue(all(offset <= i < offset + unit for i in changed))
+
+
+    def test_mram_run_page_defaults_to_documented_4096_bytes(self):
+        profile, ns, _ = mram_page_runtime(None)
+        self.assertEqual(profile.memory.page_size, 4096)
+        self.assertEqual(ns['effective_page_size'](), 4096)
+
+    def test_run_page_refuses_live_model_contradiction(self):
+        _, ns, _ = mram_page_runtime(8192)
+        ns['backend'] = {'kind': 'fast', 'data': SimpleNamespace(PageSize=4096)}
+        with self.assertRaisesRegex(RuntimeError, 'memory.page_size=8192.*PageSize=4096'):
+            ns['effective_page_size']()
+
+    def test_mram_writeback_auto_capacity_uses_declared_page(self):
+        _, ns, _ = mram_page_runtime(writeback=True)
+        self.assertEqual(ns['writeback_capacity'](), 512)
+
+    def test_mram_writeback_dirty_state_and_barriers_use_declared_page(self):
+        _, ns, _ = mram_page_runtime(writeback=True)
+        trace = [(i + 1, i * 8, i + 1, 8) for i in range(4)]
+        dirty = ns['writeback_dirty_state_at'](trace, [], 3, 0x10100000, ns['effective_page_size']())
+        self.assertEqual(dirty['exec']['pending'], 3)
+        ns['_writeback_barriers'].add(0x10100018)
+        committed, pending, events = ns['writeback_simulate_buffer'](
+            trace, [], 4, 0x10100000, ns['effective_page_size'](), record_events=True)
+        self.assertEqual(committed, {1, 2, 3, 4})
+        self.assertEqual(pending, [])
+        self.assertEqual(events[-1]['flushed_count'], 4)
+
+    def test_mram_writeback_snapshot_uses_declared_page_capacity(self):
+        _, ns, image = mram_page_runtime(writeback=True)
+        trace = [(i + 1, i * 8, i + 1, 8) for i in range(4)]
+        committed, discarded = ns['writeback_strip_uncommitted_from_snapshot'](
+            image, trace, [], 3, 0x10100000, ns['effective_page_size'](), initial_snapshot=bytes(image))
+        self.assertEqual(discarded, 3)
+        self.assertEqual(committed[:24], b'\xff' * 24)
 
     def test_writeback_fifo_preserves_barrier_and_erase_semantics(self) -> None:
         from writeback_reconstruction import CommittedStateReplay, iter_committed_prefix
@@ -1901,7 +2154,7 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
     def test_control_runner_captures_offset_slot_header_debug(self) -> None:
         text = PY_PATH.read_text(encoding="utf-8")
         self.assertIn("staging_offset_header_debug = None", text)
-        self.assertIn("staging_offset = effective_page_size()", text)
+        self.assertIn("staging_offset = erase_geometry_at(slot_staging_base)[0]", text)
         self.assertIn("if 0 < staging_offset < slot_staging_size:", text)
         self.assertIn(
             "staging_offset_header_debug = capture_slot_header_debug(",
@@ -2606,6 +2859,27 @@ class RuntimeFaultSweepLoaderTests(unittest.TestCase):
             "1:256:6075997274826165297:8"
         )
         self.assertEqual(trace[1]["value"], "0x5452475456414C31")
+
+    def test_mram_erase_validation_uses_declared_page_for_missing_size(self):
+        _, ns, _ = mram_page_runtime(0x2000)
+        with self.assertRaises(ValueError):
+            ns['_validated_erase_trace']([(0x3000, 0, 0)])
+
+    def test_mram_replay_missing_erase_size_uses_declared_page(self):
+        _, ns, _ = mram_page_runtime()
+        ns['trace_data_loaded'] = [(1, 4096, 1, 8)]
+        ns['erase_trace_loaded'] = [(0, 0, 0)]
+        base, size, page, fill = ns['_replay_storage_geometry']()
+        result = ns['_build_trace_replay_write_fault_snapshot'](0, 'r', base, size, page, fill)
+        self.assertEqual(bytes(result[0][:4096]), b'\x00' * 4096)
+
+    def test_mram_replay_late_corruption_uses_declared_page_scope(self):
+        _, ns, image = mram_page_runtime()
+        ns['_trace_replay_apply_write_fault'](image, 256, 0xFFFFFFFFFFFFFFFF,
+            'l', 1, 0, ns['_replay_storage_geometry']()[2], width=8)
+        changed = [i for i, value in enumerate(image) if value != 0xFF]
+        self.assertTrue(any(i < 256 or i >= 264 for i in changed), changed)
+        self.assertTrue(all(i < 4096 for i in changed), changed)
 
     def test_python_replay_rejects_out_of_bounds_erase_events(self) -> None:
         text = PY_PATH.read_text(encoding="utf-8")

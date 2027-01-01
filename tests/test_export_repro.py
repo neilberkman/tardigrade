@@ -45,6 +45,28 @@ WOLFBOOT_PROFILE = ROOT / "profiles/wolfboot_stm32f4_power_loss_erase.yaml"
 ERASE_BEFORE_PROGRAM_PROFILE = ROOT / "examples/erase_before_program/profile.yaml"
 
 
+def test_per_address_reproducer_uses_last_modeled_sector(tmp_path):
+    import ast
+    from test_calibration_coverage import per_address_profile
+    profile = per_address_profile(tmp_path)
+    from debug_point import DebugTarget
+    target = DebugTarget(profile, profile.profile_path, Path(profile.resolve_path(ROOT, profile.bootloader_elf)),
+        None, "write:0", "write", 0, "w", (), False, None, False, False, row={})
+    state = export_repro.ReconstructedState(b"\xff" * 0x18000, 0x08008000, 0x18000,
+        "", "", "fast", "faultFlash", (), (), "none", "none", {})
+    config, _, _ = export_repro._build_recovery_config_dict(target, state,
+        export_repro.LicenseDecision(True, "MIT", "fixture"), ROOT)
+    regions, fallback = config["erase_regions"], config["page_size"]
+    assert regions
+    tree = ast.parse(export_repro._render_reproduce_recovery_py())
+    names = {"EraseRegions", "prepare_erase_regions", "erase_geometry_at", "_resolve_slot_hash_extent"}
+    ns = {"bisect_right": __import__("bisect").bisect_right, "_read_nvm_bytes": lambda *args: b"\xff" * args[-1], "struct": __import__("struct")}
+    exec(compile(ast.Module([node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+        and node.name in names], type_ignores=[]), "<reproducer>", "exec"), ns)
+    assert ns["_resolve_slot_hash_extent"](None, None, "fast", 0x08000000,
+        0x08008000, 0x18000, regions, fallback) == (0x8000, "last_erase_sector")
+
+
 def _make_pr3011_report_with_explanation(
     tmp_path: Path,
     *,
@@ -1553,7 +1575,7 @@ def test_standalone_reproducer_distinguishes_intact_previous_image(tmp_path, mon
     tree = ast.parse(source)
     body = [
         node for node in tree.body
-        if not isinstance(node, ast.ImportFrom)
+        if (not isinstance(node, ast.ImportFrom) or node.module in ("bisect", "functools"))
         and not (
             isinstance(node, ast.Expr)
             and isinstance(node.value, ast.Call)
@@ -1749,7 +1771,7 @@ def test_bundle_auto_volatile_discovery_excludes_persistent_aliases(
     wanted = {"_subtract_bundle_ranges", "_discover_bundle_volatile_regions"}
     body = [
         node for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name in wanted
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted
     ]
     namespace: dict[str, object] = {}
     exec(compile(ast.Module(body=body, type_ignores=[]), "reproducer", "exec"), namespace)
@@ -2210,7 +2232,7 @@ def test_bundle_keeps_or_refills_retained_bytes_inside_a_filled_region() -> None
     wanted = {"_reset_bundle_volatile_region", "_reset_bundle_volatile_memory"}
     body = [
         node for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name in wanted
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted
     ]
     assert {node.name for node in body} == wanted
     namespace: dict[str, object] = {
@@ -2262,12 +2284,12 @@ def test_bundle_lists_marks_the_cut_did_not_make() -> None:
     }
     body = [
         node for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name in wanted
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted
     ]
     wanted.add("uncorrectable_mark_entries")
     body = [
         node for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name in wanted
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted
     ]
     assert {node.name for node in body} == wanted
     namespace: dict[str, object] = {
@@ -2318,7 +2340,7 @@ def test_reproduce_recovery_honors_phase2_time_slice_without_image_hash(
     tree = ast.parse(source)
     body = [
         node for node in tree.body
-        if not isinstance(node, ast.ImportFrom)
+        if (not isinstance(node, ast.ImportFrom) or node.module in ("bisect", "functools"))
         and not (
             isinstance(node, ast.Expr)
             and isinstance(node.value, ast.Call)
@@ -2680,7 +2702,7 @@ source = (bundle / "reproduce_recovery.py").read_text(encoding="utf-8")
 tree = ast.parse(source)
 body = [
     node for node in tree.body
-    if not isinstance(node, ast.ImportFrom)
+    if (not isinstance(node, ast.ImportFrom) or node.module in ("bisect", "functools"))
     and not (
         isinstance(node, ast.Expr)
         and isinstance(node.value, ast.Call)
@@ -2961,7 +2983,7 @@ def test_exported_runner_records_notices_with_shared_validation(tmp_path, monkey
     bundle = tmp_path / 'bundle'
     export_reproducer(report=report_path, state=identity[:12], output=bundle, repo_root=ROOT)
     tree = ast.parse((bundle / 'reproduce_recovery.py').read_text())
-    body = [node for node in tree.body if not isinstance(node, ast.ImportFrom) and not (
+    body = [node for node in tree.body if (not isinstance(node, ast.ImportFrom) or node.module in ("bisect", "functools")) and not (
         isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
         and getattr(node.value.func, 'id', None) == 'run_standalone_reproducer')]
     namespace = {}

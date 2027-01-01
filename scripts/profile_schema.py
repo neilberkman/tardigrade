@@ -194,7 +194,7 @@ PROFILE_SECTIONS: Tuple[SectionSpec, ...] = (
         fields=(
             _f("sram", "mapping", "required", "always", "SRAM address bounds (`start`, `end`)."),
             _f("write_granularity", "int", "`4`", "always", "Minimum flash/NVM write alignment in bytes (must be `>= 1`)."),
-            _f("page_size", "int", "`4096`", "always", "Flash erase sector/page size in bytes."),
+            _f("page_size", "int", "model unit, otherwise `4096`", "always", "Run erase sector/page fallback in bytes; an explicit value must agree with the storage model's unit. MRAM uses the declared value or 4096 independently of its program word."),
             _f("erase_fill", "int (0..255)", "`0xFF` (backend default)", "always", "Byte value produced by an erase operation."),
             _f("slots", "mapping<name, mapping>", "required", "always", "Named firmware image slots (`base`, `size`, optional `compiled_offset`)."),
             _f("flash_timing", "string | bool | mapping", "`off`", "`mode: runtime`, `evaluation_mode: execute`", "Datasheet flash program/erase timing model (`off`, `typical`, `maximum`, or `{program_us, erase_us}`)."),

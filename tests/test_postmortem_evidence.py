@@ -630,6 +630,24 @@ class PostmortemEvidenceTests(unittest.TestCase):
         self.assertEqual(result["geometry_source"], "modeled_backend")
         self.assertEqual(result["runs"][0]["geometry_source"], "modeled_backend")
 
+    def test_mram_partition_evidence_uses_declared_page_for_summary_and_row(self):
+        from test_runtime_fault_sweep_loader import mram_page_runtime, load_runtime_symbols
+        _, ns, image = mram_page_runtime()
+        backend = ns['backend']
+        ns.update(self.helpers)
+        ns['backend'] = backend  # the MRAM device, not the helpers' default
+        ns.update(postmortem_dump_header_bytes=32, postmortem_dump_trailer_bytes=32,
+            success_vector_offset=0, postmortem_layout_source='fallback_page_size')
+        ns = load_runtime_symbols({'build_slot_partition_dump', 'build_postmortem_partition_dump',
+            'read_flash_span', 'decode_trailer_flags', 'region_dump', 'summarize_slot_sectors',
+            '_postmortem_erase_value', '_postmortem_erase_values', '_postmortem_erase_segments',
+            '_postmortem_flag_state', '_postmortem_append_run'}, ns)
+        result = ns['build_postmortem_partition_dump'](snapshot_bytes=image)
+        self.assertEqual(result['erase_fill'], '0x00')
+        self.assertEqual(result['sector_size'], 4096)
+        self.assertEqual(result['slots']['exec']['sector_summary']['count'], 2)
+        self.assertEqual(result['slots']['staging']['sector_summary']['count'], 2)
+
     def test_sector_summary_marks_uniform_page_fallback_as_approximate(self):
         summarize = self.helpers["summarize_slot_sectors"]
         result = summarize(b"\xFF" * 0x3000, 0x2000, slot_base=0x1000)

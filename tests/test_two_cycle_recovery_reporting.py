@@ -1046,6 +1046,7 @@ class RecoveryWriteTrackingGateTests(unittest.TestCase):
                 "slot_staging_base": 0x10101000,
                 "slot_staging_size": 0x1000,
                 "effective_page_size": lambda: 0x1000,
+                "erase_geometry_at": lambda address: (0x1000, address // 0x1000 * 0x1000),
                 "success_marker_addr": 0,
                 "zero_point_execute_control": False,
                 "boundary_setup_env": "",

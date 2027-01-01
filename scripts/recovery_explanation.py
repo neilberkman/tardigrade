@@ -1298,6 +1298,7 @@ def explain_profile_recovery_failures(rows, profile, elf, root, **evidence):
         root,
         flash_base=flash_base_for_profile(profile, root),
         page_size=memory.page_size,
+        erase_regions=profile._slot_erase_geometry()[0],
         write_granularity=memory.write_granularity,
         trace_address_map=memory.trace_address_map,
         driver_functions=profile.driver_functions,
@@ -1333,6 +1334,7 @@ def explain_recovery_failures(
     calibration_operations=None,
     dwarf_cache_dir=None,
     input_entries=(),
+    erase_regions=None,
 ):
     source = SourceLocations(elf, root, cache_dir=dwarf_cache_dir, input_entries=input_entries)
     if selected is not None:
@@ -1403,6 +1405,13 @@ def explain_recovery_failures(
                             if erase_trace_file and os.path.isfile(erase_trace_file)
                             else []
                         )
+                        from trace_utils import _trace_absolute_address
+                        from erase_geometry import erase_geometry_at
+                        for erase in erase_entries:
+                            if not erase.get("erase_size"):
+                                erase["erase_size"] = erase_geometry_at(
+                                    _trace_absolute_address(erase["flash_offset"], flash_base, trace_address_map),
+                                    erase_regions, page_size)[0]
                         calibration_ops = build_clean_operation_trace(
                             write_entries=write_entries,
                             erase_entries=erase_entries,

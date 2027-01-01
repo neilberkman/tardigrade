@@ -154,7 +154,14 @@ def should_use_execute_mode(
         if not (base <= int(fault_address) < base + size):
             continue
         matched_slot = True
-        trailer_start = base + max(0, size - trailer_window)
+        from erase_geometry import erase_geometry_at
+        _unit, trailer_start = erase_geometry_at(
+            base + size - 1, slot_config.get("erase_regions"),
+            int(slot_config.get("page_size", trailer_window)), base,
+        )
+        if trailer_start == base:
+            # A single-sector slot uses the format's status window for routing.
+            trailer_start = base + max(0, size - trailer_window)
         trailer_end = base + size
         if trailer_start <= int(fault_address) < trailer_end:
             return True

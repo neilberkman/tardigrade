@@ -163,6 +163,7 @@ def classify_operation_phase_region(
     metadata_regions=None,
     bootloader_region=None,
     nvs_region=None,
+    erase_geometry=None,
 ):
     """Classify an operation's bus address into a semantic region label.
 
@@ -199,8 +200,10 @@ def classify_operation_phase_region(
             if "scratch" in str(slot_name).lower():
                 return str(slot_name)
             slot_size = s_end - s_start
-            if slot_size > eff_page_size:
-                trailer_size = eff_page_size
+            unit, sector_start = (erase_geometry(s_end - 1) if erase_geometry is not None
+                                  else (eff_page_size, max(s_start, s_end - eff_page_size)))
+            if slot_size > unit:
+                trailer_size = s_end - max(s_start, sector_start)
             elif slot_size >= 64:
                 trailer_size = min(64, max(16, slot_size // 4))
             else:
@@ -210,7 +213,7 @@ def classify_operation_phase_region(
             return "{}_data".format(slot_name)
 
     if not slot_items and not partitions and not metadata_regions:
-        return "page_{}".format(addr // eff_page_size)
+        return "page_{}".format(erase_geometry(addr)[1] if erase_geometry is not None else addr // eff_page_size)
     return "outside"
 
 
@@ -223,6 +226,7 @@ def segment_trace_phases(
     metadata_regions=None,
     bootloader_region=None,
     nvs_region=None,
+    erase_geometry=None,
 ):
     """Segment merged calibration operations into contiguous region phases.
 
@@ -246,6 +250,7 @@ def segment_trace_phases(
             metadata_regions=metadata_regions,
             bootloader_region=bootloader_region,
             nvs_region=nvs_region,
+            erase_geometry=erase_geometry,
         )
         if not phases or phases[-1]["region"] != region:
             phases.append(
@@ -440,6 +445,7 @@ def compute_first_cut_states(
     writeback_barriers=(),
     writeback_erase_flushes=False,
     include_transitions=False,
+    erase_geometry=None,
 ):
     """Compute the persistent state left by each candidate first cut in trace order.
 
@@ -461,6 +467,7 @@ def compute_first_cut_states(
         metadata_regions=metadata_regions,
         bootloader_region=bootloader_region,
         nvs_region=nvs_region,
+        erase_geometry=erase_geometry,
     )
 
     completed_erases = 0
@@ -541,6 +548,7 @@ def compute_first_cut_states(
                 total_erases=completed_erases,
                 page_size=page_size,
                 program_unit=program_unit,
+                erase_geometry=erase_geometry,
             )
             cut_record = {
                 "operation": kind,
@@ -1599,9 +1607,12 @@ def analyze_profile_first_cut_states(
         allowed_erase_indices = set(range(int(total_erases)))
     regions = extract_profile_region_descriptors(profile)
 
+    from erase_geometry import bind_erase_geometry
+    erase_regions, _ = profile._slot_erase_geometry()
     return compute_first_cut_states(
         initial_state,
         operations,
+        erase_geometry=bind_erase_geometry(erase_regions, page_size),
         include_writes=include_writes,
         include_erases=include_erases,
         write_fault_type="w",

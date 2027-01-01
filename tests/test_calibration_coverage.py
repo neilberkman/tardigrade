@@ -116,6 +116,53 @@ def test_store_trace_rows_are_excluded_from_program_coverage(tmp_path):
     assert rows[0]['fault_window']['before']['kind'] == 'store'
 
 
+def per_address_profile(tmp_path, platform="platforms/stm32f4.repl", base=0x08008000, size=0x18000):
+    import yaml
+    from profile_loader import load_profile
+    data = yaml.safe_load((ROOT / "profiles/mcuboot_pr2206_scratch_geom_fixed.yaml").read_text())
+    data["platform"] = platform
+    data["memory"].pop("page_size", None)
+    data["memory"].pop("erase_regions", None)
+    data["memory"].pop("postmortem_partitions", None)
+    data["memory"]["slots"] = {"exec": {"base": base, "size": size},
+                               "staging": {"base": base + 0x100000, "size": size}}
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump(data))
+    return load_profile(path, repo_root=ROOT)
+
+
+@pytest.mark.parametrize("platform,base,size,trailer", [
+    ("platforms/stm32f4.repl", 0x08008000, 0x18000, 0x08010000),
+    ("platforms/stm32f4.repl", 0x08020000, 0x20000, 0x08020000),
+    ("platforms/cortex_m4_flash_fast.repl", 0x08008000, 0x18000, 0x0801f000),
+])
+def test_per_address_coverage_separates_last_sector_or_counts_indivisible_slot(
+    tmp_path, platform, base, size, trailer
+):
+    profile = per_address_profile(tmp_path, platform, base, size)
+    regions, fallback = profile._slot_erase_geometry(ROOT)
+    path = tmp_path / "trace.csv"
+    _write_trace(path, [f"1,{base - 0x08000000},1", f"2,{base + size - 4 - 0x08000000},1"])
+    coverage = summarize_calibration_coverage(str(path), None, 0x08000000,
+        profile.memory.slots, profile.memory.page_size, erase_regions=regions)
+    assert coverage["status"] == "slot_activity"
+    assert coverage["slot_data_writes"] == (2 if trailer == base else 1)
+    assert coverage["slot_trailer_writes"] == (0 if trailer == base else 1)
+
+
+
+
+def test_per_address_state_cursor_uses_region_for_missing_erase_size(tmp_path):
+    from sweep import _MCUbootTraceCursor
+    profile = per_address_profile(tmp_path)
+    regions, page = profile._slot_erase_geometry(ROOT)
+    cursor = _MCUbootTraceCursor(b"\x00" * 0x40000, flash_base=0x08000000,
+        write_entries=[], erase_entries=[], page_size=page, erase_regions=regions)
+    cursor._apply_erase({"flash_offset": 0x8000, "erase_size": 0})
+    assert bytes(cursor.flash[0x8000:0xc000]) == b"\xff" * 0x4000
+    assert cursor.flash[0xc000] == 0
+
+
 def test_summarize_calibration_coverage_detects_slot_activity() -> None:
     with tempfile.TemporaryDirectory() as td:
         trace_file = Path(td) / "trace.csv"
@@ -480,7 +527,7 @@ def test_exact_mram_replay_refuses_incomplete_units_or_prefixes(
 
 
 @pytest.mark.parametrize(
-    "runtime_trace_readers", [{"data": SimpleNamespace(ProgramUnitSize=16)}],
+    "runtime_trace_readers", [{"kind": "mram", "data": SimpleNamespace(ProgramUnitSize=16)}],
     indirect=True, ids=["unit-16"],
 )
 def test_exact_mram_replay_requires_the_configured_program_unit(
@@ -889,6 +936,8 @@ def runtime_trace_readers(request):
     tree = ast.parse(runtime_path.read_text(encoding="utf-8"))
     wanted = {
         "_validated_erase_trace",
+        "effective_page_size",
+        "erase_geometry_at",
         "_write_calibration_erase_trace_artifacts",
         "as_int",
         "fmt_u32",
@@ -904,7 +953,8 @@ def runtime_trace_readers(request):
         if isinstance(node, ast.FunctionDef) and node.name in wanted
     ]
     namespace: dict[str, object] = {
-        "backend": getattr(request, "param", {}),
+        "postmortem_layout": {},
+        "backend": getattr(request, "param", {"kind": "fast", "data": SimpleNamespace(PageSize=4096)}),
         "erase_trace_csv_header": erase_trace_csv_header,
         "validate_erase_trace_data": validate_erase_trace_data,
         "struct": struct,
@@ -914,7 +964,8 @@ def runtime_trace_readers(request):
         compile(ast.Module(body=nodes, type_ignores=[]), str(runtime_path), "exec"),
         namespace,
     )
-    return namespace
+    from test_runtime_fault_sweep_loader import bind_runtime_geometry
+    return bind_runtime_geometry(namespace)
 
 
 @pytest.fixture(scope="module")

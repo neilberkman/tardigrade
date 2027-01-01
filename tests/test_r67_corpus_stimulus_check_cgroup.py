@@ -72,7 +72,7 @@ def _write_minimal_state_search_profile(
         "memory": {
             "sram": {"start": 0x20000000, "end": 0x20010000},
             "write_granularity": 4,
-            "page_size": 0x400,
+            "page_size": 0x1000,
             "persistent_ranges": [{"name": "data", "base": 0x4000, "size": 0x8000}],
             "slots": {
                 "exec": {"base": 0x4000, "size": 0x8000},

@@ -29,6 +29,8 @@ Tier 3 (SPARSE): stratified sampling of bulk sequential copies
     plus evenly spaced fill points
 """
 
+from erase_geometry import erase_geometry_at, prepare_erase_regions
+
 import csv
 import json
 import os
@@ -57,6 +59,9 @@ def _segment_runs(
     tier3_indices: List[int],
     trace: List[Tuple[int, int]],
     page_size: int = 4096,
+    erase_regions=None,
+    flash_base=0,
+    geometry_by_offset=None,
 ) -> List[Tuple[int, int, int]]:
     """
     Segment tier3 writes into contiguous runs of sequential/nearby addresses.
@@ -88,7 +93,7 @@ def _segment_runs(
         cur_off = trace[cur_idx][1]
 
         # Break run if: non-contiguous trace indices OR address gap > 1 page.
-        if cur_idx != prev_idx + 1 or abs(cur_off - prev_off) > page_size:
+        if cur_idx != prev_idx + 1 or abs(cur_off - prev_off) > (geometry_by_offset[cur_off][0] if geometry_by_offset is not None else erase_geometry_at(flash_base + cur_off, erase_regions, page_size)[0]):
             run_len = prev_idx - run_start + 1
             runs.append((run_start, prev_idx, run_len))
             run_start = cur_idx
@@ -187,6 +192,7 @@ def classify_trace(
     random_tail_budget: int = 0,
     critical_regions: Optional[List[Tuple[int, int]]] = None,
     preserve_critical_tiers: bool = True,
+    erase_regions=None,
 ) -> Union[List[int], Dict[str, Any]]:
     """
     Classify trace entries into priority tiers and return a sorted list of
@@ -228,6 +234,7 @@ def classify_trace(
             tier2_selected, tier3_selected, tier2_total, tier3_total,
             discontinuity_count, and heuristic_config.
     """
+    erase_regions = prepare_erase_regions(erase_regions)
     if not trace:
         if return_details:
             return {
@@ -272,7 +279,7 @@ def classify_trace(
     trailer_regions: List[Tuple[int, int]] = []
     for _name, (bus_start, bus_end) in slot_ranges.items():
         # Trailer is at the end of the slot.  Last page.
-        trailer_page_start = bus_end - page_size
+        _unit, trailer_page_start = erase_geometry_at(bus_end - 1, erase_regions, page_size, bus_start)
         # Convert bus address to flash offset (relative to MappedMemory).
         t_start = trailer_page_start - flash_base
         t_end = bus_end - flash_base
@@ -283,17 +290,20 @@ def classify_trace(
     for _name, (bus_start, bus_end) in slot_ranges.items():
         # First page.
         boundary_regions.append(
-            (bus_start - flash_base, bus_start - flash_base + page_size)
+            (bus_start - flash_base, min(bus_end, bus_start + erase_geometry_at(bus_start, erase_regions, page_size)[0]) - flash_base)
         )
         # Last page (overlaps with trailer — that's fine, tier 1 takes priority).
         boundary_regions.append(
-            (bus_end - page_size - flash_base, bus_end - flash_base)
+            (erase_geometry_at(bus_end - 1, erase_regions, page_size, bus_start)[1] - flash_base, bus_end - flash_base)
         )
 
     def in_any_region(
         offset: int, regions: List[Tuple[int, int]]
     ) -> bool:
         return any(start <= offset < end for start, end in regions)
+
+    geometry_by_offset = {offset: erase_geometry_at(flash_base + offset, erase_regions, page_size)
+                          for offset in {entry[1] for entry in trace}}
 
     # Pass 1: find discontinuities (address jumps > 1 page between consecutive writes).
     discontinuity_indices: Set[int] = set()
@@ -302,7 +312,7 @@ def classify_trace(
         prev_off = trace[i - 1][1]
         cur_off = trace[i][1]
         # A discontinuity is a jump larger than one page or a direction reversal.
-        if abs(cur_off - prev_off) > page_size:
+        if abs(cur_off - prev_off) > geometry_by_offset[cur_off][0]:
             discontinuity_count += 1
             # Mark writes in the window around the discontinuity.
             for j in range(
@@ -319,7 +329,7 @@ def classify_trace(
 
     prev_page: Optional[int] = None
     for i, (write_idx, flash_off) in enumerate(trace):
-        cur_page = flash_off // page_size
+        cur_page = geometry_by_offset[flash_off][1]
 
         # Page entry: first write to a page we haven't just been writing to.
         if cur_page != prev_page:
@@ -382,7 +392,7 @@ def classify_trace(
 
     # Tier 3: stratified bulk sampling via run segmentation.
     tier3_all_sampled: Set[int] = set()
-    runs = _segment_runs(tier3_trace_indices, trace, page_size)
+    runs = _segment_runs(tier3_trace_indices, trace, page_size, erase_regions, flash_base, geometry_by_offset)
 
     for run_start, run_end, run_length in runs:
         sampled_trace_indices = _sample_bulk_run(
@@ -546,6 +556,7 @@ def summarize_classification(
     bootloader_region: Optional[Tuple[int, int]] = None,
     critical_regions: Optional[List[Tuple[int, int]]] = None,
     tier_details: Optional[Dict[str, Any]] = None,
+    erase_regions=None,
 ) -> Dict:
     """Return a summary dict for logging/JSON output.
 
@@ -556,7 +567,7 @@ def summarize_classification(
     """
     trailer_regions: List[Tuple[int, int]] = []
     for _name, (bus_start, bus_end) in slot_ranges.items():
-        t_start = bus_end - page_size - flash_base
+        t_start = erase_geometry_at(bus_end - 1, erase_regions, page_size, bus_start)[1] - flash_base
         t_end = bus_end - flash_base
         trailer_regions.append((t_start, t_end))
 

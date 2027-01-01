@@ -857,6 +857,7 @@ class ConcurrentBootCoordinator:
                     corruption_seed=explorer.corruption_seed,
                     total_erases=erases,
                     page_size=explorer.page_size,
+                    erase_geometry=explorer.erase_geometry,
                     program_unit=explorer.program_unit,
                 )
                 next_chain = est["chain"] + (format_cut(operation, explorer.flash_base),)
@@ -2693,6 +2694,11 @@ def run_concurrent_state_search(
 
         flash_base = int(r0["flash_base"])
         page_size = int(r0["page_size"])
+        from erase_geometry import bind_erase_geometry
+        erase_regions = r0.get("erase_regions")
+        if erase_regions is None:
+            erase_regions = profile._slot_erase_geometry()[0]
+        geometry_at = bind_erase_geometry(erase_regions, page_size)
         erase_fill = int(r0["erase_fill"])
         effective_backend_kind = str(r0["effective_backend_kind"])
         effective_program_unit = int(r0["effective_program_unit"])
@@ -2787,6 +2793,7 @@ def run_concurrent_state_search(
                 erase_fill=erase_fill,
                 corruption_seed=active_seed,
                 page_size=page_size,
+                erase_geometry=geometry_at,
                 program_unit=effective_program_unit,
                 flash_base=flash_base,
                 cap=first_cuts_config.get("max_distinct_states"),
@@ -2917,6 +2924,7 @@ def run_concurrent_state_search(
             erase_fill=erase_fill,
             corruption_seed=active_seed,
             page_size=page_size,
+            erase_geometry=geometry_at,
             program_unit=effective_program_unit,
             recovery_fault_types=(
                 phase2_state_search.get("fault_types") or ("power_loss",)

@@ -1234,6 +1234,7 @@ def classify_trace_operation_tiers(
     discontinuity_window=3,
     tier2_step=3,
     tier3_step=100,
+    erase_geometry=None,
 ):
     """Classify every operation in a trace into a heuristic region tier.
 
@@ -1290,7 +1291,14 @@ def classify_trace_operation_tiers(
         slot_size = slot_end - slot_start
         if slot_size <= 0:
             continue
-        if slot_size > 2 * page_size:
+        unit, last_start = (erase_geometry(slot_end - 1) if erase_geometry is not None
+                            else (page_size, slot_end - page_size))
+        if erase_geometry is not None and last_start > slot_start:
+            t_size = slot_end - last_start
+            b_size = min(2 * unit, max(1, (slot_size - t_size) // 2))
+            norm_trailers.append((last_start, slot_end))
+            norm_trailer_tails.append((max(slot_start, slot_end - tail_bytes), slot_end))
+        elif slot_size > 2 * page_size:
             t_size = page_size
             b_size = min(2 * page_size, max(1, (slot_size - t_size) // 2))
             norm_trailers.append((slot_end - t_size, slot_end))
@@ -1333,7 +1341,7 @@ def classify_trace_operation_tiers(
         spans.append((op_start, op_end))
         if op.get("kind") != "erase":
             addr_positions[op_start].append(idx)
-        pages.append(op_start // page_size)
+        pages.append(erase_geometry(op_start)[1] if erase_geometry is not None else op_start // page_size)
         if _range_overlaps(op_start, op_end, norm_trailers):
             in_trailer_indices.append(idx)
 
@@ -1364,7 +1372,7 @@ def classify_trace_operation_tiers(
         for idx in range(1, n):
             prev_start = spans[idx - 1][0]
             cur_start = spans[idx][0]
-            if abs(cur_start - prev_start) > page_size and (
+            if abs(cur_start - prev_start) > (erase_geometry(cur_start)[0] if erase_geometry is not None else page_size) and (
                 run_lengths[idx - 1] >= 4 or run_lengths[idx] >= 4
             ):
                 lo = max(0, idx - discontinuity_window)
@@ -1632,6 +1640,7 @@ class RecoveryStateExplorer(object):
         erase_fill=0xFF,
         corruption_seed=0,
         page_size=4096,
+        erase_geometry=None,
         program_unit=4,
         recovery_fault_types=("power_loss",),
         cross_check_every=0,
@@ -1688,6 +1697,7 @@ class RecoveryStateExplorer(object):
         self.erase_fill = int(erase_fill) & 0xFF
         self.corruption_seed = int(corruption_seed) & 0xFFFFFFFF
         self.page_size = int(page_size)
+        self.erase_geometry = erase_geometry
         self.program_unit = int(program_unit)
         self.slot_ranges = _normalize_region_list(
             slot_ranges if slot_ranges is not None else slots
@@ -2226,6 +2236,7 @@ class RecoveryStateExplorer(object):
                         corruption_seed=self.corruption_seed,
                         total_erases=erases,
                         page_size=self.page_size,
+                        erase_geometry=self.erase_geometry,
                         program_unit=self.program_unit,
                     )
                     chain = chain + (format_cut(operation, self.flash_base),)
@@ -3089,6 +3100,7 @@ class RecoveryStateExplorer(object):
             torn_word_mode=self._mode_for_cut(op, len(chain) + 1, chain),
             erase_fill=self.erase_fill, corruption_seed=self.corruption_seed,
             total_erases=erases, page_size=self.page_size, program_unit=self.program_unit,
+            erase_geometry=self.erase_geometry,
         )
 
     def _promote_to_shallower_chain(
@@ -3385,6 +3397,7 @@ class RecoveryStateExplorer(object):
             operations,
             flash_base=self.flash_base,
             page_size=self.page_size,
+            erase_geometry=self.erase_geometry,
             slot_ranges=self.slot_ranges,
             critical_regions=self.critical_regions,
             metadata_regions=self.metadata_regions,
@@ -3515,6 +3528,7 @@ class RecoveryStateExplorer(object):
                 corruption_seed=self.corruption_seed,
                 total_erases=erases,
                 page_size=self.page_size,
+                erase_geometry=self.erase_geometry,
                 program_unit=self.program_unit,
             )
             ident = cand.identity_hex()
@@ -3564,6 +3578,7 @@ class RecoveryStateExplorer(object):
                     corruption_seed=self.corruption_seed,
                     total_erases=erases,
                     page_size=self.page_size,
+                    erase_geometry=self.erase_geometry,
                     program_unit=self.program_unit,
                 )
         return None, gen1_idx, candidate
@@ -3603,6 +3618,7 @@ class RecoveryStateExplorer(object):
                     torn_word_mode=self._mode_for_cut(op, len(chain) + 1, chain),
                     erase_fill=self.erase_fill, corruption_seed=self.corruption_seed,
                     total_erases=erases, page_size=self.page_size, program_unit=self.program_unit,
+                    erase_geometry=self.erase_geometry,
                 )
             if not preview:
                 self._computed_frontier.pop(key, None)
@@ -3792,6 +3808,7 @@ class RecoveryStateExplorer(object):
                         corruption_seed=self.corruption_seed,
                         total_erases=erases,
                         page_size=self.page_size,
+                        erase_geometry=self.erase_geometry,
                         program_unit=self.program_unit,
                     )
             if not preview:
@@ -5430,6 +5447,7 @@ class RecoveryStateExplorer(object):
                             corruption_seed=self.corruption_seed,
                             total_erases=erases_at,
                             page_size=self.page_size,
+                            erase_geometry=self.erase_geometry,
                             program_unit=self.program_unit,
                         )
                     if _consider(parent, trace_index, candidate):
@@ -5467,6 +5485,7 @@ class RecoveryStateExplorer(object):
                             corruption_seed=self.corruption_seed,
                             total_erases=cur_erases,
                             page_size=self.page_size,
+                            erase_geometry=self.erase_geometry,
                             program_unit=self.program_unit,
                         )
                     if _consider(parent, idx, candidate):

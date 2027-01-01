@@ -263,17 +263,38 @@ def explain_saved_run(run, root, *, raw_profile=None, selected=None):
         from profile_loader import _resolve_profile_input_path
         probe_path = str(_resolve_profile_input_path(raw_probe.strip(), repo_root=root, profile_path=profile_path))
     raw_slots = raw_mem.get("slots") if isinstance(raw_mem.get("slots"), dict) else None
-    raw_page_size = raw_mem.get("page_size", 4096)
-    try:
-        page_size = int(str(raw_page_size), 0)
-    except Exception:
-        page_size = 4096
+    page_size = 4096
+    erase_regions = []
+    flash_base = 0
+    if profile_path and profile_path.is_file():
+        from profile_loader import ProfileError, storage_geometry_profile
+        from trace_utils import flash_base_for_profile
+        try:
+            profile = storage_geometry_profile(profile_path, root)
+        except (ProfileError, OSError, ValueError) as exc:
+            raw_page = raw_mem.get("page_size", 4096)
+            try:
+                page_size = int(raw_page, 0) if isinstance(raw_page, str) else int(raw_page)
+                if page_size <= 0:
+                    page_size = 4096
+            except (TypeError, ValueError):
+                page_size = 4096
+            reason = " ".join(str(exc).splitlines())
+            print("Notice: saved-run geometry unavailable: {}; using memory.page_size={}".format(
+                reason, page_size), file=sys.stderr)
+            profile = None
+        if profile is not None:
+            page_size = profile.memory.page_size
+            erase_regions = profile._slot_erase_geometry()[0]
+            flash_base = flash_base_for_profile(profile, root)
     explain_recovery_failures(
         rows,
         expected,
         run.elf,
         root,
         page_size=page_size,
+        erase_regions=erase_regions,
+        flash_base=flash_base,
         driver_functions=driver_functions,
         state_probe=probe_path,
         state_probe_config=probe_config,

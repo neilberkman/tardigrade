@@ -841,6 +841,13 @@ or a `Changelog: none` line in the PR description or commit message).
   suffixes; `tail_base64`, `tail_base64_bytes` and `tail_base64_truncated`
   are removed. One slot's unindented JSON is bounded below 160 KiB.
 
+- Refuse an explicit `memory.page_size` that differs from the selected storage
+  model's page size, naming both byte counts. Resolve omitted sizes from the
+  selected model, including platform includes and `machine_properties`.
+  Check live model agreement before calibration, naming `memory.page_size`
+  and both byte counts.
+  See [Memory layout](docs/writing-profiles.md#memory-layout).
+
 - Refuse fault types whose requested effect is absent from the selected bundled
   storage model, including mixed and nested lists, aliases, separate controllers
   and effective inherited or command-line settings. Profile-supplied storage
@@ -1746,6 +1753,24 @@ or a `Changelog: none` line in the PR description or commit message).
   `runs_truncated` distinguish complete evidence from a prefix. The names
   describe the `0xFF` test, including on zero-erased MRAM
   ([postmortem evidence](docs/writing-profiles.md)).
+- Use the run's resolved page size for write-back buffering and reconstruction,
+  sector evidence, replay erase fallbacks and page-scoped corruption, staging
+  offset-header probes, and calibration erase exports. Address-specific
+  operations and trailer boundaries use declared regions first, modeled
+  regions second, and the resolved page outside them. Calibration coverage
+  counts operations in a slot contained in one erase sector as slot data.
+  Resolve host geometry once with the profile’s repository root and share an
+  indexed lookup with the runtime and reproducer. Preserve unknown MRAM hash
+  geometry when a declared region covers other addresses. Keep native replay
+  for late corruption where its scalar geometry matches the fault address.
+  Saved explanations use a declared/default page with one notice if their
+  profile geometry cannot be resolved.
+  MCUboot execution routing uses the last erase sector for multi-sector slots
+  and its status window for slots contained in one sector.
+  MRAM uses the declared
+  `memory.page_size` or its documented 4096-byte default instead of the program
+  word size. Host image and state evaluation honor declared persistent erase
+  regions. See [Memory layout](docs/writing-profiles.md#memory-layout).
 
 - Declare `summary.runtime_sweep.verification_bypass_points`,
   `full_bypass_points` and `success_implies_effect_points` as lists of

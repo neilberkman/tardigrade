@@ -173,7 +173,7 @@ NAMED_CONTEXTS: Dict[str, Dict[str, Any]] = {
         "memory": {
             "sram": {"start": 0x20000000, "end": 0x20004000},
             "write_granularity": 8,
-            "page_size": 0x400,
+            "page_size": 0x1000,
             "slots": {
                 "exec": {"base": 0x10000000, "size": 0x20000},
                 "staging": {"base": 0x10020000, "size": 0x20000},
@@ -658,6 +658,9 @@ def _compose_profile_for_block(block: DocYamlBlock) -> Tuple[Dict[str, Any], Dic
             extra_files.update(ctx_overlay.pop("_extra_files", {}))
             merged = _deep_merge(merged, ctx_overlay)
         if "platform" in block.directives:
+            if (block.directives["platform"] != merged.get("platform")
+                    and "page_size" not in parsed.get("memory", {})):
+                merged.get("memory", {}).pop("page_size", None)
             merged["platform"] = block.directives["platform"]
         if "flash_backend" in block.directives:
             merged["flash_backend"] = block.directives["flash_backend"]
@@ -682,6 +685,13 @@ ALL_DOC_BLOCKS: List[DocYamlBlock] = extract_doc_yaml_blocks(DOCS_DIR)
 PROFILE_DOC_BLOCKS: List[DocYamlBlock] = [
     b for b in ALL_DOC_BLOCKS if b.directives.get("skip", "").lower() not in ("true", "1", "yes")
 ]
+
+
+def test_per_address_docs_platform_drops_starter_page():
+    block = DocYamlBlock("example.md", 1, 4, "memory: {write_granularity: 4}",
+        None, {"platform": "platforms/stm32f4_fast.repl"})
+    composed, _ = _compose_profile_for_block(block)
+    assert "page_size" not in composed["memory"]
 
 
 def test_docs_yaml_markers_are_valid() -> None:

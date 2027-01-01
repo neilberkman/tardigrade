@@ -56,6 +56,7 @@ from fault_types import (
 from boot_outcomes import boot_outcome_after_stop, count_followup_boot_cycles
 from flash_wear import FAILURE_MODELS, RATED_ENDURANCE, wear_counts, wear_failure
 from boot_outcomes import FAULT_EXCEPTION_NUMBERS, PREVIOUS_IMAGE_EXPLANATION
+from erase_geometry import bind_erase_geometry
 from writeback_reconstruction import (
     AmbiguousWriteEvent,
     CommittedStateReplay,
@@ -7830,19 +7831,33 @@ _writeback_barrier_events = []  # list of dicts recording barrier flush events
 _writeback_snapshot_reconstruction_status = None
 _WRITEBACK_RECONSTRUCTION_OK = frozenset(('reconstructed', 'trace_replay'))
 
+def effective_page_size():
+    """Fallback erase unit shared with the host; WordSize is a program unit."""
+    declared = postmortem_layout.get('effective_page_size', postmortem_layout.get('page_size'))
+    model_size = 0
+    if (backend['kind'] != 'mram'
+            or int(getattr(backend['data'], 'EraseAddressRegisterOffset', -1)) >= 0):
+        model_size = int(getattr(backend['data'], 'PageSize', 0) or 0)
+        if model_size <= 0 and backend['kind'] in ('mram', 'slow'):
+            model_size = 4096
+    if declared is not None:
+        declared = int(declared)
+        if model_size > 0 and model_size != declared:
+            raise RuntimeError(
+                'memory.page_size={} contradicts live storage model PageSize={}'.format(
+                    declared, model_size))
+        return declared
+    if model_size > 0:
+        return model_size
+    return 4096
+
+
+# Validate the live storage unit before calibration or any fault point.
+effective_page_size()
+
+
 if durability_model == 'writeback':
-    # Inline erase size calc (effective_page_size not yet defined at this point).
-    if backend['kind'] == 'mram':
-        _erase_sz = int(backend['data'].WordSize)
-    elif backend['kind'] == 'fast':
-        try:
-            _erase_sz = int(backend['data'].PageSize)
-            if _erase_sz <= 0:
-                _erase_sz = 4096
-        except Exception:
-            _erase_sz = 4096
-    else:
-        _erase_sz = 4096
+    _erase_sz = effective_page_size()
     _wb_cap = writeback_buffer_capacity
     if _wb_cap == 'auto':
         # Default: one erase sector worth of writes.
@@ -8261,7 +8276,7 @@ def _writeback_strip_uncommitted_from_snapshot_legacy(snapshot_bytes, trace_data
     has_barriers = len(_writeback_barriers) > 0
 
     # Pre-sort erases by their write-at-point.
-    pending_erases = [(wap, foff, esz if esz > 0 else page_size) for foff, wap, esz in erase_trace]
+    pending_erases = [(wap, foff, esz if esz > 0 else erase_geometry_at(flash_base_addr + foff, page_size=page_size)[0]) for foff, wap, esz in erase_trace]
     pending_erases.sort()
     erase_idx = 0
 
@@ -10986,20 +11001,6 @@ def run_confirm_cycle_fault(cc_fault_at, cc_fault_type='w', measure_only=False):
     return result
 
 
-def effective_page_size():
-    b = backend
-    if b['kind'] == 'mram':
-        return int(b['data'].WordSize)
-    if b['kind'] == 'fast':
-        try:
-            p = int(b['data'].PageSize)
-            if p > 0:
-                return p
-        except Exception:
-            pass
-    return 4096
-
-
 def known_erase_regions():
     """Return geometry for backends whose sector map is part of the model.
 
@@ -11035,11 +11036,22 @@ def known_erase_regions():
     return regions
 
 
-if not postmortem_layout.get('erase_regions'):
-    _known_layout = known_erase_regions()
-    if _known_layout:
-        postmortem_layout['erase_regions'] = _known_layout
-        postmortem_layout_source = 'modeled_backend'
+_declared_layout = list(postmortem_layout.get('erase_regions', []))
+for _modeled_region in known_erase_regions():
+    _spans = [(_modeled_region['base'], _modeled_region['base'] + _modeled_region['size'])]
+    for _declared_region in _declared_layout:
+        _lo = int(_declared_region['base'])
+        _hi = _lo + int(_declared_region['size'])
+        _spans = [(a, b) for start, end in _spans
+                  for a, b in ((start, min(end, _lo)), (max(start, _hi), end)) if a < b]
+    postmortem_layout.setdefault('erase_regions', []).extend(
+        {'base': lo, 'size': hi - lo, 'sector_base': _modeled_region['base'],
+         'sector_size': _modeled_region['sector_size']}
+        for lo, hi in _spans)
+if not _declared_layout and postmortem_layout.get('erase_regions'):
+    postmortem_layout_source = 'modeled_backend'
+
+erase_geometry_at = bind_erase_geometry(postmortem_layout.get('erase_regions', []), effective_page_size())
 
 def flash_geometry():
     slot_bases = [int(slot_exec_base), int(slot_staging_base)]
@@ -14829,33 +14841,12 @@ def resolve_slot_hash_extent(
 
     if slot_size > 0:
         slot_end = slot_base + slot_size
-        last_addr = slot_end - 1
-        for entry in erase_regions or ():
-            try:
-                if isinstance(entry, dict):
-                    region_base = int(entry['base'])
-                    region_size = int(entry['size'])
-                    sector_size = int(entry.get('sector_size', entry.get('erase_size')))
-                    region_end = region_base + region_size
-                else:
-                    region_base, region_end, sector_size = (
-                        int(entry[0]),
-                        int(entry[1]),
-                        int(entry[2]),
-                    )
-            except Exception:
-                continue
-            if region_base < 0 or region_end <= region_base or sector_size <= 0:
-                continue
-            if region_base <= last_addr < region_end:
-                sector_start = (
-                    region_base + ((last_addr - region_base) // sector_size) * sector_size
-                )
-                last_sector = min(sector_size, slot_end - max(slot_base, sector_start))
-                if 0 < last_sector < slot_size:
-                    return slot_size - last_sector, 'last_erase_sector'
-        if declared_sector_size is not None and 0 < int(declared_sector_size) < slot_size:
-            return slot_size - int(declared_sector_size), 'last_erase_sector'
+        if erase_regions or declared_sector_size:
+            _unit, sector_start = erase_geometry_at(
+                slot_end - 1, erase_regions=erase_regions, page_size=declared_sector_size, slot_base=slot_base)
+            extent = sector_start - slot_base if sector_start is not None else 0
+            if 0 < extent < slot_size:
+                return extent, 'last_erase_sector'
 
     return slot_size, 'slot'
 
@@ -25796,7 +25787,7 @@ def run_execute_fault(
         pre_boot_debug = capture_pre_boot_state_debug()
         staging_header_debug = capture_slot_header_debug(slot_staging_base)
         staging_offset_header_debug = None
-        staging_offset = effective_page_size()
+        staging_offset = erase_geometry_at(slot_staging_base)[0]
         if 0 < staging_offset < slot_staging_size:
             staging_offset_header_debug = capture_slot_header_debug(
                 slot_staging_base + staging_offset
@@ -29804,7 +29795,7 @@ def _validated_erase_trace(trace_data, require_monotonic=True,
                            require_replay_metadata=False):
     """Validate erase offsets against the active flash before replay."""
     flash_size = None
-    page_size = 4096
+    page_size = effective_page_size()
     try:
         flash_size = int(backend['data'].FlashSize)
     except Exception:
@@ -29812,17 +29803,21 @@ def _validated_erase_trace(trace_data, require_monotonic=True,
             flash_size = int(backend['data'].Size)
         except Exception:
             pass
-    try:
-        page_size = int(backend['data'].PageSize)
-    except Exception:
-        pass
-    return validate_erase_trace_data(
+    base = flash_geometry()[0]
+    original_trace = list(trace_data or ())
+    trace_data = [tuple(list(entry[:2]) + [
+        erase_geometry_at(base + int(entry[0]), page_size=page_size)[0]
+        if int(entry[2]) == 0 and not require_replay_metadata else entry[2]
+    ] + list(entry[3:])) for entry in original_trace]
+    validated = validate_erase_trace_data(
         trace_data,
         flash_size=flash_size,
         page_size=page_size,
         require_monotonic=require_monotonic,
         require_replay_metadata=require_replay_metadata,
     )
+    return [(row[0], row[1], int(original[2]))
+            for row, original in zip(validated, original_trace)]
 
 
 _writeback_trace_preflight_error = None
@@ -29961,6 +29956,7 @@ def _native_write_trace_is_safe():
     binary_entries = _validate_native_write_trace_binary(trace_file_bin_path)
     if native_csv_entries != binary_entries:
         raise ValueError('native write trace binary does not match its CSV companion')
+    return native_csv_entries
 
 
 def _native_erase_trace_is_safe():
@@ -30368,7 +30364,9 @@ def _trace_replay_apply_write_fault(image, flash_off, value, fault_type, write_i
 
     if fault_type == 'l':
         _trace_replay_write_value(image, flash_off, new_word, width)
-        page_start = (flash_off // page_size) * page_size
+        base = flash_geometry()[0]
+        page_size, page_start = erase_geometry_at(base + flash_off, page_size=page_size)
+        page_start -= base
         words_per_page = max(1, page_size // width)
         error_count = 2 + min(10, int(total_page_erases) // 8)
         seed = _trace_replay_build_seed(flash_off, write_index, total_page_erases, corruption_seed)
@@ -30399,7 +30397,7 @@ def _build_trace_replay_write_fault_snapshot(fault_at, fault_type, flash_base_ad
         # Keep the replay helper independently testable by the AST harness.
         initial_bytes = backend['data'].Flash.ReadBytes(0, int(flash_size))
     flash_bytes = bytearray(to_py_bytes(initial_bytes))
-    pending_erases = [(wap, foff, esz if esz > 0 else page_size) for foff, wap, esz in erase_trace_loaded]
+    pending_erases = [(wap, foff, esz if esz > 0 else erase_geometry_at(flash_base_addr + foff, page_size=page_size)[0]) for foff, wap, esz in erase_trace_loaded]
     pending_erases.sort()
     erase_idx = 0
     total_page_erases = 0
@@ -30650,7 +30648,7 @@ def _build_trace_replay_erase_snapshot(
         target_wap = completed_writes_before_cut(
             'erase', target_erase_idx, [int(item[1]) for item in erases]
         )
-        target_sz = int(target_raw_sz) if int(target_raw_sz) > 0 else int(page_size)
+        target_sz = int(target_raw_sz) if int(target_raw_sz) > 0 else erase_geometry_at(flash_base_addr + target_off, page_size=page_size)[0]
 
         for event in trace_events:
             write_idx, flash_off, value, width = event
@@ -30666,7 +30664,7 @@ def _build_trace_replay_erase_snapshot(
                 break
             while erase_cursor < target_erase_idx and int(erases[erase_cursor][1]) < write_idx:
                 e_off, _e_wap, e_raw_sz = erases[erase_cursor]
-                e_sz = int(e_raw_sz) if int(e_raw_sz) > 0 else int(page_size)
+                e_sz = int(e_raw_sz) if int(e_raw_sz) > 0 else erase_geometry_at(flash_base_addr + int(e_off), page_size=page_size)[0]
                 _trace_replay_erase_region(flash_bytes, int(e_off), e_sz, fill_byte)
                 erase_cursor += 1
             _trace_replay_write_value(flash_bytes, int(flash_off), int(value), int(width))
@@ -30674,7 +30672,7 @@ def _build_trace_replay_erase_snapshot(
 
         while erase_cursor < target_erase_idx:
             e_off, _e_wap, e_raw_sz = erases[erase_cursor]
-            e_sz = int(e_raw_sz) if int(e_raw_sz) > 0 else int(page_size)
+            e_sz = int(e_raw_sz) if int(e_raw_sz) > 0 else erase_geometry_at(flash_base_addr + int(e_off), page_size=page_size)[0]
             _trace_replay_erase_region(flash_bytes, int(e_off), e_sz, fill_byte)
             erase_cursor += 1
 
@@ -30701,7 +30699,7 @@ def _build_trace_replay_erase_snapshot(
                         )
                     for _e_item in erases[:target_erase_idx]:
                         _e_start = int(_e_item[0])
-                        _e_len = int(_e_item[2]) if int(_e_item[2]) > 0 else int(page_size)
+                        _e_len = int(_e_item[2]) if int(_e_item[2]) > 0 else erase_geometry_at(flash_base_addr + _e_start, page_size=page_size)[0]
                         _live_uncorr = set(
                             u for u in _live_uncorr if not (_e_start <= u < _e_start + _e_len)
                         )
@@ -30789,14 +30787,14 @@ def _build_trace_replay_erase_snapshot(
             continue
         while erase_cursor < len(erases) and int(erases[erase_cursor][1]) < write_idx:
             e_off, _e_wap, e_raw_sz = erases[erase_cursor]
-            e_sz = int(e_raw_sz) if int(e_raw_sz) > 0 else int(page_size)
+            e_sz = int(e_raw_sz) if int(e_raw_sz) > 0 else erase_geometry_at(flash_base_addr + int(e_off), page_size=page_size)[0]
             _trace_replay_erase_region(flash_bytes, int(e_off), e_sz, fill_byte)
             erase_cursor += 1
         _trace_replay_write_value(flash_bytes, int(flash_off), int(value), int(width))
         writes_applied += 1
     while erase_cursor < len(erases):
         e_off, _e_wap, e_raw_sz = erases[erase_cursor]
-        e_sz = int(e_raw_sz) if int(e_raw_sz) > 0 else int(page_size)
+        e_sz = int(e_raw_sz) if int(e_raw_sz) > 0 else erase_geometry_at(flash_base_addr + int(e_off), page_size=page_size)[0]
         _trace_replay_erase_region(flash_bytes, int(e_off), e_sz, fill_byte)
         erase_cursor += 1
     faulted_flash = to_clr_bytes(flash_bytes)
@@ -30851,7 +30849,7 @@ def _build_trace_replay_power_loss_snapshot(
             _live_uncorr = set()
 
     pending_erases = [
-        (int(wap), int(foff), int(esz) if int(esz) > 0 else int(page_size))
+        (int(wap), int(foff), int(esz) if int(esz) > 0 else erase_geometry_at(flash_base_addr + int(foff), page_size=page_size)[0])
         for foff, wap, esz in (erase_trace_loaded or ())
     ]
     pending_erases.sort(key=lambda item: item[0])
@@ -31193,7 +31191,6 @@ def run_trace_replay_fault_native(fault_at, fault_type='w'):
     fault_base = _base_fault_type_code(fault_type)
     if fault_base not in _TRACE_REPLAY_SUPPORTED_FAULT_TYPES or fault_base == 'e':
         return None
-
     # Writeback mode requires Python-level buffer simulation — the native
     # C# TraceReplayEngine doesn't know about the writeback overlay.
     # Fall back to the Python trace replay path.
@@ -31218,10 +31215,23 @@ def run_trace_replay_fault_native(fault_at, fault_type='w'):
             log('trace_replay: native erase trace rejected ({}); using python fallback'.format(exc))
             return None
     try:
-        _native_write_trace_is_safe()
+        native_entries = _native_write_trace_is_safe()
     except Exception as exc:
         log('trace_replay: native write trace rejected ({}); using python fallback'.format(exc))
         return None
+
+    if fault_base == 'l':
+        entries = native_entries
+        cut_index = completed_writes_before_cut("write", fault_at) + 1
+        cut = next((entry for entry in entries if int(entry[0]) == cut_index), None)
+        if cut is None:
+            return None
+        offset = int(cut[1])
+        base = flash_geometry()[0]
+        page = effective_page_size()
+        if erase_geometry_at(base + offset) != (page, base + (offset // page) * page):
+            return None
+
 
     engine = ensure_trace_replay_engine()
     if engine is None:
@@ -31262,7 +31272,7 @@ def run_trace_replay_fault_native(fault_at, fault_type='w'):
 
     t_replay = _time.time()
     stop_at = completed_writes_before_cut('write', fault_at) + 1
-    page_size = int(backend['data'].PageSize)
+    page_size = effective_page_size()
     erase_fill = int(backend['data'].EraseFill)
     corruption_seed = 0
     try:
@@ -31684,7 +31694,7 @@ def run_trace_replay_fault(fault_at, fault_type='w'):
         # Isolated AST-test fallback when run_trace_replay_fault is extracted
         # without _build_trace_replay_power_loss_snapshot.
         import System
-        pending_erases = [(wap, foff, esz if esz > 0 else page_size) for foff, wap, esz in erase_trace_loaded]
+        pending_erases = [(wap, foff, esz if esz > 0 else erase_geometry_at(flash_base_addr + foff, page_size=page_size)[0]) for foff, wap, esz in erase_trace_loaded]
         pending_erases.sort(key=lambda item: item[0])
         erase_idx = 0
 
@@ -35135,6 +35145,7 @@ def run_recovery_state_search():
                 torn_word_seed if torn_word_explicit else mram_torn_word_seed
             ),
             page_size=page_size,
+            erase_geometry=erase_geometry_at,
             program_unit=effective_program_unit,
             flash_base=flash_base,
             cap=first_cuts_config.get('max_distinct_states'),
@@ -35352,6 +35363,7 @@ def run_recovery_state_search():
         erase_fill=erase_fill,
         corruption_seed=(torn_word_seed if torn_word_explicit else mram_torn_word_seed),
         page_size=page_size,
+        erase_geometry=erase_geometry_at,
         program_unit=effective_program_unit,
         recovery_fault_types=(
             phase2_state_search.get('fault_types') or ('power_loss',)
@@ -35984,6 +35996,7 @@ def run_recovery_state_search_worker():
             'flash_base': int(flash_base),
             'flash_size': int(flash_size),
             'page_size': int(page_size),
+            'erase_regions': postmortem_layout.get('erase_regions', []),
             'erase_fill': int(erase_fill),
             'effective_backend_kind': effective_backend_kind,
             'effective_program_unit': int(effective_program_unit),
@@ -39355,11 +39368,11 @@ def _execute_main_dispatch():
                                 erase_has_pc = True
                             parsed_erases.append((erase_idx, flash_off, writes_at, erase_sz, erase_pc))
                         elif len(parts) >= 3:
-                            # Legacy format without erase_size — use PageSize.
+                            # Legacy format without erase_size uses the run erase unit.
                             erase_idx = int(parts[0]) & 0xFFFFFFFF
                             flash_off = int(parts[1]) & 0xFFFFFFFF
                             writes_at = int(parts[2]) & 0xFFFFFFFF
-                            fallback_sz = int(getattr(calibration_trace_target, 'PageSize', 0) or effective_page_size()) & 0xFFFFFFFF
+                            fallback_sz = erase_geometry_at(flash_geometry()[0] + flash_off)[0] & 0xFFFFFFFF
                             if not _calibration_event_within_stop(
                                 write_index=writes_at,
                                 erase_index=erase_idx,

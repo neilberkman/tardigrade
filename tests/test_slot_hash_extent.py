@@ -41,6 +41,7 @@ def _load_state_evaluator():
 
 
 def _runtime_functions(*names: str, globals_dict=None):
+    names = (set(names) - {"erase_geometry_at"}) | {"effective_page_size"}
     tree = ast.parse(RUNTIME_SCRIPT.read_text(encoding="utf-8"), filename=str(RUNTIME_SCRIPT))
     selected = [
         node
@@ -50,7 +51,8 @@ def _runtime_functions(*names: str, globals_dict=None):
     module = ast.Module(body=selected, type_ignores=[])
     namespace = dict(globals_dict or {})
     exec(compile(module, str(RUNTIME_SCRIPT), "exec"), namespace, namespace)
-    return namespace
+    from test_runtime_fault_sweep_loader import bind_runtime_geometry
+    return bind_runtime_geometry(namespace)
 
 
 def _build_synthetic_mcuboot_image(

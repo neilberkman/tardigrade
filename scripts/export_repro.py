@@ -1406,12 +1406,9 @@ def _resolve_erase_size(
             except Exception:
                 pass
     abs_addr = base_addr + rel_offset
-    for region in getattr(target.profile.memory, "erase_regions", None) or ():
-        r_base = int(region.base)
-        r_size = int(region.size)
-        if r_base <= abs_addr < r_base + r_size and int(region.sector_size) > 0:
-            return int(region.sector_size)
-    return int(getattr(target.profile.memory, "page_size", 4096) or 4096)
+    from erase_geometry import erase_geometry_at
+    regions, _ = target.profile._slot_erase_geometry()
+    return erase_geometry_at(abs_addr, regions, target.profile.memory.page_size)[0]
 
 
 def _replay_report_trace_operations(
@@ -2569,12 +2566,9 @@ def _build_recovery_config_dict(
         "page_size": int(getattr(mem, "page_size", 4096) or 4096),
         "erase_fill": int(mem.erase_fill) if mem.erase_fill is not None else 0xFF,
         "erase_regions": [
-            {
-                "base": int(r.base),
-                "size": int(r.size),
-                "sector_size": int(r.sector_size),
-            }
-            for r in (mem.erase_regions or ())
+            dict(r) if isinstance(r, dict) else
+            {"base": int(r.base), "size": int(r.size), "sector_size": int(r.sector_size)}
+            for r in prof._slot_erase_geometry()[0]
         ],
         **(
             {
@@ -2788,7 +2782,8 @@ def _render_reproduce_recovery_py() -> str:
     stimulus_api = (SCRIPT_DIR / "stimulus.py").read_text(encoding="utf-8")
     boot_outcomes_src = (SCRIPT_DIR / "boot_outcomes.py").read_text(encoding="utf-8")
     notices_src = (SCRIPT_DIR / "script_notices.py").read_text(encoding="utf-8")
-    return shared_checks + "\n" + stimulus_api + "\n" + boot_outcomes_src + "\n" + notices_src + '''
+    geometry_src = (SCRIPT_DIR / "erase_geometry.py").read_text(encoding="utf-8")
+    return geometry_src + "\n" + shared_checks + "\n" + stimulus_api + "\n" + boot_outcomes_src + "\n" + notices_src + '''
 
 # Standalone Renode recovery boot and outcome evaluator (IronPython 2.7 compatible).
 
@@ -3118,19 +3113,12 @@ def _resolve_slot_hash_extent(bus, backend_dev, backend_kind, nvm_base, slot_bas
         return int(raw_extent[0]), str(raw_extent[1])
     if slot_size > 0:
         slot_end = slot_base + slot_size
-        last_addr = slot_end - 1
-        for entry in erase_regions or ():
-            r_base = int(entry['base'])
-            r_size = int(entry['size'])
-            sec_size = int(entry['sector_size'])
-            r_end = r_base + r_size
-            if r_base <= last_addr < r_end and sec_size > 0:
-                sec_start = r_base + ((last_addr - r_base) // sec_size) * sec_size
-                last_sec = min(sec_size, slot_end - max(slot_base, sec_start))
-                if 0 < last_sec < slot_size:
-                    return slot_size - last_sec, 'last_erase_sector'
-        if page_size and 0 < int(page_size) < slot_size:
-            return slot_size - int(page_size), 'last_erase_sector'
+        if erase_regions or page_size:
+            _unit, sector_start = erase_geometry_at(slot_end - 1, erase_regions, page_size, slot_base)
+            extent = sector_start - slot_base if sector_start is not None else 0
+            if 0 < extent < slot_size:
+                return extent, 'last_erase_sector'
+
     return slot_size, 'slot'
 
 
