@@ -1717,6 +1717,24 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- No-boot `postmortem_partition_dump` evidence tests bytes against the owning
+  storage model's erase value. `erase_fill` and `erase_fill_regions` state
+  those values once per dump; `erase_fill_source` identifies the model,
+  declared profile value, or backend default.
+  `all_ff`, `all_ff_count`, `non_ff_count`,
+  `non_ff_preview`, `non_ff_preview_truncated`, `status_non_ff_count`,
+  `status_non_ff_preview` and `status_non_ff_preview_truncated` are removed;
+  their replacements are `all_erased`, `all_erased_count`,
+  `non_erased_count`, `non_erased_preview`, `non_erased_preview_truncated`,
+  `status_non_erased_count`, `status_non_erased_preview` and
+  `status_non_erased_preview_truncated`. Trailer `copy_done_state` and
+  `image_ok_state` distinguish erased, set and invalid
+  flag bytes using MCUboot's device-specific erase rule. Snapshot sector
+  totals and trailer status counts compared character bytes with integer
+  `0xFF`, so NOR dumps reported no erased sectors and a full status count.
+  Normalized byte comparisons report erased sectors and zero status bytes
+  for blank NOR storage.
+
 - Bound no-boot slot sector summaries to 512 `runs` in place of `map`,
   `erased_indices` and `non_erased_indices`, and remove `geometry_regions`
   from the slot summary. Exact `count`, `all_ff_count`

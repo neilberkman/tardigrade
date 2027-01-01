@@ -7098,17 +7098,35 @@ runtime_sweep_results[]                 -- per-point detail
 ```
 
 For each slot, `postmortem_partition_dump.slots.<slot>.sector_summary`
-reports exact sector totals: `count`, `all_ff_count` and `non_ff_count`.
-These count sectors whose bytes are entirely `0xFF`, or contain another byte;
-they do not identify erased storage on a backend with another erase fill
-(for example, zero-filled MRAM). Header, trailer and partition evidence use
-the same `all_ff` byte test.
+reports exact sector totals: `count`, `all_erased_count` and
+`non_erased_count`. A sector is erased when every byte matches the owning
+memory's erase value. The dump states the selected storage's byte value once
+in `postmortem_partition_dump.erase_fill`. For a combined storage backend,
+`erase_fill_regions` lists any internal-flash override with its `base`, `size`
+and `erase_fill`; addresses outside those regions use the default value.
+Beside each erase value, `erase_fill_source` identifies `model`, `profile`,
+or `backend_default`. The running model's `EraseFill` takes precedence,
+followed by the declared `memory.erase_fill`, then the backend default.
+Image digest padding does not select the evidence's erase value.
+
+Header, vector, trailer and partition evidence report `all_erased`,
+`non_erased_count`, `non_erased_preview` and
+`non_erased_preview_truncated`. The count covers the full region and the
+preview retains at most 512 not-erased bytes with their offsets, addresses
+and values. Trailer status evidence uses `status_non_erased_count`,
+`status_non_erased_preview` and `status_non_erased_preview_truncated`.
+The trailer's `copy_done_state` and `image_ok_state` follow MCUboot's
+single-byte flag rules: the device erase value means `unset`, byte `0x01`
+means `set`, and another value means `bad`. The raw flag words remain in
+`copy_done` and `image_ok`; padding bytes do not determine flag state.
+These decoded fields describe the diagnostic trailer layout with flag
+positions 32 and 24 bytes before the slot end.
 
 `runs` retains the first 512 consecutive groups of sectors with matching
-actual sector size, declared sector size, geometry source and `all_ff`.
+actual sector size, declared sector size, geometry source and `all_erased`.
 Each run has `first_index`, `count`, the first sector's `address` and
 `offset`, total covered `size` in bytes, per-sector `sector_size`,
-`declared_sector_size`, `geometry_source` and `all_ff`. Expand a run by
+`declared_sector_size`, `geometry_source` and `all_erased`. Expand a run by
 adding `sector_size` to its address and offset for each of its `count`
 sectors. A clipped sector at a slot edge forms a separate run when its
 actual size differs. `run_count` counts every run; `runs_truncated` says
@@ -7120,7 +7138,7 @@ The summary's `sector_size` is the fallback granularity.
 geometry. Runs covering such gaps have `geometry_source: fallback_gap`.
 Declared regions are listed once for the row under
 `postmortem_partition_dump.sector_geometry.regions`. The summary retains
-at most 512 runs and exact sector totals. An entirely `0xFF` uniform slot
+at most 512 runs and exact sector totals. An entirely erased uniform slot
 occupies one run regardless of its sector count.
 
 When `fault_sweep.recovery_coverage` is enabled, `recovery_coverage` (and
