@@ -3443,6 +3443,7 @@ POSTMORTEM_MAX_REGION_BYTES = 16384
 POSTMORTEM_MAX_RAW_BYTES = 4096
 POSTMORTEM_PARTITION_CHUNK_BYTES = 65536
 POSTMORTEM_PARTITION_TAIL_BYTES = 512
+POSTMORTEM_MAX_SECTOR_ENTRIES = 512
 postmortem_dump_header_bytes_raw = str(monitor.GetVariable('postmortem_dump_header_bytes')).strip()
 try:
     postmortem_dump_header_bytes = int(postmortem_dump_header_bytes_raw, 0)
@@ -11289,11 +11290,12 @@ def summarize_slot_sectors(
     slot_bytes, sector_size, slot_base=0, erase_regions=None,
     geometry_provenance=None,
 ):
-    """Summarize actual erase sectors, with explicit fallback metadata."""
+    """Summarize sectors in bounded runs, with exact all-0xFF totals."""
     sector_size = max(1, int(sector_size))
-    sectors = []
-    erased = []
-    non_erased = []
+    runs = []
+    last_run = None
+    run_count = 0
+    all_ff_count = 0
     geometry = _normalise_erase_regions(erase_regions)
     geometry_source = str(geometry_provenance or 'profile_declared')
     intervals = []
@@ -11344,32 +11346,46 @@ def summarize_slot_sectors(
     for idx, (start, end, declared_size, source) in enumerate(selected):
         off = max(0, start - int(slot_base))
         chunk = slot_bytes[off:max(off, end - int(slot_base))]
-        is_erased = all(b == 0xFF for b in chunk)
-        sectors.append({
-            'index': idx,
-            'address': fmt_u32(start),
-            'offset': off,
-            'size': max(0, end - start),
-            'declared_sector_size': declared_size,
-            'geometry_source': source,
-            'all_ff': bool(is_erased),
-        })
-        if is_erased:
-            erased.append(idx)
+        all_ff = all(b == 0xFF for b in chunk)
+        size = max(0, end - start)
+        if all_ff:
+            all_ff_count += 1
+        if (
+            last_run is not None
+            and last_run['offset'] + last_run['size'] == off
+            and last_run['sector_size'] == size
+            and last_run['declared_sector_size'] == declared_size
+            and last_run['geometry_source'] == source
+            and last_run['all_ff'] == all_ff
+        ):
+            last_run['count'] += 1
+            last_run['size'] += size
         else:
-            non_erased.append(idx)
+            run_count += 1
+            last_run = {
+                'first_index': idx,
+                'count': 1,
+                'address': fmt_u32(start),
+                'offset': off,
+                'size': size,
+                'sector_size': size,
+                'declared_sector_size': declared_size,
+                'geometry_source': source,
+                'all_ff': bool(all_ff),
+            }
+            if len(runs) < POSTMORTEM_MAX_SECTOR_ENTRIES:
+                runs.append(last_run)
+    count = len(selected)
     return {
-        'count': len(sectors),
+        'count': count,
+        'all_ff_count': all_ff_count,
+        'non_ff_count': count - all_ff_count,
         'sector_size': sector_size,
         'geometry_source': geometry_source,
         'geometry_approximate': bool(approximate),
-        'geometry_regions': [
-            {'base': base, 'size': end - base, 'sector_size': region_size}
-            for base, end, region_size in geometry
-        ],
-        'erased_indices': erased,
-        'non_erased_indices': non_erased,
-        'map': sectors,
+        'runs': runs,
+        'run_count': run_count,
+        'runs_truncated': run_count > len(runs),
     }
 
 def decode_trailer_flags(slot_base, slot_size, trailer_bytes):

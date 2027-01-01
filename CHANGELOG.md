@@ -1717,6 +1717,14 @@ or a `Changelog: none` line in the PR description or commit message).
 
 ### Fixed
 
+- Bound no-boot slot sector summaries to 512 `runs` in place of `map`,
+  `erased_indices` and `non_erased_indices`, and remove `geometry_regions`
+  from the slot summary. Exact `count`, `all_ff_count`
+  and `non_ff_count` totals cover every sector; `run_count` and
+  `runs_truncated` distinguish complete evidence from a prefix. The names
+  describe the `0xFF` test, including on zero-erased MRAM
+  ([postmortem evidence](docs/writing-profiles.md)).
+
 - Declare `summary.runtime_sweep.verification_bypass_points`,
   `full_bypass_points` and `success_implies_effect_points` as lists of
   fault indices in the published report schema, and `mram_uncorrectable_reads`

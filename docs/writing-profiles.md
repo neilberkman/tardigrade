@@ -7086,9 +7086,42 @@ runtime_sweep_results[]                 -- per-point detail
   .mram_fault_evidence                  -- (single-cut MRAM rows) contract_version, exact, exact program/erase bytes, address, offset, width/size, uncorrectable marks (uncorrectable_word_address; plus uncorrectable_words on erase rows), cut-prefix write_trace_count/erase_trace_count (with TARDIGRADE_EMBED_EVIDENCE_WRITE_TRACE=1, write_trace on live/replay program rows and erase_trace on live erase rows), optional fault_pc/fault_call_context
   .fault_snapshot                       -- immediate digest, closest image, byte ranges
   .fault_snapshot_file                  -- (single-cut MRAM rows) path to raw immediate persistent-memory snapshot (in audit_runs/ with --keep-run-artifacts, or materialized in <report>.snapshots/ otherwise)
-  .postmortem_partition_dump            -- (no_boot only) slot header/trailer data
-  .resume_trace                         -- (no_boot only) PC samples from second boot
+  .postmortem_partition_dump            -- (no_boot only) bounded slot sector runs, header/trailer data and partition evidence
+  .resume_trace                         -- (no_boot only) resumed NVM operations, totals, stop/timing and final boot state
+    .nvm_operations                     -- ordered writes/erases, capped at 1024 operations by default
+    .operation_count, .op_trace_truncated -- retained operation count and whether the cap was reached
+    .total_writes, .total_erases         -- observed resumed storage totals
+    .fault_at, .fault_type               -- cut being resumed
+    .stop_reason, .elapsed_s, .emulated_s, .iters -- resumed boot stop and timing
+    .final_pc, .final_vtor, .boot_outcome, .boot_slot -- final resumed boot state
+    .enabled, .reason                   -- availability; reason when disabled
 ```
+
+For each slot, `postmortem_partition_dump.slots.<slot>.sector_summary`
+reports exact sector totals: `count`, `all_ff_count` and `non_ff_count`.
+These count sectors whose bytes are entirely `0xFF`, or contain another byte;
+they do not identify erased storage on a backend with another erase fill
+(for example, zero-filled MRAM). Header, trailer and partition evidence use
+the same `all_ff` byte test.
+
+`runs` retains the first 512 consecutive groups of sectors with matching
+actual sector size, declared sector size, geometry source and `all_ff`.
+Each run has `first_index`, `count`, the first sector's `address` and
+`offset`, total covered `size` in bytes, per-sector `sector_size`,
+`declared_sector_size`, `geometry_source` and `all_ff`. Expand a run by
+adding `sector_size` to its address and offset for each of its `count`
+sectors. A clipped sector at a slot edge forms a separate run when its
+actual size differs. `run_count` counts every run; `runs_truncated` says
+whether any runs were omitted. Sector totals include omitted runs.
+
+The summary's `sector_size` is the fallback granularity.
+`geometry_source` identifies `profile_declared`, `modeled_backend` or
+`fallback_page_size`; `geometry_approximate` also marks gaps in declared
+geometry. Runs covering such gaps have `geometry_source: fallback_gap`.
+Declared regions are listed once for the row under
+`postmortem_partition_dump.sector_geometry.regions`. The summary retains
+at most 512 runs and exact sector totals. An entirely `0xFF` uniform slot
+occupies one run regardless of its sector count.
 
 When `fault_sweep.recovery_coverage` is enabled, `recovery_coverage` (and
 `summary.runtime_sweep.recovery_coverage`) reports `basic_block_summary`,
