@@ -7109,18 +7109,42 @@ or `backend_default`. The running model's `EraseFill` takes precedence,
 followed by the declared `memory.erase_fill`, then the backend default.
 Image digest padding does not select the evidence's erase value.
 
-Header, vector, trailer and partition evidence report `all_erased`,
-`non_erased_count`, `non_erased_preview` and
-`non_erased_preview_truncated`. The count covers the full region and the
-preview retains at most 512 not-erased bytes with their offsets, addresses
-and values. Trailer status evidence uses `status_non_erased_count`,
-`status_non_erased_preview` and `status_non_erased_preview_truncated`.
-The trailer's `copy_done_state` and `image_ok_state` follow MCUboot's
-single-byte flag rules: the device erase value means `unset`, byte `0x01`
-means `set`, and another value means `bad`. The raw flag words remain in
-`copy_done` and `image_ok`; padding bytes do not determine flag state.
-These decoded fields describe the diagnostic trailer layout with flag
-positions 32 and 24 bytes before the slot end.
+Header, vector, trailer and partition evidence report `all_erased` and
+`non_erased_count`. Counts and SHA-256 digests cover every readable byte.
+`raw_base64` stores the first 4096 bytes at most, with `raw_base64_bytes`
+and `raw_base64_truncated` describing its extent. A window that fits this
+limit has no byte preview. For a larger window, `non_erased_runs` samples
+not-erased bytes beyond the raw prefix as `{offset, hex}` runs; offsets are
+relative to the window. The sample retains at most 512 bytes across at most
+32 runs. `non_erased_runs_truncated` is true when any not-erased byte beyond
+the prefix is omitted. An erased gap separates runs and carries no byte
+payload. The count includes sampled and omitted bytes.
+
+Trailer status evidence reports `status_non_erased_count`. Its bytes are
+in the trailer's raw prefix or run sample, including status bytes beyond
+4096 in a larger trailer window. The run sample can omit status bytes;
+its truncation flag makes that limit explicit. The trailer's
+`copy_done_state` and `image_ok_state` follow MCUboot's single-byte flag
+rules: the device erase value means `unset`, byte `0x01` means `set`, and
+another value means `bad`. The raw flag words remain in `copy_done` and
+`image_ok`; padding bytes do not determine flag state. These decoded fields
+describe the diagnostic trailer layout with flag positions 32 and 24 bytes
+before the slot end.
+
+Streamed partition evidence stores a raw prefix and a suffix in `tail_hex`,
+with the suffix's `tail_offset`, `tail_address`, `tail_size`, `tail_source`
+and `tail_provenance`. The default suffix limit is 512 bytes. Suffix bytes
+already in the prefix are excluded. Runs sample only the intervening bytes,
+with the same byte and run limits. Prefix, runs and suffix do not overlap,
+including after a short read. `requested_size`, `size` and `read_complete`
+describe the read extent; an incomplete read has a null `sha256`.
+
+One slot's dump is below 160 KiB (163840 bytes) when serialized as UTF-8 JSON
+with standard separators and without indentation, for the supported 32-bit
+slot addresses and sizes. This bound includes two windows of up to 16384
+bytes each, their 4096-byte raw prefixes and bounded run samples, vector
+and trailer decoding, and the maximum 512 sector runs. Report indentation
+adds whitespace. Window summaries describe each window independently.
 
 `runs` retains the first 512 consecutive groups of sectors with matching
 actual sector size, declared sector size, geometry source and `all_erased`.

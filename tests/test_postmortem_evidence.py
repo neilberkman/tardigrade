@@ -26,6 +26,7 @@ def _load_helpers():
         "decode_trailer_flags",
         "build_slot_partition_dump",
         "build_postmortem_partition_dump",
+        "_postmortem_append_run",
         "region_dump",
         "streamed_region_dump",
         "evaluate_slot_header",
@@ -48,6 +49,8 @@ def _load_helpers():
         "fmt_u32": lambda value: "0x{:08X}".format(int(value) & 0xFFFFFFFF),
         "fmt_u8": lambda value: "0x{:02X}".format(int(value) & 0xFF),
         "POSTMORTEM_MAX_RAW_BYTES": 4096,
+        "POSTMORTEM_MAX_PREVIEW_BYTES": 512,
+        "POSTMORTEM_MAX_BYTE_RUNS": 32,
         "POSTMORTEM_PARTITION_CHUNK_BYTES": 65536,
         "POSTMORTEM_PARTITION_TAIL_BYTES": 512,
         "base64": __import__("base64"),
@@ -155,7 +158,7 @@ class PostmortemEvidenceTests(unittest.TestCase):
         for evidence in (region, slot["header"], slot["trailer"]):
             self.assertTrue(evidence["all_erased"])
             self.assertEqual(evidence["non_erased_count"], 0)
-            self.assertEqual(evidence["non_erased_preview"], [])
+            self.assertEqual(evidence.get("non_erased_runs", []), [])
         self.assertEqual(slot["sector_summary"]["all_erased_count"], 2)
         self.assertEqual(self.helpers["build_postmortem_partition_dump"]()["erase_fill"], "0x00")
 
@@ -176,7 +179,7 @@ class PostmortemEvidenceTests(unittest.TestCase):
         for evidence in (region, slot["header"], slot["trailer"]):
             self.assertTrue(evidence["all_erased"])
             self.assertEqual(evidence["non_erased_count"], 0)
-            self.assertEqual(evidence["non_erased_preview"], [])
+            self.assertEqual(evidence.get("non_erased_runs", []), [])
         self.assertEqual(slot["sector_summary"]["all_erased_count"], 2)
 
     def test_ff_erased_slot_preserves_data_then_erased_sector_results(self):
@@ -192,7 +195,7 @@ class PostmortemEvidenceTests(unittest.TestCase):
         decode = self.helpers["decode_trailer_flags"]
         blank = decode(0x08000000, 8192, trailer)
         self.assertEqual(blank["status_non_erased_count"], 0)
-        self.assertEqual(blank["status_non_erased_preview"], [])
+        self.assertEqual(blank.get("status_non_erased_runs", []), [])
         self.assertEqual(blank["copy_done_state"], "unset")
         self.assertEqual(blank["image_ok_state"], "unset")
         trailer[1] = 255
@@ -201,7 +204,6 @@ class PostmortemEvidenceTests(unittest.TestCase):
         trailer[-24] = 255
         result = decode(0x08000000, 8192, trailer)
         self.assertEqual(result["status_non_erased_count"], 1)
-        self.assertEqual(result["status_non_erased_preview"][0]["offset"], 1)
         self.assertEqual(result["copy_done_state"], "set")
         self.assertEqual(result["image_ok_state"], "bad")
 
@@ -211,7 +213,7 @@ class PostmortemEvidenceTests(unittest.TestCase):
         result = self.helpers["streamed_region_dump"](0x08000000, 8192, chunk_size=1024)
         self.assertTrue(result["all_erased"])
         self.assertEqual(result["non_erased_count"], 0)
-        self.assertEqual(result["non_erased_preview"], [])
+        self.assertEqual(result.get("non_erased_runs", []), [])
 
     def test_erased_sector_scan_uses_native_block_comparison(self):
         size = 1048576
@@ -374,6 +376,105 @@ class PostmortemEvidenceTests(unittest.TestCase):
         self.assertEqual(result["vector_table_offset"], 0x200)
         self.assertEqual(result["vector_table_address"], "0x08000200")
 
+    def test_complete_window_stores_bytes_only_in_raw_base64(self):
+        data = bytes(range(256)) * 16
+        dump = self.helpers["region_dump"](data, 0x08000000)
+        self.assertEqual(__import__("base64").b64decode(dump["raw_base64"]), data)
+        self.assertEqual(dump["non_erased_count"], 4096 - 16)
+        self.assertFalse(dump["raw_base64_truncated"])
+        self.assertFalse(any(isinstance(value, list) for value in dump.values()))
+        self.assertNotIn("non_erased_preview", dump)
+        self.assertNotIn("non_ff_preview", dump)
+
+    def test_large_window_retains_bounded_runs_beyond_raw_with_exact_count(self):
+        data = b"\x12" * 4096 + b"\xff" * 3 + b"\x34" * 600
+        dump = self.helpers["region_dump"](data, 0x08000000)
+        self.assertEqual(dump["non_erased_count"], 4696)
+        self.assertEqual(dump["non_erased_runs"], [{"offset": 4099, "hex": "34" * 512}])
+        self.assertTrue(dump["non_erased_runs_truncated"])
+        self.assertEqual(__import__("base64").b64decode(dump["raw_base64"]), data[:4096])
+
+    def test_sparse_window_runs_cap_entries_and_preserve_exact_count(self):
+        data = b"\xff" * 4096 + b"\xff\x12" * 40
+        dump = self.helpers["region_dump"](data, 0)
+        self.assertEqual(dump["non_erased_count"], 40)
+        self.assertEqual(len(dump["non_erased_runs"]), 32)
+        self.assertEqual(dump["non_erased_runs"][-1], {"offset": 4159, "hex": "12"})
+        self.assertTrue(dump["non_erased_runs_truncated"])
+
+    def test_large_trailer_keeps_status_beyond_raw_in_one_run_sample(self):
+        data = bytearray(b"\xff" * 8192)
+        data[4099:4103] = b"\x01\x02\x03\x04"
+        slot = self.slot_dump(data, 255)
+        self.helpers["postmortem_dump_trailer_bytes"] = len(data)
+        slot = self.helpers["build_slot_partition_dump"]("exec", 0x08000000, len(data))
+        self.assertEqual(slot["trailer"]["non_erased_runs"], [{"offset": 4099, "hex": "01020304"}])
+        self.assertFalse(slot["trailer"]["non_erased_runs_truncated"])
+        self.assertEqual(slot["trailer_flags"]["status_non_erased_count"], 4)
+        self.assertFalse(any(isinstance(v, list) for k, v in slot["trailer_flags"].items() if k != "magic"))
+        self.assertNotIn("status_non_erased_preview", slot["trailer_flags"])
+
+    def test_data_filled_slot_dump_stays_within_documented_size_limit(self):
+        slot = self.slot_dump(b"\x12" * 65536, 255)
+        self.helpers["postmortem_dump_header_bytes"] = 16384
+        self.helpers["postmortem_dump_trailer_bytes"] = 16384
+        slot = self.helpers["build_slot_partition_dump"]("exec", 0x08000000, 65536)
+        self.assertLess(len(json.dumps(slot, sort_keys=True).encode()), 160 * 1024)
+        self.assertEqual(slot["header"]["non_erased_count"], 16384)
+        self.assertEqual(slot["trailer"]["non_erased_count"], 16384)
+        self.assertNotIn("non_erased_preview", slot["header"])
+        self.assertNotIn("status_non_erased_preview", slot["trailer_flags"])
+
+    def test_slot_size_limit_includes_maximum_sector_and_byte_runs(self):
+        data = (b"\x12\xff" * 512) + b"\x12" * 64512
+        self.slot_dump(data, 255)
+        self.helpers["effective_page_size"] = lambda: 1
+        self.helpers["postmortem_dump_header_bytes"] = 16384
+        self.helpers["postmortem_dump_trailer_bytes"] = 16384
+        slot = self.helpers["build_slot_partition_dump"]("exec", 0x08000000, len(data))
+        self.assertEqual(len(slot["sector_summary"]["runs"]), 512)
+        self.assertTrue(slot["sector_summary"]["runs_truncated"])
+        self.assertLess(len(json.dumps(slot, sort_keys=True).encode()), 160 * 1024)
+        self.assertNotIn("status_non_erased_preview", slot["trailer_flags"])
+
+    def test_streamed_evidence_uses_disjoint_raw_runs_and_suffix(self):
+        data = bytes(range(254)) * 24
+        self.slot_dump(data, 255)
+        dump = self.helpers["streamed_region_dump"](0x08000000, len(data), chunk_size=73)
+        self.assertEqual(dump["non_erased_count"], len(data))
+        self.assertEqual(__import__("base64").b64decode(dump["raw_base64"]), data[:4096])
+        self.assertEqual(dump["non_erased_runs"], [{"offset": 4096, "hex": data[4096:4608].hex()}])
+        self.assertTrue(dump["non_erased_runs_truncated"])
+        self.assertEqual(bytes.fromhex(dump["tail_hex"]), data[-512:])
+        self.assertEqual(dump["tail_offset"], len(data) - 512)
+        self.assertNotIn("tail_base64", dump)
+        self.assertNotIn("non_erased_preview", dump)
+
+    def test_streamed_short_read_clips_preview_and_suffix_overlap(self):
+        data = b"\x12" * 400
+        self.slot_dump(data, 255)
+        dump = self.helpers["streamed_region_dump"](
+            0x08000000, 800, raw_limit=100, tail_limit=200, chunk_size=700,
+        )
+        self.assertFalse(dump["read_complete"])
+        self.assertIsNone(dump["sha256"])
+        self.assertEqual(dump["non_erased_count"], 400)
+        self.assertEqual(dump["non_erased_runs"], [{"offset": 100, "hex": "12" * 100}])
+        self.assertFalse(dump["non_erased_runs_truncated"])
+        self.assertEqual(dump["tail_offset"], 200)
+        self.assertEqual(dump["tail_size"], 200)
+
+    def test_streamed_suffix_excludes_bytes_already_stored_in_raw(self):
+        data = b"\x12" * 9
+        self.slot_dump(data, 255)
+        dump = self.helpers["streamed_region_dump"](
+            0x08000000, len(data), raw_limit=5, tail_limit=7, chunk_size=3,
+        )
+        self.assertEqual(dump["tail_offset"], 5)
+        self.assertEqual(dump["tail_size"], 4)
+        self.assertEqual(dump["tail_hex"], "12" * 4)
+        self.assertNotIn("non_erased_runs", dump)
+
     def test_region_dump_caps_raw_evidence_but_keeps_full_hash(self):
         dump = self.helpers["region_dump"](b"\x00" * 10000, 0x08000000)
         self.assertEqual(dump["size"], 10000)
@@ -420,10 +521,8 @@ class PostmortemEvidenceTests(unittest.TestCase):
         self.assertEqual(dump["requested_size"], len(source))
         self.assertEqual(dump["sha256"], __import__("hashlib").sha256(source).hexdigest())
         self.assertEqual(dump["non_erased_count"], 4)
-        self.assertEqual(
-            [item["offset"] for item in dump["non_erased_preview"]],
-            [1, 3, 4, 6],
-        )
+        self.assertNotIn("non_erased_runs", dump)
+        self.assertEqual(dump["tail_size"], 0)
         self.assertEqual(
             dump["raw_base64"],
             __import__("base64").b64encode(source).decode("ascii"),
@@ -464,10 +563,7 @@ class PostmortemEvidenceTests(unittest.TestCase):
 
         self.assertTrue(dump["read_complete"])
         self.assertEqual(dump["non_erased_count"], 3)
-        self.assertEqual(
-            [item["offset"] for item in dump["non_erased_preview"]],
-            [1, 3, 5],
-        )
+        self.assertNotIn("non_erased_runs", dump)
         self.assertEqual(
             dump["sha256"], __import__("hashlib").sha256(source).hexdigest()
         )
@@ -476,12 +572,8 @@ class PostmortemEvidenceTests(unittest.TestCase):
             __import__("base64").b64encode(source[:3]).decode("ascii"),
         )
         self.assertEqual(dump["tail_hex"], source[-4:].hex())
-        self.assertEqual(
-            dump["tail_base64"],
-            __import__("base64").b64encode(source[-4:]).decode("ascii"),
-        )
-        self.assertEqual(dump["tail_base64_bytes"], 4)
-        self.assertTrue(dump["tail_base64_truncated"])
+        self.assertNotIn("tail_base64", dump)
+        self.assertEqual(dump["tail_size"], 4)
         self.assertEqual(dump["tail_offset"], 3)
         self.assertEqual(dump["tail_address"], "0x08000003")
         self.assertEqual(dump["tail_source"], "streamed_read_suffix")
