@@ -3441,6 +3441,8 @@ postmortem_dump_no_boot = str(monitor.GetVariable('postmortem_dump_no_boot')).st
 # size.  A large physical sector must not turn into a large JSON/base64 dump.
 POSTMORTEM_MAX_REGION_BYTES = 16384
 POSTMORTEM_MAX_RAW_BYTES = 4096
+POSTMORTEM_MAX_PREVIEW_BYTES = 512
+POSTMORTEM_MAX_BYTE_RUNS = 32
 POSTMORTEM_PARTITION_CHUNK_BYTES = 65536
 POSTMORTEM_PARTITION_TAIL_BYTES = 512
 POSTMORTEM_MAX_SECTOR_ENTRIES = 512
@@ -11174,50 +11176,59 @@ def _postmortem_flag_state(value, erase_fill):
     return 'set' if value == 1 else 'bad'
 
 
+def _postmortem_append_run(runs, offset, value, stored_bytes):
+    """Retain a bounded prefix of not-erased bytes as contiguous hex runs."""
+    if stored_bytes >= POSTMORTEM_MAX_PREVIEW_BYTES:
+        return False
+    if runs and runs[-1]['offset'] + len(runs[-1]['hex']) // 2 == offset:
+        runs[-1]['hex'] += '{:02x}'.format(value)
+    elif len(runs) < POSTMORTEM_MAX_BYTE_RUNS:
+        runs.append({'offset': offset, 'hex': '{:02x}'.format(value)})
+    else:
+        return False
+    return True
+
+
 def region_dump(region_bytes, region_addr, raw_limit=POSTMORTEM_MAX_RAW_BYTES):
     import base64
     import hashlib
     region_bytes = to_py_bytes(region_bytes)
     raw_limit = max(0, min(int(raw_limit), POSTMORTEM_MAX_RAW_BYTES))
+    raw_bytes = bytes(region_bytes[:raw_limit])
     non_erased_count = 0
-    non_erased_preview = []
+    remainder_count = 0
+    stored_bytes = 0
+    runs = []
     for start, end, erase_fill in _postmortem_erase_segments(region_addr, len(region_bytes)):
         for i in range(start - region_addr, end - region_addr):
-            b = region_bytes[i]
-            if b != erase_fill:
+            value = region_bytes[i]
+            if value != erase_fill:
                 non_erased_count += 1
-                if len(non_erased_preview) < 512:
-                    non_erased_preview.append({
-                        'offset': i,
-                        'address': fmt_u32(region_addr + i),
-                        'value': fmt_u8(b),
-                    })
-    raw_bytes = bytes(region_bytes[:raw_limit])
-    return {
+                if i >= len(raw_bytes):
+                    remainder_count += 1
+                    if _postmortem_append_run(runs, i, value, stored_bytes):
+                        stored_bytes += 1
+    result = {
         'address': fmt_u32(region_addr),
         'size': len(region_bytes),
         'all_erased': non_erased_count == 0,
         'non_erased_count': non_erased_count,
-        'non_erased_preview': non_erased_preview,
-        'non_erased_preview_truncated': non_erased_count > len(non_erased_preview),
         'sha256': hashlib.sha256(region_bytes).hexdigest(),
         'raw_base64': base64.b64encode(raw_bytes).decode('ascii'),
         'raw_base64_bytes': len(raw_bytes),
         'raw_base64_truncated': len(raw_bytes) < len(region_bytes),
     }
+    if len(raw_bytes) < len(region_bytes):
+        result['non_erased_runs'] = runs
+        result['non_erased_runs_truncated'] = stored_bytes < remainder_count
+    return result
 
 
 def streamed_region_dump(region_addr, region_size, snapshot_bytes=None,
                          raw_limit=POSTMORTEM_MAX_RAW_BYTES,
                          chunk_size=POSTMORTEM_PARTITION_CHUNK_BYTES,
                          tail_limit=POSTMORTEM_PARTITION_TAIL_BYTES):
-    """Collect bounded evidence while hashing a partition incrementally.
-
-    Generic postmortem partitions may be much larger than the small header
-    and trailer windows.  Read them in bounded chunks and retain only a
-    preview, raw prefix, and raw suffix; the complete-region digest is emitted
-    only when the requested range was fully readable.
-    """
+    """Hash all readable bytes and retain a disjoint prefix, runs and suffix."""
     import base64
     import hashlib
 
@@ -11226,12 +11237,15 @@ def streamed_region_dump(region_addr, region_size, snapshot_bytes=None,
     chunk_size = max(1, min(int(chunk_size), POSTMORTEM_PARTITION_CHUNK_BYTES))
     tail_limit = max(0, min(int(tail_limit), POSTMORTEM_MAX_RAW_BYTES))
     erase_segments = _postmortem_erase_segments(region_addr, requested_size)
-    erase_bytes = dict((fill, bytearray([fill])) for _start, _end, fill in erase_segments)
     digest = hashlib.sha256()
     raw_bytes = bytearray()
     tail_bytes = bytearray()
     non_erased_count = 0
-    non_erased_preview = []
+    prefix_non_erased_count = 0
+    stored_bytes = 0
+    sample_full = False
+    erase_bytes = dict((fill, bytearray([fill])) for _start, _end, fill in erase_segments)
+    runs = []
     total_read = 0
 
     while total_read < requested_size:
@@ -11245,9 +11259,7 @@ def streamed_region_dump(region_addr, region_size, snapshot_bytes=None,
             break
         if len(chunk) > want:
             chunk = chunk[:want]
-        # Normalize CLR signed bytes and IronPython character iteration before
-        # every consumer sees the chunk.  In particular, -1 and '\xff' must
-        # both retain the same byte value before testing the erase fill.
+        # Normalize CLR signed bytes and IronPython character iteration.
         chunk = to_py_bytes(chunk)
         digest.update(chunk)
         if len(raw_bytes) < raw_limit:
@@ -11264,48 +11276,64 @@ def streamed_region_dump(region_addr, region_size, snapshot_bytes=None,
             part = chunk[left - total_read:right - total_read]
             needle = erase_bytes[erase_fill]
             non_erased_count += len(part) - part.count(needle)
-            cursor = 0
-            while cursor < len(part) and len(non_erased_preview) < 512:
+            prefix_size = min(len(part), max(0, raw_limit - left))
+            prefix_non_erased_count += prefix_size - part[:prefix_size].count(needle)
+            cursor = prefix_size
+            while cursor < len(part) and not sample_full:
+                # Skip erased gaps natively, then inspect only bytes that can
+                # enter the bounded run sample.
                 first = len(part) - len(part[cursor:].lstrip(needle))
                 if first == len(part):
                     break
                 end = part.find(needle, first)
                 if end < 0:
                     end = len(part)
-                limit = min(end, first + 512 - len(non_erased_preview))
+                limit = min(end, first + POSTMORTEM_MAX_PREVIEW_BYTES - stored_bytes)
                 for index in range(first, limit):
-                    offset = left + index
-                    non_erased_preview.append({
-                        'offset': offset,
-                        'address': fmt_u32(int(region_addr) + offset),
-                        'value': fmt_u8(part[index]),
-                    })
+                    if not _postmortem_append_run(runs, left + index, part[index], stored_bytes):
+                        sample_full = True
+                        break
+                    stored_bytes += 1
+                if stored_bytes == POSTMORTEM_MAX_PREVIEW_BYTES:
+                    sample_full = True
                 cursor = end
         total_read += len(chunk)
         if len(chunk) < want:
             break
 
     complete = total_read == requested_size
-    tail_offset = max(0, total_read - len(tail_bytes))
-    tail_hex = ''.join('{:02x}'.format(int(value) & 0xFF) for value in tail_bytes)
-    tail_base64 = base64.b64encode(bytes(tail_bytes)).decode('ascii')
-    return {
+    # A short read can move the suffix into the candidate runs or raw prefix.
+    # Clip both overlaps using the actual read extent, never the requested end.
+    tail_offset = max(len(raw_bytes), total_read - len(tail_bytes))
+    tail_bytes = tail_bytes[max(0, tail_offset - (total_read - len(tail_bytes))):]
+    middle_runs = []
+    for run in runs:
+        size = min(len(run['hex']) // 2, max(0, tail_offset - run['offset']))
+        if size:
+            middle_runs.append({'offset': run['offset'], 'hex': run['hex'][:size * 2]})
+    stored_bytes = sum(len(run['hex']) // 2 for run in middle_runs)
+    suffix_non_erased_count = 0
+    for start, end, erase_fill in erase_segments:
+        left = max(tail_offset, start - int(region_addr))
+        right = min(total_read, end - int(region_addr))
+        if left < right:
+            part = tail_bytes[left - tail_offset:right - tail_offset]
+            suffix_non_erased_count += len(part) - part.count(erase_bytes[erase_fill])
+    middle_non_erased_count = (
+        non_erased_count - prefix_non_erased_count - suffix_non_erased_count
+    )
+    result = {
         'address': fmt_u32(region_addr),
         'size': total_read,
         'requested_size': requested_size,
         'read_complete': complete,
         'all_erased': non_erased_count == 0,
         'non_erased_count': non_erased_count,
-        'non_erased_preview': non_erased_preview,
-        'non_erased_preview_truncated': non_erased_count > len(non_erased_preview),
         'sha256': digest.hexdigest() if complete else None,
         'raw_base64': base64.b64encode(bytes(raw_bytes)).decode('ascii'),
         'raw_base64_bytes': len(raw_bytes),
         'raw_base64_truncated': len(raw_bytes) < total_read,
-        'tail_hex': tail_hex,
-        'tail_base64': tail_base64,
-        'tail_base64_bytes': len(tail_bytes),
-        'tail_base64_truncated': len(tail_bytes) < total_read,
+        'tail_hex': ''.join('{:02x}'.format(value) for value in tail_bytes),
         'tail_offset': tail_offset,
         'tail_address': fmt_u32(int(region_addr) + tail_offset),
         'tail_size': len(tail_bytes),
@@ -11319,6 +11347,10 @@ def streamed_region_dump(region_addr, region_size, snapshot_bytes=None,
             'complete': bool(complete),
         },
     }
+    if len(raw_bytes) < tail_offset:
+        result['non_erased_runs'] = middle_runs
+        result['non_erased_runs_truncated'] = stored_bytes < middle_non_erased_count
+    return result
 
 def evaluate_slot_header(slot_base, slot_size, vector_bytes, vector_table_offset=0):
     """Validate a vector table while keeping image-header evidence separate."""
@@ -11491,18 +11523,13 @@ def decode_trailer_flags(slot_base, slot_size, trailer_bytes):
         struct.unpack_from('<I', trailer_bytes, trailer_len - 16 + i * 4)[0]
         for i in range(4)
     ]
-    non_erased_status = []
     status_end = max(0, trailer_len - 32)
-    for start, end, erase_fill in erase_segments:
-        for i in range(start - trailer_base, min(status_end, end - trailer_base)):
-            b = trailer_bytes[i]
-            if b != erase_fill:
-                non_erased_status.append({
-                    'offset': i,
-                    'address': fmt_u32(trailer_base + i),
-                    'value': fmt_u8(b),
-                })
-    status_preview = non_erased_status[:512]
+    status_non_erased_count = sum(
+        value != erase_fill
+        for start, end, erase_fill in erase_segments
+        for value in trailer_bytes[start - trailer_base:min(status_end, end - trailer_base)]
+        if start - trailer_base < status_end
+    )
     return {
         'available': True,
         'copy_done': fmt_u32(copy_done),
@@ -11521,9 +11548,7 @@ def decode_trailer_flags(slot_base, slot_size, trailer_bytes):
         ),
         'swap_info': fmt_u32(swap_info),
         'magic': [fmt_u32(m) for m in magic_words],
-        'status_non_erased_count': len(non_erased_status),
-        'status_non_erased_preview': status_preview,
-        'status_non_erased_preview_truncated': len(non_erased_status) > len(status_preview),
+        'status_non_erased_count': status_non_erased_count,
     }
 
 def build_slot_partition_dump(slot_name, slot_base, slot_size, snapshot_bytes=None):
